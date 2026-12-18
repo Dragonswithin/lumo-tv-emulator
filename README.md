@@ -32,7 +32,12 @@ no guest OS, setup wizard or TV apps.
    as ADC counts.
 
 Use `make install` for a per-user launcher pointing to this checkout.
-`make uninstall` removes that shortcut. See [build and test instructions](docs/BUILD.md).
+`make uninstall` removes that shortcut.
+
+To build a **Linux hardware preview** with a standalone per-user install,
+run `make preview` in a clean checkout. The archive includes the bench
+and its source. It requires Python and PySide6 on the destination PC.
+See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
 ## CPU emulation
 

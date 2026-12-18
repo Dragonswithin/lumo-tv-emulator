@@ -6,6 +6,7 @@
 !/NOTICE.md
 !/README.md
 !/Makefile
+!/install
 !/desktop/
 !/desktop/lumo-tv-emulator
 !/docs/
@@ -33,6 +34,7 @@
 !/tests/__init__.py
 !/tests/test_*.py
 !/tests/desktop_check.py
+!/tests/preview_check.py
 !/tests/boot_check.py
 !/tests/sx7a_boot.S
 !/tests/sx7a_boot_media.S
@@ -45,6 +47,7 @@
 !/tools/engines.sha256
 !/tools/fetch-engines.sh
 !/tools/shortcut.py
+!/tools/preview.py
 **/.*
 !/.gitignore
 !/.gitattributes

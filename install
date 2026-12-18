@@ -1,0 +1,121 @@
+#!/usr/bin/env -S python3 -BEP
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Install the extracted hardware preview for this user or remove the matching build."""
+
+import argparse
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+SOURCE = Path(__file__).resolve().parent
+sys.path.insert(0, str(SOURCE / "tools"))
+from shortcut import APP_ID, data_root, launcher
+
+MANIFEST = "PREVIEW.sha256"
+
+
+def read_manifest():
+    path = SOURCE / MANIFEST
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Use ./install inside an extracted preview. For a source checkout use make install.")
+    data = path.read_bytes()
+    files = {}
+    for line in data.decode("ascii").splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  ([a-zA-Z0-9_.+-]+(?:/[a-zA-Z0-9_.+-]+)?)", line)
+        if not match:
+            raise ValueError("Invalid preview manifest")
+        digest, name = match.groups()
+        if name in files or name == MANIFEST or set(name.split("/")) & {".", ".."}:
+            raise ValueError("Invalid preview path")
+        files[name] = digest
+    required = {"REVISION", "LICENSE", "install", "tools/shortcut.py", "desktop/lumo-tv-emulator",
+                "build/bench.so", "sim/__main__.py", "sim/sx7a_icon.svg"}
+    if not required <= files.keys():
+        raise ValueError("Incomplete preview")
+    files[MANIFEST] = hashlib.sha256(data).hexdigest()
+    return files
+
+
+def checked(path, expected):
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or replaced preview file at {path}")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Different or changed preview at {path}. Files have been left in place.")
+    return data
+
+
+def verify_copy(target, files):
+    paths = {target / name for name in files}
+    folders = {path.parent for path in paths} - {target}
+    if (target.is_symlink() or not target.is_dir() or set(target.rglob("*")) != paths | folders
+            or any(p.is_symlink() or not p.is_dir() for p in folders)):
+        raise ValueError(f"Unexpected contents at {target}. Files have been left in place.")
+    for name, digest in files.items():
+        checked(target / name, digest)
+    return paths, folders
+
+
+def remove_copy(target, files):
+    paths, folders = verify_copy(target, files)
+    launcher(target, remove=True)
+    for path in paths:
+        path.unlink()
+    for folder in folders:
+        folder.rmdir()
+    target.rmdir()
+
+
+def install_copy(target, files):
+    # A complete release is staged next to its destination. Nothing else in
+    # the unpacked folder (including any local cards) is part of the app.
+    launcher(target, check_only=True)
+    if target.exists() or target.is_symlink():
+        verify_copy(target, files)
+        launcher(target)
+        return
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".lumo-install-") as tmp:
+        stage = Path(tmp) / "app"
+        for name, digest in files.items():
+            data = checked(SOURCE / name, digest)
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            dest.chmod(0o755 if (SOURCE / name).stat().st_mode & 0o100 else 0o644)
+        verify_copy(stage, files)
+        ctypes.CDLL(str(stage / "build/bench.so"))
+        stage.rename(target)
+        try:
+            launcher(target)
+        except Exception:
+            target.rename(stage)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remove", action="store_true", help="Remove this preview and its launcher")
+    args = parser.parse_args()
+    try:
+        files = read_manifest()
+        target = data_root() / APP_ID
+        if args.remove:
+            if target.exists() or target.is_symlink():
+                remove_copy(target, files)
+            else:
+                launcher(target, remove=True)
+        else:
+            from PySide6 import QtSvg, QtWebChannel, QtWebEngineWidgets
+            install_copy(target, files)
+            print(f"Installed Lumo TV Emulator in {target}")
+    except (ImportError, ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run test check check-models check-ui check-boot fetch engines install uninstall clean
+.PHONY: bench run test check check-models check-ui check-boot check-preview fetch engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -43,6 +43,12 @@ install: bench
 
 uninstall:
 	$(PYTHON) -B tools/shortcut.py uninstall
+
+preview:
+	$(PYTHON) -B tools/preview.py
+
+check-preview: preview
+	$(PYTHON) -B -m tests.preview_check
 
 clean:
 	rm -f -- build/bench.so build/bench.so.tmp

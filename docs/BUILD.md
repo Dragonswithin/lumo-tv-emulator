@@ -22,6 +22,49 @@ XDG applications directory. Leave the checkout in place while using it.
 the bench library. The web remote saves layout preferences under
 `LumoTV/EmulatorPublic` in Qt's per-user settings.
 
+## Linux hardware preview
+
+The preview lets someone run the bench without a compiler or source
+checkout. The destination PC needs x86-64 Linux with glibc, Python 3.11+
+and the PySide6 components listed above. The archive has no CPU engine
+binaries, TV software or settings. For card mode, use the source build
+with the [optional engines](#cpu-engines).
+
+### Build an archive
+
+In a clean Git clone on the build machine, run `make preview`. The
+builder reads the committed files, checks the project's source allowlist,
+and compiles the bench in a private temporary directory. It writes a
+`.tar.gz` and a SHA-256 file under `build/preview/`. The name includes
+the short commit ID. The archive includes its full revision, matching
+sources, notices and build instructions. No upload occurs.
+
+Run `make check-preview` in a desktop session to check the archive,
+install in a temporary user profile, move the extracted folder, exercise
+the installed bench in a visible window and verify removal. The check
+also covers existing shortcuts and modified files. Use
+`desktop-file-validate` from desktop-file-utils for the optional launcher
+validation.
+
+### Install for one user
+
+1. Place the archive and matching checksum in the same directory. Run
+   `sha256sum --check <filename>.tar.gz.sha256` with the actual filename.
+2. Extract the archive. Inside the extracted folder, run `./install`
+   as your desktop user. Open **Lumo TV Emulator** from the app launcher.
+   You can move or delete the extracted folder afterward.
+3. To uninstall or replace this preview, run the command below. It leaves
+   Qt preferences alone. If files were changed or added to the installation,
+   the installer stops and preserves them.
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/org.lumotv.Emulator.Public/install" --remove
+```
+
+The preview and source shortcut share a launcher ID. Use `make uninstall`
+in the original checkout to retire its shortcut before installing the
+preview. The installer refuses to replace a different shortcut.
+
 ## Tests
 
 - `make test` checks signal routing, the sensor, remote, amplifier, contacts,
