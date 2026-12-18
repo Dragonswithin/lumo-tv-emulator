@@ -55,16 +55,32 @@ overlay flip counts, GPU passes and clears. A rejected GPU submission is
 counted under the stage that declined it. These are device observations.
 They cannot confirm that an OS service started.
 
-### Local boot observation
+### Local boot observations
 
-A disposable, unprovisioned M60-D1 installation with the panel converter
-configured and an empty factory filesystem ran for 114 host seconds at
-`--clock-divisor 2`. The C52 advanced about 57 seconds. The application
+Both runs used the same public engines and desktop, a disposable card,
+the M60-D1 panel converter and `--clock-divisor 2`. No TV, network or
+account was connected. Each run started all processors from reset.
+
+**Unprovisioned stock installation.** A card with an empty factory
+filesystem and the original services ran for 114 host seconds.
+The C52 advanced about 57 seconds. The application
 sent five watchdog requests. The viewer followed red, green, blue, black
 and white fills, eight primary flips and one overlay flip. Both sampled
-1080p layers were transparent. This run did not show the setup wizard.
-The test image is private. Use `make check-boot` for the reproducible
-CPU and scanout check with generated graphics.
+1080p layers were transparent. The setup wizard did not appear during
+this observation.
+
+**Prepared offline checkpoint.** A separate private fixture had already
+completed factory initialization and used only its internal listener.
+The language screen appeared after 103 host seconds. The guest pixels
+and the composed window both showed English, Español after Right and
+English again after Left. The virtual IR transmitter sent two commands.
+The GPU completed 184 drawing passes and six clears with no reported
+rejections. The run ended before selecting a language.
+
+The initial disk state and service configuration differed. These runs
+cannot isolate the cause of the stock startup delay. Neither image is
+distributed. Use `make check-boot` for the reproducible CPU and scanout
+check with generated graphics.
 
 ## Implementation
 

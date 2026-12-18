@@ -46,7 +46,12 @@ to boot an original test program without a TV image. It exercises all four
 ARM cores, both media processors, the C52, virtual IR, the rear Input
 contact and three display stages.
 
-**Experimental.** A full stock boot is unverified in this public configuration.
+**Experimental.** The public engines reached the language wizard on a
+private offline checkpoint. Right and Left on the virtual remote changed
+the on-screen selection. A stock installation with its original service
+configuration has yet to reach that screen in the public launcher.
+See [both boot results](docs/HARDWARE.md#local-boot-observations).
+
 The project includes no TV firmware, provisioned device identity, keys,
 accounts, certificates or online services. The launcher keeps guest networking
 isolated. Use only trusted, nonpersonal test images.
