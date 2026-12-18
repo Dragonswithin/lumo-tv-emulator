@@ -1,6 +1,11 @@
-#!/bin/sh
+#!/usr/bin/env -S python3 -BEP
 # SPDX-License-Identifier: GPL-2.0-or-later
-set -eu
-cd -- "$(dirname -- "$(realpath -- "$0")")/.."
-unset PYTHONPATH
-exec python3 -B -m sim "$@"
+"""Use this copy of the app while resolving relative card paths from the caller."""
+
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sim.__main__ import main
+
+raise SystemExit(main())
