@@ -1,0 +1,625 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#define LUMO_SX7A_488 1
+/* Experimental Sigma TRIX-SX7 machine for an isolated QEMU build. */
+#include "qemu/osdep.h"
+#include "hw/misc/lumo-bus.h"
+#include "hw/misc/lumo-otp.h"
+#include "qapi/error.h"
+#include "qemu/units.h"
+#include "qemu/log.h"
+#include "qemu/fifo8.h"
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "hw/core/irq.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/qdev-properties.h"
+#include "system/block-backend.h"
+#include "hw/arm/boot.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/cpu/a9mpcore.h"
+#include "hw/char/serial-mm.h"
+#include "chardev/char-fe.h"
+#include "system/system.h"
+#include "system/blockdev.h"
+#include "hw/usb/hcd-ehci.h"
+#include "hw/usb/xhci.h"
+#include "hw/sd/sdhci.h"
+#include "hw/sd/sd.h"
+#include "system/address-spaces.h"
+#include "target/arm/cpu-qom.h"
+#include "hw/misc/lumo-utgard.h"
+#include "hw/misc/lumo-mcu.h"
+#include "hw/misc/lumo-2d.h"
+#ifdef LUMO_SX7B_DRAW
+uint8_t *sx7b_observation_page;
+#include "hw/misc/lumo-amp.h"
+#include "hw/misc/lumo-frcx.h"
+#include "hw/misc/lumo-gmac.h"
+#include "hw/misc/lumo-light.h"
+#endif
+
+#define PRIVATE_BASE 0xf2100000u
+#define IO_BASE 0xf0000000u
+#define EXTERNAL_IRQS 160
+
+typedef struct {
+    QEMUTimer *tick;
+    QEMUTimer *mailbox;
+    SX7Controller controller;
+    uint8_t *pool;
+    bool unhandled_2d;
+    int64_t i2c_due[4];
+    int64_t vblank;
+    uint32_t mode, reload, pending, masked;
+    CharFrontend uart;
+    Fifo8 rx;
+    uint32_t uart_control;
+    MemoryRegion io, sys, sram, bank[3];
+    qemu_irq irq[EXTERNAL_IRQS];
+    uint8_t *registers;
+#ifdef LUMO_SX7B_DRAW
+    uint8_t *video;
+    uint32_t lamp;
+    SX7Amp amp;
+    SX7Frcx frcx;
+    SX7GMAC ethernet;
+    SX7Light light;
+#endif
+    GHashTable *traced;
+    struct arm_boot_info info;
+} SX7;
+
+#include "hw/misc/lumo-i2c.h"
+#include "hw/misc/lumo-blend.h"
+
+static void trace_access(SX7 *soc, uint32_t reg, bool write, uint32_t value)
+{
+    if (!qemu_loglevel_mask(LOG_UNIMP)) {
+        return;
+    }
+    gpointer key = GUINT_TO_POINTER(reg * 2 + write);
+    unsigned n = GPOINTER_TO_UINT(g_hash_table_lookup(soc->traced, key));
+    if (n < 4 || n == 64 || n == 1024 || n == 65536) {
+        qemu_log_mask(LOG_UNIMP, "%c %08x %08x (%u)\n", write ? 'W' : 'R', reg, value, n);
+    }
+    if (n <= 65536) {
+        g_hash_table_insert(soc->traced, key, GUINT_TO_POINTER(n + 1));
+    }
+}
+
+#define CLOCK_BASE 0xf5027000
+#define CLOCK_IRQ (57 - 32)
+#define NS_PER_TICK 5
+
+static const uint32_t display_mail[] = {0xf94c0030, 0xf94c0034, 0xf94c00dc, 0xf94c00e0};
+static const uint32_t av_mail[] = {0xf0014034, 0xf0014038, 0xf00140e0, 0xf00140e4};
+
+static void mail_tick(void *opaque)
+{
+    SX7 *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    for (unsigned i = 0; i < ARRAY_SIZE(display_mail); ++i) {
+        uint32_t value = sx7_get(s->registers, display_mail[i], 4);
+        qemu_set_irq(s->irq[45 - 32 + i], value >> 31);
+        value = sx7_get(s->registers, av_mail[i], 4);
+        qemu_set_irq(s->irq[i], value >> 31);
+    }
+#ifdef LUMO_SX7B_DRAW
+    if (s->controller.link) {
+        uint32_t lamp = qatomic_load_acquire(&s->controller.link->lamp);
+        if (s->lamp != lamp) {
+            s->lamp = lamp;
+            sx7_put(s->registers, 0xf500e8b9, 1, lamp & 255u);
+        }
+    }
+#endif
+    controller_irq(&s->controller, s->irq);
+    if (s->controller.link) {
+        uint32_t lines = qatomic_load_acquire(&s->controller.link->hdmi);
+        sx7a_ddc_mirror(s->video, lines, s->controller.link->ddc);
+    }
+    i2c_tick(s, now);
+    blend_tick(s, now);
+    timer_mod(s->mailbox, now + 200000);
+}
+
+static void tick(void *opaque)
+{
+    SX7 *s = opaque;
+    s->pending |= 2;
+    if (!(s->masked & 2)) {
+        qemu_irq_raise(s->irq[CLOCK_IRQ]);
+    }
+    if ((s->mode & 3) == 3 && s->reload) {
+        timer_mod(s->tick, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)s->reload * NS_PER_TICK);
+    }
+}
+
+static void timer_write(SX7 *s, uint32_t off, uint32_t value)
+{
+    switch (off) {
+    case 0xc:
+        s->reload = value;
+        break;
+    case 0x14:
+        s->mode = value;
+        timer_del(s->tick);
+        if ((s->mode & 1) && s->reload) {
+            timer_mod(s->tick, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)s->reload * NS_PER_TICK);
+        }
+        break;
+    case 0x18:
+        s->pending &= ~value;
+        if (!(s->pending & 2)) {
+            qemu_irq_lower(s->irq[CLOCK_IRQ]);
+        }
+        break;
+    case 0x1c:
+        s->masked = value;
+        if (s->masked & 2) {
+            qemu_irq_lower(s->irq[CLOCK_IRQ]);
+        }
+        break;
+    }
+}
+
+static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SX7 *s = opaque;
+    uint32_t reg = IO_BASE + offset;
+    sx7a_mixer_access(s, reg);
+    uint32_t value = sx7_get(s->registers, reg, size);
+    if (reg - SX7_OTP_ARM < 0x40) {
+        sx7_otp_read(s->video, reg - SX7_OTP_ARM, current_cpu ? current_cpu->cpu_index : 5, size);
+    }
+#ifdef LUMO_SX7B_DRAW
+    if (reg == I2C_BASE + (AMP_PORT << 12) + 8 && size == 1 && s->amp.active && (s->amp.address & 1)) {
+        return amp_pop(&s->amp);
+    }
+    if (reg == I2C_BASE + (FRCX_PORT << 12) + 8 && size == 1 && frcx_reading(&s->frcx)) {
+        return frcx_pop(&s->frcx);
+    }
+    if (reg == I2C_BASE + (LIGHT_PORT << 12) + 8 && size == 1 && s->light.reading) {
+        return light_pop(&s->light, s->video);
+    }
+#endif
+    if (s->controller.link && size == 1 && reg >= MCU_BASE && reg <= MCU_BASE + MCU_RUNNING) {
+        uint8_t byte;
+        if (controller_read(s->controller.link, reg - MCU_BASE, &byte)) {
+            value = byte;
+        }
+    }
+    if (s->controller.link && reg >= MCU_BASE + 0x30 && reg + size <= MCU_BASE + 0x40) {
+        value = 0;
+        for (unsigned i = 0; i < size; i++) {
+            uint8_t byte = qatomic_read(&s->controller.link->rx[reg - MCU_BASE - 0x30 + i]);
+            value |= (uint32_t)byte << (8 * i);
+        }
+    }
+    if (reg == 0xf5021488 || reg == 0xf5023488 || reg == 0xf503b488) {
+        uint32_t state = sx7_get(s->registers, reg - 4, 4);
+        uint32_t pending = (~(state >> 16) & 0xffffu) | 0x8000u;
+        return pending & -pending;
+    }
+    if (s->ethernet.link && reg - LAN_BASE < 0x2000 && size == 4) {
+        return sx7_lan_access(&s->ethernet, reg, 0, false);
+    }
+    if (reg == 0xf5030014) {
+        return 0xffff; /* MDIO bus pulled high, no physical PHY or network */
+    }
+    if (reg == 0xf500e000) {
+        return 0x9700; /* HiDTVPro SX7 SoC model */
+    }
+    if (reg == CLOCK_BASE + 4) {
+        return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
+    }
+    if (reg == CLOCK_BASE + 0x18) {
+        return s->pending;
+    }
+    trace_access(s, reg, false, value);
+    return value;
+}
+
+/* Three memory channels. The simulator treats calibration and command
+ * submission as instantaneous. No analogue timing or error injection. */
+static uint32_t dram_write(SX7 *s, uint32_t reg, uint32_t data)
+{
+    uint32_t base = reg & ~0xfffu;
+    uint32_t off = reg & 0xfff;
+    switch (off) {
+    case 4:
+        sx7_put(s->registers, base + 8, 4, (data & 7) == 2 ? 3 : (data & 7));
+        break;
+    case 0x40:
+        return data & 0x7fffffffu; /* command buffer no longer busy */
+    case 0x44:
+        sx7_put(s->registers, base + 0x48, 4, data & 1 ? 3 : 0);
+        break;
+    case 0x4c:
+        if (data & 1) {
+            uint32_t key = base + 0x484;
+            uint32_t training = sx7_get(s->registers, key, 4);
+            sx7_put(s->registers, key, 4, training | (2u << 16));
+        }
+        break;
+    case 0x404:
+        if (data & 3) {
+            sx7_put(s->registers, base + 0x410, 4, 0x27);
+        }
+        break;
+    case 0x40c:
+        return data & ~1u;
+    case 0x484:
+        return data | (~data << 16);
+    }
+    return data;
+}
+
+static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    SX7 *s = opaque;
+    uint32_t reg = IO_BASE + offset;
+    sx7a_mixer_access(s, reg);
+    unsigned cpu = current_cpu ? current_cpu->cpu_index : 5;
+    if (reg - SX7_OTP_ARM < 0x40) {
+        bool handled = sx7_otp_write(s->registers, s->video, reg, SX7_OTP_ARM,
+                                     cpu, size, value);
+        if (handled) {
+            return;
+        }
+    }
+    if (s->controller.link && reg >= MCU_BASE && reg < MCU_BASE + 0x20) {
+        for (unsigned i = 0; i < size; i++) {
+            controller_write(s->controller.link, reg - MCU_BASE + i, value >> (8 * i));
+        }
+    }
+    if (s->ethernet.link && reg - LAN_BASE < 0x2000 && size == 4) {
+        sx7_lan_access(&s->ethernet, reg, value, true);
+        return;
+    }
+    if (reg == 0xf5030010 || reg == 0xf5031000) {
+        value &= ~1u; /* finish the MDIO transaction or MAC DMA reset */
+    }
+    if (reg == 0xf500e940 || reg == 0xf500e94f || reg == 0xf500e9bf || reg == 0xf500e9b0 ||
+        reg == 0xf5020ff0 || reg == 0xf5022ff0 || reg == 0xf503aff0) {
+        /* Provisional self-clearing strobe during early clock programming. */
+        value &= ~1u;
+    }
+    if ((reg & 0xffffd000u) == 0xf5021000u || (reg & 0xfffff000u) == 0xf503b000u) {
+        value = dram_write(s, reg, value);
+    }
+    if (reg - CLOCK_BASE < 32) {
+        timer_write(s, reg - CLOCK_BASE, value);
+    }
+    value = i2c_write(s, reg, value);
+    /* Process the clear strobes before retaining the new control
+     * bytes in the register file. */
+    blend_write(s, reg, value);
+    trace_access(s, reg, true, value);
+    sx7_put(s->registers, reg, size, value);
+    if (reg == BLIT_BASE + 0x24 && size == 4 && (value & 0x80000000u)) {
+        uint32_t words[0xe4 / 4 + 1] = {0};
+        for (unsigned i = 0x24 / 4; i < ARRAY_SIZE(words); i++) {
+            words[i] = sx7_get(s->registers, BLIT_BASE + 4 * i, 4);
+        }
+        if (!blit(s->pool, words) && !s->unhandled_2d) {
+            s->unhandled_2d = true;
+            warn_report("Unsupported SX7 2D command");
+        }
+    }
+    if (reg - 0xf94c0030u < 8 || reg - 0xf94c00dcu < 8 ||
+        reg - 0xf0014034u < 8 || reg - 0xf00140e0u < 8) {
+        mail_tick(s);
+    }
+}
+
+static int sx7_uart_space(void *opaque)
+{
+    SX7 *s = opaque;
+    return fifo8_num_free(&s->rx);
+}
+
+static void sx7_uart_rx(void *opaque, const uint8_t *buf, int size)
+{
+    SX7 *s = opaque;
+    fifo8_push_all(&s->rx, buf, size);
+}
+
+static uint64_t sx7_uart_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SX7 *s = opaque;
+    trace_access(s, 0xf0012000 + offset, false, s->uart_control);
+    if (offset == 0) {
+        return (s->uart_control & 0xffff) | (1u << 26) | (1u << 22)
+               | (fifo8_is_empty(&s->rx) ? 0 : (1u << 24));
+    }
+    if (offset == 4 && !fifo8_is_empty(&s->rx)) {
+        uint8_t byte = fifo8_pop(&s->rx);
+        qemu_chr_fe_accept_input(&s->uart);
+        return byte;
+    }
+    return 0;
+}
+
+static void sx7_uart_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    SX7 *s = opaque;
+    if (offset == 4) {
+        uint8_t byte = value;
+        qemu_chr_fe_write_all(&s->uart, &byte, 1);
+        return;
+    }
+    trace_access(s, 0xf0012000 + offset, true, value);
+    if (offset == 0) {
+        s->uart_control = value;
+    }
+}
+
+static const MemoryRegionOps sx7_uart_ops = {
+    .read = sx7_uart_read,
+    .write = sx7_uart_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static const MemoryRegionOps sx7_ops = {
+    .read = sx7_read,
+    .write = sx7_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void sx7_ram(SX7 *s, MachineState *ms, unsigned i, uint64_t addr, uint32_t off, uint32_t size)
+{
+    memory_region_init_alias(&s->bank[i], OBJECT(ms), "sx7.dram", ms->ram, off, size);
+    memory_region_add_subregion(get_system_memory(), addr, &s->bank[i]);
+}
+
+static BlockBackend *sx7_storage(SX7 *s)
+{
+    DeviceState *host = sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0xfb00a000, s->irq[62 - 32]);
+    DriveInfo *image = drive_get(IF_SD, 0, 0);
+    sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0xfb00c000, s->irq[59 - 32]);
+    if (!image) {
+        error_report("SX7 needs the emulated boot card");
+        exit(1);
+    }
+    {
+        DeviceState *card = qdev_new(TYPE_EMMC);
+        qdev_prop_set_uint8(card, "boot-config", 8);
+        qdev_prop_set_uint64(card, "boot-partition-size", 2 * MiB);
+        qdev_prop_set_uint64(card, "rpmb-partition-size", 512 * KiB);
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(image), &error_fatal);
+        qdev_realize_and_unref(card, qdev_get_child_bus(host, "sd-bus"), &error_fatal);
+    }
+    return blk_by_legacy_dinfo(image);
+}
+
+#ifdef LUMO_SX7A_488
+/* Set the port count on the class. EHCI computes both HCSPARAMS and
+ * the size of the port register bank before device realization. */
+#define SX7_EHCI "lumo-sx7a-ehci"
+static void sx7a_ehci_class_init(ObjectClass *klass, const void *data)
+{
+    SYS_BUS_EHCI_CLASS(klass)->portnr = 1;
+}
+
+static const TypeInfo sx7a_usb_types[] = {
+    {
+        .name = SX7_EHCI,
+        .parent = TYPE_PLATFORM_EHCI,
+        .class_init = sx7a_ehci_class_init,
+    },
+};
+DEFINE_TYPES(sx7a_usb_types)
+#else
+#define SX7_EHCI TYPE_PLATFORM_EHCI
+#endif
+
+static void sx7_usb(SX7 *s)
+{
+    DeviceState *usb3 = qdev_new(TYPE_XHCI_SYSBUS);
+    sysbus_create_simple(SX7_EHCI, 0xf502f100, s->irq[50 - 32]);
+    sysbus_create_simple(SX7_EHCI, 0xfb008100, s->irq[51 - 32]);
+#ifdef LUMO_SX7A_488
+    /* Two logical root hubs on one controller, each reporting one
+     * port. The faster root alone cannot establish connector wiring. */
+    qdev_prop_set_uint32(usb3, "p2", 1);
+    qdev_prop_set_uint32(usb3, "p3", 1);
+#endif
+    qdev_prop_set_uint32(usb3, "intrs", 1);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(usb3), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(usb3), 0, 0xf5200000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(usb3), 0, s->irq[122 - 32]);
+}
+
+/* Model the mask ROM handoff. Only the first twelve sectors are put in
+ * SRAM. Starting at sector twelve the factory loader reads its own card. */
+static void sx7_firmware(BlockBackend *card, SX7 *s)
+{
+    uint8_t boot[12 * 512];
+    if (blk_pread(card, 0, sizeof boot, boot, 0) < 0) {
+        error_report("Cannot read SX7 boot partition");
+        exit(1);
+    }
+    memory_region_init_ram(&s->sram, NULL, "sx7.sram", 128 * KiB, &error_fatal);
+    memory_region_add_subregion(get_system_memory(), 0xfffe0000, &s->sram);
+    rom_add_blob_fixed("sx7.first", boot, sizeof boot, 0xfffe0100);
+    static const uint32_t start[] = {
+        0xee100fb0, /* mrc p15,0,r0,c0,c0,5 */
+        0xe31000ff, /* tst r0,#255 */
+        0x059ff000, /* ldreq pc, [pc] */
+        0xea000000, /* b 0x14 */
+        0xfffe0100,
+        0xe59f0010, /* ldr r0, [pc,#16] */
+        0xe320f001, /* yield */
+        0xe5901000, /* ldr r1,[r0] */
+        0xe3510000, /* cmp r1,#0 */
+        0x0afffffb, /* beq yield */
+        0xe12fff11, /* bx r1 */
+        0xf502415c,
+    };
+    rom_add_blob_fixed("sx7.reset", start, sizeof start, 0);
+}
+
+/* RAM-only reset shim. The stock SX7 startup code releases all secondary
+ * cores to a common 16-byte-aligned entry. The kernel selects each CPU. */
+static void sx7_secondaries(ARMCPU *cpu, const struct arm_boot_info *info)
+{
+    static const ARMInsnFixup wait[] = {
+        { 0xe59f1014 }, /* ldr r1,=release */
+        { 0xe320f002 }, /* wfe */
+        { 0xe5912000 }, /* ldr r2,[r1] */
+        { 0xe3c2200f }, /* bic r2,r2,#15 */
+        { 0xe3520000 }, /* cmp r2,#0 */
+        { 0x0afffffa }, /* beq wfe */
+        { 0xe12fff12 }, /* bx r2 */
+        { 0xf502415c },
+        { 0, FIXUP_TERMINATOR }
+    };
+    static const uint32_t context[FIXUP_MAX] = { 0 };
+    arm_write_bootloader("sx7.secondary", arm_boot_address_space(cpu, info),
+                         info->smp_loader_start, wait, context);
+}
+
+static void sx7_prepare(MachineState *ms, SX7 *s)
+{
+    s->info = (struct arm_boot_info) {
+        .ram_size = 188 * MiB,
+        .board_id = 0x0f35,
+        .loader_start = 0,
+        .smp_loader_start = 0x0ff00000,
+        .smp_bootreg_addr = 0x0ff00100,
+        .gic_cpu_if_addr = PRIVATE_BASE + 0x100,
+        .write_secondary_boot = sx7_secondaries,
+        .secure_boot = true,
+    };
+    arm_load_kernel(ARM_CPU(first_cpu), ms, &s->info);
+}
+
+#include "target/arm/cpu.h"
+#include "hw/misc/lumo-modes.h"
+
+static void sx7b_cpu_mode(ARMCPU *cpu, void *opaque)
+{
+    SX7 *board = opaque;
+    sx7b_mode_change(board->video, CPU(cpu)->cpu_index, arm_is_secure(&cpu->env));
+}
+
+static void sx7_common(MachineState *ms, bool installer)
+{
+    SX7 *s = g_new0(SX7, 1);
+    MemoryRegion *space = get_system_memory();
+    unsigned n = ms->smp.cpus;
+    DeviceState *priv;
+    SysBusDevice *cluster;
+    BlockBackend *card;
+    if (ms->firmware || (!!ms->kernel_filename != installer) || (!!ms->initrd_filename != installer)) {
+        error_report("Only the installer machine accepts a kernel and RAM disk");
+        exit(1);
+    }
+    if (ms->ram_size != 2560 * MiB) {
+        error_report("sx7 requires -m 2560M");
+        exit(1);
+    }
+    sx7_ram(s, ms, 0, 0, 0, GiB);
+    sx7_ram(s, ms, 1, 0x40000000, GiB, 512 * MiB);
+    sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, GiB);
+    /* The graphics profile supplies the backing offset for its bounded pool. */
+    s->pool = memory_region_get_ram_ptr(ms->ram) + SURFACE_OFFSET;
+
+    for (unsigned i = 0; i < n; ++i) {
+        Object *cpu = object_new(ms->cpu_type);
+        object_property_set_int(cpu, "reset-cbar", PRIVATE_BASE, &error_abort);
+        qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+        arm_register_pre_el_change_hook(ARM_CPU(cpu), sx7b_cpu_mode, s);
+        arm_register_el_change_hook(ARM_CPU(cpu), sx7b_cpu_mode, s);
+    }
+    priv = qdev_new(TYPE_A9MPCORE_PRIV);
+    qdev_prop_set_uint32(priv, "num-cpu", n);
+    qdev_prop_set_uint32(priv, "num-irq", EXTERNAL_IRQS + GIC_INTERNAL);
+    cluster = SYS_BUS_DEVICE(priv);
+    sysbus_realize_and_unref(cluster, &error_fatal);
+    sysbus_mmio_map(cluster, 0, PRIVATE_BASE);
+    for (unsigned i = 0; i < EXTERNAL_IRQS; ++i) {
+        s->irq[i] = qdev_get_gpio_in(priv, i);
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        DeviceState *cpu = DEVICE(qemu_get_cpu(i));
+        sysbus_connect_irq(cluster, i, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
+        sysbus_connect_irq(cluster, i + n, qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
+        sysbus_connect_irq(cluster, i + n * 2, qdev_get_gpio_in(cpu, ARM_CPU_VIRQ));
+        sysbus_connect_irq(cluster, i + n * 3, qdev_get_gpio_in(cpu, ARM_CPU_VFIQ));
+    }
+    sysbus_create_varargs("l2x0", PRIVATE_BASE + 0x2000, NULL);
+
+    s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, tick, s);
+    s->registers = sx7_registers();
+#ifdef LUMO_SX7B_DRAW
+    s->video = sx7_backend("/objects/sx7video", MiB);
+    sx7b_observation_page = s->video;
+    sx7_lan_init(&s->ethernet, memory_region_get_ram_ptr(ms->ram), s->irq);
+#endif
+    if (!installer) {
+        s->controller.link = sx7_backend("/objects/sx7mcu", LINK_BYTES);
+        controller_attach(&s->controller);
+    }
+    s->mailbox = timer_new_ns(QEMU_CLOCK_VIRTUAL, mail_tick, s);
+#ifdef LUMO_SX7A_488
+    if (object_resolve_path("/objects/sx7pattern", NULL)) {
+        s->frcx.monitor = sx7_backend("/objects/sx7pattern", SX7A_PATTERN_MIB * MiB);
+        __atomic_store_n(s->frcx.monitor, 0, __ATOMIC_SEQ_CST);
+    }
+#endif
+    mail_tick(s);
+    s->traced = g_hash_table_new(g_direct_hash, g_direct_equal);
+    memory_region_init_io(&s->io, OBJECT(ms), &sx7_ops, s, "sx7.io", 208 * MiB);
+    memory_region_add_subregion_overlap(space, IO_BASE, &s->io, -1);
+    serial_mm_init(space, 0xfb005100, 0, s->irq[85 - 32], 115200, serial_hd(1), DEVICE_LITTLE_ENDIAN);
+    serial_mm_init(space, 0xfb005200, 0, s->irq[86 - 32], 115200, NULL, DEVICE_LITTLE_ENDIAN);
+    serial_mm_init(space, 0xfb005300, 0, s->irq[87 - 32], 115200, NULL, DEVICE_LITTLE_ENDIAN);
+    sx7_usb(s);
+    gpu_init(OBJECT(ms), s->irq);
+    card = sx7_storage(s);
+    fifo8_create(&s->rx, 1024);
+    qemu_chr_fe_init(&s->uart, serial_hd(0), &error_fatal);
+    qemu_chr_fe_set_handlers(&s->uart, sx7_uart_space, sx7_uart_rx, NULL, NULL, s, NULL, true);
+    memory_region_init_io(&s->sys, OBJECT(ms), &sx7_uart_ops, s, "sx7.uart", 4096);
+    memory_region_add_subregion(space, 0xf0012000u, &s->sys);
+    if (installer) {
+        sx7_prepare(ms, s);
+    } else {
+        sx7_firmware(card, s);
+    }
+}
+
+static void sx7_init(MachineState *ms)
+{
+    sx7_common(ms, false);
+}
+
+static void sx7_install_init(MachineState *ms)
+{
+    sx7_common(ms, true);
+}
+
+static void sx7_machine(MachineClass *mc)
+{
+    mc->desc = "Experimental TRIX-SX7";
+    mc->init = sx7_init;
+    mc->max_cpus = 4;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
+    mc->default_ram_size = 2560 * MiB;
+    mc->default_ram_id = "sx7.ram";
+    mc->ignore_memory_transaction_failures = true;
+}
+
+static void sx7_install_machine(MachineClass *mc)
+{
+    sx7_machine(mc);
+    mc->desc = "Experimental TRIX-SX7, installation from RAM";
+    mc->init = sx7_install_init;
+}
+DEFINE_MACHINE_WITH_INTERFACE_ARRAY("lumo-sx7-install", sx7_install_machine, arm_machine_interfaces)
+DEFINE_MACHINE_WITH_INTERFACE_ARRAY("lumo-sx7", sx7_machine, arm_machine_interfaces)

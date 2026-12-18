@@ -1,0 +1,348 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Qt display, physical contacts, infrared handset and virtual inputs."""
+
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QIcon, QImage, QPainter, QShortcut
+from PySide6.QtWidgets import (QApplication, QFrame, QMainWindow, QScrollArea, QSlider,
+                               QStackedWidget, QWidget)
+
+from . import light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from .sx7a_devices import Source
+from .sx7a_web import WebRemote
+from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyle
+
+TITLE = "Lumo TV Emulator"
+APP_ID = "org.lumotv.Emulator.Public"
+
+
+def application():
+    app = QApplication([TITLE])
+    app.setStyle("Fusion")
+    app.setApplicationName(TITLE)
+    app.setDesktopFileName(APP_ID)
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("sx7a_icon.svg"))))
+    app.setStyleSheet(Path(__file__).with_name("sx7a_desktop.qss").read_text())
+    return app
+
+
+def frame(name):
+    obj = QFrame()
+    obj.setObjectName(name)
+    return obj
+
+
+class Inputs(QFrame):
+    def __init__(self, board):
+        super().__init__()
+        self.board = board
+        self.setObjectName("side")
+        self.setFixedWidth(269)
+        root = layout(self, margins=(4, 10, 4, 8))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        root.addWidget(scroll)
+        content = QWidget()
+        scroll.setWidget(content)
+        box = layout(content, margins=(9, 3, 10, 8), gap=8)
+        box.addWidget(label("Virtual ports", "section"))
+        self.port = Choice("Connector", {i: p.name for i, p in enumerate(cables.SOCKETS)})
+        self.plug = Choice("Attached device", {})
+        box.addWidget(self.port)
+        box.addWidget(self.plug)
+        self.sources = QStackedWidget()
+        for i in range(5):
+            source = Source(i)
+            source.changed.connect(lambda i=i: self.set_device(i, self.source(i).word))
+            source.audio_changed.connect(lambda i=i: self.audio(i))
+            self.sources.addWidget(source)
+        box.addWidget(self.sources)
+        self.route = button("Select HDMI 1", "input")
+        self.route.setToolTip("Send a discrete infrared input key")
+        self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
+        box.addWidget(self.route)
+        self.info = label("", "muted")
+        self.info.setWordWrap(True)
+        box.addWidget(self.info)
+        box.addWidget(label("AMBIENT LIGHT", "category"))
+        self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
+        self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
+        self.sensor.setEnabled(board.driver)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, light.LIGHT_MAX)
+        self.slider.setValue((light.light_status(board.video) or {"level": 512})["level"])
+        self.slider.setAccessibleName("Ambient light level")
+        self.readout = label("", "muted")
+        box.addWidget(self.sensor)
+        box.addWidget(self.slider)
+        box.addWidget(self.readout)
+        self.slider.valueChanged.connect(self.light_changed)
+        self.sensor.currentIndexChanged.connect(self.light_changed)
+        self.light_changed()
+        box.addWidget(label("BOARD MONITOR", "category"))
+        self.probes = label("", "clock")
+        box.addWidget(self.probes)
+        box.addStretch(1)
+        self.port.currentIndexChanged.connect(self.change_port)
+        self.plug.currentIndexChanged.connect(self.change_plug)
+        self.change_port()
+
+    def source(self, index):
+        return self.sources.widget(index)
+
+    def change_port(self):
+        i = self.port.currentIndex()
+        self.plug.blockSignals(True)
+        self.plug.clear()
+        self.plug.addItem("Disconnected", 0)
+        for j, title in enumerate(cables.SOCKETS[i].devices, 1):
+            self.plug.addItem(title, j)
+        if i < 5:
+            self.plug.addItem("Test pattern", 2)
+            self.sources.setCurrentIndex(i)
+            self.route.setText(f"Select HDMI {i + 1}")
+        current = self.board.cables.devices[i]
+        self.plug.setCurrentIndex(2 if i < 5 and current > 1 else current)
+        self.plug.blockSignals(False)
+        self.refresh()
+
+    def refresh(self):
+        i = self.port.currentIndex()
+        self.sources.setVisible(i < 5 and self.plug.currentData() == 2)
+        self.route.setVisible(i < 5)
+        restyle(self.plug, "connected", bool(self.plug.currentData()))
+        if i >= 5:
+            self.info.setText("Cable state only. Analog and optical waveforms are still unimplemented.")
+        elif self.plug.currentData() == 1:
+            self.info.setText("5 V presence only. Select Test pattern for a video signal.")
+        elif self.plug.currentData() == 2:
+            self.info.setText("SDR chart with optional silent PCM. Select the input to view it.")
+        else:
+            self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
+
+    def change_plug(self):
+        i = self.port.currentIndex()
+        kind = self.plug.currentData()
+        self.set_device(i, self.source(i).word if i < 5 and kind == 2 else kind)
+        self.refresh()
+
+    def set_device(self, i, device):
+        self.board.cables.connect(self.board.video, cables.packet(i, device))
+
+    def audio(self, i):
+        mode = self.source(i).audio.currentData()
+        self.board.cables.connect(self.board.video, cables.audio_packet(i, mode))
+
+    def light_changed(self):
+        attached = bool(self.sensor.currentData())
+        self.slider.setVisible(attached)
+        light.set_light(self.board.video, self.slider.value() if attached else None)
+
+    def update_state(self, data):
+        sockets = data["sockets"]
+        ports = sockets["cables"]
+        i = self.port.currentIndex()
+        self.route.setEnabled(self.board.remote.ready)
+        if i < 5 and self.sources.isVisible():
+            self.source(i).report(ports.get("profiles", [None] * 5)[i],
+                                  ports.get("converter_status" if i == 4 else "audio"))
+        raw = sockets["light"]
+        if raw is None:
+            note = "No sensor attached" if self.board.driver else "Use --light at startup to attach"
+        else:
+            note = f'{raw["level"]} / 4095   ·   {raw["samples"]} samples'
+        self.readout.setText(note)
+        lines = []
+        if probe := data.get("test"):
+            a, b = probe["adc"]
+            lines.extend([f"ADC 2 / 3   {a} / {b}", f'IR edges    {probe["edges"]}'])
+            if probe["sample"] is not None:
+                lines.append(f'Light read  {probe["sample"]}')
+        else:
+            lines.append("C52 ticks   " + str(sockets["controller_ticks"]))
+        if amp := sockets["amplifier"]:
+            state = "mute" if amp["soft_mute"] else "shutdown" if amp["shutdown"] else "on"
+            lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
+        self.probes.setText("\n".join(lines))
+
+
+class Window(QMainWindow):
+    def __init__(self, board):
+        super().__init__()
+        self.board = board
+        self.current = None
+        self.last = None
+        self.setWindowTitle(TITLE)
+        self.resize(1480, 870)
+        main = QWidget()
+        main.setObjectName("desktop")
+        self.setCentralWidget(main)
+        root = layout(main)
+        bar = frame("bar")
+        header = layout(bar, True, margins=(18, 10, 16, 10), gap=14)
+        header.addWidget(label(TITLE, "brand"))
+        self.model = Choice("Hardware model", {profile.MODEL: f"VIZIO {profile.MODEL}"})
+        self.model.setFixedWidth(170)
+        header.addWidget(self.model)
+        header.addStretch()
+        self.mode = label("Hardware bench  ·  No guest OS" if board.driver else "Local card  ·  Isolated", "state")
+        restyle(self.mode, "on", True)
+        header.addWidget(self.mode)
+        self.show_ports = button("Ports", "ports")
+        self.show_remote = button("Remote", "remote")
+        for obj in (self.show_ports, self.show_remote):
+            obj.setCheckable(True)
+            obj.setChecked(True)
+            header.addWidget(obj)
+        root.addWidget(bar)
+        area = layout(None, True, margins=(12, 12, 12, 12), gap=12)
+        root.addLayout(area, 1)
+        self.inputs = Inputs(board)
+        area.addWidget(self.inputs)
+        self.show_ports.toggled.connect(self.inputs.setVisible)
+        middle = layout(None, gap=10)
+        area.addLayout(middle, 1)
+        screen = frame("screen")
+        viewer = layout(screen, margins=(9, 8, 9, 8), gap=6)
+        middle.addWidget(screen, 1)
+        self.panel = Panel()
+        viewer.addWidget(self.panel, 1)
+        footer = layout(None, True, gap=10)
+        self.status = label("", "state")
+        self.activity = label("", "muted")
+        footer.addWidget(self.status)
+        footer.addStretch()
+        footer.addWidget(self.activity)
+        self.native = button("1∶1")
+        self.native.setToolTip("Inspect native source pixels. Drag the chart to pan.")
+        self.native.setCheckable(True)
+        self.native.toggled.connect(self.panel.inspect)
+        footer.addWidget(self.native)
+        viewer.addLayout(footer)
+        self.keys = KeyStrip(driver=board.driver)
+        self.keys.send.connect(board.keypad.command)
+        middle.addWidget(self.keys)
+        self.remote = WebRemote(self)
+        self.remote.setFixedWidth(332)
+        area.addWidget(self.remote)
+        self.show_remote.toggled.connect(self.remote.setVisible)
+        self.panel.expand.connect(self.expand)
+        self.restore = QShortcut("Escape", self)
+        self.restore.activated.connect(self.shrink)
+        self.expanded = None
+        available = self.screen().availableGeometry()
+        if available.width() < 1320:
+            self.show_ports.setChecked(False)
+        self.resize(min(1480, available.width() - 24), min(870, available.height() - 60))
+        self.timer = QTimer(self, interval=16)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start()
+        self.tick()
+
+    def expand(self):
+        if self.expanded is not None:
+            self.shrink()
+            return
+        self.expanded = self.show_ports.isChecked(), self.show_remote.isChecked()
+        for obj in (self.show_ports, self.show_remote):
+            obj.setChecked(False)
+        self.keys.hide()
+        self.showFullScreen()
+
+    def shrink(self):
+        if self.expanded is not None:
+            was_ports, was_remote = self.expanded
+            self.expanded = None
+            self.showNormal()
+            self.keys.show()
+            self.show_ports.setChecked(was_ports)
+            self.show_remote.setChecked(was_remote)
+
+    def tick(self):
+        try:
+            self.render_board(self.board.poll())
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            self.timer.stop()
+            self.keys.cancel()
+            self.keys.update_contacts({}, False)
+            self.remote.update_state(None)
+            self.panel.message("Emulation stopped", str(exc))
+            self.status.setText("Stopped")
+            self.inputs.setEnabled(False)
+            self.board.error = str(exc)
+            self.board.stack.close()
+
+    def render_board(self, data):
+        board = self.board
+        sockets = data["sockets"]
+        ports = sockets["cables"]
+        active = ports.get("active")
+        self.inputs.update_state(data)
+        self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
+        self.remote.update_state(board, standby=board.standby, data=data)
+        picture = (active, ports["devices"][active-1]) if active and not board.standby else None
+        if picture != self.current:
+            self.current = None
+            self.panel.set_pattern(None)
+            self.native.setChecked(False)
+            if picture:
+                i, word = active - 1, picture[1]
+                if pixels := board.monitor.read(i, word):
+                    self.panel.present(None, None)
+                    self.panel.set_pattern(pixels, signals.SOURCES[i][word].mode)
+                    self.current = picture
+        self.native.setEnabled(self.current is not None)
+        status = "Standby" if board.standby else ""
+        if board.driver:
+            port = board.port
+            if not status:
+                locked = ports["clock"][port]
+                status = f"HDMI {port+1}  ·  " + ("Signal locked" if locked else "No lock")
+            if not self.current and not board.standby:
+                source = ports["devices"][port]
+                message = ("Waiting for signal", f"HDMI {port+1}    ·    Connecting") if source > 1 else (
+                    "No signal", f"HDMI {port+1}    ·    Connect a test pattern under Ports")
+                if self.panel.slate != message:
+                    self.panel.message(*message)
+            text = "IR and contact test" if not board.last_key else f"Last key  ·  {board.last_key}"
+        else:
+            status = status or ("Display released" if board.display else "Waiting for display")
+            text = "  ·  ".join(s.upper() for s in board.tasks)
+            if not board.display and not board.standby:
+                if self.panel.slate is None or self.panel.slate[0] != "Starting":
+                    self.panel.message("Starting", "Waiting for the guest to start its display processor")
+            elif not board.standby:
+                self.render_planes()
+        if board.standby and self.panel.slate:
+            self.panel.present(None, None)
+        self.panel.blank(board.screen_off or board.standby)
+        self.status.setText(status)
+        self.activity.setText(text)
+        restyle(self.status, "on", bool(self.current))
+
+    def render_planes(self):
+        primary = planes.stable_plane(self.board, 39)
+        overlay = planes.stable_plane(self.board, 39, secondary=True)
+        if primary and overlay:
+            image = QImage(primary, 1920, 1080, 7680, QImage.Format_ARGB32).copy()
+            with QPainter(image) as painter:
+                painter.drawImage(0, 0, QImage(overlay, 1920, 1080, 7680, QImage.Format_ARGB32))
+            pixels = bytes(image.constBits())
+        else:
+            pixels = primary or overlay
+        if self.panel.slate or pixels != self.last:
+            self.panel.present(pixels, None)
+            self.last = pixels
+
+    def event(self, e):
+        if e.type() == QEvent.WindowDeactivate and hasattr(self, "keys"):
+            self.keys.cancel()
+        return super().event(e)
+
+    def closeEvent(self, e):
+        self.timer.stop()
+        self.keys.cancel()
+        self.remote.update_state(None)
+        super().closeEvent(e)

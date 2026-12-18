@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+PYTHON ?= python3
+CC ?= cc
+CFLAGS ?= -O2
+export PYTHONDONTWRITEBYTECODE := 1
+unexport PYTHONPATH
+
+.PHONY: bench run test check check-models check-ui fetch engines install uninstall clean
+.DELETE_ON_ERROR:
+
+bench: build/bench.so
+
+build/bench.so: native/bench.c $(wildcard hardware/lumo-*.h) Makefile
+	mkdir -p build
+	$(CC) -std=c17 -shared -fPIC $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-unused-function $< $(LDFLAGS) -lm -o $@.tmp
+	mv -f -- $@.tmp $@
+
+run: bench
+	$(PYTHON) -B -m sim
+
+test: bench
+	$(PYTHON) -B -m unittest discover -s tests -p 'test_*.py' -v
+
+check-models:
+	./tools/check-models.sh
+
+check: test check-models
+
+check-ui: bench
+	$(PYTHON) -B -m tests.desktop_check
+
+fetch:
+	./tools/fetch-engines.sh
+
+engines:
+	./tools/build-engines.sh
+
+install: bench
+	$(PYTHON) -B tools/shortcut.py install
+
+uninstall:
+	$(PYTHON) -B tools/shortcut.py uninstall
+
+clean:
+	rm -f -- build/bench.so build/bench.so.tmp

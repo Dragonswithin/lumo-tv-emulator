@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+# Unified diff context and upstream legal texts are kept verbatim.
+*.patch -text whitespace=-blank-at-eol,-space-before-tab
+LICENSE -text -whitespace
+docs/QEMU-* -text -whitespace

@@ -1,0 +1,40 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -380,4 +380,6 @@
+
+ #include "hw/misc/lumo-timers.h"
++#include "qemu/timer.h"
++#include "hw/misc/lumo-mixer-irq.h"
+
+ /* Process a change in an external IRQ input.  */
+@@ -412,4 +414,9 @@
+     }
+
++    if (irq == SX7A_MIXER_IRQ && level) {
++        sx7a_mixer_rise(GIC_DIST_TEST_ENABLED(irq, cm),
++                        gic_test_pending(s, irq, cm),
++                        GIC_DIST_TEST_EDGE_TRIGGER(irq), target);
++    }
+     if (s->revision == REV_11MPCORE) {
+         gic_set_irq_11mpcore(s, irq, level, cm, target);
+@@ -624,4 +631,5 @@
+     gic_activate_irq(s, cpu, irq);
+     sx7b_timer_ack(irq, cpu);
++    sx7a_mixer_ack(irq, cpu);
+
+     if (s->revision == REV_11MPCORE) {
+@@ -1266,4 +1274,5 @@
+                     DPRINTF("Enabled IRQ %d\n", irq + i);
+                     trace_gic_enable_irq(irq + i);
++                    sx7a_mixer_enable(irq + i, true);
+                 }
+                 GIC_DIST_SET_ENABLED(irq + i, cm);
+@@ -1303,4 +1312,5 @@
+                     DPRINTF("Disabled IRQ %d\n", irq + i);
+                     trace_gic_disable_irq(irq + i);
++                    sx7a_mixer_enable(irq + i, false);
+                 }
+                 GIC_DIST_CLEAR_ENABLED(irq + i, cm);

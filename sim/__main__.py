@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run Lumo TV Emulator locally."""
+
+import argparse
+import contextlib
+from pathlib import Path
+import sys
+
+from .board import Bench
+from .machine import Machine
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Lumo TV Emulator for the VIZIO M60-D1")
+    parser.add_argument("--card", type=Path, help="Run a disposable copy of a raw M60-D1 card")
+    parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
+    args = parser.parse_args()
+    if args.light is not None and not 0 <= args.light <= 4095:
+        parser.error("Light level must be between 0 and 4095")
+    if args.card and not (Path(__file__).resolve().parents[1] / "build/engines/programs/SHA256SUMS").is_file():
+        parser.error("Build the local CPU engines with 'make engines' first")
+    if not args.card and not Bench.library.is_file():
+        parser.error("Build the hardware driver with 'make bench' first")
+    try:
+        from .desktop import Window, application
+    except ImportError as exc:
+        parser.error(f"Install PySide6 including WebEngine and WebChannel. {exc}")
+    try:
+        with contextlib.ExitStack() as stack:
+            board = (Machine(stack, args.card, level=args.light) if args.card else
+                     Bench(stack, level=args.light))
+            app = application()
+            window = Window(board)
+            window.show()
+            rc = app.exec()
+            if board.error:
+                print(board.error, file=sys.stderr)
+                return 1
+            return rc
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Could not start the emulator. {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

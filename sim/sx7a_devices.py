@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Per-port source controls."""
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import QFrame, QSizePolicy
+
+from . import sx7a_cables as cables, sx7a_signals as signals
+from .sx7a_widgets import Choice, label, layout, restyle
+
+
+class Source(QFrame):
+    """One HDMI generator. A change always selects one complete waveform."""
+
+    changed = Signal()
+    audio_changed = Signal()
+
+    def __init__(self, port):
+        super().__init__()
+        self.setObjectName("generator")
+        self.port = port
+        self.modes = signals.SOURCES[port]
+        box = layout(self, margins=(9, 8, 9, 8), gap=4)
+        self.controls = []
+        for name in ("Resolution", "Refresh", "Color", "Audio"):
+            row = layout(None, True, gap=4)
+            row.addWidget(label(name, "socket"), 4)
+            obj = Choice(f"HDMI {port + 1} · {name}", {})
+            obj.setObjectName("port")
+            obj.setMinimumContentsLength(1)
+            obj.setSizeAdjustPolicy(Choice.AdjustToMinimumContentsLengthWithIcon)
+            obj.view().setMinimumWidth(200)
+            if name == "Audio":
+                self.audio = obj
+                obj.addItem("Off", 0)
+                for i, (rate, bits) in enumerate(cables.PCM, 1):
+                    obj.addItem(f"{rate / 1000:g} kHz · {bits}-bit", i)
+                obj.activated.connect(lambda _: self.audio_changed.emit())
+            else:
+                obj.activated.connect(self.edit)
+                self.controls.append(obj)
+            row.addWidget(obj, 7)
+            box.addLayout(row)
+        self.size, self.timing, self.color = self.controls
+        self.note = label("", "signalClock")
+        self.note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        box.addWidget(self.note)
+        self.offer = label("", "signalOffer")
+        self.offer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.offer.setWordWrap(True)
+        box.addWidget(self.offer)
+        self.sound = label("", "signalOffer")
+        self.sound.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.sound.setWordWrap(True)
+        self.sound.hide()
+        box.addWidget(self.sound)
+        unique = {sig.mode.resolution: (sig.mode.height, sig.mode.image_width, not sig.mode.interlaced)
+                  for sig in self.modes.values()}
+        for text in sorted(unique, key=unique.get, reverse=True):
+            self.size.addItem(text, text)
+        self.select(signals.DEFAULT)
+        self.hide()
+
+    def edit(self):
+        current = self.modes[self.word]
+        candidates = [s for s in self.modes.values() if s.mode.resolution == self.size.currentData()]
+
+        def rank(s):
+            return ((s.word & 511) != self.timing.currentData(),
+                    abs(s.hz - current.hz), s.mode.aspect != current.mode.aspect,
+                    s.color != self.color.currentData(), s.mode.code)
+
+        self.select(min(candidates, key=rank).word)
+        self.changed.emit()
+
+    def report(self, caps, audio=None):
+        text = self.modes[self.word].offer(caps)
+        if text == "Advertised":
+            text = f'Advertised · {caps["clock"]} MHz EDID limit'
+        if self.offer.text() != text:
+            self.offer.setText(text)
+            restyle(self.offer, "warning", text.startswith("Forced"))
+        details = ["A forced test signal can exceed the TV’s current EDID.",
+                   "Check receiver lock and readback separately."]
+        if caps:
+            for field, title in (("pcm", "PCM"), ("ac3", "Dolby Digital"), ("eac3", "Dolby Digital Plus")):
+                if count := caps.get(field):
+                    details.append(f"EDID · {title} up to {count} channels")
+        if self.port == 4:
+            details.append("HDMI 5 reports whole kHz through its converter. The reply omits bit depth.")
+        self.offer.setToolTip("\n".join(details))
+        mode = self.audio.currentData()
+        enabled = self.audio.isEnabled()
+        tip = ("HDMI 5 models the converter’s rate status only. The TV sees 44 kHz for 44.1 kHz."
+               if self.port == 4 else "Silent stereo PCM. Only formats in the active EDID start a stream.")
+        self.audio.setToolTip(tip if enabled else "Connect a source to enable audio.")
+        self.sound.setVisible(enabled and bool(mode))
+        if not enabled or not mode:
+            return
+        warning = False
+        if not caps:
+            line = "PCM · waiting for EDID"
+        elif not caps.get("stereo", 0) & (1 << (mode - 1)):
+            line, warning = "PCM off · format missing from EDID", True
+        elif not audio or audio["port"] != self.port + 1 or audio["mode"] != mode:
+            line = "PCM · waiting for receiver lock"
+        elif self.port == 4:
+            if not audio["valid"]:
+                line, warning = "HDMI 5 · invalid converter status", True
+            elif audio["status_read"]:
+                line = f'HDMI 5 · driver read {audio["khz"]} kHz status'
+            else:
+                line = "HDMI 5 · waiting for driver status read"
+        elif not audio["valid"]:
+            line, warning = "PCM · invalid packet or clock", True
+        else:
+            reads = [title for title, field in (("packet", "packet_read"), ("clock", "clock_read"),
+                                                 ("rate", "rate_read"), ("detector", "detector_read")) if audio[field]]
+            stage = "driver read " + ", ".join(reads) if reads else "waiting for driver read"
+            line = f"Silent PCM · {stage}"
+        if line != self.sound.text():
+            self.sound.setText(line)
+            restyle(self.sound, "warning", warning)
+
+    def select(self, word):
+        self.word = word
+        signal = self.modes[word]
+        self.size.setCurrentIndex(self.size.findData(signal.mode.resolution))
+        self.timing.clear()
+        self.color.clear()
+        for s in self.modes.values():
+            if s.mode.resolution != signal.mode.resolution:
+                continue
+            timing = s.word & 511
+            if self.timing.findData(timing) < 0:
+                suffix = s.mode.name if s.mode.code >= 240 else s.mode.aspect
+                self.timing.addItem(f"{s.rate} · {suffix}", timing)
+            if timing == word & 511:
+                self.color.addItem(signals.COLORS[s.color], s.color)
+        self.timing.setCurrentIndex(self.timing.findData(word & 511))
+        self.color.setCurrentIndex(self.color.findData(signal.color))
+        self.color.setEnabled(self.color.count() > 1)
+        m = signal.mode
+        cols, rows = m.total
+        clock = f"{float(signal.tmds) / 1e6:.3f}".rstrip("0").rstrip(".")
+        self.note.setText(f"{m.name}  ·  {clock} MHz TMDS  ·  8-bit")
+        self.note.setToolTip(f"Total raster {cols} × {rows}. Pixel clock {float(signal.pixels) / 1e6:.3f} MHz")

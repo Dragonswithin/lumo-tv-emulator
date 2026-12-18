@@ -1,0 +1,481 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Desktop controls and independent video and OSD planes for the 488 board."""
+
+import itertools
+import math
+
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QRadialGradient
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+                               QVBoxLayout, QWidget)
+
+from . import profile, sx7_display, sx7a_keypad as keys
+
+
+MINT = "#68e4c1"
+TEXT = "#e8eff5"
+DIM = "#95a5b6"
+WARN = "#ffab83"
+GLYPHS = {
+    "help": '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4.5 2.6Q12 12.4 12 14m0 2.8v.2"/>',
+    "folder": '<path d="M2 7a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>',
+    "tv": '<rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8 M7 9v4m5-5v6m5-5v4"/>',
+    "power": '<path d="M12 3v9 M6.3 6.1a8.5 8.5 0 1 0 11.4 0"/>',
+    "input": '<path d="M9 4h10q2 0 2 2v12q0 2-2 2H9 M2 12h13 M10 7l5 5-5 5"/>',
+    "quiet": '<path d="M3 9h4l6-5v16l-6-5H3z M17 9a5 5 0 0 1 0 6"/>',
+    "loud": '<path d="M2 9h4l6-5v16l-6-5H2z M16 9a5 5 0 0 1 0 6 M19 6a9 9 0 0 1 0 12"/>',
+    "play": '<path fill="currentColor" d="M6 4.5q0-1.4 1.3-.65l12 7.4q1.2.75 0 1.5l-12 7.4Q6 20.9 6 19.5Z"/>',
+    "stop": '<rect x="5" y="5" width="14" height="14" fill="currentColor" rx="2"/>',
+    "remote": '<rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="9" r="3"/><path d="M10 16h4"/>',
+    "ports": '<path d="M3 5v6l4 4h10l4-4V5H3ZM8 10h8M7 19h10"/>',
+    "events": '<path d="M3 6h2m4 0h12M3 12h2m4 0h12M3 18h2m4 0h12"/>',
+    "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+    "hold": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/>',
+    "expand": '<path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>',
+    "collapse": '<path d="M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6"/>',
+}
+
+
+def icon(name, color=TEXT):
+    art = (f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
+           f' fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round"'
+           f' stroke-linejoin="round">{GLYPHS[name]}</svg>').replace("currentColor", color)
+    target = QPixmap(64, 64)
+    target.fill(Qt.transparent)
+    with QPainter(target) as painter:
+        QSvgRenderer(art.encode()).render(painter)
+    return QIcon(target)
+
+
+def label(text="", role=""):
+    result = QLabel(text)
+    result.setTextFormat(Qt.PlainText)
+    if role:
+        result.setObjectName(role)
+    return result
+
+
+def layout(parent, horizontal=False, *, margins=(0, 0, 0, 0), gap=0):
+    box = (QHBoxLayout if horizontal else QVBoxLayout)(parent)
+    box.setContentsMargins(*margins)
+    box.setSpacing(gap)
+    return box
+
+
+def restyle(widget, key, value):
+    if widget.property(key) != value:
+        widget.setProperty(key, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+
+def button(text, name=None, *, color=TEXT, role=""):
+    obj = QPushButton(text)
+    if name:
+        obj.setIcon(icon(name, color))
+        obj.setIconSize(QSize(18, 18))
+    if role:
+        obj.setObjectName(role)
+    obj.setCursor(Qt.PointingHandCursor)
+    obj.setAutoRepeat(False)
+    return obj
+
+
+class Choice(QComboBox):
+    """Avoid changing a connector merely by scrolling down the port list."""
+
+    def __init__(self, name, items):
+        super().__init__()
+        self.setAccessibleName(name)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for key, title in items.items():
+            self.addItem(title, key)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(DIM if self.isEnabled() else "#536171"), 1.7,
+                          Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            x, y = self.width() - 17, self.height() / 2
+            p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+
+
+class Elided(QLabel):
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def paintEvent(self, event):
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(self.rect(), Qt.AlignVCenter | Qt.AlignLeft, text)
+
+
+class Panel(QWidget):
+    """Display the selected source under the guest OSD or inspect native samples."""
+
+    expand = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(420, 236)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Emulated TV display")
+        self.setToolTip("Double-click for a larger display")
+        self.image = QImage()
+        self.pattern = QImage()
+        self.aspect = 16 / 9
+        self.native = False
+        self.drag = None
+        self.pan = QPointF()
+        self.color = None
+        self.slate = None
+        self.screen_off = False
+        self.message("Ready to start", f"VIZIO {profile.MODEL}    ·    SX7A")
+
+    def message(self, title, detail):
+        self.set_pattern(None)
+        self.image = QImage()
+        self.color = None
+        self.slate = title, detail
+        self.screen_off = False
+        self.update()
+
+    def blank(self, off):
+        if self.screen_off != off:
+            self.screen_off = off
+            self.update()
+
+    def set_pattern(self, data, mode=None):
+        if data is None:
+            self.pattern = QImage()
+            self.inspect(False)
+        else:
+            w, h = mode.image_width, mode.height
+            self.pattern = QImage(data, w, h, w * 4, QImage.Format_RGB32).copy()
+            x, y = map(int, mode.aspect.split(":"))
+            self.aspect = x / y
+            self.inspect(self.native)
+
+    def inspect(self, active):
+        self.native = active and not self.pattern.isNull()
+        self.pan = QPointF()
+        self.drag = None
+        self.setCursor(Qt.OpenHandCursor if self.native else Qt.ArrowCursor)
+        self.update()
+
+    def source_rect(self):
+        # One source sample per physical desktop pixel, even under a
+        # non-integer desktop scaling factor. Keep small sources centered.
+        scale = self.devicePixelRatioF()
+        w, h = self.pattern.width(), self.pattern.height()
+        x, y = self.width() * scale - w, self.height() * scale - h
+        left = max(x, min(0, x / 2 + self.pan.x() * scale)) if x < 0 else x / 2
+        top = max(y, min(0, y / 2 + self.pan.y() * scale)) if y < 0 else y / 2
+        return QRectF(round(left) / scale, round(top) / scale, w / scale, h / scale)
+
+    def mousePressEvent(self, event):
+        if self.native and event.button() == Qt.LeftButton:
+            self.drag = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.drag is not None:
+            self.pan += event.position() - self.drag
+            self.drag = event.position()
+            self.pan = self.source_rect().center() - QRectF(self.rect()).center()
+            self.update()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.drag is not None and event.button() == Qt.LeftButton:
+            self.drag = None
+            self.setCursor(Qt.OpenHandCursor)
+            return
+        super().mouseReleaseEvent(event)
+
+    def present(self, pixels, color):
+        self.slate = None
+        self.color = color
+        if pixels:
+            w, h = (sx7_display.WIDTH, sx7_display.HEIGHT)
+            raw = QImage(pixels, w, h, w * 4, QImage.Format_ARGB32)
+            self.image = raw.copy()
+        else:
+            self.image = QImage()
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.expand.emit()
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.fillRect(self.rect(), QColor("#05080c") if self.slate else Qt.black)
+            w = min(self.width(), self.height() * 16 / 9)
+            h = w * 9 / 16
+            rect = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+            if self.slate:
+                self.draw_slate(p)
+                return
+            if self.screen_off:
+                return
+            if self.color:
+                p.fillRect(rect, QColor(self.color))
+            elif not self.pattern.isNull():
+                if self.native:
+                    p.drawImage(self.source_rect(), self.pattern)
+                    return
+                # Reference aspect fit. The panel scaler and overscan are
+                # independent of the guest's 1920 x 1080 graphics canvas.
+                pw = min(w, h * self.aspect)
+                ph = pw / self.aspect
+                target = QRectF((self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph)
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawImage(target, self.pattern)
+            if not self.image.isNull():
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawImage(rect, self.image)
+
+    def draw_slate(self, p):
+        # A quiet alignment grid and a small color-bar emblem distinguish
+        # the host's idle screen from a black frame submitted by the guest.
+        w, h = self.width(), self.height()
+        center = QPointF(w / 2, h / 2)
+        gradient = QRadialGradient(center, max(w, h) * .63)
+        gradient.setColorAt(0, QColor("#13272e"))
+        gradient.setColorAt(.67, QColor("#0b141c"))
+        gradient.setColorAt(1, QColor("#080e16"))
+        p.fillRect(self.rect(), gradient)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(center)
+        step = max(28, min(w / 22, h / 12))
+        p.setPen(QColor(133, 200, 215, 13))
+        for i in range(-math.ceil(w / step), math.ceil(w / step)):
+            p.drawLine(QPointF(i * step, -h / 2), QPointF(i * step, h / 2))
+        for i in range(-math.ceil(h / step), math.ceil(h / step)):
+            p.drawLine(QPointF(-w / 2, i * step), QPointF(w / 2, i * step))
+        p.setPen(QPen(QColor("#405766"), 1.3))
+        for x in (-w / 2 + 26, w / 2 - 26):
+            for y in (-h / 2 + 26, h / 2 - 26):
+                p.drawLine(QPointF(x - 6, y), QPointF(x + 6, y))
+                p.drawLine(QPointF(x, y - 6), QPointF(x, y + 6))
+        p.setPen(QColor(138, 204, 215, 23))
+        for r in (.40 * h, .41 * h):
+            p.drawEllipse(QPointF(), r, r)
+        scale = min(1.2, max(.8, h / 475))
+        p.scale(scale, scale)
+        p.setPen(Qt.NoPen)
+        colors = ("#e1eaf0", "#f9d385", "#68e4c1", "#5cbedb", "#8499ed", "#b494dc", "#f28b82")
+        for i, color in enumerate(colors):
+            p.setBrush(QColor(color))
+            p.drawRoundedRect(QRectF(-68 + i * 20, -80, 16, 60), 4, 4)
+        for text, y, size, color, weight in ((self.slate[0], 15, 25, TEXT, QFont.DemiBold),
+                                               (self.slate[1], 50, 14, "#a8bac6", QFont.Normal)):
+            font = QFont(self.font())
+            font.setPixelSize(size)
+            font.setWeight(weight)
+            p.setFont(font)
+            p.setPen(QColor(color))
+            p.drawText(QRectF(-w / (2 * scale), y - 20, w / scale, 40), Qt.AlignCenter, text)
+
+
+class Hold(QPushButton):
+    """Indicate observed controller time. The firmware alone acts on a hold."""
+
+    def __init__(self):
+        super().__init__(icon("hold"), "Hold")
+        self.setIconSize(QSize(18, 18))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setObjectName("hold")
+        self.setAccessibleName("Press and hold selected combination")
+        self.fraction = 0
+
+    def elapsed(self, ms, mask):
+        target = {keys.INPUT | keys.UP: 6000, keys.INPUT | keys.DOWN: 11000}.get(mask)
+        fraction = min(1, ms / target) if target and self.isDown() else 0
+        if fraction != self.fraction:
+            self.fraction = fraction
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.fraction:
+            with QPainter(self) as p:
+                color = WARN if self.property("warning") else MINT
+                p.fillRect(7, self.height() - 6, int((self.width() - 14) * self.fraction), 3, QColor(color))
+
+
+class KeyStrip(QFrame):
+    """Momentary contacts. A chord is one mask sent in a single packet."""
+
+    send = Signal(bytes)
+
+    def __init__(self, *, driver=False):
+        super().__init__()
+        self.driver = driver
+        self.setObjectName("keyStrip")
+        self.mask = 0
+        self.live = False
+        self.down = {}
+        self.hold_timer = QTimer(self, interval=keys.HEARTBEAT_MS)
+        self.hold_timer.timeout.connect(self.repeat)
+        root = layout(self, True, margins=(16, 12, 16, 14), gap=16)
+        left, right = QWidget(), QWidget()
+        root.addWidget(left, 10)
+        line = QFrame()
+        line.setObjectName("divider")
+        line.setFixedWidth(1)
+        root.addWidget(line)
+        root.addWidget(right, 10)
+        title = layout(left, gap=8)
+        caption = layout(None, True)
+        caption.addWidget(label("TV buttons", "section"))
+        caption.addStretch()
+        self.timer_label = label("Press or hold", "muted")
+        caption.addWidget(self.timer_label)
+        title.addLayout(caption)
+        row = layout(None, True, gap=7)
+        title.addLayout(row)
+        self.buttons = {}
+        for mask, name, glyph in ((keys.POWER, "Power", "power"), (keys.INPUT, "Input", "input"),
+                                  (keys.DOWN, "Vol −", "quiet"), (keys.UP, "Vol +", "loud")):
+            obj = button(name, glyph, color=MINT if mask == keys.POWER else TEXT, role="key")
+            obj.setAccessibleName(keys.BUTTONS[mask])
+            obj.setMinimumWidth(0)
+            obj.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            obj.setToolTip(keys.BUTTONS[mask] + " on the virtual TV. Press and hold for a long press.")
+            self.wire(obj, mask)
+            self.buttons[mask] = obj
+            row.addWidget(obj)
+        self.buttons[keys.INPUT].setToolTip("Cycle HDMI inputs." if self.driver else
+                                              "Tap for inputs. Holding Input can reopen setup.")
+        combo = layout(right, gap=8)
+        captions = layout(None, True)
+        captions.addWidget(label("Hold together", "section"))
+        captions.addStretch()
+        self.hint = label("", "muted")
+        captions.addWidget(self.hint)
+        combo.addLayout(captions)
+        actions = layout(None, True, gap=8)
+        combo.addLayout(actions)
+        names = {keys.POWER: "Power", keys.INPUT: "Input", keys.UP: "Vol up", keys.DOWN: "Vol down"}
+        chords = {keys.INPUT | keys.UP: "Input + Vol up", keys.INPUT | keys.DOWN: "Input + Vol down"}
+        for size in (2, 3, 4):
+            for members in itertools.combinations(keys.BUTTONS, size):
+                chords.setdefault(sum(members), " + ".join(names[i] for i in members))
+        self.chord = Choice("Hold buttons together", chords)
+        self.chord.view().setMinimumWidth(308)
+        self.chord.setObjectName("chord")
+        self.chord.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.chord.currentIndexChanged.connect(self.combination)
+        self.hold = Hold()
+        self.wire(self.hold, None)
+        actions.addWidget(self.chord, 1)
+        actions.addWidget(self.hold)
+        self.combination()
+        self.update_contacts({}, False)
+
+    def combination(self):
+        mask = self.chord.currentData()
+        reset = mask == keys.INPUT | keys.DOWN
+        if self.driver:
+            reset = False
+            text = "ADC test"
+            detail = "Closes both contacts. Setup actions require a guest OS."
+        elif reset:
+            text = "Factory reset  ·  ~11 s"
+            detail = "Hold for about 11 TV seconds to erase setup in this disposable session only."
+        elif mask == keys.INPUT | keys.UP:
+            text = "Skip setup  ·  ~6 s"
+            detail = "Hold on the setup screen for about 6 TV seconds. The firmware decides when to exit."
+        else:
+            text = "Manual hold"
+            detail = ("Sends the selected contacts together. Buttons on the same resistor ladder "
+                      "can register as a single press.")
+        self.chord.setToolTip(self.chord.currentText() + "\n" + detail)
+        self.hold.setToolTip(detail)
+        self.hint.setText(text)
+        restyle(self.hint, "warning", reset)
+        restyle(self.hold, "warning", reset)
+
+    def wire(self, obj, mask):
+        obj.setFocusPolicy(Qt.NoFocus)
+        obj.pressed.connect(lambda: self.press(obj, mask if mask is not None else self.chord.currentData()))
+        obj.released.connect(lambda: self.release(obj))
+
+    def press(self, obj, mask):
+        if not self.live:
+            return
+        self.down[obj] = mask
+        self.chord.setEnabled(False)
+        self.dispatch()
+        self.hold_timer.start()
+
+    def dispatch(self):
+        mask = 0
+        for pressed in self.down.values():
+            mask |= pressed
+        self.mask = mask
+        self.send.emit(keys.packet(mask))
+        if not mask:
+            self.hold_timer.stop()
+            self.chord.setEnabled(True)
+            self.hold.elapsed(0, 0)
+        self.highlight(mask)
+
+    def release(self, obj):
+        if self.down.pop(obj, None) is not None:
+            self.dispatch()
+
+    def repeat(self):
+        if self.live and self.down and all(btn.isDown() for btn in self.down):
+            self.send.emit(keys.packet(self.mask))
+        else:
+            self.cancel()
+
+    def cancel(self):
+        if self.mask:
+            self.send.emit(keys.CANCEL)
+        self.hold_timer.stop()
+        for obj in self.down:
+            obj.setDown(False)
+        self.down.clear()
+        self.mask = 0
+        self.hold.elapsed(0, 0)
+        self.chord.setEnabled(True)
+        self.highlight(0)
+
+    def highlight(self, pressed):
+        for mask, obj in self.buttons.items():
+            restyle(obj, "held", bool(mask & pressed))
+
+    def update_contacts(self, data, available):
+        self.live = available
+        if not available:
+            self.cancel()
+        for obj in (*self.buttons.values(), self.hold):
+            obj.setEnabled(available)
+        self.chord.setEnabled(not self.mask)
+        active = data.get("contacts", 0) if available else 0
+        self.highlight(self.mask or active)
+        self.hold.elapsed(data.get("held_ms", 0), active)
+        self.timer_label.setText(f'{data["held_ms"] / 1000:.1f} s held' if active else "Press or hold")
+
+    def event(self, event):
+        if event.type() in (QEvent.WindowDeactivate, QEvent.Hide) and hasattr(self, "down"):
+            self.cancel()
+        return super().event(event)

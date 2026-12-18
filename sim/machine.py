@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Optional CPU-backed M60-D1. A raw card is an explicit, session-only input."""
+
+import contextlib
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+
+from . import light, media, process, profile, sx7_controller as controller
+from .board import Board
+from .isolated import sandbox
+
+CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
+PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
+ENGINE_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
+
+
+def engines(folder=PROGRAMS):
+    """Check the developer's local build for missing, stale or partial copies."""
+    manifest = (folder / "SHA256SUMS").read_text("ascii").splitlines()
+    binaries = {}
+    for name in ENGINE_NAMES:
+        data = (folder / name).read_bytes()
+        if not data or f"{hashlib.sha256(data).hexdigest()}  {name}" not in manifest:
+            raise ValueError(f"Rebuild the CPU engines. Local checksum failed for {name}.")
+        binaries[name] = data
+    return binaries
+
+
+def copy_card(stack, path):
+    """Make an unlinked writable copy on disk. Never pass the input fd to QEMU."""
+    message = f"Choose a regular, uncompressed {CARD_BYTES:,}-byte M60-D1 card file"
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size != CARD_BYTES:
+        raise ValueError(message)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb", buffering=0) as source:
+        opened = os.fstat(fd)
+        if not os.path.samestat(info, opened) or opened.st_size != CARD_BYTES:
+            raise ValueError(message)
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
+        session = stack.enter_context(tempfile.TemporaryFile(dir=directory, buffering=0))
+        try:
+            fcntl.ioctl(session.fileno(), getattr(fcntl, "FICLONE", 0x40049409), fd)
+        except OSError:
+            if shutil.disk_usage(directory).free < CARD_BYTES:
+                raise OSError("Allow at least 4 GB of free space in /var/tmp")
+            for _ in range(0, CARD_BYTES, 8 * profile.MIB):
+                block = source.read(8 * profile.MIB)
+                if not block or session.write(block) != len(block):
+                    raise OSError("Incomplete virtual card copy")
+        if (os.fstat(session.fileno()).st_size != CARD_BYTES
+                or os.fstat(fd).st_mtime_ns != opened.st_mtime_ns):
+            raise OSError("The source card changed while being copied")
+        session.seek(0)
+        return session.fileno()
+
+
+def uploaded(link):
+    released, loaded, *_ = controller.HEADER.unpack(os.pread(link, controller.HEADER.size, 0))
+    if not released:
+        return None
+    if released != 1 or not 0 < loaded <= controller.SLOT:
+        raise ValueError("Controller released without a complete program")
+    data = os.pread(link, loaded, controller.HEADER.size)
+    if len(data) != loaded:
+        raise ValueError("Controller code truncated")
+    return controller.intel_hex(data)
+
+
+def read32(fd, offset):
+    return int.from_bytes(os.pread(fd, 4, offset), "little")
+
+
+class Machine(Board):
+    """Follow guest releases and the always-on controller's power events."""
+
+    def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS):
+        self.programs = engines(Path(programs))
+        self.card = copy_card(stack, path)
+        super().__init__(stack, connections, level)
+        self.ram = self.disk("sx7ram", process.RAM_MIB)
+        self.lan = self.disk("sx7lan", 1)
+        self.wifi = self.disk("sx7wifi", 1)
+        self.tasks = {}
+        self.power = controller.power_events(self.link)
+        self.cpu = stack.enter_context(contextlib.ExitStack())
+        self.start_arm()
+
+    def launch(self, name, binary, arguments, descriptors, rom=None):
+        inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"rom.hex": rom}
+        scope = self.stack if name == "mcu" else self.cpu
+        with sandbox(self.programs[binary], inputs, arguments) as (cmd, fds):
+            if name == "mcu":
+                at = cmd.index("--")
+                cmd[at:at] = ["--setenv", "LUMO_MCU_FD", str(self.link),
+                              "--setenv", "LUMO_PANEL_FD", str(self.bus)]
+            task = process.launch_isolated(scope, cmd, (*fds, *descriptors))
+        os.set_blocking(task.stdout.fileno(), False)
+        self.tasks[name] = task
+
+    def start_arm(self):
+        args = [
+            *process.common(), *process.shared("sx7io", self.bus, process.BUS_MIB),
+            "-cpu", "cortex-a9,midr=0x414fc091", "-m", f"{process.RAM_MIB}M", "-smp", "4",
+            "-drive", f"if=sd,format=raw,file=/proc/self/fd/{self.card}",
+            *process.shared("sx7video", self.video, 1),
+            *process.shared(self.monitor.NAME, self.monitor.fd, self.monitor.MIB),
+            *process.shared("sx7lan", self.lan, 1), *process.shared("sx7wifi", self.wifi, 1),
+            "-device", "sx7-wifi,bus=usb-bus.1,port=1",
+            *process.shared("sx7ram", self.ram, process.RAM_MIB),
+            *process.shared("sx7mcu", self.link, 1),
+            "-M", "lumo-sx7,memory-backend=sx7ram", "-serial", "null", "-serial", "null",
+        ]
+        self.launch("arm", "qemu-system-arm", args, [self.bus, self.card, self.video, self.monitor.fd,
+                                                   self.lan, self.wifi, self.ram, self.link])
+        self.standby = False
+
+    def start_media(self):
+        for name in ("display", "av"):
+            args = [*process.common(single_thread=True), *process.shared("sx7io", self.bus, process.BUS_MIB),
+                    *process.shared("sx7ram", self.ram, process.RAM_MIB),
+                    "-M", f"lumo-{name},memory-backend=sx7ram", "-m", f"{process.RAM_MIB}M", "-smp", "1"]
+            descriptors = [self.bus, self.ram]
+            if name == "display":
+                args.extend(process.shared("sx7video", self.video, 1))
+                descriptors.append(self.video)
+            self.launch(name, "qemu-system-mipsel", args, descriptors)
+        self.display = True
+
+    def cycle(self):
+        events = controller.power_events(self.link)
+        if events == self.power:
+            return
+        if "arm" in self.tasks:
+            self.cpu.close()
+            for name in ("arm", "display", "av"):
+                self.tasks.pop(name, None)
+            self.display = False
+            self.standby = True
+            sensor = light.light_status(self.video)
+            for label, fd, size in (("sx7io", self.bus, process.BUS_MIB),
+                                    ("sx7ram", self.ram, process.RAM_MIB),
+                                    ("sx7video", self.video, 1), ("sx7lan", self.lan, 1),
+                                    ("sx7wifi", self.wifi, 1),
+                                    (self.monitor.NAME, self.monitor.fd, self.monitor.MIB)):
+                media.erase(fd, label, size * profile.MIB)
+            self.cables.publish(self.video)
+            light.set_light(self.video, sensor["level"] if sensor else None)
+        if events[1] != self.power[1]:
+            self.start_arm()
+        self.power = events
+
+    def advance(self, ns):
+        self.cycle()
+        for name, task in self.tasks.items():
+            # Drain, discard and bound work per tick. Never retain the guest console.
+            for _ in range(16):
+                if not task.stdout.read(65536):
+                    break
+            if task.poll() is not None:
+                raise RuntimeError(f"{name} stopped with exit status {task.returncode}")
+        if "mcu" not in self.tasks and (rom := uploaded(self.link)):
+            args = ["-q", "-b", "-R", "1", "-t", "C52", "-S", "out=/dev/stderr,raw", "/inputs/rom.hex"]
+            self.launch("mcu", "ucsim_51", args, [self.link, self.bus], rom)
+            if self.tasks["mcu"].stdin.write(b"run\n") != 4:
+                raise OSError("Controller failed to start")
+        ready = "mcu" in self.tasks and controller.clock_ticks(self.link) > 0
+        if ("arm" in self.tasks and "mcu" in self.tasks and not self.display
+                and read32(self.bus, 0x094C00D8) == 0xABC00000
+                and read32(self.bus, 0x0500EE80) & 0x60 == 0x60):
+            self.start_media()
+        self.transmit(ns, ready)

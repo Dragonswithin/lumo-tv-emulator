@@ -1,0 +1,43 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/target/mips/tcg/system/tlb_helper.c
++++ b/target/mips/tcg/system/tlb_helper.c
+@@ -1155,7 +1155,8 @@
+                      * For VEIC mode, the external interrupt controller feeds
+                      * the vector through the CP0Cause IP lines.
+                      */
+-                    vector = pending;
++                    /* The 24K EIC RIPL is Cause[15:10], above IP1:0. */
++                    vector = pending >> 2;
+                 } else {
+                     /*
+                      * Vectored Interrupts
+--- a/target/mips/system/cp0_timer.c
++++ b/target/mips/system/cp0_timer.c
+@@ -58,7 +58,11 @@
+     if (env->insn_flags & ISA_MIPS_R2) {
+         env->CP0_Cause |= 1 << CP0Ca_TI;
+     }
+-    qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
++    /* With an external controller the encoded RIPL owns the IP lines.
++     * The compare event remains visible through Cause.TI. */
++    if (!(env->CP0_Config3 & (1 << CP0C3_VEIC))) {
++        qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
++    }
+ }
+ 
+ uint32_t cpu_mips_get_count(CPUMIPSState *env)
+@@ -106,7 +110,11 @@
+     if (env->insn_flags & ISA_MIPS_R2) {
+         env->CP0_Cause &= ~(1 << CP0Ca_TI);
+     }
+-    qemu_irq_lower(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
++    /* With an external controller the encoded RIPL owns the IP lines.
++     * The compare event remains visible through Cause.TI. */
++    if (!(env->CP0_Config3 & (1 << CP0C3_VEIC))) {
++        qemu_irq_lower(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
++    }
+ }
+ 
+ void cpu_mips_start_count(CPUMIPSState *env)

@@ -1,0 +1,12 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -380,0 +381,2 @@
++#include "hw/misc/lumo-timers.h"
++
+@@ -416,0 +419 @@
++    sx7b_timer_line(irq, target, level);
+@@ -621,0 +625 @@
++    sx7b_timer_ack(irq, cpu);

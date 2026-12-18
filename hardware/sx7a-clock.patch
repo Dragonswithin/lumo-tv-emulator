@@ -1,0 +1,33 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -37,6 +37,9 @@
+ #include "system/cpu-timers.h"
+ #include "system/cpu-timers-internal.h"
+ #include "exec/icount.h"
++#include "hw/misc/lumo-clock.h"
++
++static unsigned sx7a_divisor = 1;
+
+ /* clock and ticks */
+
+@@ -97,7 +100,8 @@
+         ti = cpu_get_clock_locked();
+     } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
+
+-    return ti;
++    /* Keep host deadlines and VM pause accounting on the host clock. */
++    return ti / sx7a_divisor;
+ }
+
+ /*
+@@ -269,6 +273,7 @@
+ /* initialize timers state and the cpu throttle for convenience */
+ void cpu_timers_init(void)
+ {
++    sx7a_divisor = sx7a_clock_divisor();
+     seqlock_init(&timers_state.vm_clock_seqlock);
+     qemu_spin_init(&timers_state.vm_clock_lock);
+     vmstate_register(NULL, 0, &vmstate_timers, &timers_state);

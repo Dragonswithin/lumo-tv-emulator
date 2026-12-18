@@ -1,0 +1,30 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -37,0 +38 @@
++#include "hw/misc/lumo-keys.h"
+@@ -42,0 +44 @@
++    SX7Keys arrows;
+@@ -571,0 +574,4 @@
++    if (us->arrows.link) {
++        qatomic_set(&us->arrows.link[ARROW_POLLING], 0);
++        us->arrows.read = false;
++    }
+@@ -667,0 +674,3 @@
++            if (us->arrows.link) {
++                qatomic_set(&us->arrows.link[ARROW_POLLING], 1);
++            }
+@@ -678,0 +688 @@
++            arrow_report(&us->arrows, buf, len);
+@@ -694,0 +705,5 @@
++    if (us->arrows.timer) {
++        timer_free(us->arrows.timer);
++        us->arrows.timer = NULL;
++        us->arrows.link = NULL;
++    }
+@@ -722,0 +738,3 @@
++    if (kind == HID_KEYBOARD) {
++        arrow_init(&us->arrows);
++    }

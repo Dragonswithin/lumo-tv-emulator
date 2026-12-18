@@ -1,0 +1,87 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -41,4 +41,5 @@
+ #include "system/block-backend.h"
+ #include "hw/sd/sd.h"
++#include "hw/misc/lumo-page.h"
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+@@ -180,4 +181,5 @@
+     uint32_t blk_len;
+     uint32_t multi_blk_cnt;
++    LumoPage page;
+     uint32_t erase_start;
+     uint32_t erase_end;
+@@ -524,5 +526,5 @@
+     sd->ext_csd[EXT_CSD_HC_ERASE_GRP_SIZE] = 0x01; /* HC Erase unit size */
+     sd->ext_csd[EXT_CSD_ERASE_TIMEOUT_MULT] = 0x01; /* HC erase timeout */
+-    sd->ext_csd[EXT_CSD_REL_WR_SEC_C] = 0x1; /* Reliable write sector count */
++    sd->ext_csd[EXT_CSD_REL_WR_SEC_C] = LUMO_REL_SECTORS;
+     sd->ext_csd[EXT_CSD_HC_WP_GRP_SIZE] = 0x01; /* HC write protect group size */
+     sd->ext_csd[EXT_CSD_S_C_VCC] = 0x01; /* Sleep current VCC  */
+@@ -957,4 +959,5 @@
+     sd->cmd_line = true;
+     sd->multi_blk_cnt = 0;
++    lumo_page_cancel(&sd->page);
+ }
+ 
+@@ -1136,11 +1139,19 @@
+ }
+ 
+-static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
++static bool sd_blk_write_from(SDState *sd, uint64_t addr, uint32_t len,
++                              const uint8_t *data)
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
++    if (!sd->blk || blk_pwrite(sd->blk, addr, len, data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+-    }
++        return false;
++    }
++    return true;
++}
++
++static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
++{
++    sd_blk_write_from(sd, addr, len, sd->data);
+ }
+ 
+@@ -2031,4 +2042,6 @@
+     if (sd_is_emmc(sd)) {
+         sd->multi_blk_cnt &= 0xffff;
++        lumo_page_count(&sd->page, req.arg, sd->ext_csd[EXT_CSD_PART_CONFIG]
++                        & EXT_CSD_PART_CONFIG_ACC_MASK);
+     }
+     trace_sdcard_set_block_count(sd->multi_blk_cnt);
+@@ -2378,4 +2391,7 @@
+     /* CMD23 (set block count) must be immediately followed by CMD18 or CMD25
+      * if not, its effects are cancelled */
++    if (req.cmd == 12 || (sd->state == sd_transfer_state && req.cmd != 25)) {
++        lumo_page_cancel(&sd->page);
++    }
+     if (sd->multi_blk_cnt != 0 && !(req.cmd == 18 || req.cmd == 25)) {
+         sd->multi_blk_cnt = 0;
+@@ -2756,4 +2772,18 @@
+             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
+                 emmc_rpmb_blk_write(sd, sd->data_start, sd->data_offset);
++            } else if (!partition_access && sd->page.armed) {
++                LumoPageResult result = lumo_page_stage(
++                    &sd->page, sd->data_start, sd->size, sd->data,
++                    sd->data_offset, sd->multi_blk_cnt);
++                if (result == LUMO_PAGE_ERROR ||
++                    (result == LUMO_PAGE_READY &&
++                     !sd_blk_write_from(sd, sd->page.base, LUMO_PAGE_SIZE,
++                                        sd->page.bytes))) {
++                    sd->card_status |= CC_ERROR;
++                    sd->data_offset = 0;
++                    sd->multi_blk_cnt = 0;
++                    sd->state = sd_transfer_state;
++                    break;
++                }
+             } else {
+                 sd_blk_write(sd, sd->data_start, sd->data_offset);

@@ -1,0 +1,616 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* FRCX frame-rate converter of the SX7A 488 board, as its host sees it on
+ * the I2C master that stock Linux names i2c-1. The stock display library
+ * addresses the converter at 0x36 through three sub-addresses: it writes a
+ * command frame to 2, polls a status byte at 1 and reads the reply as a
+ * stream from 0.
+ *
+ * This protocol endpoint runs no FRCX firmware
+ * and drives no panel, interrupt line, SPI port or reset line,
+ * and it reports its own boot as finished from the first transfer. It
+ * answers the echo, boot status, activity counter, HDMI 5 voltage and
+ * events, programmable EDID, input timing and parameter queries. The
+ * unprotected source monitor follows the video source and screen cover.
+ * Other replies are zero-filled at the requested size
+ * or empty when the host expects none.
+ *
+ * lumo-i2c.h owns the bus registers, timing and interrupt. It hands this
+ * file the FIFO bytes and one command at a time. The counters in the host
+ * page hold command numbers, sizes, counts, the video blanking palette
+ * index and the command number that a read-back request names. */
+#ifndef LUMO_FRCX_H
+#define LUMO_FRCX_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include "lumo-source.h"
+#include "lumo-edid.h"
+#include "lumo-pattern.h"
+
+/* lumo-i2c.h numbers the masters by register block. The 0xf502d000 block
+ * is its port 2 and stock Linux's i2c-1, shared with the TAS5707. */
+#define FRCX_PORT 2u
+#define FRCX_ADDRESS 0x36u
+#define FRCX_FIFO 32u
+#define FRCX_START 2u
+#define FRCX_STOP 4u
+#define FRCX_NEXT 8u
+#define FRCX_COMMANDS (FRCX_START | FRCX_STOP | FRCX_NEXT)
+
+#define FRCX_SUB_REPLY 0u
+#define FRCX_SUB_STATUS 1u
+#define FRCX_SUB_COMMAND 2u
+#define FRCX_HEAD 0xfeu
+#define FRCX_READY 2u
+#define FRCX_FRAME 16384u /* The host's own transmit buffer. */
+#define FRCX_REPLY 260u   /* Largest reply the host requests. */
+#define FRCX_KEPT 8u      /* Parameter bytes kept for a later read-back. */
+
+#define FRCX_ECHO 0x00f0u
+#define FRCX_BOOT_STATUS 0x0105u
+#define FRCX_BOOT_OVER 2u
+#define FRCX_WATCHDOG 0x0106u
+#define FRCX_DISPLAY 0x011cu
+#define FRCX_DISPLAY_STATUS 0x011eu
+#define FRCX_TICK_NS INT64_C(100000000)
+#define FRCX_PARAMETERS 0x01f0u
+#define FRCX_VIDEO_BLANK 0x0402u
+#define FRCX_INPUT 0x0506u
+#define FRCX_MP_SOURCE 0x050eu
+#define FRCX_HDMI_STATUS 0x0512u
+#define FRCX_STATUS_READ 0x80000000u
+#define FRCX_SSR 0x052eu
+#define FRCX_PLL 0x051cu
+#define FRCX_HDMI_ON 0x051du
+#define FRCX_HDMI5_VOLTAGE 0x053fu
+#define FRCX_SET_EDID 0x0514u
+#define FRCX_GET_EDID 0x0515u
+#define FRCX_CALLBACKS 0x0126u
+#define FRCX_SIGNAL 1u
+#define FRCX_HOTPLUG 5u
+
+/* Host page: seven counters, the blanking state, then one 12-byte record per
+ * slot holding the command, its argument, the last parameter size and a
+ * count. */
+#define FRCX_COUNT 12288u
+#define FRCX_SLOTS 64u
+#define FRCX_RECORD 12u
+#define FRCX_SCREEN (FRCX_COUNT + 32u + FRCX_SLOTS * FRCX_RECORD)
+
+typedef struct {
+    uint16_t command, argument, size;
+    uint32_t count;
+    uint8_t kept[FRCX_KEPT];
+} SX7FrcxSlot;
+
+typedef struct {
+    /* One bus command and the master's two FIFOs. */
+    uint8_t tx[FRCX_FIFO], rx[FRCX_FIFO];
+    unsigned count, first, remaining;
+    uint8_t command, wire, receive;
+    bool active, reading, overrun;
+    /* The message in progress and the last reply. */
+    uint8_t sub, status;
+    bool addressed, oversized;
+    unsigned length, size, position;
+    uint8_t frame[FRCX_FRAME], reply[4 + FRCX_REPLY];
+    SX7FrcxSlot slots[FRCX_SLOTS];
+    uint32_t frames, echoes, malformed, status_reads, reply_bytes, rejected, untracked;
+    uint32_t blank_argb, blank_requests;
+    uint32_t route, ssr_size, accepted, cover_seen;
+    uint32_t *monitor;
+    uint32_t presented, sequence;
+    bool cable_seen, cable_power, hdmi_on, screen_off;
+    uint8_t tags[6], values[6], pending;
+    uint32_t delivered, sampled;
+    uint32_t hdmi_status;
+    unsigned status_left;
+    SX7Receiver hdmi;
+    int64_t drive_at;
+    uint8_t edid[260];
+    SX7Edid caps;
+} SX7Frcx;
+
+/* The ARM display library samples the HDMI 5 power byte at startup.
+ * Its 32-byte event reader walks six tags and the corresponding
+ * little-endian words from the end towards the beginning. Keep the
+ * most recent six edges so the final level always survives a burst. */
+static void frcx_event(SX7Frcx *f, uint8_t tag, uint8_t value)
+{
+    memmove(f->tags + 1, f->tags, sizeof(f->tags) - 1);
+    memmove(f->values + 1, f->values, sizeof(f->values) - 1);
+    f->tags[0] = tag;
+    f->values[0] = value;
+    if (f->pending < sizeof(f->tags)) {
+        f->pending++;
+    }
+}
+
+static void frcx_cable(SX7Frcx *f, bool powered)
+{
+    if (f->cable_seen && powered != f->cable_power) {
+        frcx_event(f, FRCX_HOTPLUG, powered);
+    }
+    f->cable_power = powered;
+    f->cable_seen = true;
+}
+
+static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
+{
+    uint32_t before = f->hdmi.stable;
+    bool connected = f->hdmi_on && f->cable_power && (f->caps.flags & SX7A_EDID_VALID);
+    if (!sx7a_drive(&f->drive_at, connected, now)) {
+        source = 0;
+    }
+    if (sx7a_sample(&f->hdmi, 4, source, now) != before) {
+        f->sampled = 0;
+        frcx_event(f, FRCX_SIGNAL, 0);
+    }
+}
+
+/* FrcGetHDMIStatus and the main receiver populate the same host structure.
+ * Use the latter's color enumeration and integer kHz convention. The
+ * converter has no observed interface for the main receiver's N and CTS. */
+static void frcx_status_input(SX7Frcx *f, uint32_t selected, bool edge)
+{
+    static const uint32_t colors[] = {1, 3, 2, 5};
+    uint32_t word = f->hdmi.stable;
+    if (word) {
+        unsigned mode = sx7a_stereo_mode(selected, f->caps.stereo);
+        if (!edge && mode != ((f->hdmi_status >> 16) & 15)) {
+            mode = 0;
+        }
+        word |= colors[SX7A_COLOR(word)] << 28;
+        word |= (sx7a_pcm_hz(mode) / 1000) << 20 | mode << 16;
+    }
+    if (word != (f->hdmi_status & ~FRCX_STATUS_READ)) {
+        f->status_left = 0;
+        f->hdmi_status = word;
+    }
+}
+
+/* FrcGetInputerSignal unpacks a 13-byte little-endian record. The
+ * platform translates the first byte through its signal class table.
+ * These are provisional classes, distinct from the source's CTA VIC.
+ * Unknown fields (including the 16-bit auxiliary value) remain zero. */
+static void frcx_timing(uint8_t *data, uint32_t word)
+{
+    const SX7Timing *m = SX7A_MODE(word);
+    unsigned h = m->height >> (m->flags & 1);
+    unsigned interval = sx7a_period(m);
+    unsigned rate = (sx7a_pixel_hz(word) + interval / 2) / interval;
+
+    switch (m->width) {
+    case 640: data[0] = 193; break;
+    case 720: data[0] = m->height == 480 ? 131 : 151; break;
+    case 1280: data[0] = 135; break;
+    case 1920: data[0] = (m->flags & 1) ? 133 : 159; break;
+    case 3840: data[0] = 97; break;
+    case 4096: data[0] = 98; break;
+    default: return;
+    }
+    data[3] = m->width;
+    data[4] = m->width >> 8;
+    data[5] = h;
+    data[6] = h >> 8;
+    data[7] = !(m->flags & 1);
+    data[8] = rate;
+}
+
+/* Reply sizes the stock display library requests. Commands that are not
+ * listed expect no reply bytes. */
+static const struct {
+    uint16_t command, size;
+} frcx_replies[] = {
+    {0x0104, 1},  /* last command status */
+    {0x0105, 1},  /* boot status */
+    {FRCX_WATCHDOG, 1},
+    {0x0107, 8},  /* version */
+    {0x0109, 1},  /* display turned on */
+    {0x0111, 1},  /* GPIO level */
+    {0x011d, 1},  /* converter temperature */
+    {FRCX_DISPLAY_STATUS, 1},
+    {0x0124, 6},  /* callback event */
+    {FRCX_CALLBACKS, 32},
+    {0x01e2, 1},  /* input GPIO mode */
+    {0x01f3, 2},  /* current latency */
+    {0x01f4, 16}, /* temperatures */
+    {0x01fa, 3},  /* V-by-One lock */
+    {0x01fb, 3},  /* V-by-One recovery reset */
+    {0x01fc, 4},  /* flash identifier */
+    {0x01fd, 1},  /* boot area */
+    {0x0215, 4},  /* motion attributes */
+    {0x0315, 4},  /* SPI delay */
+    {0x0316, 4},  /* SPI size */
+    {0x0318, 1},  /* SPI order */
+    {0x031a, 6},  /* SPI current */
+    {0x031c, 4},  /* SPI settings checksum */
+    {0x0415, 4},  /* output window type */
+    {FRCX_INPUT, 13},
+    {0x0507, 7},  /* input timing */
+    {0x0510, 5},  /* HDMI audio mode */
+    {0x0511, 1},  /* HDCP status */
+    {FRCX_HDMI_STATUS, 10},
+    {0x0513, 1},  /* HDMI state */
+    {FRCX_GET_EDID, 260},
+    {0x0518, 1},  /* video status */
+    {FRCX_PLL, 1},
+    {0x0536, 1},  /* deskew start */
+    {0x0538, 11}, /* deskew settings */
+    {0x053c, 5},  /* HDCP receiver key vector */
+    {FRCX_HDMI5_VOLTAGE, 1},
+    {0x0611, 104}, /* backlight variables */
+    {0x0613, 2},  /* blue screen */
+    {0x100b, 2},  /* contrast */
+    {0x100d, 2},  /* brightness */
+    {0x100f, 2},  /* saturation */
+    {0x1011, 2},  /* hue */
+    {0x1013, 2},  /* sharpness */
+    {0x102b, 2},  /* average picture level */
+    {0x1032, 1},  /* gamma table valid */
+    {0x103c, 1},  /* color table bypass */
+    {0x103e, 4},  /* signal format */
+    {0x103f, 4},  /* color space */
+    {0x1040, 8},  /* color table checksum */
+    {0x1102, 97}, /* customer window */
+    {0x1104, 65}, /* customer OSD window */
+};
+
+static unsigned frcx_reply_size(unsigned command)
+{
+    for (unsigned i = 0; i < sizeof(frcx_replies) / sizeof(frcx_replies[0]); i++) {
+        if (frcx_replies[i].command == command) {
+            return frcx_replies[i].size;
+        }
+    }
+    return 0;
+}
+
+/* Slots fill in arrival order and are never reused. A command that finds
+ * the table full is still answered and is counted as untracked. */
+static SX7FrcxSlot *frcx_slot(SX7Frcx *f, unsigned command, unsigned argument, bool create)
+{
+    for (unsigned i = 0; i < FRCX_SLOTS; i++) {
+        SX7FrcxSlot *slot = &f->slots[i];
+        if (!slot->count) {
+            if (!create) {
+                return NULL;
+            }
+            slot->command = command;
+            slot->argument = argument;
+            return slot;
+        }
+        if (slot->command == command && slot->argument == argument) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+static void frcx_ignore(SX7Frcx *f)
+{
+    /* The host times out on a frame the converter did not accept. */
+    f->malformed++;
+    f->status = 0;
+    f->size = f->position = 0;
+}
+
+/* A complete write to the command sub-address: FE, sequence, command,
+ * size and parameters. A command above 0x00ff adds one to the size and
+ * ends with the byte sum of everything after the FE. */
+static void frcx_execute(SX7Frcx *f, int64_t now)
+{
+    const uint8_t *m = f->frame;
+    f->status_left = 0;
+    if (f->oversized || f->length < 6 || m[0] != FRCX_HEAD) {
+        frcx_ignore(f);
+        return;
+    }
+    unsigned command = m[2] | m[3] << 8, size = m[4] | m[5] << 8;
+    if (f->length != size + 6u) {
+        frcx_ignore(f);
+        return;
+    }
+    if (command >> 8) {
+        uint8_t sum = 0;
+        if (!size) {
+            frcx_ignore(f);
+            return;
+        }
+        size--;
+        for (unsigned i = 1; i < size + 6; i++) {
+            sum += m[i];
+        }
+        if (sum != m[size + 6]) {
+            frcx_ignore(f);
+            return;
+        }
+    }
+    const uint8_t *parameters = m + 6;
+    /* FrcSetHDMIEDID sends a 32-bit little-endian length followed by
+     * the two blocks. FrcGetHDMIEDID trusts that length for its copy.
+     * Never install a partial table or return an out-of-bounds length. */
+    if (command == FRCX_SET_EDID &&
+        (size != sizeof(f->edid) || memcmp(parameters, "\0\1\0\0", 4))) {
+        frcx_ignore(f);
+        return;
+    }
+    f->frames++;
+    if (command == FRCX_ECHO) {
+        if (size != 1) {
+            frcx_ignore(f);
+            return;
+        }
+        f->echoes++;
+        f->status = parameters[0];
+        return;
+    }
+    /* FrcSetScreenCoverColor passes the ARGB word in network byte order
+     * to cmd_output_setvideoblank. This is video underneath the OSD. */
+    if (command == FRCX_VIDEO_BLANK && size == 4) {
+        f->blank_argb = (uint32_t)parameters[0] << 24 | (uint32_t)parameters[1] << 16 |
+                        (uint32_t)parameters[2] << 8 | parameters[3];
+        f->blank_requests++;
+    }
+    /* FrcSetMPSource takes a byte and a 32-bit argument. The 488
+     * firmware selects 5 for the main chip, 6 for the HDMI 5 receiver.
+     * Retain only the enumerated input for a known routing command. */
+    if (command == FRCX_MP_SOURCE) {
+        f->route = size == 5 && !memcmp(parameters + 1, "\0\0\0\0", 4) &&
+                   (parameters[0] == 5 || parameters[0] == 6) ? parameters[0] : 0;
+        f->accepted = f->ssr_size = 0;
+    }
+    /* Last two uint16 arguments of FrcSetPictureSSRMode. The guest
+     * sends these downstream of capture. Zero values also occur, e.g.
+     * at 1080p120. They are a diagnostic, never a lock or mode request. */
+    if (command == FRCX_SSR && size == 10) {
+        f->ssr_size = parameters[6] | (parameters[7] << 8) |
+                      (parameters[8] << 16) | ((uint32_t)parameters[9] << 24);
+    }
+    bool lookup = command == FRCX_PARAMETERS && size == 2;
+    unsigned argument = lookup ? parameters[0] | parameters[1] << 8 : 0;
+    SX7FrcxSlot *slot = frcx_slot(f, command, argument, true);
+    if (slot) {
+        slot->count++;
+        slot->size = size;
+        memset(slot->kept, 0, FRCX_KEPT);
+        memcpy(slot->kept, parameters, size < FRCX_KEPT ? size : FRCX_KEPT);
+    } else {
+        f->untracked++;
+    }
+    uint8_t *data = f->reply + 4;
+    unsigned bytes = frcx_reply_size(command);
+    memset(data, 0, FRCX_REPLY);
+    if (command == FRCX_BOOT_STATUS) {
+        data[0] = FRCX_BOOT_OVER;
+    } else if (command == FRCX_DISPLAY && size == 1 && parameters[0] <= 1) {
+        /* FrcOnOffDisplay controls the whole display, downstream of the
+         * video and OSD mixer. Retain both planes while the light is off. */
+        f->screen_off = !parameters[0];
+    } else if (command == FRCX_DISPLAY_STATUS && !size) {
+        data[0] = !f->screen_off;
+    } else if (command == FRCX_HDMI5_VOLTAGE) {
+        data[0] = f->cable_power;
+    } else if (command == FRCX_HDMI_ON && !size) {
+        f->hdmi_on = true;
+    } else if (command == FRCX_PLL) {
+        data[0] = !!f->hdmi.stable;
+    } else if (command == FRCX_HDMI_STATUS && !size && f->hdmi.stable) {
+        /* Our virtual sources use HDMI signaling, including PC timings.
+         * Two bytes, then two little-endian 32-bit fields. */
+        data[0] = 1;
+        data[1] = 1;
+        data[2] = (uint8_t)(f->hdmi_status >> 20);
+        data[6] = (f->hdmi_status >> 28) & 7;
+        f->status_left = 4 + bytes;
+    } else if (command == FRCX_INPUT && size == 1 && !parameters[0] && f->hdmi.stable) {
+        frcx_timing(data, f->hdmi.stable);
+        f->sampled = f->hdmi.stable;
+    } else if (command == FRCX_SET_EDID) {
+        if (memcmp(f->edid + 4, parameters + 4, 256)) {
+            f->drive_at = 0;
+        }
+        memcpy(f->edid, parameters, sizeof(f->edid));
+        sx7a_edid(&f->caps, f->edid + 4);
+    } else if (command == FRCX_GET_EDID) {
+        memcpy(data, f->edid, sizeof(f->edid));
+    } else if (command == FRCX_CALLBACKS) {
+        for (unsigned i = 0; i < f->pending; ++i) {
+            data[i] = f->tags[i];
+            data[8 + 4 * i] = f->values[i];
+            f->delivered += f->tags[i] == FRCX_HOTPLUG;
+        }
+        f->pending = 0;
+    } else if (command == FRCX_WATCHDOG) {
+        /* The converter has its own free-running byte counter. Model a
+         * 100 ms tick until its crystal rate is measured. Latch at STOP
+         * so a slow multi-part read returns a single sample. Repeated
+         * commands while the clock is stopped cannot advance the count. */
+        data[0] = (uint8_t)(now / FRCX_TICK_NS);
+    } else if (lookup) {
+        /* The named command's number, then the parameters it last carried.
+         * Nothing follows the number for a command not yet received. */
+        const SX7FrcxSlot *last = frcx_slot(f, argument, 0, false);
+        data[0] = parameters[0];
+        data[1] = parameters[1];
+        bytes = 2;
+        if (last) {
+            unsigned kept = last->size < FRCX_KEPT ? last->size : FRCX_KEPT;
+            memcpy(data + 2, last->kept, kept);
+            bytes += kept;
+        }
+    }
+    f->reply[0] = FRCX_HEAD;
+    f->reply[1] = m[1];
+    f->reply[2] = bytes;
+    f->reply[3] = bytes >> 8;
+    f->size = 4 + bytes;
+    f->position = 0;
+    f->status = FRCX_READY;
+}
+
+/* Publish a fixed palette rather than arbitrary command parameters.
+ * Bits 31:8 count accepted requests. 0 means no request, 7 means other. */
+static uint32_t frcx_blank_state(const SX7Frcx *f)
+{
+    static const uint32_t palette[] = {
+        0x00000000u, 0xff000000u, 0xffffffffu, 0xffff0000u, 0xff00ff00u, 0xff0000ffu
+    };
+    if (!f->blank_requests) {
+        return 0;
+    }
+    unsigned index = 0;
+    while (index < sizeof(palette) / sizeof(palette[0]) && palette[index] != f->blank_argb) {
+        index++;
+    }
+    return (f->blank_requests << 8) | (index + 1);
+}
+
+/* Refresh the host-only counters. sx7_put comes from the including board. */
+static void frcx_report(const SX7Frcx *f, uint8_t *page)
+{
+    const uint32_t totals[] = {f->frames, f->echoes, f->malformed, f->status_reads,
+                               f->reply_bytes, f->rejected, f->untracked, frcx_blank_state(f)};
+    for (unsigned i = 0; i < sizeof(totals) / sizeof(totals[0]); i++) {
+        sx7_put(page, FRCX_COUNT + 4 * i, 4, totals[i]);
+    }
+    sx7_put(page, FRCX_SCREEN, 4, f->screen_off);
+    for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
+        uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;
+        sx7_put(page, record, 2, f->slots[i].command);
+        sx7_put(page, record + 2, 2, f->slots[i].argument);
+        sx7_put(page, record + 4, 2, f->slots[i].size);
+        sx7_put(page, record + 8, 4, f->slots[i].count);
+    }
+}
+
+static uint8_t frcx_byte(SX7Frcx *f)
+{
+    if (f->sub == FRCX_SUB_STATUS) {
+        f->status_reads++;
+        return f->status;
+    }
+    if (f->sub == FRCX_SUB_REPLY && f->position < f->size) {
+        f->reply_bytes++;
+        return f->reply[f->position++];
+    }
+    return f->sub == FRCX_SUB_REPLY ? 0 : 0xff;
+}
+
+static void frcx_restart(SX7Frcx *f)
+{
+    f->count = f->remaining = f->first = 0;
+    f->overrun = false;
+}
+
+/* The master abandoned the transfer or selected another address. */
+static void frcx_release(SX7Frcx *f)
+{
+    frcx_restart(f);
+    f->active = f->addressed = f->oversized = false;
+    f->length = 0;
+    f->command = 0;
+}
+
+static void frcx_push(SX7Frcx *f, uint8_t byte)
+{
+    if (f->count < FRCX_FIFO) {
+        f->tx[f->count++] = byte;
+    } else {
+        f->overrun = true;
+    }
+}
+
+static uint8_t frcx_pop(SX7Frcx *f)
+{
+    if (!f->remaining || f->first >= FRCX_FIFO) {
+        return 0xff;
+    }
+    /* Advance only on actual FIFO reads. A skipped byte or changed lock
+     * invalidates the observation, even if the reply was already queued. */
+    if (f->sub == FRCX_SUB_REPLY && f->status_left) {
+        if (f->position != f->size - f->status_left + f->remaining) {
+            f->status_left = 0;
+        } else if (!--f->status_left) {
+            f->hdmi_status |= FRCX_STATUS_READ;
+        }
+    }
+    --f->remaining;
+    return f->rx[f->first++];
+}
+
+static bool frcx_reading(const SX7Frcx *f)
+{
+    return f->active && f->reading;
+}
+
+/* START opens a message in the direction of the address byte, also as a
+ * repeated start. NEXT moves another FIFO of the same message. STOP ends
+ * it, and only then does a written command frame take effect. */
+static bool frcx_transfer(SX7Frcx *f, int64_t now)
+{
+    if (f->overrun || (f->wire >> 1) != FRCX_ADDRESS) {
+        return false;
+    }
+    if (f->command == FRCX_STOP) {
+        if (!f->active) {
+            return false;
+        }
+        if (!f->reading && f->addressed && f->sub == FRCX_SUB_COMMAND) {
+            frcx_execute(f, now);
+        }
+        f->active = f->addressed = f->oversized = false;
+        f->length = 0;
+        return true;
+    }
+    bool read = (f->wire & 1u) != 0;
+    if (f->command == FRCX_START) {
+        f->reading = read;
+        if (!read) {
+            f->addressed = f->oversized = false;
+            f->length = 0;
+        }
+    } else if (f->command != FRCX_NEXT || !f->active || read != f->reading) {
+        return false;
+    }
+    if (read) {
+        if (f->count || f->receive > FRCX_FIFO) {
+            return false;
+        }
+        for (unsigned i = 0; i < f->receive; i++) {
+            f->rx[i] = frcx_byte(f);
+        }
+        f->first = 0;
+        f->remaining = f->receive;
+    } else {
+        for (unsigned i = 0; i < f->count; i++) {
+            if (!f->addressed) {
+                f->sub = f->tx[i];
+                f->addressed = true;
+            } else if (f->length < FRCX_FRAME) {
+                f->frame[f->length++] = f->tx[i];
+            } else {
+                f->oversized = true;
+            }
+        }
+    }
+    f->active = true;
+    return true;
+}
+
+static bool frcx_finish(SX7Frcx *f, int64_t now)
+{
+    bool success = f->command && frcx_transfer(f, now);
+    f->count = f->command = 0;
+    f->overrun = false;
+    if (!success) {
+        f->active = f->addressed = f->oversized = false;
+        f->length = 0;
+        f->remaining = 0;
+        f->rejected++;
+    }
+    return success;
+}
+
+#endif

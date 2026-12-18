@@ -1,0 +1,37 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2289,6 +2289,15 @@
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+ 
++    /* eMMC starts timing on the first voltage selection. A capability
++     * inquiry alone does not make the virtual storage ready. */
++    if (sd_is_emmc(sd) && !FIELD_EX32(sd->ocr, OCR, CARD_POWER_UP)) {
++        if ((req.arg & ACMD41_ENQUIRY_MASK) && !timer_pending(sd->ocr_power_timer)) {
++            timer_mod_ns(sd->ocr_power_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
++        }
++        return sd_r3;
++    }
++
+     /*
+      * If it's the first ACMD41 since reset, we need to decide
+      * whether to power up. If this is not an enquiry ACMD41,
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -1196,7 +1196,12 @@
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
+-        if (!TRANSFERRING_DATA(s->prnsts)) {
++        /* A synchronous SDMA transfer returns to the guest at each buffer
++         * boundary with the data lines still busy. The host must be able
++         * to supply the next system address before the transfer can end. */
++        if (!TRANSFERRING_DATA(s->prnsts) ||
++            ((s->trnmod & SDHC_TRNS_DMA) &&
++             SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA && s->blkcnt)) {
+             s->sdmasysad = (s->sdmasysad & mask) | value;
+             MASKED_WRITE(s->sdmasysad, mask, value);
+             /* Writing to last byte of sdmasysad might trigger transfer */

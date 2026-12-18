@@ -1,0 +1,13 @@
+Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/src/sims/s51.src/uc51.cc
++++ b/src/sims/s51.src/uc51.cc
+@@ -54,2 +54,3 @@
+ #include "portcl.h"
++#include "lumo-8052.h"
+ //#include "interruptcl.h"
+@@ -1845,2 +1846,3 @@
+ {
++  controller_cycle(this);
+   t_mem code;

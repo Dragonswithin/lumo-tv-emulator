@@ -1,0 +1,153 @@
+Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-18.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/src/sims/s51.src/uc51.cc
++++ b/src/sims/s51.src/uc51.cc
+@@ -1902,5 +1902,5 @@
+   result= resGO;
+ 
+-  save_hist();
++  /* The private board has no debugger or instruction history consumer. */
+   if (state == stGO)
+     {
+@@ -2004,5 +2004,5 @@
+ cl_51core::do_interrupt(void)
+ {
+-  int i, ie= 0;
++  int i;
+ 
+   if (interrupt->was_reti)
+@@ -2011,5 +2011,8 @@
+       return(resGO);
+     }
+-  if (!((ie= sfr->get(IE)) & bmEA))
++  const SX7C52Pins &io = sx7a_pins(this);
++  uint8_t ie = *io.ie;
++  if (!(ie & bmEA) || (it_sources->count == 8 &&
++      !sx7a_c52_pending(ie, *io.tcon, *io.scon, *io.t2con)))
+     return(resGO);
+   class it_level *il= (class it_level *)(it_levels->top()), *IL= 0;
+--- a/src/sims/s51.src/timer0cl.h
++++ b/src/sims/s51.src/timer0cl.h
+@@ -36,4 +36,5 @@
+ 
+ #include "uc51cl.h"
++#include "lumo-c52.h"
+ 
+ 
+@@ -41,4 +42,5 @@
+ {
+ protected:
++  SX7C52TimerByte<cl_memory_cell, cl_cell8> count_low, count_high;
+   class cl_memory_cell *cell_tmod, *cell_tcon, *cell_tl, *cell_th;
+   class cl_memory_cell *tcon_bits[8];
+--- a/src/sims/s51.src/timer0.cc
++++ b/src/sims/s51.src/timer0.cc
+@@ -109,4 +109,6 @@
+       cell_tl= sfr->get_cell(addr_tl);//use_cell(sfr, addr_tl);
+       cell_th= sfr->get_cell(addr_th);//use_cell(sfr, addr_th);
++      count_low.bind(cell_tl, CELL_READ_ONLY);
++      count_high.bind(cell_th, CELL_READ_ONLY);
+     }
+   for (i= 0; i < 8; i++)
+@@ -283,7 +285,7 @@
+     {
+       // mod 1 TH+TL= 16 bit t/c
+-      if (!cell_tl->set(cell_tl->get() + 1))
++      if (!count_low.set(count_low.get() + 1))
+ 	{
+-	  if (!cell_th->set(cell_th->get() + 1))
++	  if (!count_high.set(count_high.get() + 1))
+ 	    {
+ 	      cell_tcon->set(cell_tcon->get() | mask_TF);
+--- a/src/sims/s51.src/timer2cl.h
++++ b/src/sims/s51.src/timer2cl.h
+@@ -61,4 +61,5 @@
+   t_mem RCLK, TCLK, CP_RL2, EXEN2;
+   long t2ex_edge;
++  SX7C52TimerByte<cl_memory_cell, cl_cell8> reload_low, reload_high;
+   class cl_memory_cell *cell_rcap2l, *cell_rcap2h, *cell_t2mod;
+   bool bit_dcen, bit_t2oe, bit_t2ex;
+--- a/src/sims/s51.src/timer2.cc
++++ b/src/sims/s51.src/timer2.cc
+@@ -54,4 +54,6 @@
+   cell_rcap2l= sfr->get_cell(RCAP2L);//use_cell(sfr, RCAP2L);
+   cell_rcap2h= sfr->get_cell(RCAP2H);//use_cell(sfr, RCAP2H);
++  reload_low.bind(cell_rcap2l, CELL_READ_ONLY);
++  reload_high.bind(cell_rcap2h, CELL_READ_ONLY);
+   if (sfr)
+     bit_t2ex= sfr->read(P1) & bmT2EX;
+@@ -190,4 +192,12 @@
+     cycles*= 6;
+ 
++  if (count_low.data && count_high.data) {
++    sx7a_c52_baud(&count_low, &count_high, cycles, [this]() {
++      count_high.set(reload_high.get());
++      count_low.set(reload_low.get());
++      inform_partners(EV_OVERFLOW, 0);
++    });
++    return(resGO);
++  }
+   while (cycles--)
+     {
+--- a/src/sims/s51.src/uc52cl.h
++++ b/src/sims/s51.src/uc52cl.h
+@@ -40,4 +40,9 @@
+   cl_uc52(struct cpu_entry *Itype, class cl_sim *asim);
+   virtual int init(void);
++  int tick_hw(int cycles) override;
++private:
++  cl_hw *clocked[16];
++  int active_count = 0, device_count = -1;
++public:
+   virtual void mk_hw_elements(void);
+   virtual void make_memories(void);
+--- a/src/sims/s51.src/uc52.cc
++++ b/src/sims/s51.src/uc52.cc
+@@ -34,4 +34,46 @@
+ #include "regs51.h"
+ #include "timer2cl.h"
++#include "simifcl.h"
++#include "portcl.h"
++#include "dregcl.h"
++#include "port_hwcl.h"
++#include <typeinfo>
++#include <type_traits>
++
++/* Omit only the exact classes that inherit the empty cl_hw::tick.
++ * A subclass or an additional device still receives every cycle. */
++template<class T> static bool empty_tick(cl_hw *hw)
++{
++  static_assert(std::is_same<decltype(&cl_hw::tick), decltype(&T::tick)>::value,
++                "device now has a tick implementation");
++  return typeid(*hw) == typeid(T);
++}
++
++int cl_uc52::tick_hw(int cycles)
++{
++  /* One fixed set of peripherals for the lifetime of this C52. */
++  if (device_count != hws->count) {
++    if (hws->count > 16)
++      return cl_uc::tick_hw(cycles);
++    device_count = hws->count;
++    active_count = 0;
++    for (int i = 0; i < device_count; i++) {
++      cl_hw *p = static_cast<cl_hw *>(hws->at(i));
++      if (empty_tick<cl_uc51_cpu>(p) || empty_tick<cl_simulator_interface>(p) ||
++          empty_tick<cl_dreg>(p) || empty_tick<cl_port_ui>(p) || empty_tick<cl_port>(p))
++        continue;
++      clocked[active_count++] = p;
++    }
++  }
++  for (int j = 0; j < cycles; j++) {
++    for (int i = 0; i < active_count; i++) {
++      cl_hw *p = clocked[i];
++      if ((p->flags & HWF_INSIDE) && p->on)
++        p->tick(1);
++    }
++  }
++  do_extra_hw(cycles);
++  return 0;
++}
+ //#include "portcl.h"
+ //#include "mducl.h"

@@ -1,0 +1,62 @@
+# Lumo TV Emulator
+
+Explore the hardware of a VIZIO M60-D1 on a Linux desktop. Connect a
+virtual HDMI source, inspect a test pattern at native resolution, send
+infrared keys and hold combinations of the TV’s rear buttons.
+
+![The hardware bench showing a generated test chart, rear buttons and the virtual infrared remote](docs/hardware-bench.png)
+
+## Try it without firmware
+
+On x86-64 Linux with GNU Make, a C17 compiler, Python 3.11+ and PySide6
+including Qt WebEngine, WebChannel and SVG, run
+
+```sh
+git clone https://github.com/Dragonswithin/lumo-tv-emulator.git
+cd lumo-tv-emulator
+make run
+```
+
+**Hardware bench** opens on HDMI 1 with a locally generated 1080p60 SDR chart.
+An in-process driver exercises the emulator's device models. This mode has
+no guest OS, setup wizard or TV apps.
+
+1. Open **Ports** and select **HDMI 5**. Choose **Test pattern** and then
+   **Select HDMI 5**. The remote sends a virtual infrared frame.
+2. Change the resolution, refresh rate or color sampling. Use **1∶1** and
+   drag the chart to inspect fine detail. Unplug the source with **Disconnected**.
+3. Attach the light sensor, move the slider and compare the raw sample in
+   **Board monitor**. Hold two rear buttons to inspect the keypad voltages
+   as ADC counts.
+
+Use `make install` for a per-user launcher pointing to this checkout.
+`make uninstall` removes that shortcut. See [build and test instructions](docs/BUILD.md).
+
+## CPU emulation
+
+The optional build combines four ARM Cortex-A9 cores and two MIPS media
+processors in QEMU with a C52 controller in uCsim. It can attempt a cold
+boot from a compatible raw card file you have the right to use. The original
+file stays read-only. Closing the app discards the working copy.
+
+**Experimental.** A full stock boot is unverified in this public configuration.
+The project includes no TV firmware, provisioned device identity, keys,
+accounts, certificates or online services. The launcher keeps guest networking
+isolated. Use only trusted, nonpersonal test images.
+
+See the [hardware coverage and limitations](docs/HARDWARE.md) and
+[optional engine build](docs/BUILD.md#cpu-engines).
+
+## Contributing
+
+Use synthetic fixtures. Keep private images, account data, device captures,
+downloaded SDKs and binaries out of commits and issues. Run `make test`
+and the relevant [device checks](docs/BUILD.md#tests) for your change.
+
+## License
+
+Original work is licensed under [GPL-2.0-or-later](LICENSE). Upstream components
+retain their own terms. See [licensing and attribution](NOTICE.md).
+
+This is an independent emulator. VIZIO and the named services are unaffiliated
+with the project.

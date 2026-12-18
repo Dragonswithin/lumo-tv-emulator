@@ -1,0 +1,144 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SX7 ARGB buffer switches. The owner of these registers is the
+ * virtual display device. Its host-only counter is not mapped into the guest. */
+#ifndef LUMO_SX7_FLIP_H
+#define LUMO_SX7_FLIP_H
+
+#define SX7B_OVERLAY 0xf9540000u
+#define SX7B_REQUEST 0x100u
+#define SX7B_FORMAT 0x800017u
+#ifdef LUMO_SX7A_488
+/* The installed SX7A driver submits its 1080p pages on the separate OSD
+ * block, with a 1080p target for the frame-rate converter link. The logo
+ * plane keeps the shared overlay address. */
+#define SX7_PRIMARY 0xf9500000u
+#define SX7_TARGET_X 1920u
+#define SX7_TARGET_Y 1080u
+#define SX7_LOGO_SLOT 0xc3300001u
+#define SX7_FIRST_SLOT 0x2570000u
+/* Each plane can use a full-size surface allocated at runtime. Keep
+ * the completed byte addresses beside the other host-only reports, in a
+ * separate page from the execution, timer and converter observations. */
+#define SX7A_LATCHED_OVERLAY 0x5000u
+#define SX7A_LATCHED_PRIMARY 0x5004u
+#else
+#define SX7_PRIMARY SX7B_OVERLAY
+#define SX7_TARGET_X 3840u
+#define SX7_TARGET_Y 2160u
+#define SX7_LOGO_SLOT 0xc2cc0001u
+#define SX7_FIRST_SLOT 0x1f50000u
+#endif
+#define SX7_PAGE_UNITS (1920u * 1080u * 4u / 16u)
+#define SX7_SECOND_SLOT (SX7_FIRST_SLOT + SX7_PAGE_UNITS)
+
+static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool secondary)
+{
+    uint32_t pitch = sx7_get(bus, osd + 0x10, 4);
+    uint32_t size = sx7_get(bus, osd + 0x30, 4);
+    if (sx7_get(bus, osd + 0x58, 4) != (base & 0x0fffffffu)) {
+        return 0;
+    }
+    if (secondary && base == SX7_LOGO_SLOT) {
+        return pitch == 0x00780078 && size == 0x01e0010e &&
+               sx7_get(bus, osd, 4) == 0x03c006a0 && sx7_get(bus, osd + 4, 4) == 0x021c0336 ? 3 : 0;
+    }
+    unsigned width = SX7_TARGET_X, height = SX7_TARGET_Y;
+#ifdef LUMO_SX7A_488
+    /* The direct path uses the shared overlay for both modes. DirectFB
+     * initially requests 1080p. Recovery scales the same pages to 4K. */
+    if (osd == SX7B_OVERLAY && sx7_get(bus, osd, 4) >> 16 == 3840) {
+        width = 3840;
+        height = 2160;
+    }
+#endif
+    if (pitch != 0x01e001e0 || size != 0x07800438 ||
+        sx7_get(bus, osd, 4) >> 16 != width || sx7_get(bus, osd + 4, 4) >> 16 != height) {
+        return 0;
+    }
+#ifdef LUMO_SX7A_488
+    /* EGL switches the logo plane and Chromium submits its own buffers
+     * on the primary converter plane. Keep the two fixed TV pages in
+     * slots 1 and 2. Slot 3 on the primary plane needs an exact address. */
+    if (secondary || (osd == SX7_PRIMARY && (base & 0x0fffffffu) != SX7_FIRST_SLOT &&
+                      (base & 0x0fffffffu) != SX7_SECOND_SLOT)) {
+        /* Accept 64-byte-aligned surfaces wholly in the graphics pool
+         * between the two primary pages and the reserved logo area.
+         * Both rectangle copies and both address fields must agree. */
+        uint32_t page = base & 0x0fffffffu;
+        uint32_t x = secondary ? 0x07800100 : 0x07800000;
+        uint32_t y = secondary ? 0x0438000c : 0x04380000;
+        if ((base & 0xf0000003u) != 0xc0000000u ||
+            page < SX7_SECOND_SLOT + SX7_PAGE_UNITS ||
+            page + SX7_PAGE_UNITS > 0x3300000u ||
+            sx7_get(bus, osd, 4) != x || sx7_get(bus, osd + 4, 4) != y ||
+            sx7_get(bus, osd + 0x48, 4) != pitch ||
+            sx7_get(bus, osd + 0x50, 4) != x || sx7_get(bus, osd + 0x54, 4) != y) {
+            return 0;
+        }
+        return secondary ? 1 : 3;
+    }
+#else
+    if (secondary) {
+        return base == 0xc26a7b30 ? 1 : 0;
+    }
+#endif
+    base &= 0x0fffffffu;
+    return base == SX7_FIRST_SLOT ? 1 : base == SX7_SECOND_SLOT ? 2 : 0;
+}
+
+static bool sx7b_latch(uint8_t *bus, uint8_t *video, bool secondary)
+{
+    uint32_t osd = secondary ? SX7B_OVERLAY + 0x800 : SX7_PRIMARY;
+#ifdef LUMO_SX7A_488
+    /* The direct path leaves the converter OSD disabled (format unset). */
+    if (!secondary && !(sx7_get(bus, osd + 0x20, 4) & ~SX7B_REQUEST)) {
+        osd = SX7B_OVERLAY;
+    }
+#endif
+    const uint32_t index = secondary ? 4 : 0;
+    uint32_t control = sx7_get(bus, osd + 0x20, 4);
+    uint32_t prior = sx7_get(video, index, 4);
+    uint32_t base = 0;
+    unsigned slot = 0;
+    if ((control & ~SX7B_REQUEST) == SX7B_FORMAT) {
+        base = sx7_get(bus, osd + 8, 4);
+        slot = sx7b_slot(bus, osd, base, secondary);
+    }
+#ifdef LUMO_SX7A_488
+    {
+        uint32_t word = secondary ? SX7A_LATCHED_OVERLAY : SX7A_LATCHED_PRIMARY;
+        uint32_t address = slot == (secondary ? 1u : 3u) ? base << 4 : 0;
+        uint32_t latched = sx7_get(video, word, 4);
+        if (address && !(control & SX7B_REQUEST) && latched != address) {
+            /* Reprogramming both registers without a flip is not a completed switch. */
+            slot = 0;
+        }
+        if (latched != (slot ? address : 0)) {
+            sx7_put(video, word, 4, slot ? address : 0);
+        }
+    }
+#endif
+    /* The stock driver sets bit 8 after programming both address fields and
+     * waits for that same bit to clear. Do not clear bit 23 on a flip. */
+    if (slot && (control & SX7B_REQUEST)) {
+        sx7_put(bus, osd + 0x20, 4, control & ~SX7B_REQUEST);
+        sx7_put(video, index, 4, ((prior + 4) & ~3u) | slot);
+        return true;
+    }
+    if (!slot || (prior & 3) != slot) {
+        if (prior & 3) {
+            sx7_put(video, index, 4, prior & ~3u);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool sx7b_refresh(SX7 *s)
+{
+    bool primary = sx7b_latch(s->registers, s->video, false);
+    bool secondary = sx7b_latch(s->registers, s->video, true);
+    return primary || secondary || sx7_panel_flags(s->registers);
+}
+
+#endif

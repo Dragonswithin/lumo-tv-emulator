@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Unencrypted HDMI source timings for the M60-D1.
+
+The port menus describe the factory EDIDs. Matching an advertised timing
+does not imply that a receiver locked, the stock driver accepted the
+timing, or the panel displayed it. The receiving devices own those states.
+"""
+
+from dataclasses import dataclass
+from fractions import Fraction
+import os
+from pathlib import Path
+import struct
+
+from . import media, profile
+
+
+@dataclass(frozen=True)
+class Timing:
+    code: int
+    khz: int
+    width: int
+    height: int
+    hfront: int
+    hsync: int
+    hback: int
+    vfront: int
+    vsync: int
+    vback: int
+    flags: int
+
+    @property
+    def interlaced(self):
+        return bool(self.flags & 1)
+
+    @property
+    def total(self):
+        cols = self.width + self.hfront + self.hsync + self.hback
+        rows = self.vfront + self.vsync + self.vback
+        return cols, self.height + (2 * rows + 1 if self.interlaced else rows)
+
+    @property
+    def image_width(self):
+        return self.width // 2 if self.code in (6, 7, 21, 22) else self.width
+
+    @property
+    def resolution(self):
+        return f"{self.image_width} × {self.height}{'i' if self.interlaced else 'p'}"
+
+    @property
+    def name(self):
+        if self.code >= 240:
+            return "GTF"
+        if self.code >= 128:
+            return f"DMT {self.code - 128:02X}"
+        return f"VIC {self.code}"
+
+    @property
+    def aspect(self):
+        if self.code in (1, 2, 6, 17, 21) or 128 <= self.code < 240:
+            return "4:3"
+        return "256:135" if self.width == 4096 else "16:9"
+
+
+def _timings():
+    table = Path(__file__).resolve().parents[1] / "hardware/lumo-timings.h"
+    for line in table.read_text(encoding="ascii").splitlines():
+        if line.startswith("SX7A_TIMING("):
+            yield Timing(*map(int, line.removeprefix("SX7A_TIMING(").removesuffix(")").split(",")))
+
+
+TIMINGS = {mode.code: mode for mode in _timings()}
+# Alternate clock families of the CTA video timings. The 480-line
+# entries already have their fractional-rate clocks in the table.
+ALTERNATE = frozenset((1, 2, 3, 4, 5, 6, 7, 16, 32, 34, 63, 93, 95, 97, 98, 100, 102))
+UHD_FAST = frozenset((96, 97, 101, 102))
+COLORS = ("RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0")
+# Established timing bits in EDID bytes 35 and 36, followed by the two
+# 1920 × 1080 standard timings extracted by the controller and converter.
+PC_BITS = {134: 2, 137: 0, 138: 15, 139: 14, 144: 11, 145: 10, 146: 9, 240: 16, 241: 17}
+
+
+@dataclass(frozen=True)
+class Signal:
+    mode: Timing
+    alternate: bool = False
+    color: int = 0
+
+    @property
+    def word(self):
+        """Single atomic source selection, shared with lumo-source.h."""
+        return 0x8000 | (self.color << 9) | (self.alternate << 8) | self.mode.code
+
+    @property
+    def pixels(self):
+        hz = self.mode.khz * 1000
+        if not self.alternate:
+            return Fraction(hz)
+        if self.mode.code == 1:
+            return Fraction(25_200_000)
+        if self.mode.code in (2, 3, 6, 7):
+            return Fraction(27_027_000)
+        return Fraction(hz * 1000, 1001)
+
+    @property
+    def tmds(self):
+        # Character rate at 8 bits per component. 4:2:2 transmits at
+        # the RGB rate, whereas 4:2:0 packs two samples per character.
+        return self.pixels / (2 if self.color == 3 else 1)
+
+    @property
+    def hz(self):
+        """Field rate for interlace, frame rate for progressive."""
+        cols, rows = self.mode.total
+        return self.pixels * (2 if self.mode.interlaced else 1) / (cols * rows)
+
+    @property
+    def rate(self):
+        value = f"{float(self.hz):.3f}".rstrip("0").rstrip(".")
+        return f"{value} Hz"
+
+    def matches_avi(self, packet):
+        """Check the encoding, video code, aspect and pixel repetition independently."""
+        m = self.mode
+        return bool(packet and packet.get("valid") and packet["color"] == self.color
+                    and packet["vic"] == (m.code if m.code < 128 else 0)
+                    and packet["aspect"] == {"4:3": 1, "16:9": 2, "256:135": 0}[m.aspect]
+                    and packet["repeat"] == m.width // m.image_width - 1)
+
+    @property
+    def sampling(self):
+        """RGB and YCbCr 4:4:4 both retain full horizontal and vertical detail."""
+        return ("4:4:4", "4:2:2", "4:4:4", "4:2:0")[self.color]
+
+    def offer(self, caps):
+        """Compare a manual injection with the profile currently on the wire."""
+        if not caps:
+            return "EDID unavailable"
+        code = self.mode.code
+        if code >= 128:
+            listed = caps["pc"] & (1 << PC_BITS[code])
+        else:
+            listed = caps["y420" if self.color == 3 else "vic"] & (1 << code)
+        if not listed:
+            return "Forced · Mode absent from EDID"
+        if (self.color == 1 and not caps["y422"]) or (self.color == 2 and not caps["y444"]):
+            return "Forced · Encoding absent from EDID"
+        if not caps["clock"]:
+            return "EDID clock limit unknown"
+        if self.tmds > caps["clock"] * 1_000_000:
+            return f'Forced · {caps["clock"]} MHz EDID limit'
+        if self.tmds > 340_000_000 and not caps["scdc"]:
+            return "Forced · No SCDC in EDID"
+        return "Advertised"
+
+
+def _signals(port):
+    # Port numbers in the harness start at zero. Use the union of the
+    # legacy and extended EDIDs. The legacy 300 MHz clock limit still
+    # matters when comparing against the active EDID.
+    for code, mode in TIMINGS.items():
+        if port == 4 and (128 <= code < 240 or code in (6, 7, 21, 22)):
+            continue
+        colors = (0, 1, 2)
+        if code in UHD_FAST:
+            colors = (0, 1, 2, 3) if port == 0 else (3,)
+        for alt in range(2 if code in ALTERNATE else 1):
+            for color in colors:
+                yield Signal(mode, bool(alt), color)
+
+
+SOURCES = tuple({signal.word: signal for signal in _signals(port)} for port in range(5))
+DEFAULT = Signal(TIMINGS[16]).word
+
+
+def pattern_sampling(pixels, mode):
+    """Inspect native chart pixels before desktop scaling, without the requested encoding.
+
+    Check registration and single-pixel luma first. Each of the last two
+    strips alternates green with red or blue at nearly constant luma.
+    In the reference decoder a shared chroma sample puts both neighbours
+    near half intensity. A blank or blurred image must not pass as 4:2:0.
+    """
+    w, h = mode.image_width, mode.height
+    if not pixels or len(pixels) != w * h * 4:
+        return None
+    white, black = b"\xff" * 4, b"\0\0\0\xff"
+    pitch = w * 4
+    if not all(pixels[i:i + 4] == white for i in (0, pitch - 4, pitch * (h - 1), pitch * h - 4)):
+        return None
+
+    def pair(x, y, vertical):
+        p = (y & ~1) * pitch + (x & ~1) * 4
+        q = p + (pitch if vertical else 4)
+        return pixels[p:p + 4], pixels[q:q + 4]
+
+    red, blue = w * 7 // 16, w * 7 // 8
+    for x, vertical in ((red, False), (blue, True)):
+        if pair(x, h * 11 // 16, vertical) != (black, white):
+            return None
+    detail = []
+    green = (76, 26) if h > 576 else (128, 49)
+    for y, vertical in ((h * 13 // 16, False), (h * 29 // 32, True)):
+        values = []
+        for x, channel, level in ((red, 2, green[0]), (blue, 0, green[1])):
+            a, b = pair(x, y, vertical)
+            if a[3] != 255 or b[3] != 255 or max(a[2 - channel], b[2 - channel]) > 2:
+                return None
+            if a[channel] <= 2 and b[channel] >= 253 and abs(a[1] - level) <= 2 and b[1] <= 2:
+                values.append(True)
+            elif all(126 <= p[channel] <= 130 and abs(p[1] - level // 2) <= 2 for p in (a, b)):
+                values.append(False)
+            else:
+                return None
+        if values[0] != values[1]:
+            return None
+        detail.append(values[0])
+    return {(True, True): "4:4:4", (False, True): "4:2:2", (False, False): "4:2:0"}.get(tuple(detail))
+
+
+class Monitor:
+    """One native-resolution static input raster, separate from the OSD.
+
+    The converter invalidates it before a change and publishes a new
+    generation only after completing the raster. No attachment to the
+    guest address space, TV, desktop display server or host filesystem.
+    """
+
+    NAME = "sx7pattern"
+    MIB = 34
+    OFFSET = 4096
+    HEADER = struct.Struct("<II")
+
+    def __init__(self, fd):
+        media.writable_path(fd, self.NAME, self.MIB * profile.MIB)
+        self.fd = fd
+
+    def read(self, port, word):
+        if not 0 <= port < len(SOURCES) or word not in SOURCES[port]:
+            return None
+        mode = SOURCES[port][word].mode
+        size = mode.image_width * mode.height * 4
+        header = os.pread(self.fd, self.HEADER.size, 0)
+        number, key = self.HEADER.unpack(header)
+        if not number or key != (((port + 1) << 16) | word):
+            return None
+        data = os.pread(self.fd, size, self.OFFSET)
+        if len(data) == size and os.pread(self.fd, self.HEADER.size, 0) == header:
+            return data
+        return None

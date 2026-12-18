@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Lumo Remote · M60-D1</title>
+<style>/* Remote css */</style>
+</head>
+<body>
+<main>
+  <section id="face" aria-label="Lumo Remote">
+    <header class="toolbar">
+      <button data-open="apps" data-icon="apps" aria-label="Apps and shortcuts"></button>
+      <button id="model" data-open="more" aria-label="All TV controls">
+        <span><strong>M60-D1</strong><small id="state">Offline</small></span>
+        <span data-icon="down"></span>
+      </button>
+      <button data-open="guide" data-icon="help" aria-label="Remote guide"></button>
+      <button data-open="settings" data-icon="gear" aria-label="Remote settings"></button>
+    </header>
+    <div class="line source">
+      <button id="input" data-open="inputs" aria-label="Current input">
+        <span>Current input</span><b id="source">—</b>
+      </button>
+      <button class="round" data-icon="power" data-key="power" aria-label="Power" disabled></button>
+    </div>
+    <div id="pins" aria-label="Pinned shortcuts"></div>
+    <div class="line trio">
+      <button data-key="menu" disabled>Menu</button>
+      <button data-key="exit" disabled>Exit</button>
+      <button data-key="info" disabled>Info</button>
+    </div>
+    <div class="pad">
+      <div class="column left">
+        <button class="round" data-icon="louder" data-key="volumeup" aria-label="Volume up" disabled></button>
+        <button class="round" data-icon="mute" data-key="mute" aria-label="Mute" disabled></button>
+        <button class="round" data-icon="softer" data-key="volumedown" aria-label="Volume down" disabled></button>
+      </div>
+      <button id="meter" data-key="menu" aria-label="TV menu" disabled>
+        <span data-icon="display"></span>
+        <span id="track"><i id="level"></i></span>
+        <span id="volume">–</span>
+      </button>
+      <div id="wheel" role="group" aria-label="Directional pad">
+        <button data-icon="up" data-key="up" aria-label="Up" disabled></button>
+        <button data-icon="right" data-key="right" aria-label="Right" disabled></button>
+        <button data-icon="down" data-key="down" aria-label="Down" disabled></button>
+        <button data-icon="left" data-key="left" aria-label="Left" disabled></button>
+        <button data-key="ok" disabled>OK</button>
+      </div>
+      <div class="column inner">
+        <button class="round" data-icon="moon" data-key="sleep" aria-label="Sleep timer" disabled></button>
+        <button class="round" data-icon="display" id="screen" data-key="screenoff" aria-label="Screen off" disabled></button>
+      </div>
+      <div class="column">
+        <button class="round" data-icon="back" data-key="back" aria-label="Back" disabled></button>
+        <button class="round" data-icon="home" data-key="home" id="home" aria-label="Home" disabled></button>
+        <button class="round" data-key="pic" aria-label="Picture mode" disabled>PIC</button>
+      </div>
+    </div>
+    <div class="line" id="channels" hidden>
+      <button data-key="channeldown" aria-label="Channel down" disabled>CH−</button>
+      <button data-open="numbers">Number pad</button>
+      <button data-key="channelup" aria-label="Channel up" disabled>CH+</button>
+    </div>
+    <div class="line typing">
+      <button data-open="keyboard"><span data-icon="keyboard"></span>Keyboard</button>
+      <button data-icon="erase" data-key="backspace" aria-label="Backspace" disabled></button>
+    </div>
+    <div class="line media">
+      <button data-key="rewind" data-icon="rewind" aria-label="Rewind" data-repeat disabled></button>
+      <button id="play" data-key="play" data-icon="play" aria-label="Play" disabled></button>
+      <button id="stop" data-key="back" data-icon="stop" aria-label="Stop · sends Back" disabled></button>
+      <button data-key="forward" data-icon="forward" aria-label="Fast forward" data-repeat disabled></button>
+    </div>
+    <footer>
+      <span id="info">Lumo Remote</span>
+      <button data-open="more">More<span data-icon="right"></span></button>
+    </footer>
+  </section>
+  <section id="sheet" aria-labelledby="heading" hidden>
+    <header class="toolbar">
+      <button id="return" data-icon="left" aria-label="Back one screen"></button>
+      <h1 id="heading"></h1>
+      <button id="close" data-icon="close" aria-label="Close"></button>
+    </header>
+    <div id="content"></div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script>/* Qt WebChannel */</script>
+<script>/* Remote js */</script>
+</body>
+</html>

@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""In-process, synthetic hardware checks. No guest or wall-clock waits."""
+
+from contextlib import ExitStack
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sim.board import Bench, cables, ir, keys, light, signals
+from sim import machine, media, sx7_controller as controller, sx7a_handset as handset
+
+
+class Devices(unittest.TestCase):
+    def setUp(self):
+        self.board = Bench(self.enterContext(ExitStack()), level=1200)
+        self.ms = 0
+
+    def step(self, duration=800):
+        for _ in range(0, duration, 20):
+            self.ms += 20
+            self.board.advance(self.ms * 1_000_000)
+        return self.board.observe()["sockets"]["cables"]
+
+    def test_receiver_and_converter(self):
+        board = self.board
+        self.assertNotIn("active", self.step(100))
+        board.cables.connect(board.video, cables.audio_packet(0, 9))
+        first = self.step()
+        self.assertEqual(first["active"], 1)
+        self.assertEqual(first["route"], "main")
+        self.assertTrue(first["avi"]["valid"])
+        self.assertTrue(first["audio"]["valid"])
+        self.assertEqual(first["audio"]["rate"], 48000)
+        self.assertEqual(len(board.monitor.read(0, signals.DEFAULT)), 1920 * 1080 * 4)
+        board.cables.connect(board.video, cables.packet(4, signals.DEFAULT))
+        self.assertTrue(board.remote.submit("hdmi5"))
+        last = self.step(1000)
+        self.assertEqual(last["active"], 5)
+        self.assertEqual(last["route"], "converter")
+        self.assertEqual(board.remote.transmitted, 1)
+        self.assertEqual(board.values[2], 68)
+        self.assertIsNone(board.monitor.read(0, signals.DEFAULT))
+        board.cables.connect(board.video, cables.packet(4, 0))
+        self.assertNotIn("active", board.observe()["sockets"]["cables"])
+        self.assertTrue(self.step(80)["released"][4])
+
+    def test_sensor(self):
+        for count in (0, 255, 256, 4095, None):
+            with self.subTest(level=count):
+                light.set_light(self.board.video, count)
+                self.step(20)
+                data = self.board.observe()
+                self.assertEqual(data["test"]["sample"], count)
+                if count is not None:
+                    self.assertEqual(data["sockets"]["light"]["rejected"], 0)
+        with self.assertRaises(ValueError):
+            light.set_light(self.board.video, 4096)
+
+    def test_keypad(self):
+        b = self.board
+        b.keypad.command(keys.packet(keys.INPUT | keys.UP))
+        self.step(40)
+        self.assertEqual(b.observe()["test"]["adc"], (250, 350))
+        b.keypad.command(keys.packet(0))
+        self.step(240)
+        self.assertEqual(b.observe()["test"]["adc"], (1023, 1023))
+        self.assertEqual(b.port, 0)
+
+    def test_handset(self):
+        b = self.board
+        self.assertFalse(b.remote.submit("unknown"))
+        self.assertFalse(b.remote.submit("arbitrary data"))
+        self.assertTrue(b.remote.submit("mute"))
+        self.assertTrue(b.remote.submit("volumeup"))
+        self.step()
+        amp = b.observe()["sockets"]["amplifier"]
+        self.assertEqual((amp["master"], amp["soft_mute"]), (46, 3))
+        self.assertEqual(ir.state(b.link)[0], ir.state(b.link)[1])
+        self.assertEqual(handset.source(b.observe())[0], "hdmi1")
+        self.assertTrue(b.remote.submit("power"))
+        self.step()
+        self.assertTrue(b.standby)
+        self.assertFalse(b.remote.submit("ok"))
+        self.assertTrue(b.remote.submit("power"))
+        self.step()
+        self.assertFalse(b.standby)
+
+
+class Storage(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.")))
+
+    def test_reject_media(self):
+        source = self.folder / "source"
+        source.write_bytes(b"short")
+        link = self.folder / "link"
+        link.symlink_to(source)
+        for path in (source, link, self.folder, "/dev/null"):
+            with self.subTest(path=path), self.assertRaises(ValueError), ExitStack() as stack:
+                machine.copy_card(stack, path)
+
+    def test_disposable_copy(self):
+        source = self.folder / "card"
+        source.write_bytes(b"demo")
+        with patch.object(machine, "CARD_BYTES", 4), ExitStack() as stack:
+            fd = machine.copy_card(stack, source)
+            self.assertEqual(os.pread(fd, 4, 0), b"demo")
+            os.pwrite(fd, b"test", 0)
+            self.assertEqual(os.fstat(fd).st_nlink, 0)
+        self.assertEqual(source.read_bytes(), b"demo")
+
+    def test_controller_release(self):
+        with media.trial_disk("sx7mcu", 1024 * 1024) as link:
+            self.assertIsNone(machine.uploaded(link))
+            os.pwrite(link, b"\1", 0)
+            with self.assertRaises(ValueError):
+                machine.uploaded(link)
+            os.pwrite(link, b"\2", 4)
+            os.pwrite(link, b"\x80\xfe", controller.HEADER.size)
+            self.assertEqual(machine.uploaded(link), controller.intel_hex(b"\x80\xfe"))

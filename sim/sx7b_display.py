@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Validate latched graphics pages before displaying guest pixels."""
+import os
+import struct
+import mmap
+
+from . import sx7_display as display
+
+BUFFERS = (0x1f500000, 0x1fce9000)
+SX7A_BUFFERS = (0x25700000, 0x25ee9000)
+SX7A_LATCHED_OVERLAY = 0x5000  # Host observation word in lumo-flip.h.
+SX7A_LATCHED_PRIMARY = 0x5004
+SX7A_LOGO_AREA = 0x33000000
+SX7A_OSD = 0x09500000
+OVERLAY_BUFFER = 0x26a7b300
+PANEL_SIZE = (3840, 2160)
+PANEL_ORIGIN = (256, 12)
+
+
+def switches(video: int) -> tuple[int, int]:
+    """Two host-only words. Each combines a 30-bit switch counter and the latched slot number."""
+    data = os.pread(video, 8, 0)
+    if len(data) != 8:
+        raise ValueError("Incomplete display counter")
+    return struct.unpack("<2I", data)
+
+
+def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel=None, video=None) -> int | None:
+    """Accept only completed submissions for the observed scanout slots on each plane."""
+    table = display.PLANE + (0x800 if secondary else 0)
+    buffers = (OVERLAY_BUFFER,) if secondary else BUFFERS
+    targets = (PANEL_SIZE,)
+    dynamic = False
+    if frcx_panel is not None:
+        if frcx_panel not in (39, 0xff) or switch is None:
+            return None
+        buffers = SX7A_BUFFERS
+        if frcx_panel == 39:
+            if not secondary:
+                table = SX7A_OSD
+            dynamic = secondary or switch & 3 == 3
+            if dynamic:
+                # EGL can alternate allocations under the same slot number.
+                # Require the acknowledged address for this specific plane.
+                if video is None:
+                    return None
+                word = os.pread(video, 4, SX7A_LATCHED_OVERLAY if secondary else SX7A_LATCHED_PRIMARY)
+                if len(word) != 4:
+                    return None
+                address = int.from_bytes(word, "little")
+                if (address % 64 or address < SX7A_BUFFERS[-1] + display.SIZE
+                        or address + display.SIZE > SX7A_LOGO_AREA):
+                    return None
+                buffers = (address,) if secondary else (*SX7A_BUFFERS, address)
+            targets = ((1920, 1080),)
+        elif secondary:
+            return None
+        else:
+            targets = ((1920, 1080), PANEL_SIZE)
+    data = os.pread(bus, 0x5c, table)
+    if len(data) != 0x5c:
+        return None
+    registers = struct.unpack("<23I", data)
+    if secondary and (switch is None or registers[2] >> 28 != 12):
+        return None
+    if (dynamic and (registers[2] >> 28 != 12 or registers[:2] != registers[20:22]
+                     or registers[4] != registers[18]
+                     or (registers[0] & 65535, registers[1] & 65535) != (PANEL_ORIGIN if secondary else (0, 0)))):
+        return None
+    addr = (registers[2] & 0x0fffffff) << 4
+    if ((registers[0] >> 16, registers[1] >> 16) not in targets
+            or registers[12] != (1920 << 16 | 1080) or registers[4] != 0x1e001e0
+            or addr not in buffers or registers[22] << 4 != addr):
+        return None
+    if switch is None:
+        # The original recovery build keeps the request bit asserted after a flip.
+        if not registers[8] & 0x100:
+            return None
+    elif registers[8] != 0x800017 or switch & 3 != buffers.index(addr) + 1:
+        return None
+    return addr
+
+
+def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False, pages: mmap.mmap | None = None) -> bytes | None:
+    """Confirm a complete page, both addresses and the latched switch before and after two reads."""
+    index = int(secondary)
+    switch = switches(guest.video)[index] if frcx_panel is not None or secondary else None
+    video = guest.video if secondary or frcx_panel == 39 else None
+    address = selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video)
+    if address is None:
+        return None
+    if pages is not None and frcx_panel == 39:
+        # Take an immutable snapshot, then compare the same bytes in place.
+        # An exact-length search cannot match a neighbour or another slot.
+        start = address - SX7A_BUFFERS[0]
+        end = start + display.SIZE
+        if start < 0 or end > len(pages):
+            return None
+        frame = pages[start:end]
+        if len(frame) != display.SIZE or pages.find(frame, start, end) != start:
+            return None
+    else:
+        frame = os.pread(guest.ram, display.SIZE, address)
+        if len(frame) != display.SIZE or frame != os.pread(guest.ram, display.SIZE, address):
+            return None
+    if (selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video) != address
+            or (switch is not None and switches(guest.video)[index] != switch)):
+        return None
+    return frame

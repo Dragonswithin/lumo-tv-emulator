@@ -1,0 +1,83 @@
+# Build and run
+
+## Desktop
+
+The reference environment is x86-64 CachyOS (Arch Linux family). The desktop uses Python
+3.11 or newer with PySide6 including WebEngine, WebChannel and SVG.
+The bench needs GNU Make, a C17 compiler and Linux memory files. Run as
+a regular user in a desktop session. The bench has no runtime downloads.
+
+```sh
+make bench
+python3 -B -m sim --light 512
+```
+
+`make run` starts with the light sensor disconnected. It can be attached
+under **Ports** during bench operation. The input is an uncalibrated
+12-bit value between 0 and 4095.
+
+`make install` adds a launcher for this checkout in the current user's
+XDG applications directory. Leave the checkout in place while using it.
+`make uninstall` removes the matching launcher. `make clean` removes
+the bench library. The web remote saves layout preferences under
+`LumoTV/EmulatorPublic` in Qt's per-user settings.
+
+## Tests
+
+- `make test` checks signal routing, the sensor, remote, amplifier, contacts,
+  card handling and controller uploads. No guest image is used.
+- `tools/check-models.sh tests/sx7a_panel.c` builds and runs one C fixture.
+  Omit the filename to include all C and C++ fixtures. A C++11 compiler
+  is required for the latter.
+- `make check` runs these Python and native checks.
+- `make check-ui` opens a short visible desktop test with temporary settings.
+  It exercises the actual web button, input selector, sensor, key combination
+  and disconnect. Leave the window in the foreground until it closes.
+
+## CPU engines
+
+This optional build targets an Arch-based x86-64 host with a merged
+`/usr`, Bubblewrap, enabled user namespaces, GNU build tools, Bash,
+libarchive (`bsdtar`), patch, Python, Ninja, Meson, pkg-config, GLib,
+Pixman, libpng, zlib, libseccomp, Flex and Bison. The compiler, tools
+and libraries must be available under `/usr`. Allow several GB of space
+in `/var/tmp` during compilation.
+
+```sh
+make fetch
+JOBS=4 make engines
+```
+
+Only the explicit fetch step uses curl. It gets QEMU 11.1.4, SDCC
+4.5.0+dfsg with uCsim, and the Arch x86-64 dtc package for libfdt.
+You can instead supply the three files under `sources/` using the
+[names and SHA-256 checksums](../tools/engines.sha256). The offline
+builder checks them, applies the patches and builds the ARM, MIPS and
+C52 programs. It checks the QEMU machine registrations and stores the
+programs and their checksums under `build/engines/programs/`.
+For a rebuild move the existing `build/engines` aside first.
+
+## Local guest
+
+Use only a trusted, nonpersonal image you are entitled to run. The CPU
+launcher expects a regular uncompressed file of 3,964,141,568 bytes
+in the virtual eMMC layout, in order of boot area 0 (2 MiB), boot area 1
+(2 MiB), RPMB space (512 KiB) and user area (3,866,624 KiB).
+A vendor update package cannot be used as a raw card.
+
+```sh
+python3 -B -m sim --card /path/to/board.raw
+```
+
+Allow 4 GB free under `/var/tmp` for the disposable card plus sufficient RAM
+for a 2,560 MiB guest and the host processes. The original is opened
+read-only, copied to a private temporary file and closed before launching
+the processors. An initial copy can take time before the window appears.
+Each engine runs inside a separate Bubblewrap namespace. No host networking,
+radio, physical input device or shared host directory is connected to the
+guest. Guest consoles are discarded. Use a dedicated test machine for
+untrusted software.
+
+The public launcher is experimental. Release of a processor confirms only
+that the corresponding launch event occurred. It does not establish that an
+OS, wizard, application or service works. Exit by closing the window.
