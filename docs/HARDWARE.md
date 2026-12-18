@@ -33,6 +33,20 @@ count, light readback when attached and the amplifier register when available.
 Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.
 
+## Startup and scanout
+
+The CPU viewer checks the converter and direct display paths at each
+completed switch. The direct path can target 1080p or 4K with a 1080p
+source. The startup plane uses 480 × 270 pixels from the running guest,
+centered over one quarter of the panel width and height. No startup artwork
+is included in the source tree.
+
+The viewer checks both switch counters around the whole pair of layers.
+A change during a read keeps the preceding frame until a stable pair is
+available. Turning both planes off clears the graphics. Run
+`python3 -m unittest tests.test_scanout` to exercise these cases in
+anonymous memory.
+
 ## Implementation
 
 - [Device models and CPU integration](../hardware/)

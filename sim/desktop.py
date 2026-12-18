@@ -4,7 +4,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QIcon, QImage, QPainter, QShortcut
+from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (QApplication, QFrame, QMainWindow, QScrollArea, QSlider,
                                QStackedWidget, QWidget)
 
@@ -290,7 +290,8 @@ class Window(QMainWindow):
             if picture:
                 i, word = active - 1, picture[1]
                 if pixels := board.monitor.read(i, word):
-                    self.panel.present(None, None)
+                    if board.driver:
+                        self.panel.present(None, None)
                     self.panel.set_pattern(pixels, signals.SOURCES[i][word].mode)
                     self.current = picture
         self.native.setEnabled(self.current is not None)
@@ -323,18 +324,10 @@ class Window(QMainWindow):
         restyle(self.status, "on", bool(self.current))
 
     def render_planes(self):
-        primary = planes.stable_plane(self.board, 39)
-        overlay = planes.stable_plane(self.board, 39, secondary=True)
-        if primary and overlay:
-            image = QImage(primary, 1920, 1080, 7680, QImage.Format_ARGB32).copy()
-            with QPainter(image) as painter:
-                painter.drawImage(0, 0, QImage(overlay, 1920, 1080, 7680, QImage.Format_ARGB32))
-            pixels = bytes(image.constBits())
-        else:
-            pixels = primary or overlay
-        if self.panel.slate or pixels != self.last:
-            self.panel.present(pixels, None)
-            self.last = pixels
+        layers = planes.stable_layers(self.board)
+        if layers is not None and (self.panel.slate or layers != self.last):
+            self.panel.present(layers[0], None, layers[1])
+            self.last = layers
 
     def event(self, e):
         if e.type() == QEvent.WindowDeactivate and hasattr(self, "keys"):

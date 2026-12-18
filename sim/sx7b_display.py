@@ -15,6 +15,9 @@ SX7A_OSD = 0x09500000
 OVERLAY_BUFFER = 0x26a7b300
 PANEL_SIZE = (3840, 2160)
 PANEL_ORIGIN = (256, 12)
+STARTUP_SIZE = (480, 270)
+STARTUP_BYTES = STARTUP_SIZE[0] * STARTUP_SIZE[1] * 4
+STARTUP_OFFSET = SX7A_LOGO_AREA + 16
 
 
 def switches(video: int) -> tuple[int, int]:
@@ -107,3 +110,51 @@ def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False, pages
             or (switch is not None and switches(guest.video)[index] != switch)):
         return None
     return frame
+
+
+def _direct(bus):
+    # Mirror sx7b_latch. A pending request alone doesn't enable the converter.
+    value, = struct.unpack("<I", os.pread(bus, 4, SX7A_OSD + 0x20))
+    return value & ~0x100 == 0
+
+
+def _startup_selected(bus):
+    # Slot 3 on the secondary plane points past a 16-byte header. Accept
+    # only the known geometry with both copies of the address in agreement.
+    data = os.pread(bus, 0x5c, display.PLANE + 0x800)
+    if len(data) != 0x5c:
+        return False
+    w = struct.unpack("<23I", data)
+    return (w[:2] == (0x03c006a0, 0x021c0336)
+            and w[2] == (0xc0000000 | STARTUP_OFFSET >> 4)
+            and w[22] << 4 == STARTUP_OFFSET and w[4] == 0x00780078
+            and w[8] == 0x800017 and w[12] == 0x01e0010e)
+
+
+def _startup(guest):
+    if not _startup_selected(guest.bus):
+        return None
+    pixels = os.pread(guest.ram, STARTUP_BYTES, STARTUP_OFFSET)
+    if (len(pixels) == STARTUP_BYTES and os.pread(guest.ram, STARTUP_BYTES, STARTUP_OFFSET) == pixels
+            and _startup_selected(guest.bus)):
+        return pixels
+    return None
+
+
+def stable_layers(guest):
+    """Capture the pair together. None means retry, (None, None) means blank."""
+    before = switches(guest.video)
+    direct = _direct(guest.bus)
+    primary = overlay = None
+    if before[0] & 3:
+        primary = stable_plane(guest, 0xff if direct else 39)
+        if primary is None:
+            return None
+    if before[1] & 3:
+        overlay = (_startup(guest) if before[1] & 3 == 3
+                   else stable_plane(guest, 39, secondary=True))
+        if overlay is None:
+            return None
+    if direct != _direct(guest.bus) or switches(guest.video) != before:
+        return None
+    return primary, overlay

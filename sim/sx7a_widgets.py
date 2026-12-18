@@ -10,7 +10,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from . import profile, sx7_display, sx7a_keypad as keys
+from . import profile, sx7_display, sx7a_keypad as keys, sx7b_display as planes
 
 
 MINT = "#68e4c1"
@@ -146,6 +146,7 @@ class Panel(QWidget):
     def message(self, title, detail):
         self.set_pattern(None)
         self.image = QImage()
+        self.overlay = QImage()
         self.color = None
         self.slate = title, detail
         self.screen_off = False
@@ -207,15 +208,23 @@ class Panel(QWidget):
             return
         super().mouseReleaseEvent(event)
 
-    def present(self, pixels, color):
+    @staticmethod
+    def layer(pixels, secondary=False):
+        if pixels is None:
+            return QImage()
+        if secondary and len(pixels) == planes.STARTUP_BYTES:
+            w, h = planes.STARTUP_SIZE
+        elif len(pixels) == sx7_display.SIZE:
+            w, h = sx7_display.WIDTH, sx7_display.HEIGHT
+        else:
+            raise ValueError("Unexpected scanout dimensions")
+        return QImage(pixels, w, h, w * 4, QImage.Format_ARGB32).copy()
+
+    def present(self, pixels, color, overlay=None):
         self.slate = None
         self.color = color
-        if pixels:
-            w, h = (sx7_display.WIDTH, sx7_display.HEIGHT)
-            raw = QImage(pixels, w, h, w * 4, QImage.Format_ARGB32)
-            self.image = raw.copy()
-        else:
-            self.image = QImage()
+        self.image = self.layer(pixels)
+        self.overlay = self.layer(overlay, secondary=True)
         self.update()
 
     def mouseDoubleClickEvent(self, event):
@@ -249,6 +258,15 @@ class Panel(QWidget):
             if not self.image.isNull():
                 p.setRenderHint(QPainter.SmoothPixmapTransform)
                 p.drawImage(rect, self.image)
+            if not self.overlay.isNull():
+                target = rect
+                if self.overlay.width() == planes.STARTUP_SIZE[0]:
+                    # The startup layer occupies the centered 960 × 540
+                    # area of the 3840 × 2160 panel timing.
+                    target = QRectF(0, 0, w / 4, h / 4)
+                    target.moveCenter(rect.center())
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawImage(target, self.overlay)
 
     def draw_slate(self, p):
         # A quiet alignment grid and a small color-bar emblem distinguish
