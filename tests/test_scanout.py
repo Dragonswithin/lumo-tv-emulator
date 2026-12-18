@@ -15,6 +15,22 @@ class Scanout(unittest.TestCase):
         self.ram = self.enterContext(media.trial_disk("sx7ram", 1024 << 20))
         self.video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
 
+    def test_converter_cover_and_screen_power_are_independent(self):
+        def output():
+            return planes.converter_output(self.video)
+
+        self.assertEqual(output(), (False, None))
+        for index, color in enumerate((None, "#000000", "#ffffff", "#ff0000",
+                                       "#00ff00", "#0000ff", None), start=1):
+            os.pwrite(self.video, struct.pack("<I", index | 0x123400), 12288 + 28)
+            self.assertEqual(output(), (False, color))
+            os.pwrite(self.video, struct.pack("<I", 1), 13088)
+            self.assertEqual(output(), (True, color))
+            os.pwrite(self.video, bytes(4), 13088)
+        with patch.object(os, "pread", return_value=b""):
+            with self.assertRaises(ValueError):
+                output()
+
     def table(self, register, address, *, startup=False, direct_4k=False):
         w = [0] * 23
         w[0], w[1] = (3840 << 16, 2160 << 16) if direct_4k else (1920 << 16, 1080 << 16)

@@ -18,6 +18,21 @@ PANEL_ORIGIN = (256, 12)
 STARTUP_SIZE = (480, 270)
 STARTUP_BYTES = STARTUP_SIZE[0] * STARTUP_SIZE[1] * 4
 STARTUP_OFFSET = SX7A_LOGO_AREA + 16
+# Host observations from frcx_report(). The palette covers the video input
+# underneath the graphics planes. Screen power applies to the whole panel.
+FRCX_COVER = 12288 + 28
+FRCX_SCREEN = 12288 + 32 + 64 * 12
+FRCX_PALETTE = (None, None, "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff")
+
+
+def converter_output(video: int) -> tuple[bool, str | None]:
+    cover = os.pread(video, 4, FRCX_COVER)
+    screen = os.pread(video, 4, FRCX_SCREEN)
+    if len(cover) != 4 or len(screen) != 4:
+        raise ValueError("Incomplete converter output")
+    index = cover[0]  # Remaining bytes count requests, including repeated colors.
+    color = FRCX_PALETTE[index] if index < len(FRCX_PALETTE) else None
+    return int.from_bytes(screen, "little") == 1, color
 
 
 def switches(video: int) -> tuple[int, int]:

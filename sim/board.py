@@ -21,6 +21,7 @@ class Board:
     port = 0
     last_key = ""
     screen_off = False
+    cover = None
 
     def __init__(self, stack, connections=None, level=None):
         self.stack = stack

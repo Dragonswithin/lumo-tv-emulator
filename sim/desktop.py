@@ -314,10 +314,13 @@ class Window(QMainWindow):
             if not board.display and not board.standby:
                 if self.panel.slate is None or self.panel.slate[0] != "Starting":
                     self.panel.message("Starting", "Waiting for the guest to start its display processor")
-            elif not board.standby:
+            elif not board.standby and not board.screen_off:
                 self.render_planes()
-        if board.standby and self.panel.slate:
+        if board.standby and (self.panel.slate or self.last is not None):
             self.panel.present(None, None)
+            self.last = None
+        if board.screen_off and not board.standby:
+            status = "Screen off"
         self.panel.blank(board.screen_off or board.standby)
         self.status.setText(status)
         self.activity.setText(text)
@@ -326,8 +329,10 @@ class Window(QMainWindow):
     def render_planes(self):
         layers = planes.stable_layers(self.board)
         if layers is not None and (self.panel.slate or layers != self.last):
-            self.panel.present(layers[0], None, layers[1])
+            self.panel.present(layers[0], self.board.cover, layers[1])
             self.last = layers
+        else:
+            self.panel.set_cover(self.board.cover)
 
     def event(self, e):
         if e.type() == QEvent.WindowDeactivate and hasattr(self, "keys"):

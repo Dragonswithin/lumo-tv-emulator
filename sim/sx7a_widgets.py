@@ -157,6 +157,11 @@ class Panel(QWidget):
             self.screen_off = off
             self.update()
 
+    def set_cover(self, color):
+        if self.color != color:
+            self.color = color
+            self.update()
+
     def set_pattern(self, data, mode=None):
         if data is None:
             self.pattern = QImage()
@@ -233,14 +238,15 @@ class Panel(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as p:
+            if self.screen_off:
+                p.fillRect(self.rect(), Qt.black)
+                return
             p.fillRect(self.rect(), QColor("#05080c") if self.slate else Qt.black)
             w = min(self.width(), self.height() * 16 / 9)
             h = w * 9 / 16
             rect = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
             if self.slate:
                 self.draw_slate(p)
-                return
-            if self.screen_off:
                 return
             if self.color:
                 p.fillRect(rect, QColor(self.color))

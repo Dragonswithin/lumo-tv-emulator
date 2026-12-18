@@ -13,6 +13,7 @@ import tempfile
 from . import light, media, process, profile, sx7_controller as controller
 from .board import Board
 from .isolated import sandbox
+from .sx7b_display import converter_output
 
 CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
 PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
@@ -157,6 +158,7 @@ class Machine(Board):
 
     def advance(self, ns):
         self.cycle()
+        self.screen_off, self.cover = converter_output(self.video)
         for name, task in self.tasks.items():
             # Drain, discard and bound work per tick. Never retain the guest console.
             for _ in range(16):

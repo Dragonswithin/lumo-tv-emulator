@@ -9,7 +9,7 @@ import time
 import traceback
 
 from sim.board import Bench
-from sim import sx7a_signals as signals
+from sim import sx7a_signals as signals, sx7b_display as planes
 
 
 def main():
@@ -73,8 +73,25 @@ def main():
             window.inputs.plug.setCurrentIndex(0)
             yield
             assert window.current is None and window.panel.pattern.isNull()
+            assert window.panel.slate
+            board.action("screenoff")
+            yield
+            assert window.panel.screen_off
+            assert window.panel.grab().toImage().pixelColor(0, 0).name() == "#000000"
+            board.action("exit")
+            yield
+            assert not window.panel.screen_off and window.panel.slate
+            # Converter color sits behind the OSD and can change without a flip.
+            startup = b"\x00\xff\x00\xff" * (planes.STARTUP_BYTES // 4)
+            window.panel.present(None, "#ff0000", startup)
+            for color in ("#ff0000", "#0000ff"):
+                window.panel.set_cover(color)
+                frame = window.panel.grab().toImage()
+                x, y = frame.width() // 2, frame.height() // 2
+                assert frame.pixelColor(x, y).name() == "#00ff00"
+                assert frame.pixelColor(x - min(x, y) // 2, y).name() == color
             assert not errors, errors
-            print("PASS  Display, web remote, input change, light, key combination and unplug")
+            print("PASS  Display, web remote, input, light, key combination, unplug, blanking and cover")
 
         steps = scenario()
         deadline = time.monotonic() + 9
