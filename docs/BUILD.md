@@ -90,6 +90,13 @@ A vendor update package cannot be used as a raw card.
 python3 -B -m sim --card /path/to/board.raw
 ```
 
+If the emulated controller cuts power before startup completes, try
+`--clock-divisor 4`. The default is 1. Options 2, 4, 6, 8 and 16 allow
+more host time per guest second. The ARM, both MIPS processors, controller
+and remote share the setting. A six-second hold at divisor 4 takes about
+24 seconds on the host. The controller still decides when to cut power.
+The clock setting cannot fix a missing board configuration or service.
+
 Allow 4 GB free under `/var/tmp` for the disposable card plus sufficient RAM
 for a 2,560 MiB guest and the host processes. The original is opened
 read-only, copied to a private temporary file and closed before launching

@@ -16,6 +16,7 @@ from .isolated import sandbox
 from .sx7b_display import converter_output
 
 CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
+CLOCK_DIVISORS = (1, 2, 4, 6, 8, 16)  # hardware/lumo-clock.h
 PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
 ENGINE_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
 
@@ -80,7 +81,10 @@ def read32(fd, offset):
 class Machine(Board):
     """Follow guest releases and the always-on controller's power events."""
 
-    def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS):
+    def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *, clock_divisor=1):
+        if type(clock_divisor) is not int or clock_divisor not in CLOCK_DIVISORS:
+            raise ValueError("Unsupported guest clock divisor")
+        self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
         self.card = copy_card(stack, path)
         super().__init__(stack, connections, level)
@@ -96,8 +100,12 @@ class Machine(Board):
         inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"rom.hex": rom}
         scope = self.stack if name == "mcu" else self.cpu
         with sandbox(self.programs[binary], inputs, arguments) as (cmd, fds):
+            at = cmd.index("--")
+            # All processors, including those relaunched on wake, must share
+            # the same time scale. The engines use an unset variable for 1x.
+            if self.clock_divisor != 1:
+                cmd[at:at] = ["--setenv", "LUMO_SX7A_DIVISOR", str(self.clock_divisor)]
             if name == "mcu":
-                at = cmd.index("--")
                 cmd[at:at] = ["--setenv", "LUMO_MCU_FD", str(self.link),
                               "--setenv", "LUMO_PANEL_FD", str(self.bus)]
             task = process.launch_isolated(scope, cmd, (*fds, *descriptors))

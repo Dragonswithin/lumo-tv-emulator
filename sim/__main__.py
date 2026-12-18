@@ -7,14 +7,18 @@ from pathlib import Path
 import sys
 
 from .board import Bench
-from .machine import Machine
+from .machine import CLOCK_DIVISORS, Machine
 
 
 def main():
     parser = argparse.ArgumentParser(description="Lumo TV Emulator for the VIZIO M60-D1")
     parser.add_argument("--card", type=Path, help="Run a disposable copy of a raw M60-D1 card")
+    parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
+                        help="Target host seconds per guest second in card mode (default 1)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
     args = parser.parse_args()
+    if args.clock_divisor != 1 and not args.card:
+        parser.error("--clock-divisor requires --card")
     if args.light is not None and not 0 <= args.light <= 4095:
         parser.error("Light level must be between 0 and 4095")
     if args.card and not (Path(__file__).resolve().parents[1] / "build/engines/programs/SHA256SUMS").is_file():
@@ -27,7 +31,7 @@ def main():
         parser.error(f"Install PySide6 including WebEngine and WebChannel. {exc}")
     try:
         with contextlib.ExitStack() as stack:
-            board = (Machine(stack, args.card, level=args.light) if args.card else
+            board = (Machine(stack, args.card, level=args.light, clock_divisor=args.clock_divisor) if args.card else
                      Bench(stack, level=args.light))
             app = application()
             window = Window(board)

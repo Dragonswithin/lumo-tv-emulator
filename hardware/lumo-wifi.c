@@ -21,7 +21,6 @@ struct SX7WifiDevice {
     QEMUTimer *timer;
     SX7Wifi radio;
     SX7Bluetooth bt;
-    unsigned divisor;
 };
 
 static const USBDescStrings wifi_strings = {
@@ -139,7 +138,8 @@ static void wifi_control(USBDevice *dev, USBPacket *p, int req, int value,
             p->status = USB_RET_STALL;
         } else if (sx7_bt_command(&device->bt, stats, data, length)) {
             if (!was_scanning && device->bt.scanning) {
-                device->bt.scan_start_us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) / device->divisor;
+                /* QEMU's virtual clock already includes the board time scale. */
+                device->bt.scan_start_us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
             }
             usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, BT_INTERRUPT), 0);
         } else {
@@ -252,7 +252,7 @@ static void wifi_tick(void *opaque)
     SX7Wifi *w = &device->radio;
     sx7_wifi_tick(w);
     if (dev->attached && sx7_bt_beacon(&device->bt, &w->link->bluetooth,
-                                       qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) / device->divisor)) {
+                                       qemu_clock_get_us(QEMU_CLOCK_VIRTUAL))) {
         usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, BT_INTERRUPT), 0);
     }
     SX7Frames *incoming = &w->link->to_device;
@@ -279,7 +279,6 @@ static void wifi_realize(USBDevice *dev, Error **errp)
 {
     SX7WifiDevice *device = SX7_WIFI(dev);
     device->radio.link = sx7_backend("/objects/sx7wifi", MiB);
-    device->divisor = sx7a_clock_divisor();
     usb_desc_init(dev);
     device->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, wifi_tick, dev);
     timer_mod(device->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);

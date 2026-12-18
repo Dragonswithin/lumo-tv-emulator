@@ -187,7 +187,10 @@ class Window(QMainWindow):
         self.model.setFixedWidth(170)
         header.addWidget(self.model)
         header.addStretch()
-        self.mode = label("Hardware bench  ·  No guest OS" if board.driver else "Local card  ·  Isolated", "state")
+        mode = "Hardware bench  ·  No guest OS" if board.driver else "Local card  ·  Isolated"
+        if board.clock_divisor != 1:
+            mode += f"  ·  1/{board.clock_divisor} speed"
+        self.mode = label(mode, "state")
         restyle(self.mode, "on", True)
         header.addWidget(self.mode)
         self.show_ports = button("Ports", "ports")

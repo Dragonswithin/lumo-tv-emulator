@@ -14,6 +14,7 @@ class Board:
     """One owner for each page. All descriptors belong to the caller's ExitStack."""
 
     driver = False
+    clock_divisor = 1
     display = False
     stopping = False
     standby = False
@@ -62,7 +63,9 @@ class Board:
         return data
 
     def poll(self):
-        self.advance(time.monotonic_ns() - self.started)
+        # The IR transmitter uses board time. The UI heartbeat and the
+        # keypad's lost-contact safety timeout continue to use host time.
+        self.advance((time.monotonic_ns() - self.started) // self.clock_divisor)
         return self.observe()
 
 

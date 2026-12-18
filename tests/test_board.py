@@ -88,6 +88,39 @@ class Devices(unittest.TestCase):
         self.assertFalse(b.standby)
 
 
+class Clock(unittest.TestCase):
+    def test_bad_divisor_before_media_access(self):
+        for divisor in (0, True, 1.0, 3, "4", -2):
+            with self.subTest(divisor=divisor), self.assertRaisesRegex(ValueError, "clock"):
+                machine.Machine(None, None, clock_divisor=divisor)
+
+    def test_clock_option_reaches_every_processor_and_wake(self):
+        # Inspect the actual sandbox commands without spawning an engine.
+        guest = machine.Machine.__new__(machine.Machine)
+        guest.programs = {name: b"fixture" for name in machine.ENGINE_NAMES}
+        guest.link, guest.bus, guest.tasks = 9, 10, {}
+        guest.cpu = guest.stack = None
+        with patch.object(machine.process, "launch_isolated") as launch, patch.object(os, "set_blocking"):
+            for divisor in machine.CLOCK_DIVISORS:
+                guest.clock_divisor = divisor
+                for name in ("arm", "mcu", "display", "av", "arm"):
+                    program = {"arm": "qemu-system-arm", "mcu": "ucsim_51"}.get(name, "qemu-system-mipsel")
+                    guest.launch(name, program, [], [], b"rom" if name == "mcu" else None)
+                    args = launch.call_args.args[1]
+                    env = {args[i + 1]: args[i + 2] for i in range(args.index("--")) if args[i] == "--setenv"}
+                    self.assertEqual(env.get("LUMO_SX7A_DIVISOR"), None if divisor == 1 else str(divisor))
+                    self.assertEqual("LUMO_MCU_FD" in env, name == "mcu")
+
+    def test_transmitter_clock(self):
+        guest = machine.Machine.__new__(machine.Machine)
+        guest.clock_divisor = 4
+        guest.started = 200
+        with patch("sim.board.time.monotonic_ns", return_value=1200), \
+                patch.object(guest, "advance") as advance, patch.object(guest, "observe"):
+            guest.poll()
+            advance.assert_called_once_with(250)
+
+
 class Storage(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.")))

@@ -190,7 +190,7 @@ class WebRemote(QWebEngineView):
 
     def update_state(self, trial, error=None, *, standby=False, data=None, testing=False):
         remote = trial.remote if trial else None
-        speed = getattr(getattr(trial, "config", None), "divisor", 1)
+        speed = trial.clock_divisor if trial else 1
         if error:
             self.bridge.show_status(None, "Offline", detail=error)
         elif trial is None:
