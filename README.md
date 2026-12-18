@@ -1,5 +1,7 @@
 # Lumo TV Emulator
 
+[Project page](https://lumotv.org/emulator/) · [Build guide](docs/BUILD.md) · [Hardware coverage](docs/HARDWARE.md)
+
 Explore the hardware of a VIZIO M60-D1 on a Linux desktop. Connect a
 virtual HDMI source, inspect a test pattern at native resolution, send
 infrared keys and hold combinations of the TV’s rear buttons.
