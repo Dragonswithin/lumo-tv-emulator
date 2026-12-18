@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run test check check-models check-ui fetch engines install uninstall clean
+.PHONY: bench run test check check-models check-ui check-boot fetch engines install uninstall clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -28,6 +28,9 @@ check: test check-models
 
 check-ui: bench
 	$(PYTHON) -B -m tests.desktop_check
+
+check-boot:
+	$(PYTHON) -B -m tests.boot_check
 
 fetch:
 	./tools/fetch-engines.sh

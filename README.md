@@ -39,6 +39,11 @@ processors in QEMU with a C52 controller in uCsim. It can attempt a cold
 boot from a compatible raw card file you have the right to use. The original
 file stays read-only. Closing the app discards the working copy.
 
+Run `make check-boot` after [building the engines](docs/BUILD.md#cpu-engines)
+to boot an original test program without a TV image. It exercises all four
+ARM cores, both media processors, the C52, virtual IR, the rear Input
+contact and three display stages.
+
 **Experimental.** A full stock boot is unverified in this public configuration.
 The project includes no TV firmware, provisioned device identity, keys,
 accounts, certificates or online services. The launcher keeps guest networking

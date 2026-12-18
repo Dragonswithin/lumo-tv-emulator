@@ -57,6 +57,27 @@ C52 programs. It checks the QEMU machine registrations and stores the
 programs and their checksums under `build/engines/programs/`.
 For a rebuild move the existing `build/engines` aside first.
 
+## Firmware-free boot check
+
+After building the CPU engines, install Clang and LLVM with ARM and MIPS
+targets, `llvm-readelf` and `llvm-objcopy`. Run `make check-boot` in a
+desktop session. It assembles [a test program](../tests/sx7a_boot.S)
+and [two media programs](../tests/sx7a_boot_media.S) into a sparse
+temporary card. It runs the same CPU launcher and display used by
+`--card`. No TV files, physical remote or network are required.
+
+1. Four ARM cores and both MIPS processors report in through shared RAM.
+   The ARM guest starts its own C52 program. GE2D draws a green rectangle.
+2. A virtual OK transmission drives the C52 IR pin. The program reacts
+   to the first falling edge. It does not decode the whole key.
+   The ARM guest draws a blue background on the direct display path.
+3. The virtual rear Input contact changes the controller's ADC reading.
+   Three bars appear through the converter. The test checks the composed
+   pixels, closes the window, stops the processors and removes the card.
+
+On a filesystem without copy-on-write, allow the same temporary space as
+for a local guest. The SmartCast wizard requires separate guest software.
+
 ## Local guest
 
 Use only a trusted, nonpersonal image you are entitled to run. The CPU
