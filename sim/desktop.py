@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMainWindow, QScrollArea, Q
                                QStackedWidget, QWidget)
 
 from . import light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from .sx7_controller import CLOCK_HZ
 from .sx7a_devices import Source
 from .sx7a_web import WebRemote
 from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyle
@@ -161,7 +162,16 @@ class Inputs(QFrame):
             if probe["sample"] is not None:
                 lines.append(f'Light read  {probe["sample"]}')
         else:
-            lines.append("C52 ticks   " + str(sockets["controller_ticks"]))
+            gpu = data["graphics"]
+            primary, overlay = gpu["flips"]
+            lines.extend([f'C52 clock   {sockets["controller_ticks"] / CLOCK_HZ:.1f} s',
+                          f'Watchdog    {data["watchdog_requests"]} requests',
+                          f"Plane flips {primary} / {overlay}",
+                          f'GPU passes  {gpu["passes"]}',
+                          f'GPU clears  {gpu["clears"]}'])
+            if gpu["rejected"]:
+                lines.append("GPU rejected")
+                lines.extend(f"  {key:<10}{n}" for key, n in gpu["rejected"].items())
         if amp := sockets["amplifier"]:
             state = "mute" if amp["soft_mute"] else "shutdown" if amp["shutdown"] else "on"
             lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
@@ -174,6 +184,7 @@ class Window(QMainWindow):
         self.board = board
         self.current = None
         self.last = None
+        self.layers = "Waiting for scanout"
         self.setWindowTitle(TITLE)
         self.resize(1480, 870)
         main = QWidget()
@@ -312,16 +323,22 @@ class Window(QMainWindow):
                     self.panel.message(*message)
             text = "IR and contact test" if not board.last_key else f"Last key  ·  {board.last_key}"
         else:
-            status = status or ("Display released" if board.display else "Waiting for display")
+            status = status or "Waiting for display"
             text = "  ·  ".join(s.upper() for s in board.tasks)
             if not board.display and not board.standby:
                 if self.panel.slate is None or self.panel.slate[0] != "Starting":
                     self.panel.message("Starting", "Waiting for the guest to start its display processor")
             elif not board.standby and not board.screen_off:
                 self.render_planes()
+                status = self.layers
+                if board.cover:
+                    status += "  ·  " + planes.FRCX_COLORS[board.cover] + " fill"
+                elif self.current:
+                    status += f"  ·  HDMI {active}"
         if board.standby and (self.panel.slate or self.last is not None):
             self.panel.present(None, None)
             self.last = None
+            self.layers = "Waiting for scanout"
         if board.screen_off and not board.standby:
             status = "Screen off"
         self.panel.blank(board.screen_off or board.standby)
@@ -334,6 +351,7 @@ class Window(QMainWindow):
         if layers is not None and (self.panel.slate or layers != self.last):
             self.panel.present(layers[0], self.board.cover, layers[1])
             self.last = layers
+            self.layers = planes.layer_status(*layers)
         else:
             self.panel.set_cover(self.board.cover)
 

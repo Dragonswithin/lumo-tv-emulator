@@ -47,6 +47,25 @@ available. Turning both planes off clears the graphics. Run
 `python3 -m unittest tests.test_scanout` to exercise these cases in
 anonymous memory.
 
+The status line describes the last stable graphics pair. A transparent
+page can flip successfully while leaving the input or a solid converter
+color visible. Screen power blanks the entire panel. The **Board monitor**
+shows C52 time, watchdog requests seen by the controller, primary and
+overlay flip counts, GPU passes and clears. A rejected GPU submission is
+counted under the stage that declined it. These are device observations.
+They cannot confirm that an OS service started.
+
+### Local boot observation
+
+A disposable, unprovisioned M60-D1 installation with the panel converter
+configured and an empty factory filesystem ran for 114 host seconds at
+`--clock-divisor 2`. The C52 advanced about 57 seconds. The application
+sent five watchdog requests. The viewer followed red, green, blue, black
+and white fills, eight primary flips and one overlay flip. Both sampled
+1080p layers were transparent. This run did not show the setup wizard.
+The test image is private. Use `make check-boot` for the reproducible
+CPU and scanout check with generated graphics.
+
 ## Implementation
 
 - [Device models and CPU integration](../hardware/)

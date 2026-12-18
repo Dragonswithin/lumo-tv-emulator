@@ -71,6 +71,8 @@ def exercise(board, window):
          "startup plane")
     assert cores() == (1, 1, 1, 1, 0x44, 0x41)
     assert mailbox()[0] == 0x52 and controller.clock_ticks(board.link) > 0
+    assert window.status.text() == "Startup layer"
+    assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
     assert pixel(.5, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
     print("PASS  ARM × 4, display and AV MIPS, C52 and centered startup layer", flush=True)
     QTest.qWait(400)
@@ -87,6 +89,7 @@ def exercise(board, window):
     wait(lambda: window.panel.overlay.isNull() and planes.switches(board.video)[0] & 3 == 2,
          "keypad and converter display")
     assert mailbox()[:3] == b"RIK"
+    assert window.status.text() == "Primary graphics"
     assert [pixel(x, .5) for x in (.2, .5, .8)] == ["#54e3ba", "#65adff", "#ffbc59"]
     assert window.panel.image.pixelColor(0, 0).name() == "#10202e"
     print("PASS  Input contact at C52, GE2D fills and converter scanout", flush=True)

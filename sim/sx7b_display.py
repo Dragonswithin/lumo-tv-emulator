@@ -23,6 +23,39 @@ STARTUP_OFFSET = SX7A_LOGO_AREA + 16
 FRCX_COVER = 12288 + 28
 FRCX_SCREEN = 12288 + 32 + 64 * 12
 FRCX_PALETTE = (None, None, "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff")
+FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blue"), strict=True))
+# Keep these in enum order from SX7Stage in lumo-raster.h.
+GPU_STAGES = ("MMU", "batch", "command", "state", "shader", "uniforms", "texture",
+              "vertex", "topology", "render", "writeback")
+GPU_TOTALS = struct.Struct(f"<{6 + len(GPU_STAGES)}I")
+
+
+def graphics_activity(video: int) -> dict:
+    """Display events and completed raster passes, independent of the active image."""
+    data = os.pread(video, GPU_TOTALS.size, 0x6300)
+    if len(data) != GPU_TOTALS.size:
+        raise ValueError("Incomplete GPU counters")
+    totals = GPU_TOTALS.unpack(data)
+    rejected = {stage: n for stage, n in zip(GPU_STAGES, totals[6:], strict=True) if n}
+    return dict(flips=tuple(word >> 2 for word in switches(video)),
+                passes=totals[1], clears=totals[0], rejected=rejected)
+
+
+def layer_status(primary: bytes | None, overlay: bytes | None) -> str:
+    """Describe a stable pair once per change. Transparent pages leave the input visible."""
+    def visible(pixels):
+        if not pixels:
+            return False
+        alpha = pixels[3::4]
+        return alpha.count(0) != len(alpha)
+
+    if visible(overlay):
+        return "Startup layer" if len(overlay) == STARTUP_BYTES else "Graphics overlay"
+    if visible(primary):
+        return "Primary graphics"
+    if primary or overlay:
+        return "Transparent graphics"
+    return "No graphics selected"
 
 
 def converter_output(video: int) -> tuple[bool, str | None]:

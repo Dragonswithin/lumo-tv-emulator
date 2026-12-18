@@ -15,6 +15,23 @@ class Scanout(unittest.TestCase):
         self.ram = self.enterContext(media.trial_disk("sx7ram", 1024 << 20))
         self.video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
 
+    def test_monitor_counts_passes_and_rejections_separately(self):
+        os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
+        os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
+        self.assertEqual(planes.graphics_activity(self.video), {
+            "flips": (7, 3), "clears": 1, "passes": 2, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
+        })
+
+    def test_status_requires_visible_pixels(self):
+        clear = b"\xff\xff\xff\x00"
+        visible = b"\x00\x00\x00\x01"
+        self.assertEqual(planes.layer_status(None, None), "No graphics selected")
+        self.assertEqual(planes.layer_status(clear, clear), "Transparent graphics")
+        self.assertEqual(planes.layer_status(visible, clear), "Primary graphics")
+        self.assertEqual(planes.layer_status(clear, visible), "Graphics overlay")
+        startup = bytes(planes.STARTUP_BYTES - 4) + visible
+        self.assertEqual(planes.layer_status(visible, startup), "Startup layer")
+
     def test_converter_cover_and_screen_power_are_independent(self):
         def output():
             return planes.converter_output(self.video)

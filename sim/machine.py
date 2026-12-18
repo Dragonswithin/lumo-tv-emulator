@@ -13,7 +13,7 @@ import tempfile
 from . import light, media, process, profile, sx7_controller as controller
 from .board import Board
 from .isolated import sandbox
-from .sx7b_display import converter_output
+from .sx7b_display import converter_output, graphics_activity
 
 CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
 CLOCK_DIVISORS = (1, 2, 4, 6, 8, 16)  # hardware/lumo-clock.h
@@ -163,6 +163,12 @@ class Machine(Board):
         if events[1] != self.power[1]:
             self.start_arm()
         self.power = events
+
+    def observe(self):
+        data = super().observe()
+        data["graphics"] = graphics_activity(self.video)
+        data["watchdog_requests"] = controller.watchdog_requests(self.link)
+        return data
 
     def advance(self, ns):
         self.cycle()
