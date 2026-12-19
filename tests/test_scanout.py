@@ -56,6 +56,21 @@ class Scanout(unittest.TestCase):
         startup = bytes(planes.STARTUP_BYTES - 4) + visible
         self.assertEqual(planes.layer_status(visible, startup), "Startup layer")
 
+    def test_full_black_page_hides_the_input(self):
+        black = b"\0\0\0\xff" * (display.SIZE // 4)
+        clear = bytes(display.SIZE)
+        startup = black[:planes.STARTUP_BYTES]
+        self.assertEqual(planes.layer_status(clear, black), "Black overlay")
+        self.assertEqual(planes.layer_status(black, clear), "Black primary")
+        self.assertEqual(planes.layer_status(black, black), "Black overlay")
+        self.assertEqual(planes.layer_status(black, startup), "Startup layer")
+        # A single nonblack or nonopaque pixel anywhere rules out the label.
+        for position in (0, len(planes.BLACK_ROWS) + 2, -1):
+            partial = bytearray(black)
+            partial[position] ^= 1
+            self.assertEqual(planes.layer_status(black, bytes(partial)), "Graphics overlay")
+            self.assertEqual(planes.layer_status(bytes(partial), None), "Primary graphics")
+
     def test_converter_cover_and_screen_power_are_independent(self):
         def output():
             return planes.converter_output(self.video)

@@ -195,17 +195,29 @@ def _display(frame):
     return lines
 
 
-def _capture(wire):
+def _capture(wire, tone):
+    """The HDMI 5 converter and main receiver can both hold a lock."""
     routed = wire.get("active")
+    reports = {}
     if routed:
-        report = wire
-    elif wire.get("route") == "converter":
-        report = wire.get("converter", {})
-    else:
-        report = wire.get("receiver") or wire.get("converter", {})
-    port = routed or report.get("port")
-    if not port:
-        return ["Waiting for HDMI lock"]
+        reports[routed] = wire
+    paths = ("converter", "receiver") if wire.get("route") == "converter" else ("receiver", "converter")
+    for path in paths:
+        if report := wire.get(path):
+            reports.setdefault(report["port"], report)
+    lines = []
+    for port, report in reports.items():
+        if lines:
+            lines.append("")
+        lines.extend(_input(wire, port, report, port == routed))
+        if tone and tone.port == port == routed:
+            if tone.interrupts:
+                lines.append(f"AV messages  {tone.interrupts}")
+            lines.append(f"Test loop    {tone.rate // 100} frames")
+    return lines or ["Waiting for HDMI lock"]
+
+
+def _input(wire, port, report, routed):
     route = "Converter" if port == 5 else "Receiver"
     lines = [f"HDMI {port} · {route}"]
     if routed:
@@ -312,13 +324,7 @@ def describe(topic, data, usb):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"])
     if topic == "capture":
-        wire = data["sockets"]["cables"]
-        lines = _capture(wire)
-        if (tone := data.get("tone")) and tone.port == wire.get("active"):
-            if tone.interrupts:
-                lines.append(f"AV messages  {tone.interrupts}")
-            lines.append(f"Test loop    {tone.rate // 100} frames")
-        return lines
+        return _capture(data["sockets"]["cables"], data.get("tone"))
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":

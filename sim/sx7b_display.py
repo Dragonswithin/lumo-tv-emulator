@@ -29,6 +29,9 @@ FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blu
 GPU_STAGES = ("MMU", "batch", "command", "state", "shader", "uniforms", "texture",
               "vertex", "topology", "render", "writeback")
 GPU_TOTALS = struct.Struct(f"<{6 + len(GPU_STAGES)}I")
+# Eight complete rows. Compare in chunks to avoid allocating a second
+# 1080p page or scanning each pixel in Python.
+BLACK_ROWS = b"\0\0\0\xff" * (display.WIDTH * 8)
 
 
 def graphics_activity(video: int) -> dict:
@@ -45,14 +48,26 @@ def graphics_activity(video: int) -> dict:
 
 def layer_status(primary: bytes | None, overlay: bytes | None) -> str:
     """Describe a stable pair once per change. Transparent pages leave the input visible."""
+    def black(pixels):
+        # Only a complete opaque page can hide an entire layer below it.
+        return (pixels is not None and len(pixels) == display.SIZE and
+                all(pixels.startswith(BLACK_ROWS, start)
+                    for start in range(0, display.SIZE, len(BLACK_ROWS))))
+
     def visible(pixels):
         if not pixels:
             return False
+        if pixels[3]:
+            return True
         alpha = pixels[3::4]
         return alpha.count(0) != len(alpha)
 
+    if black(overlay):
+        return "Black overlay"
     if visible(overlay):
         return "Startup layer" if len(overlay) == STARTUP_BYTES else "Graphics overlay"
+    if black(primary):
+        return "Black primary"
     if visible(primary):
         return "Primary graphics"
     if primary or overlay:

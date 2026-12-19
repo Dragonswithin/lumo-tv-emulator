@@ -101,8 +101,9 @@ speakers. Standby clears both live reports. Older engines can show
 **Panel output** separates screen blanking from the color the converter
 places behind the graphics. A selected graphics page can be transparent.
 **Cover count** includes repeated requests for the same color. **Recent
-events** records changes in the observed color. The converter tracks up
-to 64 distinct command and argument combinations. **Untracked** counts
+events** records changes in the observed color and graphics layer.
+The converter tracks up to 64 distinct command and argument combinations.
+**Untracked** counts
 commands beyond that table. The C52 panel bus counters continue through
 standby and reset on a cold boot. The dimming SPI model counts transfers
 without simulating the brightness of individual LEDs.
@@ -133,10 +134,12 @@ Press **OK** to leave input selection and continue the graphics demo.
 
 The C52 decodes the infrared command. The ARM guest selects the video
 path over I²C. The display MIPS handles HDMI 1–4 through a shared
-receiver. HDMI 5 uses the separate converter. Both receivers can hold
-a signal at the same time. Only the selected picture appears behind
-the graphics. This demo uses a small synthetic EDID. Its advertised
-modes do not establish a physical TV's capabilities.
+receiver. HDMI 5 uses the separate converter. When both receivers hold
+a signal, **Board → HDMI capture** shows both, with the routed input
+first. Only the selected picture appears behind the graphics. Use
+**1∶1** to inspect source pixels without the graphics, then click
+it again to see the composed picture. This demo uses a small synthetic
+EDID. Its advertised modes do not establish a physical TV's capabilities.
 
 On HDMI 5 the converter's input read counts only after the guest has
 consumed the complete timing reply. The header and payload may arrive
@@ -245,7 +248,10 @@ anonymous memory.
 
 The status line describes the last stable graphics pair. A transparent
 page can flip successfully while leaving the input or a solid converter
-color visible. Screen power blanks the entire panel. The **Board monitor**
+color visible. **Black overlay** and **Black primary** mean every pixel
+of the indicated 1080p page is opaque black. For example, **Black overlay
+covers green fill** explains why the converter reports green while the
+screen looks black. Screen power blanks the entire panel. The **Board monitor**
 shows C52 time, watchdog requests seen by the controller, primary and
 overlay flip counts, GPU passes and clears. A rejected GPU submission is
 counted under the stage that declined it. These are device observations.

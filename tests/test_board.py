@@ -57,6 +57,15 @@ class Devices(unittest.TestCase):
         self.assertTrue(wire["receiver"]["cadence"]["observed"])
         self.assertFalse({"active", "avi", "cadence"} & wire.keys())
         self.assertIn("Sampled · no panel route", board_monitor.describe("capture", {"sockets": {"cables": wire}}, ()))
+        # Selecting the other path without a lock must not hide this receiver.
+        wire["route"] = "converter"
+        self.assertIn("HDMI 1 · Receiver", board_monitor.describe("capture", {"sockets": {"cables": wire}}, ()))
+        wire["converter"] = dict(port=5, sampled=False)
+        lines = board_monitor.describe("capture", {"sockets": {"cables": wire}}, ())
+        self.assertEqual(lines[0], "HDMI 5 · Converter")
+        self.assertIn("Clock locked · awaiting read", lines)
+        self.assertIn("HDMI 1 · Receiver", lines)
+        self.assertNotIn("Routed to panel", lines)
         board.cables.connect(board.video, cables.packet(0, 1))
         self.assertNotIn("receiver", board.observe()["sockets"]["cables"])
 

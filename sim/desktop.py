@@ -672,10 +672,13 @@ class Window(QMainWindow):
             elif not board.standby and not board.screen_off:
                 self.render_planes()
                 status = self.layers
+                behind = " covers " if status in ("Black overlay", "Black primary") else "  ·  "
                 if board.cover:
-                    status += "  ·  " + planes.FRCX_COLORS[board.cover] + " fill"
+                    status += behind + planes.FRCX_COLORS[board.cover] + " fill"
+                elif self.panel.native:
+                    status = f"HDMI {active}  ·  Source pixels 1∶1"
                 elif self.current:
-                    status += f"  ·  HDMI {active}"
+                    status += f"{behind}HDMI {active}"
         if board.standby and (self.panel.slate or self.last is not None):
             self.panel.present(None, None)
             self.last = None
@@ -699,7 +702,10 @@ class Window(QMainWindow):
         if layers is not None and (self.panel.slate or layers != self.last):
             self.panel.present(layers[0], self.board.cover, layers[1])
             self.last = layers
-            self.layers = planes.layer_status(*layers)
+            status = planes.layer_status(*layers)
+            if status != self.layers:
+                self.layers = status
+                self.inputs.record(status)
         else:
             self.panel.set_cover(self.board.cover)
 

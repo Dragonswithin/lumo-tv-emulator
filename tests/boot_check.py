@@ -189,6 +189,12 @@ def check_receivers(board, window, wait, pixel, check_volume):
         print(f"PASS  HDMI {port+1}  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  "
               f'{sound["rate"]} Hz {sound["depth"]}-bit PCM', flush=True)
         if port == 0:
+            window.native.click()
+            wait(lambda: "Source pixels" in window.status.text(), "native source inspection")
+            assert window.panel.native and pixel(.5, .5) != "#ff8000"
+            window.native.click()
+            wait(lambda: "Startup layer" in window.status.text(), "composed picture")
+            assert pixel(.5, .5) == "#ff8000"
             source.audio.setCurrentIndex(0)
             source.audio.activated.emit(0)
             wait(lambda: not wire().get("audio") and not machine.read32(board.ram, pcm.REPORT),
@@ -248,12 +254,20 @@ def check_receivers(board, window, wait, pixel, check_volume):
     controls.plug.setCurrentIndex(2)
     wait(lambda: ready(0, 9), "simultaneous main and converter lock")
     assert window.current == (5, signal.word) and wire()["active"] == 5
+    wait(lambda: "HDMI 1 · Receiver" in controls.probes.text(), "both HDMI reports")
+    reports = controls.probes.text()
+    assert reports.startswith("HDMI 5 · Converter\nRouted to panel") and "Sampled · no panel route" in reports
+    assert "PCM status   48 kHz" in reports and "PCM 48 kHz · 24 bit" in reports
     select(0)
     wait(lambda: window.current == (1, signals.DEFAULT), "IR switch while both inputs are active")
+    reports = controls.probes.text()
+    assert reports.startswith("HDMI 1 · Receiver\nRouted to panel") and "HDMI 5 · Converter" in reports
+    assert reports.count("Routed to panel") == 1
     controls.port.setCurrentIndex(4)
     controls.plug.setCurrentIndex(0)
     wait(lambda: wire()["released"][4], "converter unplug")
     assert window.current == (1, signals.DEFAULT)
+    wait(lambda: "HDMI 5" not in controls.probes.text(), "unplugged converter report removed")
     controls.port.setCurrentIndex(0)
     controls.plug.setCurrentIndex(1)
     wait(lambda: window.current is None and not packet()[4], "loss of clock with cable powered")
@@ -349,7 +363,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
         log = window.inputs.history.toPlainText().rsplit("Main power on", 1)[-1]
         assert all(label in log for label in ("ARM started", "Display MIPS started", "AV MIPS started",
-                                               "First GPU draw")), log
+                                               "First GPU draw", "Startup layer")), log
         # The always-on controller starts once. After several cycles
         # that event will have rolled out of the bounded history.
         if not board.power[1]:
