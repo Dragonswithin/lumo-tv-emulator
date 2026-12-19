@@ -433,12 +433,21 @@ static BlockBackend *sx7_storage(SX7 *s)
 }
 
 #ifdef LUMO_SX7A_488
-/* Set the port count on the class. EHCI computes both HCSPARAMS and
- * the size of the port register bank before device realization. */
+/* Set the port count and register layout on the class. EHCI computes
+ * HCSPARAMS and the size of the port register bank before device
+ * realization. Each controller block starts at its glue base with the
+ * capability registers at +0x100 and a 0x40 CAPLENGTH. The stock loader
+ * reads PORTSC1 directly at glue base +0x184 to decide whether to run
+ * its power-on USB update, so the layout must match the chip. */
 #define SX7_EHCI "lumo-sx7a-ehci"
+#define SX7_EHCI0 0xf502f000
+#define SX7_EHCI1 0xfb008000
 static void sx7a_ehci_class_init(ObjectClass *klass, const void *data)
 {
-    SYS_BUS_EHCI_CLASS(klass)->portnr = 1;
+    SysBusEHCIClass *sec = SYS_BUS_EHCI_CLASS(klass);
+    sec->portnr = 1;
+    sec->capsbase = 0x100;
+    sec->opregbase = 0x140;
 }
 
 static const TypeInfo sx7a_usb_types[] = {
@@ -451,13 +460,15 @@ static const TypeInfo sx7a_usb_types[] = {
 DEFINE_TYPES(sx7a_usb_types)
 #else
 #define SX7_EHCI TYPE_PLATFORM_EHCI
+#define SX7_EHCI0 0xf502f100
+#define SX7_EHCI1 0xfb008100
 #endif
 
 static void sx7_usb(SX7 *s)
 {
     DeviceState *usb3 = qdev_new(TYPE_XHCI_SYSBUS);
-    sysbus_create_simple(SX7_EHCI, 0xf502f100, s->irq[50 - 32]);
-    sysbus_create_simple(SX7_EHCI, 0xfb008100, s->irq[51 - 32]);
+    sysbus_create_simple(SX7_EHCI, SX7_EHCI0, s->irq[50 - 32]);
+    sysbus_create_simple(SX7_EHCI, SX7_EHCI1, s->irq[51 - 32]);
 #ifdef LUMO_SX7A_488
     /* Two logical root hubs on one controller, each reporting one
      * port. The faster root alone cannot establish connector wiring. */
