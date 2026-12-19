@@ -41,11 +41,12 @@ check-boot:
 fetch:
 	./tools/fetch-engines.sh
 
+# BOARD=sx7b builds the comparison board into build/engines-sx7b (docs/BUILD.md).
 engines:
-	$(PYTHON) -B -m sim.engine_build
+	$(PYTHON) -B -m sim.engine_build $(if $(BOARD),--board $(BOARD))
 
 rebuild-engines:
-	$(PYTHON) -B -m sim.engine_build --force
+	$(PYTHON) -B -m sim.engine_build --force $(if $(BOARD),--board $(BOARD))
 
 install: bench
 	$(PYTHON) -B tools/shortcut.py install

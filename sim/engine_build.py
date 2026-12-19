@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build a new set of CPU engines before replacing a verified local build."""
+"""Build a new set of CPU engines before replacing a verified local build.
+
+Each board has its own build folder: build/engines for the M60-D1 (board
+m60) and build/engines-<board> for a comparison board such as sx7b. The
+board names and what each selects are documented in tools/build-engines.sh.
+A folder is rebuilt only when the fingerprint of its board and of the
+hardware sources differs from the BUILD_ID record written beside it.
+"""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -15,13 +22,14 @@ import tempfile
 from . import engines, profile
 
 RECORD = "BUILD_ID"
+BOARDS = ("m60", "sx7b")
 FILES = {*engines.ENGINE_NAMES, "SHA256SUMS"}
 LEGACY_FILES = {*engines.LEGACY_NAMES, "SHA256SUMS"}
 
 
-def inputs(root):
-    """Fingerprint inputs copied into the CPU build, independent of checkout location."""
-    digest = hashlib.sha256()
+def inputs(root, board="m60"):
+    """Fingerprint the board and the inputs copied into its CPU build, independent of checkout location."""
+    digest = hashlib.sha256(board.encode("ascii") + b"\0")
     paths = [root / "tools" / name for name in ("build-engines.sh", "engines.sha256")]
     for pattern in ("lumo-*.c", "lumo-*.h", "lumo.mak", "sx7*.patch"):
         paths.extend(sorted((root / "hardware").glob(pattern)))
@@ -93,16 +101,22 @@ def publish(stage, target, previous):
         raise
 
 
-def compile_engines(root, sources, stage):
-    subprocess.run([root / "tools/build-engines.sh", sources, stage], check=True)
+def target_folder(root, board="m60"):
+    if board not in BOARDS:
+        raise ValueError(f"Unknown board {board}. Expected one of {', '.join(BOARDS)}.")
+    return root / "build" / ("engines" if board == "m60" else f"engines-{board}")
 
 
-def build(root, *, sources=None, force=False):
-    parent = root / "build"
+def compile_engines(root, sources, stage, board):
+    subprocess.run([root / "tools/build-engines.sh", sources, stage, board], check=True)
+
+
+def build(root, *, sources=None, force=False, board="m60"):
+    target = target_folder(root, board)
+    parent = target.parent
     parent.mkdir(exist_ok=True)
-    target = parent / "engines"
     with lock(parent):
-        expected = inputs(root)
+        expected = inputs(root, board)
         previous = inspect(target)
         if previous and previous[0] == expected and not force:
             print("CPU engines verified and up to date.")
@@ -113,8 +127,8 @@ def build(root, *, sources=None, force=False):
         stage = work / "engines"
         publishing = False
         try:
-            compile_engines(root, sources or root / "sources", stage)
-            if inputs(root) != expected:
+            compile_engines(root, sources or root / "sources", stage, board)
+            if inputs(root, board) != expected:
                 raise ValueError("Hardware sources changed during compilation. Run make engines again.")
             generated = inspect(stage)
             if not generated or generated[0]:
@@ -136,6 +150,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="Recompile even with unchanged hardware sources")
     parser.add_argument("--sources", type=Path, help="Directory of the three pinned upstream archives")
+    parser.add_argument("--board", choices=BOARDS, default="m60",
+                        help="m60 (default) for the M60-D1, or sx7b for the SX7B comparison board")
     args = parser.parse_args()
     try:
         build(profile.PROJECT, **vars(args))

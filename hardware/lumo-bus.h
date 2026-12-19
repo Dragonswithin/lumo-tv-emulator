@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* SX7 register storage shared only between the three isolated CPU models. */
+/* SX7 register storage shared only between the three isolated CPU models.
+ * LUMO_SX7B_BOARD builds answer the read-only SoC model word here for both
+ * CPUs (lumo-model.h). */
 #ifndef LUMO_SX7_BUS_H
 #define LUMO_SX7_BUS_H
 
@@ -8,6 +10,9 @@
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
 #include "system/hostmem.h"
+#ifdef LUMO_SX7B_BOARD
+#include "hw/misc/lumo-model.h"
+#endif
 
 #define SX7_IO_BYTES (256 * MiB)
 
@@ -49,6 +54,11 @@ static inline uint8_t *sx7_registers(void)
  * QEMU breaks unaligned accesses into naturally aligned power-of-two pieces. */
 static inline uint32_t sx7_get(uint8_t *bus, uint32_t reg, unsigned size)
 {
+#ifdef LUMO_SX7B_BOARD
+    if (sx7b_model_register(reg)) {
+        return sx7b_model_read(reg, size);
+    }
+#endif
     uint32_t offset = reg & (SX7_IO_BYTES - 1);
     uint8_t *p = bus + offset;
     /* These twelve semaphores are initialized and released with a one.
@@ -70,6 +80,11 @@ static inline uint32_t sx7_get(uint8_t *bus, uint32_t reg, unsigned size)
 
 static inline void sx7_put(uint8_t *bus, uint32_t reg, unsigned size, uint32_t value)
 {
+#ifdef LUMO_SX7B_BOARD
+    if (sx7b_model_register(reg)) {
+        return;
+    }
+#endif
     uint8_t *p = bus + (reg & (SX7_IO_BYTES - 1));
     if (size == 4 && (reg & 0x0fffffff) >= 0x05024070 && (reg & 0x0fffffff) < 0x050240a0) {
         qatomic_store_release((uint32_t *)p, cpu_to_le32(value));

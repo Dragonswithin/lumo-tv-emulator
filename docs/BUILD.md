@@ -156,6 +156,16 @@ the previous build stays in place. If `build/engines` contains extra
 files or local modifications, move that directory to a safe location
 before rebuilding. Reopen the app to use the new engines.
 
+### Comparison board
+
+`make engines BOARD=sx7b` builds a second set of engines for the SX7B
+comparison board under `build/engines-sx7b/programs/`. It uses the same
+device models without the M60-D1 additions (profile 488), reports the
+SX7B chip model to both CPUs and maps 256 MiB on the middle RAM channel.
+It exists for research tools that compare a different stock board. The
+app always runs `build/engines`. The [builder](../tools/build-engines.sh)
+documents what each board selects.
+
 ### Code-entry observations
 
 The ARM engine can report when the guest first runs chosen code pages,

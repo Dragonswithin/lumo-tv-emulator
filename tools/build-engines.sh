@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
 # Build QEMU, uCsim and the optional uplink router privately from pinned local
 # archives. Never install on the host.
+#
+# Usage: build-engines.sh [SOURCES [TARGET [BOARD]]]
+#   BOARD m60 (default) is the M60-D1 main board (profile 488): the SX7 model
+#   word, the full middle RAM channel and the C52 panel controller.
+#   BOARD sx7b is the SX7B comparison board for stock-OS research: the same
+#   device models without the profile 488 additions, the SX7B model word
+#   (hardware/lumo-model.h) and a 256 MiB middle RAM channel.
 set -euo pipefail
 umask 077
 # SPDX-License-Identifier: GPL-2.0-or-later
 project=$(realpath "$(dirname "$0")/..")
 lab=$(realpath "${1:-$project/sources}")
 target=${2:-"$project/build/engines"}
+board=${3:-m60}
+case $board in
+    m60|sx7b) ;;
+    *) echo "Unknown board $board. Expected m60 or sx7b." >&2; exit 1 ;;
+esac
 qemu=qemu-11.1.4.tar.xz
 dtc=dtc-1:1.8.1-1-x86_64.pkg.tar.zst
 sdcc=sdcc_4.5.0+dfsg.orig.tar.xz
@@ -36,7 +48,7 @@ bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
     --dev /dev --proc /proc --tmpfs /tmp --setenv HOME /tmp --setenv PATH /usr/bin \
     --setenv LC_ALL C --setenv JOBS "${JOBS:-8}" --setenv SOURCE_DATE_EPOCH 1731024000 \
-    --setenv PIP_NO_INDEX 1 --setenv PYTHONNOUSERSITE 1 --setenv PYTHONHASHSEED 0 \
+    --setenv PIP_NO_INDEX 1 --setenv PYTHONNOUSERSITE 1 --setenv PYTHONHASHSEED 0 --setenv BOARD "$board" \
     --ro-bind "$project/hardware" /board --ro-bind "$lab/$qemu" /qemu.tar.xz \
     --ro-bind "$lab/$dtc" /dtc.tar.zst --ro-bind "$lab/$sdcc" /sdcc.tar.xz \
     --ro-bind "$project/native" /native --ro-bind "$project/hardware" /hardware \
@@ -49,10 +61,13 @@ bsdtar -xf /sdcc.tar.xz --no-same-owner --no-same-permissions --strip-components
 cd controller
 patch --silent -p1 -F0 -f < /board/sx7-8052.patch
 cp /board/lumo-{8052,link,ir,ir-keys}.h src/sims/s51.src/
-cp /board/lumo-{lamp,clock,c52,ddc,edid}.h src/sims/s51.src/
+cp /board/lumo-lamp.h src/sims/s51.src/
 sed -i '1i#define LUMO_SX7B_DRAW 1' src/sims/s51.src/lumo-8052.h
-patch --silent -p1 -F0 -f < /board/sx7a-c52.patch
-sed -i '1i#define LUMO_SX7A_488 1' src/sims/s51.src/lumo-8052.h
+if [[ $BOARD == m60 ]]; then
+    cp /board/lumo-{clock,c52,ddc,edid}.h src/sims/s51.src/
+    patch --silent -p1 -F0 -f < /board/sx7a-c52.patch
+    sed -i '1i#define LUMO_SX7A_488 1' src/sims/s51.src/lumo-8052.h
+fi
 sh configure --disable-serio --enable-mcs51-sim CXXFLAGS="-O3 -g0" CFLAGS="-O3 -g0"
 make -j"$JOBS" libs
 make -j"$JOBS" -C src/sims/s51.src
@@ -69,7 +84,13 @@ cp /board/lumo-media.c hw/mips/
 cp /board/lumo-wifi.c hw/usb/
 cp /board/lumo-*.h include/hw/misc/
 sed -i '1i#define LUMO_SX7B_DRAW 1' include/hw/misc/lumo-{2d,utgard}.h
-sed -i '1i#define LUMO_SX7A_488 1' include/hw/misc/lumo-keys.h
+if [[ $BOARD == m60 ]]; then
+    # The define follows each file's license line.
+    sed -i '1a#define LUMO_SX7A_488 1' hw/arm/lumo-sx7.c hw/mips/lumo-media.c
+    sed -i '1i#define LUMO_SX7A_488 1' include/hw/misc/lumo-keys.h
+else
+    sed -i '1a#define LUMO_SX7B_BOARD 1' include/hw/misc/lumo-bus.h
+fi
 echo CONFIG_USB_HID=y >> configs/devices/arm-softmmu/sx7.mak
 for name in sx7b-page sx7b-keys sx7a-clock sx7b-timers sx7a-mixer-irq sx7a-usb sx7-execution; do
     patch --silent -p1 -F0 -f < "/board/$name.patch"

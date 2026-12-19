@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#define LUMO_SX7A_488 1
 #define LUMO_SX7B_DRAW 1
-/* Experimental SX7 media cores. Run against the same volatile DDR as ARM. */
+/* Experimental SX7 media cores. Run against the same volatile DDR as ARM.
+ * The builder adds LUMO_SX7A_488 above for the M60-D1 board only. */
 #include "qemu/osdep.h"
 #include "hw/misc/lumo-bus.h"
 #include "hw/misc/lumo-otp.h"

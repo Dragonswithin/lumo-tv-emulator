@@ -34,7 +34,7 @@ class EngineUpdate(unittest.TestCase):
             path.write_bytes(b"test input")
         self.enterContext(redirect_stdout(io.StringIO()))
         self.compile = self.enterContext(patch.object(builder, "compile_engines"))
-        self.compile.side_effect = lambda root, sources, stage: fixture(stage, self.header.read_bytes())
+        self.compile.side_effect = lambda root, sources, stage, board: fixture(stage, self.header.read_bytes())
 
     def tearDown(self):
         if self.target.parent.is_dir():
@@ -60,7 +60,7 @@ class EngineUpdate(unittest.TestCase):
         self.assertIsNone(builder.inspect(self.target)[0])
         original = engines.load(self.target / "programs")
 
-        def compile_new(root, sources, stage):
+        def compile_new(root, sources, stage, board):
             fixture(stage, b"new")
             self.assertEqual(engines.load(self.target / "programs"), original)
 
@@ -78,6 +78,17 @@ class EngineUpdate(unittest.TestCase):
         self.assertEqual(set(engines.load(self.target / "programs")), set(engines.ENGINE_NAMES))
         self.assertFalse(builder.build(self.root))
 
+    def test_boards_build_into_separate_folders(self):
+        self.assertTrue(builder.build(self.root))
+        self.assertTrue(builder.build(self.root, board="sx7b"))
+        comparison = self.root / "build/engines-sx7b"
+        self.assertEqual(self.compile.call_args.args[3], "sx7b")
+        self.assertNotEqual(builder.inspect(self.target)[0], builder.inspect(comparison)[0])
+        self.assertFalse(builder.build(self.root))
+        self.assertFalse(builder.build(self.root, board="sx7b"))
+        with self.assertRaisesRegex(ValueError, "Unknown board"):
+            builder.build(self.root, board="sx7c")
+
     def test_router_source_change_triggers_rebuild(self):
         builder.build(self.root)
         (self.root / "native/router.c").write_bytes(b"new policy")
@@ -87,7 +98,7 @@ class EngineUpdate(unittest.TestCase):
         fixture(self.target, b"unchanged")
         previous = builder.inspect(self.target)
 
-        def fail(root, sources, stage):
+        def fail(root, sources, stage, board):
             stage.mkdir()
             (stage / "unfinished").touch()
             raise subprocess.CalledProcessError(1, "compiler")
@@ -102,7 +113,7 @@ class EngineUpdate(unittest.TestCase):
         previous = builder.inspect(self.target)
         marker = self.target / "keep.txt"
         for path in (self.header, marker):
-            def changed(root, sources, stage):
+            def changed(root, sources, stage, board):
                 fixture(stage, b"new")
                 path.write_bytes(b"edited during build")
 

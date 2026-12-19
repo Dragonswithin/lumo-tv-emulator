@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#define LUMO_SX7A_488 1
-/* Experimental Sigma TRIX-SX7 machine for an isolated QEMU build. */
+/* Experimental Sigma TRIX-SX7 machine for an isolated QEMU build.
+ * tools/build-engines.sh selects the board at compile time: LUMO_SX7A_488
+ * for the M60-D1 main board (its RAM map, SX7 model word and M60-D1
+ * peripherals) or LUMO_SX7B_BOARD for the SX7B comparison board. */
 #include "qemu/osdep.h"
 #include "hw/misc/lumo-bus.h"
 #include "hw/misc/lumo-polls.h"
@@ -64,7 +66,7 @@ typedef struct {
     CharFrontend uart;
     Fifo8 rx;
     uint32_t uart_control;
-    MemoryRegion io, sys, sram, bank[3];
+    MemoryRegion io, sys, sram, bank[4];
     qemu_irq irq[EXTERNAL_IRQS];
     uint8_t *registers;
 #ifdef LUMO_SX7B_DRAW
@@ -125,10 +127,12 @@ static void mail_tick(void *opaque)
     }
 #endif
     controller_irq(&s->controller, s->irq);
+#ifdef LUMO_SX7A_488
     if (s->controller.link) {
         uint32_t lines = qatomic_load_acquire(&s->controller.link->hdmi);
         sx7a_ddc_mirror(s->video, lines, s->controller.link->ddc);
     }
+#endif
     i2c_tick(s, now);
     blend_tick(s, now);
     timer_mod(s->mailbox, now + 200000);
@@ -178,31 +182,39 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
 {
     SX7 *s = opaque;
     uint32_t reg = IO_BASE + offset;
+#ifdef LUMO_SX7A_488
     sx7a_mixer_access(s, reg);
+#endif
     uint32_t value = sx7_get(s->registers, reg, size);
     unsigned cpu = current_cpu ? current_cpu->cpu_index : 4;
     sx7a_count_poll(sx7a_tls_page, reg, cpu);
     value |= sx7a_turing_access(&s->turing, sx7a_tls_page, reg, size, false, cpu);
+#ifdef LUMO_SX7A_488
     if (reg - SX7_OTP_ARM < 0x40) {
         sx7_otp_read(s->video, reg - SX7_OTP_ARM, current_cpu ? current_cpu->cpu_index : 5, size);
     }
+#endif
 #ifdef LUMO_SX7B_DRAW
     if (reg == I2C_BASE + (AMP_PORT << 12) + 8 && size == 1 && s->amp.active && (s->amp.address & 1)) {
         return amp_pop(&s->amp);
     }
+#endif
+#ifdef LUMO_SX7A_488
+    /* M60-D1 peripherals: the FRC bridge, the light sensor and the
+     * controller's own view of its bridge registers. */
     if (reg == I2C_BASE + (FRCX_PORT << 12) + 8 && size == 1 && frcx_reading(&s->frcx)) {
         return frcx_pop(&s->frcx);
     }
     if (reg == I2C_BASE + (LIGHT_PORT << 12) + 8 && size == 1 && s->light.reading) {
         return light_pop(&s->light, s->video);
     }
-#endif
     if (s->controller.link && size == 1 && reg >= MCU_BASE && reg <= MCU_BASE + MCU_RUNNING) {
         uint8_t byte;
         if (controller_read(s->controller.link, reg - MCU_BASE, &byte)) {
             value = byte;
         }
     }
+#endif
     if (s->controller.link && reg >= MCU_BASE + 0x30 && reg + size <= MCU_BASE + 0x40) {
         value = 0;
         for (unsigned i = 0; i < size; i++) {
@@ -215,15 +227,19 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
         uint32_t pending = (~(state >> 16) & 0xffffu) | 0x8000u;
         return pending & -pending;
     }
+#ifdef LUMO_SX7A_488
     if (s->ethernet.link && reg - LAN_BASE < 0x2000 && size == 4) {
         return sx7_lan_access(&s->ethernet, reg, 0, false);
     }
+#endif
     if (reg == 0xf5030014) {
         return 0xffff; /* MDIO bus pulled high, no physical PHY or network */
     }
+#ifndef LUMO_SX7B_BOARD
     if (reg == 0xf500e000) {
         return 0x9700; /* HiDTVPro SX7 SoC model */
     }
+#endif
     if (reg == CLOCK_BASE + 4) {
         return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
     }
@@ -273,9 +289,12 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
 {
     SX7 *s = opaque;
     uint32_t reg = IO_BASE + offset;
+#ifdef LUMO_SX7A_488
     sx7a_mixer_access(s, reg);
+#endif
     unsigned cpu = current_cpu ? current_cpu->cpu_index : 5;
     value &= ~(uint64_t)sx7a_turing_access(&s->turing, sx7a_tls_page, reg, size, true, cpu);
+#ifdef LUMO_SX7A_488
     if (reg - SX7_OTP_ARM < 0x40) {
         bool handled = sx7_otp_write(s->registers, s->video, reg, SX7_OTP_ARM,
                                      cpu, size, value);
@@ -284,15 +303,18 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
             return;
         }
     }
+#endif
     if (s->controller.link && reg >= MCU_BASE && reg < MCU_BASE + 0x20) {
         for (unsigned i = 0; i < size; i++) {
             controller_write(s->controller.link, reg - MCU_BASE + i, value >> (8 * i));
         }
     }
+#ifdef LUMO_SX7A_488
     if (s->ethernet.link && reg - LAN_BASE < 0x2000 && size == 4) {
         sx7_lan_access(&s->ethernet, reg, value, true);
         return;
     }
+#endif
     if (reg == 0xf5030010 || reg == 0xf5031000) {
         value &= ~1u; /* finish the MDIO transaction or MAC DMA reset */
     }
@@ -538,7 +560,15 @@ static void sx7_common(MachineState *ms, bool installer)
         exit(1);
     }
     sx7_ram(s, ms, 0, 0, 0, GiB);
+#ifdef LUMO_SX7B_BOARD
+    /* The SX7B board's middle channel has 256 MiB. The next 256 MiB
+     * aliases it during the guest's memory sizing pass. The backing
+     * offsets match the M60-D1 layout, so shared RAM lines up. */
+    sx7_ram(s, ms, 1, 0x40000000, GiB, 256 * MiB);
+    sx7_ram(s, ms, 3, 0x50000000, GiB, 256 * MiB);
+#else
     sx7_ram(s, ms, 1, 0x40000000, GiB, 512 * MiB);
+#endif
     sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, GiB);
     /* The graphics profile supplies the backing offset for its bounded pool. */
     s->pool = memory_region_get_ram_ptr(ms->ram) + SURFACE_OFFSET;
@@ -575,11 +605,15 @@ static void sx7_common(MachineState *ms, bool installer)
     sx7b_observation_page = s->video;
     sx7a_tls_page = s->video[SX7A_TLS_ACTIVE] == 1 ? s->video : NULL;
     sx7_markers_load();
+#endif
+#ifdef LUMO_SX7A_488
     sx7_lan_init(&s->ethernet, memory_region_get_ram_ptr(ms->ram), s->irq);
 #endif
     if (!installer) {
         s->controller.link = sx7_backend("/objects/sx7mcu", LINK_BYTES);
+#ifdef LUMO_SX7A_488
         controller_attach(&s->controller);
+#endif
     }
     s->mailbox = timer_new_ns(QEMU_CLOCK_VIRTUAL, mail_tick, s);
 #ifdef LUMO_SX7A_488
