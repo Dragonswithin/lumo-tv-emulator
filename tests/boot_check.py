@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 import time
 
-from sim import machine, sx7_controller as controller, sx7a_keypad as keys, sx7b_display as planes
+from sim import light, machine, sx7_controller as controller, sx7a_cables as cables
+from sim import sx7a_keypad as keys, sx7b_display as planes
 
 HERE = Path(__file__).resolve().parent
 
@@ -85,19 +86,25 @@ def exercise(board, window):
         return image.pixelColor(int(image.width() / 2 + width * (x - .5)),
                                 int(image.height() / 2 + height * (y - .5))).name()
 
-    wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None,
-         "startup plane")
-    assert cores() == (1, 1, 1, 1, 0x44, 0x41)
-    assert mailbox()[0] == 0x52 and controller.clock_ticks(board.link) > 0
-    assert window.status.text() == "Startup layer"
-    assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
-    gp, pp = struct.unpack("<2I", os.pread(board.ram, 8, 0x10018))
-    gpu = planes.graphics_activity(board.video)
-    assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
-    assert gpu["passes"] == 1 and not gpu["rejected"], gpu
-    check_diamond(window.last[1])
-    assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
-    assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
+    def startup(stage):
+        wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
+             and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
+        assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
+        assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
+        gp, pp = struct.unpack("<2I", os.pread(board.ram, 8, 0x10018))
+        gpu = planes.graphics_activity(board.video)
+        assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
+        assert gpu["passes"] == 1 and not gpu["rejected"], gpu
+        check_diamond(window.last[1])
+        assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
+        assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
+
+    def connections():
+        return tuple(os.pread(board.video, size, offset) for offset, size in (
+            (cables.CABLES, 4), (cables.SOURCES, cables.GENERATORS.size),
+            (cables.AUDIO_MODES, cables.AUDIO_GENERATORS.size), (light.LIGHT_INPUT, 4)))
+
+    startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     QTest.qWait(400)
 
@@ -118,12 +125,34 @@ def exercise(board, window):
     assert window.panel.image.pixelColor(0, 0).name() == "#10202e"
     print("PASS  Input contact at C52, GE2D fills and converter scanout", flush=True)
     QTest.qWait(450)
+    wait(lambda: not board.keypad.mask, "Input release")
+
+    # Only the uploaded controller drives power. Observe the real processes
+    # and the device-facing cable words, independently of the UI state.
+    original = board.tasks.copy()
+    ticks = controller.clock_ticks(board.link)
+    plugs = connections()
+    window.keys.buttons[keys.POWER].click()
+    wait(lambda: board.standby and not board.keypad.mask, "standby and Power release")
+    assert board.power == (1, 0) and board.tasks == {"mcu": original["mcu"]}
+    assert all(original[name].poll() is not None for name in ("arm", "display", "av"))
+    assert controller.clock_ticks(board.link) > ticks and original["mcu"].poll() is None
+    assert cores() == (0,) * 6 and planes.switches(board.video) == (0, 0)
+    assert planes.graphics_activity(board.video)["passes"] == 0
+    assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
+    assert pixel(.5, .5) == "#000000" and connections() == plugs
+
+    window.keys.buttons[keys.POWER].click()
+    startup("wake and redraw")
+    assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
+    assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))
+    assert connections() == plugs and not board.standby and not window.panel.screen_off
+    print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
 
 
 def through_picker(lifetime, app, programs, card):
     from PySide6.QtCore import QTimer
     from PySide6.QtTest import QTest
-    from sim import light
     from sim.board import Bench
     from sim.launcher import CardDialog, Session
 

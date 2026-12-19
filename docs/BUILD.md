@@ -120,7 +120,14 @@ temporary card. It runs the same CPU launcher and display used by
    The ARM guest draws a blue background on the direct display path.
 3. The virtual rear Input contact changes the controller's ADC reading.
    Three bars appear through the converter. The test checks the composed
-   pixels, closes the window, stops the processors and removes the card.
+   pixels.
+4. Two rear Power presses put the board in standby and wake it. The
+   controller keeps running while the main processors stop, volatile
+   memory clears and the panel goes black. On wake the ARM program
+   checks the controller's run bit, starts the media processors again
+   and redraws the diamond. The test checks the external input settings
+   across the cycle, closes the window, stops the processors and removes
+   the card.
 
 On a filesystem without copy-on-write, allow the same temporary space as
 for a local guest. The SmartCast wizard requires separate guest software.

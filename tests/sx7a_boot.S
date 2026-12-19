@@ -69,8 +69,12 @@ boot:
     ldr     r0, =RESULTS
     set 0, 1
 
-    /* Upload our C52 input monitor through the controller bridge. */
+    /* The C52 outlives a main-board power cycle. Check the run bit
+     * through the bridge before loading its input monitor on cold start. */
     ldr     r0, =MCU
+    ldrb    r1, [r0, #0x20]
+    tst     r1, #1
+    bne     controller_running
     mov     r1, #2
     strb    r1, [r0]
     ldr     r1, =BOOT + (controller - boot)
@@ -82,6 +86,7 @@ boot:
     mov     r1, #1
     strb    r1, [r0]
 
+controller_running:
     copy_program display, display_end, 0x0bc00000
     copy_program audio, audio_end, 0x0cc00000
     dsb sy
@@ -150,20 +155,35 @@ finished:
     b       1b
 .ltorg
 
-/* 8052 instructions. This monitor reacts to an IR edge, not a decoded
- * key. Channel 2 idles at 1023. Only Input by itself is exercised here. */
+/* 8052 instructions. Channel 2 reads 1023 at rest, 250 for Input and
+ * zero for Power. The high byte contains the reading shifted right by 2. */
+.macro sample_key
+    .byte 0x75,0xf1,0x0b       /* MOV ADC,#11 */
+    .byte 0x75,0xf1,0x0a       /* MOV ADC,#10 */
+    .byte 0xe5,0xb1            /* MOV A,ADC_HI */
+.endm
+
 controller:
+    .byte 0xd2,0xb7            /* SETB P3.7 (main supply) */
+    .byte 0x75,0xcf,0x40       /* Release reset */
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
     .byte 0x20,0xb2,0xfd       /* JB P3.2,$ */
     .byte 0xa3,0x74,0x49,0xf0  /* INC DPTR / MOV A,#'I' / MOVX @DPTR,A */
-    .byte 0x75,0xf1,0x0b       /* MOV ADC,#11 */
-    .byte 0x75,0xf1,0x0a       /* MOV ADC,#10 */
-    .byte 0xe5,0xb1            /* MOV A,ADC_HI */
-    .byte 0xb4,0xff,0x02       /* CJNE A,#255,pressed */
-    .byte 0x80,0xf3            /* SJMP sample */
+    sample_key
+    .byte 0xb4,0x3e,0xf5       /* CJNE A,#62,repeat sample until Input */
     .byte 0xa3,0x74,0x4b,0xf0  /* INC DPTR / MOV A,#'K' / MOVX @DPTR,A */
-    .byte 0x80,0xfe            /* SJMP $ */
+    sample_key
+    .byte 0x70,0xf6            /* JNZ, wait for Power */
+    .byte 0xc2,0xb7            /* CLR P3.7 (standby) */
+    sample_key
+    .byte 0x60,0xf6            /* JZ, wait for release */
+    sample_key
+    .byte 0x70,0xf6            /* JNZ, wait for a second press */
+    .byte 0x90,0xf8,0x01       /* Clear the two events before wake */
+    .byte 0xe4,0xf0,0xa3,0xf0  /* CLR A / MOVX @DPTR,A / INC DPTR / MOVX @DPTR,A */
+    .byte 0x80                 /* SJMP controller */
+    .byte (controller - . - 1) & 0xff
 controller_end:
 .balign 4
 display:
