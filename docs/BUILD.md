@@ -196,8 +196,13 @@ loader to stop before any write.
    memory clears and the panel goes black. On wake the ARM program
    checks the controller's run bit, starts the media processors again
    and redraws the diamond. The test checks the external input settings
-   across the cycle, closes the window, stops the processors and removes
-   the card.
+   across the cycle.
+5. The test puts the TV back in standby. It simulates a rejected cold
+   boot and checks that the original controller resumes with no new
+   card writes. **Session → Cold boot** then starts all processors,
+   including a new C52. The guest reads count 2 and writes 3, using the
+   same private card. Closing the window stops the processors and
+   removes the card.
 
 On a filesystem without copy-on-write, allow the same temporary space as
 for a local guest. The SmartCast wizard requires separate guest software.
@@ -229,8 +234,8 @@ through the web remote. The C52 ignores early Input, samples the rear
 contact once per press and keeps decoding IR in standby. Only **Power**
 wakes the demo. The boot counter reaches 4 at this point. The stereo
 test then connects the guest samples to a simulated output and checks
-live volume, mute, pause and one more standby cycle. The final boot
-counter reads 5.
+live volume, mute, pause and one more standby cycle. The boot counter
+reads 5 before the cold boot check and 6 afterward.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the
@@ -396,6 +401,16 @@ OS, wizard, application or service works. **Session → End session** returns to
 the hardware bench when available. Closing the window quits the app.
 Both discard the working copy. To test the library with a synthetic
 ZIP card and update, run `python3 -B -m tests.boot_check --library`.
+
+### Restart from the working card
+
+Wait for updates and writes to finish, then press **Power** and wait
+for **Standby**. Pressing Power again wakes the existing C52. To
+simulate disconnecting and restoring mains power, release all buttons
+and choose **Session → Cold boot**. This replaces the C52 as well as
+the main processors. The session keeps its private eMMC, speed, HDMI
+settings, sensor and USB connections. Disconnect an update drive first
+if the next boot should run without it.
 
 ### Keep a changed card
 

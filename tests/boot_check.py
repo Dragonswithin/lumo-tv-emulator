@@ -267,6 +267,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
+    boots = 0
+
     def mailbox():
         return controller.HEADER.unpack(os.pread(board.link, controller.HEADER.size, 0))[-1]
 
@@ -322,6 +324,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
                 amp["soft_mute"] == amp["blocked"] == mute)
 
     def startup(stage):
+        nonlocal boots
+        boots += 1
         wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
         assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
@@ -361,7 +365,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
         hint("Press OK")
         wait(lambda: transfers_complete(board), "eMMC counters (run make engines to update)")
-        check_storage(board, board.power[1] + 1)
+        check_storage(board, boots)
+        assert not window.cold_boot.isEnabled()
         assert "First eMMC write" in window.inputs.history.toPlainText()
 
     def connections():
@@ -485,6 +490,38 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             startup("redraw after stereo check")
             assert not test.output and output.call_count == 3
         print("PASS  AV guest samples through the stereo control, live volume, mute, pause and standby", flush=True)
+
+    def check_cold_boot():
+        from unittest.mock import patch
+        assert window.cold_boot in window.session_menu.actions()
+        original = board.tasks.copy()
+        card, link = board.card, board.link
+        plugs = connections()
+        window.keys.buttons[keys.POWER].click()
+        wait(window.cold_boot.isEnabled, "standby for a cold boot")
+        assert board.standby and board.tasks == {"mcu": original["mcu"]}
+        previous = board.card_io
+        ticks = controller.clock_ticks(board.link)
+        # Refuse a staged processor. The old controller must resume
+        # unchanged, the disk must not have executed the boot program.
+        with (patch.object(board.clocks["arm"], "running", return_value=True),
+              patch("sim.desktop.QMessageBox.warning") as warning):
+            window.cold_boot.trigger()
+        warning.assert_called_once()
+        wait(lambda: controller.clock_ticks(board.link) > ticks, "standby controller restored")
+        assert board.standby and board.tasks == {"mcu": original["mcu"]} and board.link == link
+        assert os.pread(card, demo.COUNTER.size, demo.COUNTER_OFFSET) == counter(boots)
+        assert not board.clocks["arm"].channel and board.card_io == previous and connections() == plugs
+        with patch("sim.desktop.QMessageBox.warning") as warning:
+            window.cold_boot.trigger()
+        warning.assert_not_called()
+        assert board.card == card and board.link != link and board.keypad.link == board.link
+        assert original["mcu"].poll() is not None and not window.cold_boot.isEnabled()
+        startup("cold boot from current card")
+        assert all(board.tasks[name] is not task and task.poll() is not None for name, task in original.items())
+        assert "Cold boot" in window.inputs.history.toPlainText()
+        assert board.power == (0, 0) and connections() == plugs and ir.state(board.link) == (0, 0)
+        print("PASS  Rejected launch restored standby, cold boot replaced C52 and kept the working card", flush=True)
 
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
@@ -625,6 +662,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: board.standby, "held Power")
         QTest.qWait(450)
         assert board.keypad.mask == keys.POWER and board.power == (1, 0)
+        assert not window.cold_boot.isEnabled()
         QTest.mouseRelease(power, Qt.LeftButton)
     else:
         power.click()
@@ -670,10 +708,6 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert connections() == plugs and not board.standby and not window.panel.screen_off
     if has_update:
         assert board.usb.inserted() == {"sample0", "update"}
-        connect(1, usb.EMPTY)
-        connect(0, usb.EMPTY)
-        assert board.usb.inserted() == set()
-        print("PASS  Preserved USB media across wake and disconnected both drives", flush=True)
     print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
     if board.demo:
         assert window.keys.hint.text() == "ADC test"
@@ -692,6 +726,13 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             assert board.power == (cycle, cycle) and connections() == plugs
         print("PASS  Held rear Power, IR Input ordering and IR Power from bars and startup", flush=True)
         check_stereo()
+    check_cold_boot()
+    if has_update:
+        assert board.usb.inserted() == {"sample0", "update"}
+        connect(1, usb.EMPTY)
+        connect(0, usb.EMPTY)
+        assert board.usb.inserted() == set()
+        print("PASS  Preserved USB media across wake and cold boot, disconnected both drives", flush=True)
     if pause:
         wait(window.pause.isEnabled, "pause after wake")
         window.pause.trigger()

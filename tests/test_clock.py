@@ -79,6 +79,34 @@ class Clocks(unittest.TestCase):
             self.assertEqual([c.args[1] for c in hold.call_args_list], [True, False])
         self.assertTrue(all(m.running() for m in b.clocks.values()))
 
+    def test_cold_boot_needs_quiet_standby(self):
+        b = self.board
+        b.remote.standby = True
+        self.assertFalse(b.can_cold_boot())
+        with self.assertRaisesRegex(ValueError, "standby"):
+            b.cold_boot()
+        b.standby = True
+        self.assertTrue(b.can_cold_boot())
+        b.keypad.mask = 2
+        with self.assertRaisesRegex(ValueError, "Release"):
+            b.cold_boot()
+        b.keypad.mask = 0
+        b.remote.queue.append("power")
+        self.assertFalse(b.can_cold_boot())
+        self.assertEqual(self.commands, [])
+
+    def test_wake_racing_cold_boot_keeps_controller(self):
+        b = self.board
+        b.standby = b.remote.standby = True
+        wake = (1, 1)
+        with (patch.object(controller, "power_events", side_effect=[b.power, wake]),
+              patch.object(b, "start_arm") as start, patch.object(media, "erase") as erase):
+            with self.assertRaisesRegex(ValueError, "confirm standby"):
+                b.cold_boot()
+        start.assert_not_called()
+        erase.assert_not_called()
+        self.assertEqual(self.commands, [True, False])
+
     def test_failed_rollback_is_fatal(self):
         b = self.board
         b.clocks["display"].refuse = "stop"

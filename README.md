@@ -84,6 +84,11 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
    Use the new file as your next base card. **Session → End session** discards the
    working copy and returns to the bench.
 
+To restart every processor using the current card, put the virtual TV
+in standby and choose **Session → Cold boot**. The working copy and
+connected devices stay in place. Use **Save card…** separately to keep
+changes after closing the app.
+
 To identify a file without starting the TV, use
 
 ```sh

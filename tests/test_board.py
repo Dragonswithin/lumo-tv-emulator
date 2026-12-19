@@ -125,7 +125,7 @@ class Clock(unittest.TestCase):
         guest = machine.Machine.__new__(machine.Machine)
         guest.programs = {name: b"fixture" for name in engines.ENGINE_NAMES}
         guest.link, guest.bus, guest.tasks = 9, 10, {}
-        guest.cpu = guest.stack = None
+        guest.cpu = guest.controller_group = None
         with patch.object(machine.process, "launch_isolated") as launch, patch.object(os, "set_blocking"):
             for divisor in machine.CLOCK_DIVISORS:
                 guest.clock_divisor = divisor

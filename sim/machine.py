@@ -167,7 +167,7 @@ class Machine(Board):
 
     def launch(self, name, binary, arguments, descriptors, rom=None):
         inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"rom.hex": rom}
-        scope = self.stack if name == "mcu" else self.cpu
+        scope = self.controller_group if name == "mcu" else self.cpu
         with sandbox(self.programs[binary], inputs, arguments) as (cmd, fds):
             at = cmd.index("--")
             # All processors, including those relaunched on wake, must share
@@ -181,8 +181,9 @@ class Machine(Board):
         os.set_blocking(task.stdout.fileno(), False)
         self.tasks[name] = task
 
-    def start_arm(self):
+    def start_arm(self, *, cold_link=None):
         self.card_io = None
+        link = self.link if cold_link is None else cold_link
         args = [
             *process.common(), *process.shared("sx7io", self.bus, process.BUS_MIB),
             "-cpu", "cortex-a9,midr=0x414fc091", "-m", f"{process.RAM_MIB}M", "-smp", "4",
@@ -192,13 +193,14 @@ class Machine(Board):
             *process.shared("sx7lan", self.lan, 1), *process.shared("sx7wifi", self.wifi, 1),
             "-device", "sx7-wifi,bus=usb-bus.1,port=1",
             *process.shared("sx7ram", self.ram, process.RAM_MIB),
-            *process.shared("sx7mcu", self.link, 1),
+            *process.shared("sx7mcu", link, 1),
             "-M", "lumo-sx7,memory-backend=sx7ram", "-serial", "null", "-serial", "null",
         ]
+        if cold_link is not None:
+            args.append("-S")  # prepare the replacement before executing any guest instruction
         with self.usb.opening(self.cpu) as (extra, fds):
             self.launch("arm", "qemu-system-arm", args + extra,
-                        [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi,
-                         self.ram, self.link, *fds])
+                        [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi, self.ram, link, *fds])
         self.standby = False
 
     def start_media(self):
@@ -254,6 +256,61 @@ class Machine(Board):
             if not all(monitor.running() for monitor in self.clocks.values()):
                 raise RuntimeError("A processor failed to resume.")
 
+    def can_cold_boot(self):
+        return (self.standby and not self.error and set(self.tasks) == {"mcu"}
+                and self.remote.standby and not self.remote.queue and not self.keypad.mask)
+
+    def cold_boot(self):
+        """Restart from the working eMMC, replacing even the always-on C52."""
+        self._require_standby()
+        if not self.can_cold_boot():
+            raise ValueError("Release the TV and remote buttons before a cold boot.")
+        with contextlib.ExitStack() as pending:
+            try:
+                fresh = pending.enter_context(media.trial_disk(controller.LINK, profile.MIB))
+            except OSError as exc:
+                raise ValueError("Could not allocate a fresh controller.") from exc
+            try:
+                # No other processor can write the card in standby. Freeze
+                # the C52 and recheck power before staging a new ARM.
+                controller.hold_clock(self.link, True)
+                self._require_standby()
+            except (ValueError, OSError, RuntimeError) as exc:
+                controller.hold_clock(self.link, False)
+                raise ValueError("Could not confirm standby. Wait for the controller to settle.") from exc
+            old_io, old_reads = self.card_io, self.usb.reads.copy()
+            try:
+                media.erase(self.bus, "sx7io", process.BUS_MIB * profile.MIB)
+                self.start_arm(cold_link=fresh)
+                if self.clocks["arm"].running():
+                    raise RuntimeError("The new processor started early.")
+                self.clocks["arm"].request("cont")
+            except (ValueError, OSError, RuntimeError) as exc:
+                self.cpu.close()
+                self.tasks.pop("arm", None)
+                self.standby = True
+                self.card_io = old_io
+                self.usb.reads[:] = old_reads
+                self._clear_main()
+                controller.hold_clock(self.link, False)
+                raise ValueError(f"Cold boot failed. The previous controller resumed. {exc}") from exc
+            self.controller_group.close()
+            self.tasks.pop("mcu")
+            self.controller_group.enter_context(pending.pop_all())
+            self.link = self.keypad.link = fresh
+            self.power = (0, 0)
+
+    def _clear_main(self):
+        sensor = light.light_status(self.video)
+        for label, fd, size in (("sx7io", self.bus, process.BUS_MIB),
+                                ("sx7ram", self.ram, process.RAM_MIB),
+                                ("sx7video", self.video, 1), ("sx7lan", self.lan, 1),
+                                ("sx7wifi", self.wifi, 1),
+                                (self.monitor.NAME, self.monitor.fd, self.monitor.MIB)):
+            media.erase(fd, label, size * profile.MIB)
+        self.cables.publish(self.video)
+        light.set_light(self.video, sensor["level"] if sensor else None)
+
     def cycle(self):
         events = controller.power_events(self.link)
         if events == self.power:
@@ -264,15 +321,7 @@ class Machine(Board):
                 self.tasks.pop(name, None)
             self.display = False
             self.standby = True
-            sensor = light.light_status(self.video)
-            for label, fd, size in (("sx7io", self.bus, process.BUS_MIB),
-                                    ("sx7ram", self.ram, process.RAM_MIB),
-                                    ("sx7video", self.video, 1), ("sx7lan", self.lan, 1),
-                                    ("sx7wifi", self.wifi, 1),
-                                    (self.monitor.NAME, self.monitor.fd, self.monitor.MIB)):
-                media.erase(fd, label, size * profile.MIB)
-            self.cables.publish(self.video)
-            light.set_light(self.video, sensor["level"] if sensor else None)
+            self._clear_main()
         if events[1] != self.power[1]:
             self.start_arm()
         self.power = events

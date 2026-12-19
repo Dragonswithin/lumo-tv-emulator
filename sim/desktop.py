@@ -304,6 +304,7 @@ class Window(QMainWindow):
         restyle(self.mode, "on", True)
         self.open_card = None
         self.pause = None
+        self.cold_boot = None
         self.save_card = None
         self.end_session = None
         self.session_menu = None
@@ -321,6 +322,10 @@ class Window(QMainWindow):
             self.pause = menu.addAction("Pause")
             self.pause.setEnabled(False)
             self.pause.triggered.connect(self.toggle_pause)
+            self.cold_boot = menu.addAction("Cold boot · Standby required")
+            self.cold_boot.setEnabled(False)
+            self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
+            self.cold_boot.triggered.connect(self.restart)
             if save_card:
                 self.save_card = menu.addAction("Save card · Standby required")
                 self.save_card.setEnabled(False)
@@ -330,7 +335,7 @@ class Window(QMainWindow):
                 self.end_session = menu.addAction("End session")
                 self.end_session.triggered.connect(end_session)
             session.setMenu(menu)
-            session.setToolTip("Pause the TV, save a copy in standby or end this session.")
+            session.setToolTip("Pause the TV, cold boot or save a card in standby, or end this session.")
             header.addWidget(session)
         header.addStretch()
         header.addWidget(self.mode)
@@ -439,6 +444,17 @@ class Window(QMainWindow):
             self.keys.show()
             self.show_ports.setChecked(was_ports)
             self.show_remote.setChecked(was_remote)
+
+    def restart(self):
+        try:
+            self.board.cold_boot()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cold boot unavailable", str(exc))
+        except (OSError, RuntimeError) as exc:
+            self.fail(exc)
+        else:
+            self.inputs.record("Cold boot")
+            self.tick()
 
     def toggle_pause(self):
         board = self.board
@@ -551,6 +567,7 @@ class Window(QMainWindow):
         self.inputs.setEnabled(False)
         if self.pause:
             self.pause.setEnabled(False)
+            self.cold_boot.setEnabled(False)
         if self.save_card:
             self.save_card.setEnabled(False)
         self.board.error = str(exc)
@@ -567,6 +584,10 @@ class Window(QMainWindow):
             self.remote.update_state(board, standby=board.standby, data=data)
         if self.pause:
             self.pause.setEnabled(board.can_pause() and not self.remote.bridge.text)
+            ready = board.can_cold_boot()
+            self.cold_boot.setEnabled(ready)
+            self.cold_boot.setText("Cold boot" if ready else "Cold boot · Release buttons" if board.standby
+                                   else "Cold boot · Standby required")
         if self.save_card:
             can_save = board.standby and set(board.tasks) == {"mcu"}
             if self.save_card.isEnabled() != can_save:

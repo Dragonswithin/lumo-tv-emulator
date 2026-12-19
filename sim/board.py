@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Board wiring shared by the local test driver and the CPU engines."""
 
+import contextlib
 import ctypes as ct
 import mmap
 import socket
@@ -31,7 +32,9 @@ class Board:
         self.stack = stack
         self.bus = self.disk("sx7io", 256)
         self.video = self.disk("sx7video", 1)
-        self.link = self.disk("sx7mcu", 1)
+        # A cold boot replaces the controller and its shared page together.
+        self.controller_group = stack.enter_context(contextlib.ExitStack())
+        self.link = self.controller_group.enter_context(media.trial_disk("sx7mcu", profile.MIB))
         self.monitor = signals.Monitor(self.disk(signals.Monitor.NAME, signals.Monitor.MIB))
         self.keypad = keys.Keypad(self.link)
         self.cables = connections if connections is not None else cables.Cables()
