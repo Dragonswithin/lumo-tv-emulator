@@ -13,6 +13,7 @@
 #include "../hardware/lumo-ir.h"
 #include "../hardware/lumo-clock.h"
 #include "../hardware/lumo-source.h"
+#include "../hardware/lumo-demo-sink.h"
 #define PANEL_STATUS 0x19a00358u
 #define PANEL_CONTROL 0x19a00134u
 #define PANEL_ENABLE 0x19a00130u
@@ -63,9 +64,7 @@ typedef struct {
 static void sink(SX7Edid *caps)
 {
     uint8_t edid[256] = {0};
-    uint8_t cta[] = {2, 3, 0, 0x70, 0x23, 0x09, 7, 7, 0x4a,
-                     1, 2, 4, 16, 19, 31, 32, 33, 34, 63, 0xe3, 14, 96, 97};
-    cta[2] = sizeof(cta);
+    const uint8_t cta[] = {SX7A_DEMO_CTA};
     memset(edid + 1, 255, 6);
     edid[126] = 1;
     memcpy(edid + 128, cta, sizeof(cta));

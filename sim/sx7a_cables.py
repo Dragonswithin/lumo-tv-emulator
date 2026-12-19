@@ -231,6 +231,14 @@ class Cables:
                 result[name].append(self.devices[4] > 1 and converter == self.devices[4])
             selected = (clock >> 16) - 1
             if 0 <= selected < 4 and result["clock"][selected]:
+                # A guest can sample a source without ever routing it to
+                # the panel. Keep this observation tied to the current lock.
+                receiver = dict(port=selected + 1, sampled=result["sampled"][selected])
+                if timing := cadence(video, clock):
+                    receiver["cadence"] = timing
+                if avi := avi_read(video, clock):
+                    receiver["avi"] = avi
+                result["receiver"] = receiver
                 if report := audio_read(video, clock, self.audio[selected]):
                     result["audio"] = report
             if result["clock"][4]:
@@ -250,10 +258,12 @@ class Cables:
                     and result["clock"][port] and result["sampled"][port]
                     and self.devices[port] == (active & 0xffff)):
                 result["active"] = port + 1
-                if timing := cadence(video, active):
+                if port < 4:
+                    for field in ("cadence", "avi"):
+                        if field in result["receiver"]:
+                            result[field] = result["receiver"][field]
+                elif timing := cadence(video, active):
                     result["cadence"] = timing
-                if port < 4 and (avi := avi_read(video, active)):
-                    result["avi"] = avi
                 if port < 4 and size:
                     # This is the size used by the firmware for its SSR
                     # setting. Interlaced height is in lines per field.

@@ -184,6 +184,14 @@ prompts and recovery from a missing compiler. The `--picker` variant
 compresses the generated disk, checks cancellation and loads it as a
 local card. Both check the transfer of HDMI settings and the sensor value.
 
+Run `python3 -B -m tests.boot_check --hdmi` for a short receiver test.
+The guest C52 copies a synthetic EDID into four DDC banks and raises the
+hot-plug pins. The display MIPS selects a powered socket and handles
+capture interrupt 33. The test reads the guest's timing measurements,
+video and audio packets, and PCM clock counters. It also checks a 5 V
+plug with no picture and loss of each signal on unplug. The synthetic
+source sends silent PCM. This exercise does not verify speaker output.
+
 ## Local guest
 
 Use only a trusted, nonpersonal image you are entitled to run. The CPU

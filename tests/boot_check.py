@@ -14,6 +14,73 @@ import zipfile
 
 from sim import demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
+from sim import sx7a_signals as signals
+
+
+def check_receivers(board, window, wait):
+    """Only change the virtual plugs. Read both guest RAM and independent hardware counters."""
+    controls = window.inputs
+    window.show_ports.setChecked(True)
+    controls.sections.button(1).click()
+    controls.topic.setCurrentIndex(controls.topic.findData("capture"))
+
+    def wire():
+        return board.observe()["sockets"]["cables"]
+
+    def packet():
+        return os.pread(board.ram, 62, 0x10050)
+
+    def ready(port, mode):
+        data = wire()
+        rx, sound = data.get("receiver", {}), data.get("audio", {})
+        return (rx.get("port") == port + 1 and rx["sampled"] and rx.get("avi")
+                and rx.get("cadence", {}).get("ack", 0) >= 2
+                and sound.get("mode") == mode and sound.get("clock_read")
+                and packet()[4:6] == bytes([10, cables.SWITCH[port]]))
+
+    wait(lambda: wire().get("ddc") == [True] * 4 and all(wire()["profiles"][:4]), "C52 EDID publication")
+    assert all(wire()["hpd"]) and all(p["stereo"] == 511 for p in wire()["profiles"][:4])
+    controls.plug.setCurrentIndex(1)
+    wait(lambda: wire()["sense"][0], "5 V sense")
+    assert not any(wire()["clock"]) and not packet()[4]
+    cases = ((signals.Signal(signals.TIMINGS[16]), 9),
+             (signals.Signal(signals.TIMINGS[4], alternate=True), 5),
+             (signals.Signal(signals.TIMINGS[5], color=1), 1),
+             (signals.Signal(signals.TIMINGS[97], color=3), 8))
+    for port, (signal, mode) in enumerate(cases):
+        controls.port.setCurrentIndex(port)
+        source = controls.source(port)
+        source.select(signal.word)
+        source.audio.setCurrentIndex(source.audio.findData(mode))
+        source.audio.activated.emit(source.audio.currentIndex())
+        controls.plug.setCurrentIndex(2)
+        wait(lambda: ready(port, mode), f"HDMI {port + 1} guest capture")
+        read = packet()
+        data = wire()
+        rx, sound = data["receiver"], data["audio"]
+        assert data["switch"] == port + 1 and signal.matches_avi(rx["avi"]), rx
+        assert abs(rx["cadence"]["hz"] - float(signal.hz)) < .001, rx
+        assert read[4:6] == bytes([10, cables.SWITCH[port]]) and int.from_bytes(read[:4], "little")
+        count = int.from_bytes(read[8:12], "little")
+        assert abs(count - 6553600000000 / signal.tmds) <= 1, count
+        width, height = signal.mode.total
+        shift = int(signal.color == 3)
+        assert struct.unpack_from(">4H", read, 12) == (
+            width >> shift, height, signal.mode.width >> shift, signal.mode.height)
+        avi, audio = read[20:37], read[40:54]
+        assert avi[:3] == b"\x82\x02\x0d" and not sum(avi) % 256
+        assert avi[4] >> 5 & 3 == signal.color and avi[7] == signal.mode.code
+        assert audio[:3] == b"\x84\x01\x0a" and not sum(audio) % 256
+        assert sound["valid"] and all(sound[k] for k in ("packet_read", "clock_read", "rate_read", "detector_read"))
+        assert int.from_bytes(read[54:57], "little") == sound["n"]
+        assert int.from_bytes(read[57:60], "little") == sound["cts"]
+        assert read[61] >> 4 == 1 + (mode - 1) // 3
+        wait(lambda: "Audio data read" in controls.probes.text(), "capture observation")
+        print(f"PASS  HDMI {port+1}  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  "
+              f'{sound["rate"]} Hz {sound["depth"]}-bit PCM', flush=True)
+        controls.plug.setCurrentIndex(0)
+        wait(lambda: wire()["released"][port] and not packet()[4], "unplug and release")
+        assert not {"receiver", "audio", "active"} & wire().keys()
 
 
 def check_diamond(pixels):
@@ -31,7 +98,7 @@ def check_diamond(pixels):
         assert pixels[4 * width * y:4 * width * (y + 1)] == row, f"Unexpected GPU writeback on row {y}"
 
 
-def exercise(board, window, *, export=None, pause=False):
+def exercise(board, window, *, export=None, pause=False, hdmi=False):
     from PySide6.QtTest import QTest
 
     def mailbox():
@@ -132,6 +199,9 @@ def exercise(board, window, *, export=None, pause=False):
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
+    if hdmi:
+        check_receivers(board, window, wait)
+        return
     QTest.qWait(400)
 
     def connect(index, choice):
@@ -155,6 +225,10 @@ def exercise(board, window, *, export=None, pause=False):
         print("PASS  Read-only USB update and sample drive on both sockets", flush=True)
 
     if pause:
+        connected = board.cables.devices[0] > 1
+        if connected:
+            wait(lambda: board.observe()["sockets"]["cables"].get("receiver", {}).get("sampled"),
+                 "receiver before pause")
         wait(window.pause.isEnabled, "clock controls")
         running = window.mode.text()
         window.pause.trigger()
@@ -175,7 +249,7 @@ def exercise(board, window, *, export=None, pause=False):
         window.inputs.sections.button(1).click()
         topic = window.inputs.topic
         for key, label in (("display", "CPU accepted"), ("gpu", "Rect groups"),
-                           ("i2c", "No unanswered starts"), ("capture", "No routed HDMI"),
+                           ("i2c", "No unanswered starts"), ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
                            ("overview", "Watchdog")):
             topic.setCurrentIndex(topic.findData(key))
             assert label in window.inputs.probes.text(), window.inputs.probes.text()
@@ -388,7 +462,8 @@ def through_picker(lifetime, app, programs, card, package=None):
     return session
 
 
-def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False, pause=False):
+def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False,
+         pause=False, hdmi=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -444,7 +519,8 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window.raise_()
                 window.activateWindow()
             try:
-                exercise(board, window, export=work / "new card.img" if picker or library else None, pause=pause)
+                exercise(board, window, export=work / "new card.img" if picker or library else None,
+                         pause=pause, hdmi=hdmi)
                 if session:
                     window.end_session.trigger()
                     assert session.window is not window and session.window.board.driver
@@ -472,8 +548,12 @@ if __name__ == "__main__":
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
     variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
+    variant.add_argument("--hdmi", action="store_true", help="Check HDMI 1–4 on the display MIPS")
     variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
     variant.add_argument("--library", action="store_true", help="Load a zipped full card and a USB update together")
     parser.add_argument("--pause", action="store_true", help="Pause, resume and close with the CPUs stopped")
     args = parser.parse_args()
-    main(picker=args.picker, example=args.demo, update=args.usb, library=args.library, pause=args.pause)
+    if args.hdmi and args.pause:
+        parser.error("Use --hdmi without --pause")
+    main(picker=args.picker, example=args.demo, update=args.usb, library=args.library,
+         pause=args.pause, hdmi=args.hdmi)

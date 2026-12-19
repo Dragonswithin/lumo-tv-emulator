@@ -264,6 +264,26 @@ finished:
 controller:
     .byte 0xd2,0xb7            /* SETB P3.7 (main supply) */
     .byte 0x75,0xcf,0x40       /* Release reset */
+    /* Present a synthetic sink on the four main inputs. Keep the
+     * hot-plug pins low while copying code ROM to XRAM fc00..ffff. */
+    .byte 0x53,0x80,0xf8       /* ANL P0,#0xf8 */
+    .byte 0xc2,0x93            /* CLR P1.3 */
+    .byte 0x90,0xfb,0x04,0xe4,0xf0
+    .byte 0x78,0x00            /* MOV R0,#0 */
+load_ddc:
+    .byte 0xe8,0x90            /* MOV A,R0 / MOV DPTR,#sink */
+    .byte (sink-controller) >> 8, (sink-controller) & 255
+    .byte 0x93                 /* MOVC A,@A+DPTR */
+    .byte 0x88,0x82            /* MOV DPL,R0 */
+    .byte 0x75,0x83,0xfc,0xf0  /* MOV DPH,#0xfc / MOVX @DPTR,A */
+    .rept 3
+    .byte 0x05,0x83,0xf0       /* INC DPH / MOVX @DPTR,A */
+    .endr
+    .byte 0x08,0xe8,0x70       /* INC R0 / MOV A,R0 / JNZ load_ddc */
+    .byte (load_ddc - . - 1) & 255
+    .byte 0x90,0xfb,0x04,0x74,0x0f,0xf0
+    .byte 0x43,0x80,0x07       /* ORL P0,#7 */
+    .byte 0xd2,0x93            /* SETB P1.3 */
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
     .byte 0x75,0x89,0x01       /* MOV TMOD,#1 */
@@ -312,6 +332,19 @@ ir_bit:
     .byte 0x90,0xf8,0x01       /* Clear the two events before wake */
     .byte 0xe4,0xf0,0xa3,0xf0  /* CLR A / MOVX @DPTR,A / INC DPTR / MOVX @DPTR,A */
     .byte 0x02,0x00,0x00       /* LJMP 0 (controller) */
+#include "../hardware/lumo-demo-sink.h"
+sink:
+    .byte 0
+    .fill 6,1,255
+    .space 119
+    .byte 1,5                  /* Extension count and base checksum */
+    .set checksum,0
+    .irp octet, SX7A_DEMO_CTA
+    .byte \octet
+    .set checksum,checksum - \octet
+    .endr
+    .space 255 - (. - sink)
+    .byte checksum & 255
 controller_end:
 .balign 4
 display:

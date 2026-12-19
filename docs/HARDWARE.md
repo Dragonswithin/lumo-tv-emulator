@@ -43,7 +43,7 @@ a guest keeps the readings available.
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
 | Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
-| HDMI capture | Routed input, observed vertical rate, sampled edges, capture interrupt posts and clears. Also available on the bench. |
+| HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
 | I²C devices | Sensor and amplifier counters, plus bus, address and direction for requests with no virtual responder. |
 
 The display and application processors have independent clock origins.

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sim.board import Bench, cables, ir, keys, light, signals
-from sim import machine, media, profile, sx7_controller as controller, sx7a_handset as handset
+from sim import board_monitor, machine, media, profile, sx7_controller as controller, sx7a_handset as handset
 
 
 class Devices(unittest.TestCase):
@@ -47,6 +47,18 @@ class Devices(unittest.TestCase):
         board.cables.connect(board.video, cables.packet(4, 0))
         self.assertNotIn("active", board.observe()["sockets"]["cables"])
         self.assertTrue(self.step(80)["released"][4])
+
+    def test_receiver_observations_without_output_route(self):
+        board = self.board
+        self.step()
+        os.pwrite(board.video, bytes(cables.ROUTING.size), cables.FRC)
+        wire = board.observe()["sockets"]["cables"]
+        self.assertTrue(wire["receiver"]["avi"]["valid"])
+        self.assertTrue(wire["receiver"]["cadence"]["observed"])
+        self.assertFalse({"active", "avi", "cadence"} & wire.keys())
+        self.assertIn("Sampled · no panel route", board_monitor.describe("capture", {"sockets": {"cables": wire}}, ()))
+        board.cables.connect(board.video, cables.packet(0, 1))
+        self.assertNotIn("receiver", board.observe()["sockets"]["cables"])
 
     def test_sensor(self):
         for count in (0, 255, 256, 4095, None):
