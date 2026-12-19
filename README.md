@@ -46,15 +46,21 @@ processors in QEMU with a C52 controller in uCsim. It can attempt a cold
 boot from a compatible raw or gzip-compressed card you have the right to use. The original
 file stays read-only. Closing the app discards the working copy.
 
-After building the engines, choose **Boot card…** on the bench. Select
-the file, guest speed and whether to keep the current virtual connections.
-You can cancel while the working copy is being prepared.
+After [building the engines](docs/BUILD.md#cpu-engines), choose
+**Boot card…** on the bench. You can select the guest speed and keep
+your current virtual connections.
 
-Run `make check-boot` after [building the engines](docs/BUILD.md#cpu-engines)
-to boot an original test program without a TV image. It exercises all four
-ARM cores, both media processors, the C52, virtual IR, the rear Input
-and Power buttons, an Utgard shader draw, three display stages and a
-standby and wake cycle.
+- **Run CPU demo** boots an [original program](demo/) without a TV
+  image. With Clang and LLVM installed you can also run `make demo`.
+  Press **OK** on the remote when the orange diamond appears. Press
+  **Input** below the screen for three color bars. Press the rear
+  **Power** button twice, once for standby and once to wake.
+- **Boot card** starts a disposable copy of your own compatible full
+  card. You can cancel while the working copy is being prepared.
+
+`make check-boot` checks the demo automatically, including all four
+ARM cores, both media processors, the C52, infrared decoding, a GPU
+shader draw and a standby and wake cycle.
 
 **Experimental.** The public engines reached the language wizard on a
 private offline checkpoint. Right and Left on the virtual remote changed

@@ -103,15 +103,20 @@ For a rebuild move the existing `build/engines` aside first.
 ## Firmware-free boot check
 
 After building the CPU engines, install Clang and LLVM with ARM and MIPS
-targets, `llvm-readelf` and `llvm-objcopy`. Run `make check-boot` in a
-desktop session. It assembles [a test program](../tests/sx7a_boot.S)
-and [two media programs](../tests/sx7a_boot_media.S) into a sparse
-temporary card. It runs the same CPU launcher and display used by
+targets, `llvm-readelf` and `llvm-objcopy`. In a desktop session, use
+**Boot card… → Run CPU demo** at the bench or start `make demo` directly.
+Follow the instructions below the picture. The demo waits for each
+button press. You can close the app at any stage.
+
+Run `make check-boot` for the automated version. Both paths assemble
+[a test program](../demo/sx7a_boot.S)
+and [two media programs](../demo/sx7a_boot_media.S) into a sparse
+temporary card. They run the same CPU launcher and display used by
 `--card`. No TV files, physical remote or network are required.
 
 1. Four ARM cores and both MIPS processors report in through shared RAM.
    The ARM guest starts its own C52 program. GE2D paints the background.
-   A [synthetic Utgard job](../tests/sx7a_boot_gpu.S) maps GPU memory and
+   A [synthetic Utgard job](../demo/sx7a_boot_gpu.S) maps GPU memory and
    draws an orange diamond from two triangles across 64 tiles. The check
    verifies both GPU completion registers, every startup pixel and the
    composition in the window.
@@ -134,10 +139,11 @@ temporary card. It runs the same CPU launcher and display used by
 On a filesystem without copy-on-write, allow the same temporary space as
 for a local guest. The SmartCast wizard requires separate guest software.
 
-To exercise the graphical path, build the bench and engines and run
-`python3 -B -m tests.boot_check --picker`. This variant compresses the
-generated disk, checks cancellation and loads it through the bench. It
-also checks the transfer of HDMI settings and the sensor value.
+To test the bench dialog, build the bench and engines. Run
+`python3 -B -m tests.boot_check --demo` to verify the interactive
+prompts and recovery from a missing compiler. The `--picker` variant
+compresses the generated disk, checks cancellation and loads it as a
+local card. Both check the transfer of HDMI settings and the sensor value.
 
 ## Local guest
 

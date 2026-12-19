@@ -14,6 +14,7 @@ class Board:
     """One owner for each page. All descriptors belong to the caller's ExitStack."""
 
     driver = False
+    demo = False
     clock_divisor = 1
     display = False
     stopping = False

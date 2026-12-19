@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run test check check-models check-ui check-boot check-preview fetch engines install uninstall preview clean
+.PHONY: bench run demo test check check-models check-ui check-boot check-preview fetch engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -17,6 +17,9 @@ build/bench.so: native/bench.c $(wildcard hardware/lumo-*.h) Makefile
 
 run: bench
 	$(PYTHON) -B -m sim
+
+demo:
+	$(PYTHON) -B -m sim --demo
 
 test: bench
 	$(PYTHON) -B -m unittest discover -s tests -p 'test_*.py' -v

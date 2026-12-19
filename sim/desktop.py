@@ -202,6 +202,8 @@ class Window(QMainWindow):
         header.addWidget(self.model)
         header.addStretch()
         mode = "Hardware bench  ·  No guest OS" if board.driver else "Local card  ·  Isolated"
+        if board.demo:
+            mode = "CPU demo  ·  No TV firmware"
         if board.clock_divisor != 1:
             mode += f"  ·  1/{board.clock_divisor} speed"
         self.mode = label(mode, "state")
@@ -350,6 +352,13 @@ class Window(QMainWindow):
         if board.screen_off and not board.standby:
             status = "Screen off"
         self.panel.blank(board.screen_off or board.standby)
+        if board.demo:
+            if board.standby:
+                text = "TV buttons  ·  Press Power to wake"
+            elif self.last and self.last[1]:
+                text = "TV buttons  ·  Press Input" if self.last[0] else "Remote  ·  Press OK"
+            elif self.last and self.last[0]:
+                text = "TV buttons  ·  Press Power for standby"
         self.status.setText(status)
         self.activity.setText(text)
         restyle(self.status, "on", bool(self.current))

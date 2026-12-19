@@ -7,23 +7,27 @@ from pathlib import Path
 import sys
 
 from .board import Bench
+from .demo import Demo
 from .machine import CLOCK_DIVISORS, PROGRAMS, Machine
 
 
 def main():
     parser = argparse.ArgumentParser(description="Lumo TV Emulator for the VIZIO M60-D1")
-    parser.add_argument("--card", type=Path, help="Run a disposable copy of a raw or gzip (.gz) M60-D1 card")
+    boot = parser.add_mutually_exclusive_group()
+    boot.add_argument("--card", type=Path, help="Run a disposable copy of a raw or gzip (.gz) M60-D1 card")
+    boot.add_argument("--demo", action="store_true", help="Boot the interactive CPU and GPU demo without TV firmware")
     parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
-                        help="Target host seconds per guest second in card mode (default 1)")
+                        help="Target host seconds per guest second for CPU boots (default 1)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
     args = parser.parse_args()
-    if args.clock_divisor != 1 and not args.card:
-        parser.error("--clock-divisor requires --card")
+    cpu = args.card or args.demo
+    if args.clock_divisor != 1 and not cpu:
+        parser.error("--clock-divisor requires --card or --demo")
     if args.light is not None and not 0 <= args.light <= 4095:
         parser.error("Light level must be between 0 and 4095")
-    if args.card and not (PROGRAMS / "SHA256SUMS").is_file():
+    if cpu and not (PROGRAMS / "SHA256SUMS").is_file():
         parser.error("Build the local CPU engines with 'make engines' first")
-    if not args.card and not Bench.library.is_file():
+    if not cpu and not Bench.library.is_file():
         parser.error("Build the hardware driver with 'make bench' first")
     try:
         from .desktop import application
@@ -33,8 +37,12 @@ def main():
     try:
         with contextlib.ExitStack() as lifetime:
             stack = lifetime.enter_context(contextlib.ExitStack())
-            board = (Machine(stack, args.card, level=args.light, clock_divisor=args.clock_divisor) if args.card else
-                     Bench(stack, level=args.light))
+            if args.demo:
+                board = Demo(stack, level=args.light, clock_divisor=args.clock_divisor)
+            elif args.card:
+                board = Machine(stack, args.card, level=args.light, clock_divisor=args.clock_divisor)
+            else:
+                board = Bench(stack, level=args.light)
             app = application()
             session = Session(lifetime, board)
             session.window.show()

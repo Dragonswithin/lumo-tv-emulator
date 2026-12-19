@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QProgressBar
 
-from . import light, machine, sx7a_cables as cables
+from . import demo, light, machine, sx7a_cables as cables
 from .desktop import Window
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
@@ -18,13 +18,13 @@ class CardDialog(QDialog):
         self.programs = programs
         self.guest = None
         self.loading = self.cancelled = False
-        self.setWindowTitle("Boot a local TV card")
+        self.setWindowTitle("Boot the M60-D1")
         self.setObjectName("files")
         self.setMinimumWidth(490)
         box = layout(self, margins=(20, 20, 20, 20), gap=11)
-        box.addWidget(label("Boot a local TV card", "brand"))
-        note = label("Choose a trusted, nonpersonal M60-D1 image. The TV stays offline. "
-                     "Closing the emulator discards the working copy.", "muted")
+        box.addWidget(label("Boot the M60-D1", "brand"))
+        note = label("Run the CPU demo without TV files or choose a trusted, nonpersonal card. "
+                     "The TV stays offline. Closing the window discards the working copy.", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         row = layout(None, True, gap=8)
@@ -55,6 +55,10 @@ class CardDialog(QDialog):
         self.meter.hide()
         box.addWidget(self.meter)
         row = layout(None, True, gap=8)
+        self.example = button("Run CPU demo")
+        self.example.setToolTip("Assemble a local test card using Clang and LLVM. No TV firmware needed.")
+        self.example.clicked.connect(lambda: self.load(example=True))
+        row.addWidget(self.example)
         row.addStretch(1)
         self.cancel = button("Cancel")
         self.cancel.clicked.connect(self.reject)
@@ -89,14 +93,14 @@ class CardDialog(QDialog):
         if self.cancelled:
             raise InterruptedError("Card copy cancelled")
 
-    def load(self):
+    def load(self, *, example=False):
         if self.loading:
             return
         self.loading = True
         self.cancelled = False
         self.meter.reset()
         self.meter.show()
-        controls = self.path, self.browse, self.speed, self.keep, self.start
+        controls = self.path, self.browse, self.speed, self.keep, self.start, self.example
         for obj in controls:
             obj.setEnabled(False)
         restyle(self.note, "warning", False)
@@ -107,9 +111,12 @@ class CardDialog(QDialog):
                 ports = cables.Cables(tuple(self.bench.cables.devices), tuple(self.bench.cables.audio))
                 if sensor := light.light_status(self.bench.video):
                     level = sensor["level"]
-            self.guest = machine.Machine(trial, Path(self.path.text()).expanduser(), connections=ports,
-                                         level=level, programs=self.programs, clock_divisor=self.speed.currentData(),
-                                         copy_progress=self.progress)
+            options = dict(connections=ports, level=level, programs=self.programs,
+                           clock_divisor=self.speed.currentData(), copy_progress=self.progress)
+            if example:
+                self.guest = demo.Demo(trial, **options)
+            else:
+                self.guest = machine.Machine(trial, Path(self.path.text()).expanduser(), **options)
             self.accept()
         except (OSError, ValueError, RuntimeError) as exc:
             if self.cancelled:
@@ -124,6 +131,7 @@ class CardDialog(QDialog):
             self.meter.hide()
             for obj in controls:
                 obj.setEnabled(True)
+            self.start.setEnabled(bool(self.path.text().strip()))
 
 
 class Session:

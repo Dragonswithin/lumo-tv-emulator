@@ -7,40 +7,11 @@ import os
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import tempfile
 import time
 
-from sim import light, machine, sx7_controller as controller, sx7a_cables as cables
+from sim import demo, light, machine, sx7_controller as controller, sx7a_cables as cables
 from sim import sx7a_keypad as keys, sx7b_display as planes
-
-HERE = Path(__file__).resolve().parent
-
-
-def create_card(work):
-    """Keep only .text. All programs run at fixed locations and need no linker."""
-
-    def build(name, target, source, *flags):
-        obj = name + ".o"
-        subprocess.run(["clang", f"--target={target}", *flags, "-c", HERE / source, "-o", obj],
-                       cwd=work, check=True)
-        relocations = subprocess.check_output(["llvm-readelf", "-r", obj], cwd=work, text=True)
-        if " R_" in relocations:
-            raise ValueError(f"Unexpected relocation in {source}")
-        subprocess.run(["llvm-objcopy", "-O", "binary", "-j", ".text", obj, name + ".text"],
-                       cwd=work, check=True)
-
-    build("display", "mipsel-none-elf", "sx7a_boot_media.S", "-DDISPLAY")
-    build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
-    build("boot", "armv7-none-eabi", "sx7a_boot.S")
-    code = (work / "boot.text").read_bytes()
-    if not 0 < len(code) <= 12 * 512:
-        raise ValueError("Test program does not fit the reset handoff")
-    card = work / "synthetic.raw"
-    with card.open("xb") as stream:
-        stream.write(code)
-        stream.truncate(machine.CARD_BYTES)
-    return card
 
 
 def check_diamond(pixels):
@@ -86,6 +57,10 @@ def exercise(board, window):
         return image.pixelColor(int(image.width() / 2 + width * (x - .5)),
                                 int(image.height() / 2 + height * (y - .5))).name()
 
+    def hint(text):
+        if board.demo:
+            assert text in window.activity.text(), window.activity.text()
+
     def startup(stage):
         wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
@@ -98,6 +73,7 @@ def exercise(board, window):
         check_diamond(window.last[1])
         assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
         assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
+        hint("Press OK")
 
     def connections():
         return tuple(os.pread(board.video, size, offset) for offset, size in (
@@ -140,6 +116,7 @@ def exercise(board, window):
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
     press("ok", b"\x04\xfb\x44\xbb")
     wait(lambda: window.panel.image.width() == 1920, "IR command and direct display")
+    hint("Press Input")
     assert mailbox()[:2] == b"RI"
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#163159"
     print("PASS  Web remote, C52 decoding of Left and OK, direct 4K target with overlay", flush=True)
@@ -150,6 +127,7 @@ def exercise(board, window):
          "keypad and converter display")
     assert mailbox()[:3] == b"RIK"
     assert window.status.text() == "Primary graphics"
+    hint("Press Power for standby")
     assert [pixel(x, .5) for x in (.2, .5, .8)] == ["#54e3ba", "#65adff", "#ffbc59"]
     assert window.panel.image.pixelColor(0, 0).name() == "#10202e"
     print("PASS  Input contact at C52, GE2D fills and converter scanout", flush=True)
@@ -169,6 +147,7 @@ def exercise(board, window):
     assert cores() == (0,) * 6 and planes.switches(board.video) == (0, 0)
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
+    hint("Press Power to wake")
     assert pixel(.5, .5) == "#000000" and connections() == plugs
 
     window.keys.buttons[keys.POWER].click()
@@ -208,10 +187,18 @@ def through_picker(lifetime, app, programs, card):
         try:
             assert isinstance(dialog, CardDialog)
             assert dialog.keep.isChecked() and dialog.speed.currentData() == 2
-            dialog.path.setText(str(card))
-            if cancel:
-                QTimer.singleShot(0, dialog.cancel.click)
-            dialog.start.click()
+            if card is None:
+                from unittest.mock import patch
+                with patch("sim.demo.subprocess.run", side_effect=FileNotFoundError):
+                    dialog.example.click()
+                assert "Clang" in dialog.note.text() and not dialog.start.isEnabled()
+                assert dialog.guest is None and dialog.example.isEnabled()
+                dialog.example.click()
+            else:
+                dialog.path.setText(str(card))
+                if cancel:
+                    QTimer.singleShot(0, dialog.cancel.click)
+                dialog.start.click()
             if not cancel:
                 assert dialog.guest is not None, dialog.note.text()
         except BaseException as exc:
@@ -219,7 +206,7 @@ def through_picker(lifetime, app, programs, card):
             if dialog:
                 dialog.reject()
 
-    for cancel in (True, False):
+    for cancel in ((False,) if card is None else (True, False)):
         QTimer.singleShot(100, lambda cancel=cancel: choose(cancel))
         first.open_card.click()
         if errors:
@@ -230,33 +217,35 @@ def through_picker(lifetime, app, programs, card):
     window = session.window
     board = window.board
     assert not board.driver and board.clock_divisor == 2
+    assert board.demo == (card is None) == ("CPU demo" in window.mode.text())
     assert board.cables.devices[0] == word == window.inputs.source(0).word
     assert board.cables.audio[0] == audio == window.inputs.source(0).audio.currentData()
     assert light.light_status(board.video)["level"] == 1234
-    print("PASS  Cancel, gzip card, clock, HDMI settings and light sensor handoff", flush=True)
+    scene = "Missing compiler, CPU demo" if card is None else "Cancel, gzip card"
+    print(f"PASS  {scene}, clock, HDMI settings and light sensor handoff", flush=True)
     return board, window
 
 
-def main(programs=machine.PROGRAMS, *, picker=False):
+def main(programs=machine.PROGRAMS, *, picker=False, example=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
         raise SystemExit("Build the emulator first with make fetch and make engines")
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as directory:
         work = Path(directory)
-        card = create_card(work)
+        card = None if example else demo.create_card(work)
         if picker:
             packed = work / "bench card.img.gz"
             with card.open("rb") as src, gzip.open(packed, "wb", compresslevel=1) as dest:
                 shutil.copyfileobj(src, dest, machine.COPY_CHUNK)
             card.unlink()
             card = packed
-        before = card.stat()
+        before = card.stat() if card else None
         os.environ.update(XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory, XDG_CACHE_HOME=directory)
         from sim.desktop import Window, application
         app = application()
         with contextlib.ExitStack() as stack:
-            if picker:
+            if picker or example:
                 board, window = through_picker(stack, app, programs, card)
             else:
                 board = machine.Machine(stack, card, programs=programs)
@@ -271,11 +260,15 @@ def main(programs=machine.PROGRAMS, *, picker=False):
                 window.close()
                 app.processEvents()
         assert all(task.poll() is not None for task in board.tasks.values())
-        assert os.path.samestat(before, card.stat()) and before.st_mtime_ns == card.stat().st_mtime_ns
-        print("PASS  CPU processes stopped and original test card unchanged")
+        if card:
+            assert os.path.samestat(before, card.stat()) and before.st_mtime_ns == card.stat().st_mtime_ns
+        print("PASS  CPU processes stopped and disposable session closed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
-    main(picker=parser.parse_args().picker)
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
+    variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
+    args = parser.parse_args()
+    main(picker=args.picker, example=args.demo)
