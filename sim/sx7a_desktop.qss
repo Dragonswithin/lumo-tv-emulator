@@ -5,6 +5,17 @@ QWidget {
     font-size: 13px;
 }
 QWidget#desktop, QDialog#files { background-color: #0c1016; }
+QDialog#files QLineEdit {
+    background: #192330; border: 1px solid #344253;
+    padding: 0 10px; border-radius: 8px; min-height: 36px;
+}
+QDialog#files QLineEdit:focus { border-color: #65cdb6; }
+QDialog#files QProgressBar {
+    background: #1b2531; border: none; border-radius: 3px; max-height: 6px;
+}
+QDialog#files QProgressBar::chunk { background: #68e4c1; border-radius: 3px; }
+QDialog#files QPushButton#boot:enabled { color: #0c2526; background: #68e4c1; }
+QDialog#files QPushButton#boot:hover:enabled { background: #8ce8ca; }
 QFrame#bar { background: #121820; border-bottom: 1px solid #272f3a; }
 QLabel#brand { font-size: 19px; font-weight: 650; letter-spacing: -0.5px; }
 QLabel#section { color: #e6eef6; font-size: 14px; font-weight: 600; }

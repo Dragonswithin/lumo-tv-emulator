@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the public CPU launcher with a tiny, locally assembled test card."""
+import argparse
 import contextlib
+import gzip
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -96,7 +99,66 @@ def exercise(board, window):
     QTest.qWait(450)
 
 
-def main(programs=machine.PROGRAMS):
+def through_picker(lifetime, app, programs, card):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtTest import QTest
+    from sim import light
+    from sim.board import Bench
+    from sim.launcher import CardDialog, Session
+
+    bench = Bench(lifetime.enter_context(contextlib.ExitStack()), level=1234)
+    session = Session(lifetime, bench, programs)
+    first = session.window
+    first.show()
+    first.raise_()
+    first.activateWindow()
+    QTest.qWait(350)
+    source = first.inputs.source(0)
+    initial = source.word
+    source.size.setCurrentIndex(source.size.count() - 1)
+    source.size.activated.emit(source.size.currentIndex())
+    source.audio.setCurrentIndex(1)
+    source.audio.activated.emit(source.audio.currentIndex())
+    word, audio = source.word, source.audio.currentData()
+    assert word != initial and word == bench.cables.devices[0]
+    assert audio == 1 and audio == bench.cables.audio[0]
+    errors = []
+
+    def choose(cancel):
+        dialog = app.activeModalWidget()
+        try:
+            assert isinstance(dialog, CardDialog)
+            assert dialog.keep.isChecked() and dialog.speed.currentData() == 2
+            dialog.path.setText(str(card))
+            if cancel:
+                QTimer.singleShot(0, dialog.cancel.click)
+            dialog.start.click()
+            if not cancel:
+                assert dialog.guest is not None, dialog.note.text()
+        except BaseException as exc:
+            errors.append(exc)
+            if dialog:
+                dialog.reject()
+
+    for cancel in (True, False):
+        QTimer.singleShot(100, lambda cancel=cancel: choose(cancel))
+        first.open_card.click()
+        if errors:
+            raise errors[0]
+        if cancel:
+            assert session.window is first and first.isVisible() and first.timer.isActive()
+            assert not bench.error
+    window = session.window
+    board = window.board
+    assert not board.driver and board.clock_divisor == 2
+    assert board.cables.devices[0] == word == window.inputs.source(0).word
+    assert board.cables.audio[0] == audio == window.inputs.source(0).audio.currentData()
+    assert light.light_status(board.video)["level"] == 1234
+    print("PASS  Cancel, gzip card, clock, HDMI settings and light sensor handoff", flush=True)
+    return board, window
+
+
+def main(programs=machine.PROGRAMS, *, picker=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -104,17 +166,26 @@ def main(programs=machine.PROGRAMS):
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as directory:
         work = Path(directory)
         card = create_card(work)
+        if picker:
+            packed = work / "bench card.img.gz"
+            with card.open("rb") as src, gzip.open(packed, "wb", compresslevel=1) as dest:
+                shutil.copyfileobj(src, dest, machine.COPY_CHUNK)
+            card.unlink()
+            card = packed
         before = card.stat()
         os.environ.update(XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory, XDG_CACHE_HOME=directory)
         from sim.desktop import Window, application
         app = application()
         with contextlib.ExitStack() as stack:
-            board = machine.Machine(stack, card, programs=programs)
-            window = Window(board)
-            window.mode.setText("CPU boot check  ·  Synthetic card")
-            window.show()
-            window.raise_()
-            window.activateWindow()
+            if picker:
+                board, window = through_picker(stack, app, programs, card)
+            else:
+                board = machine.Machine(stack, card, programs=programs)
+                window = Window(board)
+                window.mode.setText("CPU boot check  ·  Synthetic card")
+                window.show()
+                window.raise_()
+                window.activateWindow()
             try:
                 exercise(board, window)
             finally:
@@ -126,4 +197,6 @@ def main(programs=machine.PROGRAMS):
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
+    main(picker=parser.parse_args().picker)

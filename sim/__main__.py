@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .board import Bench
-from .machine import CLOCK_DIVISORS, Machine
+from .machine import CLOCK_DIVISORS, PROGRAMS, Machine
 
 
 def main():
@@ -21,24 +21,26 @@ def main():
         parser.error("--clock-divisor requires --card")
     if args.light is not None and not 0 <= args.light <= 4095:
         parser.error("Light level must be between 0 and 4095")
-    if args.card and not (Path(__file__).resolve().parents[1] / "build/engines/programs/SHA256SUMS").is_file():
+    if args.card and not (PROGRAMS / "SHA256SUMS").is_file():
         parser.error("Build the local CPU engines with 'make engines' first")
     if not args.card and not Bench.library.is_file():
         parser.error("Build the hardware driver with 'make bench' first")
     try:
-        from .desktop import Window, application
+        from .desktop import application
+        from .launcher import Session
     except ImportError as exc:
         parser.error(f"Install PySide6 including WebEngine and WebChannel. {exc}")
     try:
-        with contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as lifetime:
+            stack = lifetime.enter_context(contextlib.ExitStack())
             board = (Machine(stack, args.card, level=args.light, clock_divisor=args.clock_divisor) if args.card else
                      Bench(stack, level=args.light))
             app = application()
-            window = Window(board)
-            window.show()
+            session = Session(lifetime, board)
+            session.window.show()
             rc = app.exec()
-            if board.error:
-                print(board.error, file=sys.stderr)
+            if session.window.board.error:
+                print(session.window.board.error, file=sys.stderr)
                 return 1
             return rc
     except (OSError, ValueError, RuntimeError) as exc:

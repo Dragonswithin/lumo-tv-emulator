@@ -121,6 +121,11 @@ temporary card. It runs the same CPU launcher and display used by
 On a filesystem without copy-on-write, allow the same temporary space as
 for a local guest. The SmartCast wizard requires separate guest software.
 
+To exercise the graphical path, build the bench and engines and run
+`python3 -B -m tests.boot_check --picker`. This variant compresses the
+generated disk, checks cancellation and loads it through the bench. It
+also checks the transfer of HDMI settings and the sensor value.
+
 ## Local guest
 
 Use only a trusted, nonpersonal image you are entitled to run. The CPU
@@ -132,13 +137,21 @@ Files ending in `.gz` must contain a gzip copy of one full card. The
 launcher checks the expanded size and gzip checksum before starting any
 processors. It streams directly into the disposable session file.
 
+With the engines built, open `make run` and choose **Boot card…**.
+The dialog starts at half speed. The connected cables, source timings,
+audio modes and light sensor carry over by default. Clear the checkbox
+to boot without them. Cancelling or choosing an invalid image leaves
+the bench available. A successful boot replaces the bench in the app.
+
+The command line also accepts a local card.
+
 ```sh
 python3 -B -m sim --card /path/to/board.raw
 python3 -B -m sim --card /path/to/board.img.gz --clock-divisor 2
 ```
 
 If the emulated controller cuts power before startup completes, try
-`--clock-divisor 4`. The default is 1. Options 2, 4, 6, 8 and 16 allow
+`--clock-divisor 4`. The CLI default is 1. Options 2, 4, 6, 8 and 16 allow
 more host time per guest second. The ARM, both MIPS processors, controller
 and remote share the setting. A six-second hold at divisor 4 takes about
 24 seconds on the host. The controller still decides when to cut power.

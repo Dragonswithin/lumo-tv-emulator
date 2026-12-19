@@ -46,6 +46,10 @@ processors in QEMU with a C52 controller in uCsim. It can attempt a cold
 boot from a compatible raw or gzip-compressed card you have the right to use. The original
 file stays read-only. Closing the app discards the working copy.
 
+After building the engines, choose **Boot card…** on the bench. Select
+the file, guest speed and whether to keep the current virtual connections.
+You can cancel while the working copy is being prepared.
+
 Run `make check-boot` after [building the engines](docs/BUILD.md#cpu-engines)
 to boot an original test program without a TV image. It exercises all four
 ARM cores, both media processors, the C52, virtual IR, the rear Input

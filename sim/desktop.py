@@ -56,6 +56,9 @@ class Inputs(QFrame):
         self.sources = QStackedWidget()
         for i in range(5):
             source = Source(i)
+            if board.cables.devices[i] > 1:
+                source.select(board.cables.devices[i])
+            source.audio.setCurrentIndex(source.audio.findData(board.cables.audio[i]))
             source.changed.connect(lambda i=i: self.set_device(i, self.source(i).word))
             source.audio_changed.connect(lambda i=i: self.audio(i))
             self.sources.addWidget(source)
@@ -179,7 +182,7 @@ class Inputs(QFrame):
 
 
 class Window(QMainWindow):
-    def __init__(self, board):
+    def __init__(self, board, *, load_card=None):
         super().__init__()
         self.board = board
         self.current = None
@@ -204,6 +207,11 @@ class Window(QMainWindow):
         self.mode = label(mode, "state")
         restyle(self.mode, "on", True)
         header.addWidget(self.mode)
+        self.open_card = None
+        if load_card is not None:
+            self.open_card = button("Boot card…", "folder")
+            self.open_card.clicked.connect(load_card)
+            header.addWidget(self.open_card)
         self.show_ports = button("Ports", "ports")
         self.show_remote = button("Remote", "remote")
         for obj in (self.show_ports, self.show_remote):
