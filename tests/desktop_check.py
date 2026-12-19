@@ -150,8 +150,30 @@ def library_dialogs(window, root):
     yield
     slot.forget.trigger()
     assert not lib.entries() and moved.is_file()
+    folder = temp / "split card"
+    folder.mkdir()
+    for name, size in window.board.model.regions:
+        with (folder / name).open("xb") as output:
+            output.truncate(size)
+    assert slot.browse.menu() and not dialog.update_slot.browse.menu()
+    with patch("sim.launcher.QFileDialog.getExistingDirectory", return_value=str(folder)):
+        slot.browse_folder.trigger()
+    assert slot.location() == folder and dialog.start.isEnabled()
+    with patch("sim.launcher.choose_name", return_value="Split card"):
+        slot.save.click()
+    assert lib.entries()[0].path == str(folder)
+    relocated = folder.rename(temp / "moved card")
+    slot.select_saved()
+    assert not dialog.start.isEnabled() and "Locate" in dialog.note.text()
+    with patch("sim.launcher.QFileDialog.getExistingDirectory", return_value=str(relocated)):
+        slot.locate_folder.trigger()
+    assert slot.saved.currentText() == "Split card" and slot.location() == relocated
+    assert dialog.start.isEnabled() and lib.entries()[0].path == str(relocated)
+    yield
+    slot.forget.trigger()
+    assert not lib.entries() and relocated.is_dir()
     dialog.close()
-    print("PASS  Save privately, remember on request, locate and forget a moved card")
+    print("PASS  Save privately, remember on request, locate and forget moved files and card folders")
 
 
 def main(*, profiles=False, hdmi=False, library=False):

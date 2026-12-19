@@ -124,8 +124,8 @@ def check(tmp, *, cpu=False):
     source.rename(tmp / "moved")
     run(app / "desktop/lumo-tv-emulator", "--help", cwd=tmp)
     print("PASS  Independent launcher, unrelated files, symlink and changed file checks", flush=True)
-    test = "tests.boot_check" if cpu else "tests.desktop_check"
-    subprocess.run([sys.executable, "-B", "-m", test], cwd=app, env=env, check=True, timeout=30)
+    test = ["tests.boot_check", "--folder"] if cpu else ["tests.desktop_check"]
+    subprocess.run([sys.executable, "-B", "-m", *test], cwd=app, env=env, check=True, timeout=30)
     run(app / "install", "--remove", cwd=tmp)
     assert not (menu.exists() or app.exists())
     print("PASS  Preview removed from the temporary user profile")

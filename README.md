@@ -65,10 +65,10 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
 ## Bring your own firmware
 
-1. Select your TV and open **Firmware…**. Drop your files on the bench
+1. Select your TV and open **Firmware…**. Drop your card on the bench
    or browse for them. **Remember…** saves a name and path on your PC.
 2. Choose a complete card as your **Base card**. The first model takes
-   a raw, gzip or ZIP image, including [separate regions in one ZIP](docs/BUILD.md#a-card-in-separate-files).
+   a raw, gzip or ZIP image, or [separate regions in a folder or ZIP](docs/BUILD.md#a-card-in-separate-files).
    You can try any release built for that hardware.
 3. For a retail update, add the ZIP or UTV as a **USB update** alongside
    the compatible base card. The guest decides whether to install it.

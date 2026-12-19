@@ -93,7 +93,8 @@ Removing the preview also removes its verified engine copies.
 For an installed CPU check from a clean checkout, run `make preview`
 after building the engines. Then run `python3 -B -m tests.preview_check --cpu`.
 This uses a temporary profile, moves the extracted folder, boots a synthetic
-card through the installed engines and removes the test installation.
+card from a folder through the installed engines and removes the test
+installation. Allow 4 GB of free space in `/var/tmp` for the session.
 
 ## Tests
 
@@ -227,7 +228,7 @@ Speaker output remains unverified.
 ## Local guest
 
 Use only a trusted, nonpersonal image you are entitled to run. The CPU
-launcher expects a regular file with 3,964,141,568 uncompressed bytes
+launcher expects 3,964,141,568 uncompressed bytes
 in the virtual eMMC layout, in order of boot area 0 (2 MiB), boot area 1
 (2 MiB), RPMB space (512 KiB) and user area (3,866,624 KiB).
 The [model registry](../sim/profile.py) defines this order and size for
@@ -235,13 +236,13 @@ the M60-D1. The selected model also identifies the board backend, USB
 sockets and update format. Each new model requires working device and
 boot support in addition to its registry entry.
 
-Choose a raw card, a gzip copy of one card, or a ZIP containing a full
-card. ZIP members can be stored or deflated.
+Choose a raw card, a gzip copy of one card, a folder of card regions
+or a ZIP containing a full card. ZIP members can be stored or deflated.
 The launcher streams the card into the disposable session file and
 checks the expanded size and archive checksum before booting.
 It never extracts an archive tree.
 
-`python3 -B -m sim --model M60-D1 --check-firmware FILE` is a quick
+`python3 -B -m sim --model M60-D1 --check-firmware PATH` is a quick
 layout check. It reads headers and a small update selector if present.
 It also identifies a UTV file or a ZIP containing one UTV update.
 A retail update requires an already bootable, compatible base card.
@@ -250,8 +251,10 @@ check can prove that a particular build belongs to that TV or will run.
 
 ### A card in separate files
 
-If your image is split by storage region, place all regions together in
-one ZIP and choose that ZIP as **Base card**. The M60-D1 accepts either
+If your image is split by storage region, drop the folder on the bench
+or choose **Base card → Browse → Folder of card regions…**. The same
+folder works with `--card` and `--check-firmware`. You can also put
+the regions in one ZIP and select **Card file…**. The M60-D1 accepts either
 column of names below. The files may also have a `.bin`, `.img` or `.raw`
 extension. Use a consistent device number for Linux names.
 
@@ -262,11 +265,16 @@ extension. Use a consistent device number for Linux names.
 | `rpmb` | `mmcblk0rpmb` | 524,288 |
 | `user` | `mmcblk0` | 3,959,422,976 |
 
-Keep the four files in the same folder in the archive. The importer reads
-them in model order regardless of ZIP order and checks each size. It does
-not guess missing regions. Keep any USB update in a separate file.
-Use `python3 -B -m tests.boot_check --library` to try this with a generated
-card and a synthetic update after building the engines.
+Keep the four files together in one folder. The importer reads the
+regions in model order and checks each size. For a local folder, choose
+the directory directly containing the four regular files. The importer
+skips unrelated names, rejects links to regions and never searches
+subfolders. Use a folder with at most 512 entries. Keep any USB update
+in a separate file.
+
+After building the engines, run `python3 -B -m tests.boot_check --folder`
+to try a generated card folder. Use `--library` for a ZIP of the same
+regions and a synthetic update.
 
 ### USB updates
 
@@ -308,10 +316,9 @@ fields. Check the selected model and guest speed before booting.
 
 **Remember…** saves a label and absolute path under the current user's
 configuration directory in `LumoTV/firmware/`, separately for each TV
-model. Select a saved file to access **Manage → Rename…**, **Locate…**
-or **Forget**. After moving a file, choose **Locate…** and select its
-new location to keep the same label. Forgetting a file removes the reference
-even if the file moved. Opening a file once does not add it to the
+model. Select a saved entry to access **Manage**. You can rename it,
+locate a moved file or folder while keeping the same label, or forget
+the reference. Opening a file once does not add it to the
 library. Files are checked again at boot. Keep source files private.
 
 With the engines built, select **Boot card** or **Boot with USB**.

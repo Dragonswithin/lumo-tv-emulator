@@ -15,10 +15,10 @@ def main():
     parser.add_argument("--model", choices=profile.MODELS, type=str.upper, default=profile.DEFAULT.code,
                         help="Select the board before choosing your firmware")
     boot = parser.add_mutually_exclusive_group()
-    boot.add_argument("--firmware", type=Path, nargs="*", metavar="FILE",
+    boot.add_argument("--firmware", type=Path, nargs="*", metavar="PATH",
                       help="Open the library with up to one card and one update selected")
-    boot.add_argument("--card", type=Path, help="Run a disposable copy of a raw, gzip or ZIP card")
-    boot.add_argument("--check-firmware", type=Path, metavar="FILE",
+    boot.add_argument("--card", type=Path, help="Run a disposable copy of a raw, gzip or ZIP card or region folder")
+    boot.add_argument("--check-firmware", type=Path, metavar="PATH",
                       help="Identify a card or USB update without booting or saving it")
     boot.add_argument("--demo", action="store_true", help="Boot the interactive CPU and GPU demo without TV firmware")
     parser.add_argument("--update", type=Path, metavar="FILE",

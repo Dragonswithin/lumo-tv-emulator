@@ -17,7 +17,7 @@ def choose_name(parent, default):
     dialog = QInputDialog(parent)
     dialog.setObjectName("files")
     dialog.setWindowTitle("Save in firmware library")
-    dialog.setLabelText("Name for this file on this PC")
+    dialog.setLabelText("Library name on this PC")
     dialog.setTextValue(default[:72])
     dialog.setOkButtonText("Save")
     try:
@@ -52,6 +52,7 @@ class FileSlot(QFrame):
         super().__init__()
         self.owner = owner
         self.update = update
+        folders = not update and len(owner.bench.model.regions) > 1
         self.problem = ""
         types = "TV updates (*.zip *.utv)" if update else "TV cards (*.img *.raw *.bin *.gz *.zip)"
         self.filters = types + ";;All files (*)"
@@ -71,12 +72,15 @@ class FileSlot(QFrame):
         self.manage.setAccessibleName(f"Manage saved {kind.lower()}")
         menu = QMenu(self.manage)
         menu.addAction("Rename…").triggered.connect(self.remember)
-        self.locate_action = menu.addAction("Locate…")
+        self.locate_action = menu.addAction("Locate file…" if folders else "Locate…")
         self.locate_action.triggered.connect(self.locate)
+        if folders:
+            self.locate_folder = menu.addAction("Locate folder…")
+            self.locate_folder.triggered.connect(lambda: self.locate(folder=True))
         self.forget = menu.addAction("Forget")
         self.forget.triggered.connect(self.remove)
         self.manage.setMenu(menu)
-        self.manage.setToolTip("Rename, locate a moved file or forget this entry.")
+        self.manage.setToolTip("Rename, locate or forget this entry.")
         row.addWidget(self.manage)
         box.addLayout(row)
         row = layout(None, True, gap=8)
@@ -84,14 +88,22 @@ class FileSlot(QFrame):
         # Let the dialog classify file drops even over a text field.
         self.path.setAcceptDrops(False)
         self.path.setClearButtonEnabled(True)
-        self.path.setAccessibleName(kind + " file")
-        self.path.setPlaceholderText("Original update ZIP or .utv" if update else "Full TV card · Raw, gzip or ZIP")
+        self.path.setAccessibleName(kind + " location")
+        self.path.setPlaceholderText("Original update ZIP or .utv" if update else
+                                     "Full card file or folder of regions" if folders else "Raw, gzip or ZIP card")
         self.path.textChanged.connect(self.edited)
         self.path.editingFinished.connect(self.review)
         row.addWidget(self.path, 1)
-        self.browse = button("Browse…", "folder")
+        self.browse = button("Browse  ▾" if folders else "Browse…", "folder")
         self.browse.setAccessibleName(f"Browse for {kind.lower()}")
-        self.browse.clicked.connect(lambda: owner.choose(self))
+        if folders:
+            choices = QMenu(self.browse)
+            choices.addAction("Card file…").triggered.connect(lambda: owner.choose(self))
+            self.browse_folder = choices.addAction("Folder of card regions…")
+            self.browse_folder.triggered.connect(self.choose_folder)
+            self.browse.setMenu(choices)
+        else:
+            self.browse.clicked.connect(lambda: owner.choose(self))
         row.addWidget(self.browse)
         self.save = button("Remember…")
         self.save.setAccessibleName(f"Save {kind.lower()} to library")
@@ -111,7 +123,8 @@ class FileSlot(QFrame):
     def refresh(self, entries):
         self.saved.clear()
         matching = [entry for entry in entries if entry.update == self.update]
-        self.saved.addItem(f"Saved files ({len(matching)})", "")
+        kind = "updates" if self.update else "cards"
+        self.saved.addItem(f"Saved {kind} ({len(matching)})", "")
         for entry in matching:
             self.saved.addItem(entry.name, entry.path)
             self.saved.setItemData(self.saved.count() - 1, entry.path, Qt.ToolTipRole)
@@ -156,17 +169,28 @@ class FileSlot(QFrame):
             if name is not None:
                 self.owner.library.remember(name, path, update=self.update)
                 self.owner.reload_library()
-                self.owner.message("Saved a local reference. The file stays in its original location.")
+                self.owner.message("Saved the name and path on this PC.")
         except (OSError, ValueError, RuntimeError) as exc:
             self.owner.message(str(exc), warning=True)
 
-    def locate(self):
+    def folder_path(self):
+        return QFileDialog.getExistingDirectory(self, "Choose the folder containing all card regions", "",
+                                                 QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+
+    def choose_folder(self):
+        if path := self.folder_path():
+            self.owner.choose_paths([path])
+
+    def locate(self, *, folder=False):
         if not self.saved.currentData():
             return
         try:
             previous = library.Entry(self.saved.currentText(), self.saved.currentData(), self.update)
-            path, _ = QFileDialog.getOpenFileName(self, "Locate saved firmware", "", self.filters,
-                                                  options=QFileDialog.DontResolveSymlinks)
+            if folder:
+                path = self.folder_path()
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "Locate saved firmware", "", self.filters,
+                                                      options=QFileDialog.DontResolveSymlinks)
             if not path:
                 return
             entry = self.owner.library.locate(previous, path)
@@ -183,7 +207,7 @@ class FileSlot(QFrame):
                 if self.problem:
                     self.path.clear()
                 self.owner.reload_library()
-                self.owner.message("Removed from the library. The original file is unchanged.")
+                self.owner.message("Removed from the library. Original files are unchanged.")
         except (OSError, ValueError) as exc:
             self.owner.message(str(exc), warning=True)
 
@@ -210,7 +234,7 @@ class CardDialog(QDialog):
         model = self.bench.model
         row.addWidget(label(f"{model.title}   ·   {model.board}", "state"))
         box.addLayout(row)
-        note = label("Drop files here or browse. The library stores only names and paths on this PC.", "muted")
+        note = label("Drop a card or update here. The library saves only names and paths on this PC.", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         self.base = FileSlot(self, update=False)
@@ -336,7 +360,7 @@ class CardDialog(QDialog):
                 selected[slot] = path
             if from_slot and from_slot not in selected:
                 if from_slot.saved.currentData():
-                    raise ValueError("The saved file changed type. Choose Manage → Locate… to find the original.")
+                    raise ValueError("The saved item changed type. Use Locate under Manage to find the original.")
                 dest = next(iter(selected))
                 if dest.path.text() and dest.location() != selected[dest]:
                     raise ValueError("This belongs in the other field. Clear or replace that selection first.")
@@ -351,7 +375,7 @@ class CardDialog(QDialog):
         except (OSError, ValueError, RuntimeError) as exc:
             if from_slot:
                 missing = isinstance(exc, FileNotFoundError) and from_slot.saved.currentData()
-                from_slot.problem = ("Saved file missing. Choose Manage → Locate… to find it."
+                from_slot.problem = ("Saved location missing. Use Locate under Manage to find it."
                                      if missing else str(exc))
                 self.changed()
             else:

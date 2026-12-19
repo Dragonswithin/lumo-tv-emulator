@@ -17,6 +17,7 @@ from . import profile
 
 MAX_UPDATE = 1024 * profile.MIB
 MAX_DIRECTORY = profile.MIB
+MAX_ENTRIES = 512
 SELECTOR = "updatelogic.txt"
 
 
@@ -40,12 +41,12 @@ class Image:
 
 
 @contextlib.contextmanager
-def readonly(path):
+def readonly(path, *, dir_fd=None):
     """Hold the same regular file throughout the operation and check for edits."""
-    before = os.lstat(path)
+    before = os.lstat(path, dir_fd=dir_fd)
     if not stat.S_ISREG(before.st_mode):
-        raise ValueError("Choose a regular file. Links, folders and devices cannot be used.")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        raise ValueError("Choose a regular file. Links and devices cannot be used as card regions.")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     with os.fdopen(fd, "rb", buffering=0) as source:
         opened = os.fstat(fd)
         if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode):
@@ -71,7 +72,7 @@ def _directory(source, size):
         if len(record) != 56 or not record.startswith(b"PK\x06\x06"):
             raise ValueError("Unsupported ZIP64 directory.")
         disk, start, count, total, length, offset = struct.unpack_from("<2I4Q", record, 16)
-    if (disk or start or count != total or total > 512 or length > MAX_DIRECTORY
+    if (disk or start or count != total or total > MAX_ENTRIES or length > MAX_DIRECTORY
             or offset + length > end or at + 22 + comment != len(tail)):
         raise ValueError("Use a single, complete ZIP with the TV files.")
 
@@ -89,6 +90,15 @@ def _update(model, name, size, selector):
     return Image("UTV", size, name, selector)
 
 
+def _region_name(filename):
+    path = PurePosixPath(filename)
+    label = path.stem if path.suffix.lower() in (".img", ".raw", ".bin") else path.name
+    label = label.lower()
+    if device := re.fullmatch(r"(mmcblk[0-9]+)(boot0|boot1|rpmb)?", label):
+        return (path.parent, device[1]), device[2] or "user"
+    return (path.parent, ""), label
+
+
 def _regions(files, model):
     """Match a complete set by name, never by guessing the order of equal-sized regions."""
     if len(model.regions) < 2:
@@ -96,24 +106,18 @@ def _regions(files, model):
     expected = dict(model.regions)
     members = {}
     group = None
-    for entry in files:
-        path = PurePosixPath(entry.filename)
-        label = path.stem if path.suffix.lower() in (".img", ".raw", ".bin") else path.name
-        label = label.lower()
-        prefix = ""
-        if device := re.fullmatch(r"(mmcblk[0-9]+)(boot0|boot1|rpmb)?", label):
-            prefix = device[1]
-            label = device[2] or "user"
-        if label not in expected or entry.file_size == model.card_bytes:
+    for filename, size, source in files:
+        origin, label = _region_name(filename)
+        if label not in expected:
             continue
-        if group is not None and group != (path.parent, prefix):
-            raise ValueError("Keep all card regions from one device together in one ZIP folder.")
-        group = (path.parent, prefix)
+        if group is not None and group != origin:
+            raise ValueError("Keep all card regions from one device together in one folder.")
+        group = origin
         if label in members:
-            raise ValueError(f"Choose a ZIP with just one {label} region.")
-        if entry.file_size != expected[label]:
+            raise ValueError(f"Choose just one {label} region.")
+        if size != expected[label]:
             raise ValueError(f"Expected {expected[label]:,} bytes for the {model.code} {label} region.")
-        members[label] = entry
+        members[label] = source
     if not members:
         return ()
     if missing := [name for name in expected if name not in members]:
@@ -122,7 +126,7 @@ def _regions(files, model):
 
 
 class _CardReader:
-    """Forward-only reads can span two or more adjacent ZIP members."""
+    """Forward-only reads can span multiple adjacent card regions."""
 
     def __init__(self, streams):
         self.streams = deque(streams)
@@ -140,6 +144,43 @@ class _CardReader:
         return b"".join(chunks)
 
 
+@contextlib.contextmanager
+def _folder(path, before, model):
+    """Open only named regions in the chosen directory. Never descend or follow links."""
+    labels = dict(model.regions)
+    if len(labels) < 2:
+        raise ValueError(f"Use a full card file for {model.code}.")
+    with contextlib.ExitStack() as stack:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        directory = os.fstat(fd)
+        if not os.path.samestat(before, directory):
+            raise ValueError("The selected folder changed while opening it.")
+        files, seen = [], set()
+        with os.scandir(fd) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MAX_ENTRIES:
+                    raise ValueError("Choose a smaller folder containing just the card regions.")
+                if _region_name(entry.name)[1] not in labels:
+                    continue
+                if len(files) >= len(labels):
+                    raise ValueError("Choose a folder with one file per card region.")
+                source, size = stack.enter_context(readonly(entry.name, dir_fd=fd))
+                opened = os.fstat(source.fileno())
+                identity = opened.st_dev, opened.st_ino
+                if identity in seen:
+                    raise ValueError("Each card region needs a separate file.")
+                seen.add(identity)
+                files.append((entry.name, size, source))
+        regions = _regions(files, model)
+        if not regions:
+            raise ValueError(f"Select a {model.code} card folder containing " + ", ".join(labels) + ".")
+        yield Image("Region folder", model.card_bytes), _CardReader(regions)
+        if (directory.st_ctime_ns != os.fstat(fd).st_ctime_ns or
+                not os.path.samestat(directory, os.lstat(path))):
+            raise OSError("The selected card folder changed while being copied.")
+
+
 def _members(archive, model, card_size):
     files = []
     for entry in archive.infolist():
@@ -152,7 +193,7 @@ def _members(archive, model, card_size):
     cards = [e for e in files if e.file_size == card_size and not e.filename.lower().endswith(".utv")]
     updates = [e for e in files if e.filename.lower().endswith(".utv")]
     selectors = [e for e in files if PurePosixPath(e.filename).name.lower() == SELECTOR]
-    regions = _regions(files, model)
+    regions = _regions(((e.filename, e.file_size, e) for e in files if e.file_size != card_size), model)
     if (len(cards) + len(updates) + bool(regions) != 1 or len(selectors) > 1
             or (selectors and not updates)):
         raise ValueError("Choose a ZIP with one full card, one complete region set or one UTV update.")
@@ -178,6 +219,11 @@ def open_image(path, model=profile.DEFAULT):
     """Yield metadata and a bounded source. The caller consumes and checks the full stream at boot."""
     path = Path(path)
     card_size = model.card_bytes
+    before = os.lstat(path)
+    if stat.S_ISDIR(before.st_mode):
+        with _folder(path, before, model) as image:
+            yield image
+        return
     with readonly(path) as (source, size), contextlib.ExitStack() as stack:
         magic = os.pread(source.fileno(), 4, 0)
         suffix = path.suffix.lower()
@@ -201,7 +247,7 @@ def open_image(path, model=profile.DEFAULT):
                 info = Image("raw", card_size)
             elif size == dict(model.regions).get("user"):
                 raise ValueError(f"This matches the {model.code} user area alone. "
-                                 "Choose a complete card or a ZIP with all card regions.")
+                                 "Choose a complete card or a folder or ZIP with all card regions.")
             else:
                 raise ValueError(f"Expected a {card_size:,}-byte {model.code} card or a compatible update file.")
             yield info, reader

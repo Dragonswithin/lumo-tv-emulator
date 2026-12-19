@@ -610,7 +610,7 @@ def through_picker(lifetime, app, programs, card, package=None):
 
 
 def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False,
-         pause=False, hdmi=False):
+         pause=False, hdmi=False, folder=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -618,6 +618,18 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as directory:
         work = Path(directory)
         card = None if example else demo.create_card(work)
+        if folder:
+            # The synthetic guest only occupies the initial boot sectors.
+            parts = work / "card regions"
+            parts.mkdir()
+            for name, size in reversed(profile.DEFAULT.regions):
+                with (parts / name).open("xb") as region:
+                    if name == "boot0":
+                        with card.open("rb") as source:
+                            region.write(source.read(12 * 512))
+                    region.truncate(size)
+            card.unlink()
+            card = parts
         if picker:
             packed = work / "bench card.img.gz"
             with card.open("rb") as src, gzip.open(packed, "wb", compresslevel=1) as dest:
@@ -698,9 +710,10 @@ if __name__ == "__main__":
     variant.add_argument("--hdmi", action="store_true", help="Test five HDMI inputs, IR and scanout through the guest")
     variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
     variant.add_argument("--library", action="store_true", help="Load a zipped full card and a USB update together")
+    variant.add_argument("--folder", action="store_true", help="Boot a folder with separate card regions")
     parser.add_argument("--pause", action="store_true", help="Pause, resume and close with the CPUs stopped")
     args = parser.parse_args()
     if args.hdmi and args.pause:
         parser.error("Use --hdmi without --pause")
     main(picker=args.picker, example=args.demo, update=args.usb, library=args.library,
-         pause=args.pause, hdmi=args.hdmi)
+         pause=args.pause, hdmi=args.hdmi, folder=args.folder)

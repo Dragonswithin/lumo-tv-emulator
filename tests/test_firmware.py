@@ -122,6 +122,83 @@ class Images(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "user area"):
             firmware.inspect(path, model)
 
+    def test_card_folder_order_boundaries_and_disposable_writes(self):
+        model = replace(self.model, regions=(("boot0", 5), ("boot1", 5), ("rpmb", 2), ("user", 4)))
+        for index, names in enumerate((("boot0.img", "BOOT1.bin", "rpmb", "user.raw"),
+                                       ("mmcblk3boot0", "mmcblk3boot1", "mmcblk3rpmb", "mmcblk3"))):
+            folder = self.work / f"card {index}"
+            folder.mkdir()
+            files = dict(zip(names, (b"First", b"Other", b"12", b"Lumo")))
+            for name in reversed(names):
+                (folder / name).write_bytes(files[name])
+            (folder / "notes").mkdir()
+            (folder / "notes/boot0").write_bytes(b"other")
+            os.mkfifo(folder / "unrelated")
+            expected = b"FirstOther12Lumo"
+            with firmware.open_image(folder, model) as (info, reader):
+                self.assertEqual(info, firmware.Image("Region folder", len(expected)))
+                self.assertEqual(reader.read(11), expected[:11])
+                self.assertEqual(reader.read(), expected[11:])
+            with ExitStack() as session, patch.object(machine, "COPY_CHUNK", 7):
+                fd = machine.copy_card(session, folder, model=model)
+                self.assertEqual(os.read(fd, len(expected)), expected)
+                os.pwrite(fd, b"edited", 3)
+            self.assertEqual({name: (folder / name).read_bytes() for name in names}, files)
+
+    def test_card_folder_rejects_ambiguous_incomplete_and_indirect_regions(self):
+        model = replace(self.model, regions=(("boot0", 5), ("boot1", 5), ("rpmb", 2), ("user", 4)))
+        folder = self.work / "card"
+        folder.mkdir()
+        for name, size in model.regions:
+            (folder / name).write_bytes(bytes(size))
+        alias = self.work / "alias"
+        alias.symlink_to(folder)
+        with self.assertRaises(ValueError):
+            firmware.inspect(alias, model)
+        other = folder / "BOOT0.raw"
+        other.write_bytes(bytes(5))
+        with self.assertRaises(ValueError):
+            firmware.inspect(folder, model)
+        other.unlink()
+        part = folder / "boot1"
+        part.unlink()
+        with self.assertRaisesRegex(ValueError, "boot1"):
+            firmware.inspect(folder, model)
+        for kind in ("symlink", "hardlink", "pipe", "directory", "wrong size", "mixed"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    part.symlink_to(folder / "boot0")
+                elif kind == "hardlink":
+                    part.hardlink_to(folder / "boot0")
+                elif kind == "pipe":
+                    os.mkfifo(part)
+                elif kind == "directory":
+                    part.mkdir()
+                elif kind == "wrong size":
+                    part.write_bytes(bytes(4))
+                else:
+                    part = folder / "mmcblk1boot1"
+                    part.write_bytes(bytes(5))
+                with self.assertRaises(ValueError):
+                    firmware.inspect(folder, model)
+                if kind == "directory":
+                    part.rmdir()
+                else:
+                    part.unlink()
+
+    def test_card_folder_rejects_changes_during_the_copy(self):
+        model = replace(self.model, regions=(("primary", 4), ("secondary", 4)))
+        for swap in (False, True):
+            for name, _ in model.regions:
+                (self.work / name).write_bytes(b"demo")
+            with self.subTest(swap=swap), self.assertRaises(OSError):
+                with firmware.open_image(self.work, model) as (_, reader):
+                    self.assertEqual(reader.read(4), b"demo")
+                    if swap:
+                        (self.work / "primary").rename(self.work / "original")
+                    (self.work / "primary").write_bytes(b"new!")
+                    self.assertEqual(reader.read(4), b"demo")
+
     def test_update_selection(self):
         for text in (b"", b"example.utv", b"example.utv\r\n"):
             with self.subTest(text=text):
