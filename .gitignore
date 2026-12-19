@@ -23,6 +23,7 @@
 !/hardware/sx7*.patch
 !/native/
 !/native/bench.c
+!/native/gpu_bench.c
 !/native/router.c
 !/native/router-policy.h
 !/sim/

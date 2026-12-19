@@ -18,12 +18,18 @@ for file; do
         tests/*.c)   compiler=("${CC:-cc}" -std=c17) ;;
         *) echo "Pass test sources under tests/" >&2; exit 2 ;;
     esac
-    flags=(-O2 -Wall -Wextra -Werror)
+    # Each entry is one build of the test. Models shared by both boards run
+    # once as the SX7B board and once with the M60-D1 profile 488 define.
     case "$file" in
-        tests/sx7a_panel.c|tests/sx7a_vsync.c|tests/sx7b_flip.c|tests/sx7b_lamp.cpp)
-            flags+=(-DLUMO_SX7A_488) ;;
+        tests/sx7a_panel.c|tests/sx7a_vsync.c) builds=("-DLUMO_SX7A_488") ;;
+        tests/sx7b_flip.c|tests/sx7b_lamp.cpp|tests/sx7b_tiles.c) builds=("" "-DLUMO_SX7A_488") ;;
+        tests/sx7_mixer.c) builds=("-DLUMO_SX7B_DRAW" "-DLUMO_SX7B_DRAW -DLUMO_SX7A_488") ;;
+        *) builds=("") ;;
     esac
-    "${compiler[@]}" "${flags[@]}" "$file" -o "$tmp/model" -lm
-    "$tmp/model"
-    printf 'PASS  %s\n' "$file"
+    for build in "${builds[@]}"; do
+        read -ra defines <<< "$build"
+        "${compiler[@]}" -O2 -Wall -Wextra -Werror "${defines[@]}" "$file" -o "$tmp/model" -lm
+        "$tmp/model"
+        printf 'PASS  %s%s\n' "$file" "${build:+  $build}"
+    done
 done

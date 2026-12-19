@@ -104,7 +104,10 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   card handling and controller uploads. No guest image is used.
 - `tools/check-models.sh tests/sx7a_panel.c` builds and runs one C fixture.
   Omit the filename to include all C and C++ fixtures. A C++11 compiler
-  is required for the latter.
+  is required for the latter. Models shared by both boards run once as the
+  SX7B comparison board and once with the M60-D1 profile 488 define.
+- `make gpu-bench` times the M60-D1 graphics kernels and checks each
+  result. It is not part of `make check`.
 - `make check` runs these Python and native checks.
 - `make check-hdmi` sweeps every generated timing and color format on
   all five sockets with audio off and at each of the nine PCM settings.
