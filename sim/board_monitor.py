@@ -195,8 +195,10 @@ def _display(frame):
     return lines
 
 
-def _capture(wire, tone):
+def _capture(data):
     """The HDMI 5 converter and main receiver can both hold a lock."""
+    wire = data["sockets"]["cables"]
+    tone = data.get("tone")
     routed = wire.get("active")
     reports = {}
     if routed:
@@ -209,7 +211,7 @@ def _capture(wire, tone):
     for port, report in reports.items():
         if lines:
             lines.append("")
-        lines.extend(_input(wire, port, report, port == routed))
+        lines.extend(_input(data, port, report))
         if tone and tone.port == port == routed:
             if tone.interrupts:
                 lines.append(f"AV messages  {tone.interrupts}")
@@ -217,15 +219,25 @@ def _capture(wire, tone):
     return lines or ["Waiting for HDMI lock"]
 
 
-def _input(wire, port, report, routed):
+def _input(data, port, report):
+    sockets = data["sockets"]
+    wire = sockets["cables"]
     route = "Converter" if port == 5 else "Receiver"
     lines = [f"HDMI {port} · {route}"]
-    if routed:
+    selected = wire.get("route") == ("converter" if port == 5 else "main")
+    if port == wire.get("active"):
         lines.append("Routed to panel")
+    elif selected and report.get("sampled"):
+        lines.append("Selected · timing read")
+        if panel := data.get("panel"):
+            lines.append(f"Video cover   {panel.cover_name}")
+        lines.append("No HDMI picture")
     elif report.get("sampled"):
         lines.append("Sampled · no panel route")
     else:
         lines.append("Clock locked · awaiting read")
+    if selected and sockets.get("screen_off"):
+        lines.append("Screen off")
     if timing := report.get("cadence"):
         lines.extend([f'Input rate   {timing["hz"]:.3f} Hz',
                       f'Edges        {timing["edges"]}',
@@ -324,7 +336,7 @@ def describe(topic, data, usb):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"])
     if topic == "capture":
-        return _capture(data["sockets"]["cables"], data.get("tone"))
+        return _capture(data)
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":

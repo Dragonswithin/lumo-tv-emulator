@@ -143,6 +143,12 @@ first. Only the selected picture appears behind the graphics. Use
 it again to see the composed picture. This demo uses a small synthetic
 EDID. Its advertised modes do not establish a physical TV's capabilities.
 
+**Recent events** records each new timing read separately from the
+picture becoming active. The guest can read both inputs, select one
+and still leave a solid color over it. In that case **HDMI capture**
+shows **Selected · timing read**, the current cover and **No HDMI
+picture**. The other input can stay locked and available for sampling.
+
 On HDMI 5 the converter's input read counts only after the guest has
 consumed the complete timing reply. The header and payload may arrive
 in separate transfers. A skipped byte, an abandoned transfer or a new
@@ -291,6 +297,14 @@ color fills and transparent graphics again. An IR Power press at about
 190 host seconds led to C52-only standby at 223 seconds. The last
 storage sample showed 392,791 read operations, 92,142 writes and no
 reported transfer errors. The original compressed card was unchanged.
+
+With 1080p60 sources on HDMI 1 and HDMI 5, the guest read both sets of
+timings. Just after an HDMI 1 key press, every pixel on the 1080p overlay
+turned opaque black for about six host seconds while the converter
+reported red. The overlay then became transparent. After an HDMI 5 key
+press the converter selected that path but kept the video covered.
+Neither chart nor the setup wizard appeared before standby. No GPU passes
+or rejections were observed.
 
 At normal speed with no HDMI source, the controller dropped main power
 after 67 host seconds, before the first application watchdog request.

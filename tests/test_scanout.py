@@ -39,6 +39,16 @@ class Scanout(unittest.TestCase):
                      "Input path    Receiver", "HDMI routed   —"):
             self.assertIn(text, lines)
         self.assertNotIn("private", "\n".join(lines))
+        sockets["cables"].update(receiver=dict(port=1, sampled=True), converter=dict(port=5, sampled=True))
+        for route, heading in (("main", "HDMI 1 · Receiver"), ("converter", "HDMI 5 · Converter")):
+            sockets["cables"]["route"] = route
+            sockets["screen_off"] = route == "converter"
+            capture = board_monitor.describe("capture", data, ())
+            self.assertEqual(capture[:4], [heading, "Selected · timing read", "Video cover   Black",
+                                          "No HDMI picture"])
+            self.assertEqual(capture.count("Sampled · no panel route"), 1)
+            self.assertEqual("Screen off" in capture, sockets["screen_off"])
+            self.assertNotIn("Routed to panel", capture)
         data["panel"] = data["panel"]._replace(cover=0xff)
         self.assertIn("Video cover   Other", board_monitor.describe("panel", data, ()))
         self.assertEqual(board_monitor.describe("panel", dict(standby=True), ()), ["Standby · panel off"])

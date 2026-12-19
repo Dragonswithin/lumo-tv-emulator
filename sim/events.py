@@ -56,7 +56,12 @@ class Changes:
         observe("light", sensor is not None, "Light sensor attached", "Light sensor removed")
         observe("sample", bool(sensor and sensor["samples"]), "First light sample")
         observe("amp", bool(sockets["amplifier"]), "Amplifier configured")
-        port = sockets["cables"].get("active")
+        wire = sockets["cables"]
+        for path in ("receiver", "converter"):
+            if (report := wire.get(path)) and report.get("sampled"):
+                port = report["port"]
+                observe(path, (port, wire["devices"][port - 1]), f"HDMI {port} timing read")
+        port = wire.get("active")
         observe("hdmi", port, f"HDMI {port} active", "HDMI inactive")
         observe("blank", sockets["screen_off"], "Screen off", "Screen on")
         self.previous = current

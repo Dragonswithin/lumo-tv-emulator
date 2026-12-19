@@ -159,6 +159,8 @@ def check_receivers(board, window, wait, pixel, check_volume):
         if port == 0:
             wait(lambda: ready(port, mode), "receiver before selection")
             assert not wire().get("active") and window.current is None
+            wait(lambda: "HDMI 1 timing read" in controls.history.toPlainText(), "timing before selection")
+            assert "HDMI 1 active" not in controls.history.toPlainText()
         select(port)
         wait(lambda: ready(port, mode), f"HDMI {port + 1} guest capture")
         wait(lambda: window.current == (port + 1, signal.word), "converter output")
@@ -189,6 +191,8 @@ def check_receivers(board, window, wait, pixel, check_volume):
         print(f"PASS  HDMI {port+1}  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  "
               f'{sound["rate"]} Hz {sound["depth"]}-bit PCM', flush=True)
         if port == 0:
+            log = controls.history.toPlainText()
+            assert log.count("HDMI 1 timing read") == 1 and "HDMI 1 active" in log
             window.native.click()
             wait(lambda: "Source pixels" in window.status.text(), "native source inspection")
             assert window.panel.native and pixel(.5, .5) != "#ff8000"
