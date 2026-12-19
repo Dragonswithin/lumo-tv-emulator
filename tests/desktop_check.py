@@ -94,7 +94,67 @@ def hdmi_checks(window):
     print("PASS  HDMI 5 sampling, HDMI 2 cancellation, restored HDMI 1 and passive inspection")
 
 
-def main(*, profiles=False, hdmi=False):
+def library_dialogs(window, root):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+    from sim.launcher import CardDialog, card_saved
+    from sim.library import Library
+    temp = Path(root)
+    lib = Library(window.board.model)
+    card = temp / "card.img"
+    with card.open("wb") as output:
+        output.truncate(window.board.model.card_bytes)
+
+    def name():
+        box = QApplication.activeModalWidget()
+        assert isinstance(box, QInputDialog) and box.textValue() == card.name
+        box.setTextValue("Setup")
+        box.accept()
+
+    def confirm(save):
+        box = QApplication.activeModalWidget()
+        assert isinstance(box, QMessageBox) and box.defaultButton() == box.button(QMessageBox.Close)
+        if save:
+            QTimer.singleShot(75, name)
+            next(b for b in box.buttons() if box.buttonRole(b) == QMessageBox.ActionRole).click()
+        else:
+            box.close()
+
+    for save in (False, True):
+        QTimer.singleShot(75, lambda: confirm(save))
+        card_saved(window, card)
+        assert bool(lib.entries()) == save and card.exists()
+        yield
+    moved = card.rename(temp / "moved.img")
+    # Make the Boot button visible in a bench-only installation. No CPU is started.
+    (temp / "SHA256SUMS").touch()
+    dialog = CardDialog(window, temp)
+    dialog.show()
+    slot = dialog.base
+    slot.saved.setCurrentIndex(1)
+    slot.saved.activated.emit(1)
+    assert not dialog.start.isEnabled() and "Locate" in dialog.note.text()
+    yield
+    # An unrelated ZIP now at the old path must not become the user's USB update.
+    import zipfile
+    with zipfile.ZipFile(card, "w") as replacement:
+        replacement.writestr("example.utv", b"example")
+    slot.select_saved()
+    assert not dialog.start.isEnabled() and not dialog.update_slot.location()
+    assert "changed type" in dialog.note.text() and slot.saved.currentText() == "Setup"
+    with patch("sim.launcher.QFileDialog.getOpenFileName", return_value=(str(moved), "")):
+        slot.locate_action.trigger()
+    assert slot.saved.currentText() == "Setup" and slot.location() == moved
+    assert dialog.start.isEnabled() and not slot.problem
+    assert lib.entries()[0].path == str(moved)
+    yield
+    slot.forget.trigger()
+    assert not lib.entries() and moved.is_file()
+    dialog.close()
+    print("PASS  Save privately, remember on request, locate and forget a moved card")
+
+
+def main(*, profiles=False, hdmi=False, library=False):
     with contextlib.ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         os.environ.update(XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
@@ -242,7 +302,14 @@ def main(*, profiles=False, hdmi=False):
             dialog.deleteLater()
             print("PASS  Library-only view hides boot controls and explains the missing base")
 
-        steps = model_switch(session) if profiles else hdmi_checks(window) if hdmi else scenario()
+        if profiles:
+            steps = model_switch(session)
+        elif hdmi:
+            steps = hdmi_checks(window)
+        elif library:
+            steps = library_dialogs(window, tmp)
+        else:
+            steps = scenario()
         deadline = time.monotonic() + 9
 
         def step():
@@ -266,4 +333,5 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--profiles", action="store_true", help="Switch between synthetic board profiles")
     group.add_argument("--hdmi", action="store_true", help="Check HDMI routing, color and restoration")
+    group.add_argument("--library", action="store_true", help="Check saving and locating a firmware reference")
     raise SystemExit(main(**vars(parser.parse_args())))

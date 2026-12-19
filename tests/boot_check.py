@@ -212,11 +212,11 @@ def exercise(board, window, *, export=None, pause=False):
         from sim import firmware
         assert window.save_card.isEnabled()
         with (patch("sim.launcher.QFileDialog.getSaveFileName", return_value=(str(export), "")),
-              patch("sim.launcher.QMessageBox.information") as saved,
+              patch("sim.launcher.card_saved") as saved,
               patch("sim.launcher.QMessageBox.warning") as warning):
             window.save_card.trigger()
         warning.assert_not_called()
-        saved.assert_called_once()
+        saved.assert_called_once_with(window, export)
         assert window.timer.isActive() and board.standby
         with firmware.open_image(export, board.model) as (info, stream):
             assert info.format == "raw" and info.size == board.model.card_bytes

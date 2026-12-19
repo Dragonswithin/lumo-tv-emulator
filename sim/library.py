@@ -59,17 +59,31 @@ class Library:
             raise ValueError("Choose the file in the matching card or update field.")
         self._edit(item.path, item)
 
+    def locate(self, previous, path):
+        """Move one reference without editing either file or replacing another entry."""
+        path = Path(path).expanduser().absolute()
+        if firmware.inspect(path, self.model).update != previous.update:
+            raise ValueError("Select the same kind of file as the original.")
+        item = Entry(previous.name, str(path), previous.update)
+        self._edit(previous.path, item, previous=previous)
+        return item
+
     def forget(self, path):
         self._edit(str(path), None)
 
-    def _edit(self, key, item):
+    def _edit(self, key, item, *, previous=None):
         directory = self.path.parent
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            entries = [entry for entry in self.entries() if entry.path != key]
+            entries = self.entries()
+            if previous is not None and previous not in entries:
+                raise ValueError("This entry changed. Reopen the library to see its latest location.")
+            entries = [entry for entry in entries if entry.path != key]
             if item is not None:
+                if any(e.path == item.path for e in entries):
+                    raise ValueError("This file is already in the library. Choose a different file.")
                 if len(entries) >= 128:
                     raise ValueError("Forget an unused file before adding another.")
                 if any(e.name.casefold() == item.name.casefold() and e.update == item.update for e in entries):

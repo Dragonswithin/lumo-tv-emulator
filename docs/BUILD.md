@@ -108,6 +108,7 @@ card through the installed engines and removes the test installation.
   and disconnect. Leave the window in the foreground until it closes.
 - After `make bench`, use `python3 -B -m tests.desktop_check --hdmi` for
   a short visible check of color sampling, cancellation and input restoration.
+  Use `--library` instead to check saving a local reference and finding a moved card.
 
 ## CPU engines
 
@@ -261,8 +262,9 @@ fields. Check the selected model and guest speed before booting.
 
 **Remember…** saves a label and absolute path under the current user's
 configuration directory in `LumoTV/firmware/`, separately for each TV
-model. Select a saved file to access **Manage → Rename…** and
-**Manage → Forget**. Forgetting a file removes the reference
+model. Select a saved file to access **Manage → Rename…**, **Locate…**
+or **Forget**. After moving a file, choose **Locate…** and select its
+new location to keep the same label. Forgetting a file removes the reference
 even if the file moved. Opening a file once does not add it to the
 library. Files are checked again at boot. Keep source files private.
 
@@ -331,7 +333,9 @@ The file appears only after the copy completes. Existing files are
 never replaced. The copy contains the whole TV storage, including any
 settings or personal data. Keep it private.
 
-Open that file as a **Base card** in a new session. It starts from power
+Choose **Remember…** in the confirmation to add the new card to this
+model's library. Closing the confirmation leaves the copy on disk without
+creating a reference. Open that file as a **Base card** in a new session. It starts from power
 on. RAM, USB attachments and processor state are excluded. Saving a card
 cannot verify that the guest installed an update successfully. The
 **Remember…** button inside the firmware library just stores a filename

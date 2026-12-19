@@ -49,6 +49,34 @@ class LibraryTest(unittest.TestCase):
         self.lib.forget(self.update)
         self.assertEqual(self.lib.entries(), [])
 
+    def test_locate_preserves_name_and_kind(self):
+        self.lib.remember("Wizard", self.card, update=False)
+        previous, = self.lib.entries()
+        target = self.card.rename(self.root / "moved.img")
+        with self.assertRaisesRegex(ValueError, "same kind"):
+            self.lib.locate(previous, self.update)
+        self.assertEqual(self.lib.entries(), [previous])
+        result = self.lib.locate(previous, target)
+        self.assertEqual(result, replace(previous, path=str(target)))
+        self.assertEqual(self.lib.entries(), [result])
+        self.assertEqual(target.stat().st_size, profile.DEFAULT.card_bytes)
+        self.assertFalse(self.card.exists())
+
+    def test_locate_will_not_overwrite_another_reference_or_restore_a_deleted_one(self):
+        self.lib.remember("First", self.update, update=True)
+        previous, = self.lib.entries()
+        other = self.root / "new.utv"
+        other.write_bytes(b"sample")
+        self.lib.remember("Second", other, update=True)
+        before = self.lib.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "already"):
+            self.lib.locate(previous, other)
+        self.assertEqual(self.lib.path.read_bytes(), before)
+        self.lib.forget(self.update)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.lib.locate(previous, self.update)
+        self.assertEqual([item.name for item in self.lib.entries()], ["Second"])
+
     def test_name_and_save_failure_preserve_old_list(self):
         self.lib.remember("First", self.update, update=True)
         before = self.lib.path.read_bytes()

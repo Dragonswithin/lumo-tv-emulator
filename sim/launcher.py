@@ -13,11 +13,48 @@ from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
 
+def choose_name(parent, default):
+    dialog = QInputDialog(parent)
+    dialog.setObjectName("files")
+    dialog.setWindowTitle("Save in firmware library")
+    dialog.setLabelText("Name for this file on this PC")
+    dialog.setTextValue(default[:72])
+    dialog.setOkButtonText("Save")
+    try:
+        if dialog.exec() == QDialog.Accepted:
+            return dialog.textValue()
+    finally:
+        dialog.deleteLater()
+
+
+def card_saved(window, target):
+    box = QMessageBox(window)
+    box.setWindowTitle("Card saved")
+    box.setText("Open the new card as a base in Firmware. It includes all TV storage. Keep it private.")
+    box.setInformativeText("Remember saves a name and location on this PC.")
+    box.setStandardButtons(QMessageBox.Close)
+    box.setDefaultButton(QMessageBox.Close)
+    remember = box.addButton("Remember…", QMessageBox.ActionRole)
+    try:
+        box.exec()
+        if box.clickedButton() == remember:
+            name = choose_name(window, target.name)
+            if name is not None:
+                library.Library(window.board.model).remember(name, target, update=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        QMessageBox.warning(window, "Card saved, library unchanged", str(exc))
+    finally:
+        box.deleteLater()
+
+
 class FileSlot(QFrame):
     def __init__(self, owner, *, update):
         super().__init__()
         self.owner = owner
         self.update = update
+        self.problem = ""
+        types = "TV updates (*.zip *.utv)" if update else "TV cards (*.img *.raw *.bin *.gz *.zip)"
+        self.filters = types + ";;All files (*)"
         self.setObjectName("entry")
         box = layout(self, margins=(12, 9, 12, 12), gap=8)
         row = layout(None, True, gap=8)
@@ -34,10 +71,12 @@ class FileSlot(QFrame):
         self.manage.setAccessibleName(f"Manage saved {kind.lower()}")
         menu = QMenu(self.manage)
         menu.addAction("Rename…").triggered.connect(self.remember)
+        self.locate_action = menu.addAction("Locate…")
+        self.locate_action.triggered.connect(self.locate)
         self.forget = menu.addAction("Forget")
         self.forget.triggered.connect(self.remove)
         self.manage.setMenu(menu)
-        self.manage.setToolTip("Rename or forget this entry. The file stays in place.")
+        self.manage.setToolTip("Rename, locate a moved file or forget this entry.")
         row.addWidget(self.manage)
         box.addLayout(row)
         row = layout(None, True, gap=8)
@@ -47,7 +86,7 @@ class FileSlot(QFrame):
         self.path.setClearButtonEnabled(True)
         self.path.setAccessibleName(kind + " file")
         self.path.setPlaceholderText("Original update ZIP or .utv" if update else "Full TV card · Raw, gzip or ZIP")
-        self.path.textChanged.connect(self.changed)
+        self.path.textChanged.connect(self.edited)
         self.path.editingFinished.connect(self.review)
         row.addWidget(self.path, 1)
         self.browse = button("Browse…", "folder")
@@ -90,6 +129,10 @@ class FileSlot(QFrame):
         self.save.setVisible(index < 1 and bool(path))
         self.owner.changed()
 
+    def edited(self):
+        self.problem = ""
+        self.changed()
+
     def select_saved(self):
         self.path.setText(self.saved.currentData() or "")
         self.path.setCursorPosition(len(self.path.text()))
@@ -109,16 +152,27 @@ class FileSlot(QFrame):
                 self.owner.choose_paths([path], from_slot=self)
                 return
             default = self.saved.currentText() if self.saved.currentIndex() > 0 else (info.name or path.name)
-            dialog = QInputDialog(self)
-            dialog.setObjectName("files")
-            dialog.setWindowTitle("Save in firmware library")
-            dialog.setLabelText("Name for this file on this PC")
-            dialog.setTextValue(default[:72])
-            dialog.setOkButtonText("Save")
-            if dialog.exec() == QDialog.Accepted:
-                self.owner.library.remember(dialog.textValue(), path, update=self.update)
+            name = choose_name(self, default)
+            if name is not None:
+                self.owner.library.remember(name, path, update=self.update)
                 self.owner.reload_library()
                 self.owner.message("Saved a local reference. The file stays in its original location.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.owner.message(str(exc), warning=True)
+
+    def locate(self):
+        if not self.saved.currentData():
+            return
+        try:
+            previous = library.Entry(self.saved.currentText(), self.saved.currentData(), self.update)
+            path, _ = QFileDialog.getOpenFileName(self, "Locate saved firmware", "", self.filters,
+                                                  options=QFileDialog.DontResolveSymlinks)
+            if not path:
+                return
+            entry = self.owner.library.locate(previous, path)
+            self.problem = ""
+            self.path.setText(entry.path)
+            self.owner.reload_library()
         except (OSError, ValueError, RuntimeError) as exc:
             self.owner.message(str(exc), warning=True)
 
@@ -126,6 +180,8 @@ class FileSlot(QFrame):
         try:
             if path := self.saved.currentData():
                 self.owner.library.forget(path)
+                if self.problem:
+                    self.path.clear()
                 self.owner.reload_library()
                 self.owner.message("Removed from the library. The original file is unchanged.")
         except (OSError, ValueError) as exc:
@@ -234,13 +290,20 @@ class CardDialog(QDialog):
         self.note.setText(text)
         restyle(self.note, "warning", warning)
 
+    def can_start(self):
+        return (self.available and not self.loading and bool(self.base.path.text().strip())
+                and not self.base.problem and not self.update_slot.problem)
+
     def changed(self):
         base = bool(self.base.path.text().strip())
         update = bool(self.update_slot.path.text().strip())
         self.start.setText("Boot with USB" if update else "Boot card")
-        self.start.setEnabled(self.available and base and not self.loading)
+        problem = self.base.problem or self.update_slot.problem
+        self.start.setEnabled(self.can_start())
         self.example.setEnabled(self.available and self.backend.example is not None and not self.loading)
-        if update and not base:
+        if problem:
+            self.message(problem, warning=True)
+        elif update and not base:
             self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
         elif not self.available:
             self.message("You can organize files now. Select Remember to save a location for later.")
@@ -252,8 +315,7 @@ class CardDialog(QDialog):
                          "save a copy in standby.")
 
     def choose(self, slot):
-        filters = ("TV updates (*.zip *.utv)" if slot.update else "TV cards (*.img *.raw *.bin *.gz *.zip)")
-        paths, _ = QFileDialog.getOpenFileNames(self, "Choose TV files", "", filters + ";;All files (*)",
+        paths, _ = QFileDialog.getOpenFileNames(self, "Choose TV files", "", slot.filters,
                                                  options=QFileDialog.DontResolveSymlinks)
         if paths:
             self.choose_paths(paths)
@@ -273,18 +335,27 @@ class CardDialog(QDialog):
                     raise ValueError("Choose at most one base image and one update.")
                 selected[slot] = path
             if from_slot and from_slot not in selected:
+                if from_slot.saved.currentData():
+                    raise ValueError("The saved file changed type. Choose Manage → Locate… to find the original.")
                 dest = next(iter(selected))
                 if dest.path.text() and dest.location() != selected[dest]:
                     raise ValueError("This belongs in the other field. Clear or replace that selection first.")
                 from_slot.path.clear()
             for slot, path in selected.items():
+                slot.problem = ""
                 slot.path.setText(str(path))
                 slot.path.setCursorPosition(len(slot.path.text()))
             self.changed()
-            if not self.update_slot.path.text():
+            if not self.update_slot.path.text() and not self.base.problem:
                 self.message(info.description + "  ·  Compatibility will depend on the guest.")
         except (OSError, ValueError, RuntimeError) as exc:
-            self.message(str(exc), warning=True)
+            if from_slot:
+                missing = isinstance(exc, FileNotFoundError) and from_slot.saved.currentData()
+                from_slot.problem = ("Saved file missing. Choose Manage → Locate… to find it."
+                                     if missing else str(exc))
+                self.changed()
+            else:
+                self.message(str(exc), warning=True)
 
     def dragEnterEvent(self, event):
         if not self.loading and local_files(event):
@@ -355,7 +426,7 @@ class CardDialog(QDialog):
             self.meter.hide()
             for obj in controls:
                 obj.setEnabled(True)
-            self.start.setEnabled(self.available and bool(self.path.text().strip()))
+            self.start.setEnabled(self.can_start())
 
 
 class Session:
@@ -476,8 +547,7 @@ class Session:
             meter.deleteLater()
             if window.isVisible() and not guest.error:
                 window.timer.start()
-        QMessageBox.information(window, "Card saved", "Open this new file as a base card in Firmware. "
-                                "It includes the full TV storage. Keep it private.")
+        card_saved(window, target)
 
     def end_session(self):
         guest = self.window.board
