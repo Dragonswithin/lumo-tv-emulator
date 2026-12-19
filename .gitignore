@@ -18,6 +18,7 @@
 !/docs/HARDWARE.md
 !/hardware/
 !/hardware/lumo-*.c
+!/hardware/lab-hevc.c
 !/hardware/lumo-*.h
 !/hardware/lumo.mak
 !/hardware/sx7*.patch
