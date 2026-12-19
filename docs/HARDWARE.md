@@ -191,7 +191,7 @@ diagonals, fractional edges, clipping and color masks.
 
 ### Local boot observations
 
-Both runs used the same public engines and desktop, a disposable card,
+These runs used the public engines and desktop, a disposable card,
 the M60-D1 panel converter and `--clock-divisor 2`. No TV, network or
 account was connected. Each run started all processors from reset.
 
@@ -202,6 +202,14 @@ sent five watchdog requests. The viewer followed red, green, blue, black
 and white fills, eight primary flips and one overlay flip. Both sampled
 1080p layers were transparent. The setup wizard did not appear during
 this observation.
+
+In a longer run with the M60-D1 converter and an HDMI 1 test pattern,
+the stock installation read the 1080p timing, audio packet and PCM
+clock counters. The chart never reached the panel. The viewer showed
+color fills and transparent graphics again. An IR Power press at about
+190 host seconds led to C52-only standby at 223 seconds. The last
+storage sample showed 392,791 sector reads, 92,142 writes and no
+reported transfer errors. The original compressed card was unchanged.
 
 **Prepared offline checkpoint.** A separate private fixture had already
 completed factory initialization and used only its internal listener.

@@ -104,9 +104,10 @@ your current virtual connections.
   select any HDMI input to display it behind the diamond. Try the
   remote or rear volume keys and **Mute**. The meter follows the
   virtual amplifier controls. The demo is silent. Press **OK** for
-  a blue background, then **Input** below the screen for three color
-  bars. Press the rear
-  **Power** button twice, once for standby and once to wake.
+  a blue background, then **Input** below the screen or **Current
+  input → TV input list** on the remote for three color bars.
+  **Power** works on any screen, from the remote or the TV buttons.
+  Press once for standby and again to wake.
 - **Boot card** starts a disposable copy of your own compatible full
   card. You can cancel while the working copy is being prepared.
 

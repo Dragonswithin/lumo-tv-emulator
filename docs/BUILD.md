@@ -206,7 +206,8 @@ prompts and recovery from a missing compiler. The `--picker` variant
 compresses the generated disk, checks cancellation and loads it as a
 local card. It saves the changed card in standby and starts a fresh
 session from it. The saved copy keeps count 1 while the new session
-reads back count 2. Both variants check the transfer of HDMI settings and the sensor value.
+reads back count 2. Both variants check the transfer of HDMI settings
+and the sensor value.
 They also exercise the JSA1130 on the I²C bus and compare the guest's
 two-byte measurements with zero, full scale and the original setting.
 Rebuild older CPU engines to get the complete sensor readback.
@@ -219,6 +220,12 @@ TAS5707 oscillator trim, writes the controls over I²C and reads them
 back. The test compares this reply with the C52 mailbox, amplifier
 registers and remote meter. Changing the level while muted keeps both
 channels muted. The meter scales the control value to 0–100.
+
+The same test sends **Input** before and after **OK**, holds the rear
+**Power** contact through standby, then checks two more power cycles
+through the web remote. The C52 ignores early Input, samples the rear
+contact once per press and keeps decoding IR in standby. Only **Power**
+wakes the demo. The boot counter reaches 4 after the final wake.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the

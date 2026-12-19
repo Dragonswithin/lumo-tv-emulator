@@ -14,7 +14,7 @@ import zipfile
 
 from sim import board_monitor, demo, light, machine, profile, qmp, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
-from sim import sx7a_signals as signals
+from sim import sx7a_remote as ir, sx7a_signals as signals
 
 
 def counter(boots):
@@ -243,6 +243,7 @@ def check_diamond(pixels):
 
 
 def exercise(board, window, *, export=None, pause=False, hdmi=False):
+    from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
     def mailbox():
@@ -346,9 +347,13 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     def press(name, expected):
         page = window.remote.page()
         count = board.remote.transmitted
+        previous = ir.state(board.link)[0]
+        standby = board.standby
         clicked = [False]
+        selector = "" if name in ("power", "input") else ".pad "
         script = f"""(() => {{
-            const key = document.querySelector('.pad [data-key={name}]')
+            if ('{name}' === 'input') document.getElementById('input').click()
+            const key = document.querySelector('{selector}[data-key={name}]')
             if (!key || key.disabled) return false
             key.click()
             return true
@@ -366,7 +371,16 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             return False
 
         wait(try_click, f"web remote {name}")
-        wait(lambda: board.remote.transmitted == count + 1, f"IR transmission {name}")
+        if name == "power":
+            # A supply edge drops the queue before the end of a waveform.
+            # Check the C52's actual completion word on either edge.
+            def power_changed():
+                request, complete = ir.state(board.link)
+                return (request != previous and complete == request and board.standby != standby
+                        and window.remote.bridge.wake == board.standby)
+            wait(power_changed, "IR power transition")
+        else:
+            wait(lambda: board.remote.transmitted == count + 1, f"IR transmission {name}")
         frame = mailbox()[4:8]
         assert frame == expected, f"C52 received {frame.hex()} for {name}"
 
@@ -493,6 +507,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert amplifier(0x30, 0)
     if board.demo:
         check_volume()
+        press("input", b"\x04\xfb\x2f\xd0")
+        assert mailbox()[:3] == b"R\0\0" and window.panel.image.isNull()
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
     press("ok", b"\x04\xfb\x44\xbb")
     wait(lambda: window.panel.image.width() == 1920, "IR command and direct display")
@@ -530,7 +546,15 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert window.save_card in window.session_menu.actions() and not window.save_card.isEnabled()
     ticks = controller.clock_ticks(board.link)
     plugs = connections()
-    window.keys.buttons[keys.POWER].click()
+    power = window.keys.buttons[keys.POWER]
+    if board.demo:
+        QTest.mousePress(power, Qt.LeftButton)
+        wait(lambda: board.standby, "held Power")
+        QTest.qWait(450)
+        assert board.keypad.mask == keys.POWER and board.power == (1, 0)
+        QTest.mouseRelease(power, Qt.LeftButton)
+    else:
+        power.click()
     wait(lambda: board.standby and not board.keypad.mask, "standby and Power release")
     assert not window.pause.isEnabled()
     assert board.power == (1, 0) and board.tasks == {"mcu": original["mcu"]}
@@ -578,6 +602,22 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert board.usb.inserted() == set()
         print("PASS  Preserved USB media across wake and disconnected both drives", flush=True)
     print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
+    if board.demo:
+        assert window.keys.hint.text() == "ADC test"
+        press("ok", b"\x04\xfb\x44\xbb")
+        wait(lambda: window.panel.image.width() == 1920, "direct display after wake")
+        press("input", b"\x04\xfb\x2f\xd0")
+        wait(lambda: window.panel.overlay.isNull() and planes.switches(board.video)[0] & 3 == 2,
+             "web remote Input")
+        assert mailbox()[:3] == b"RIK" and pixel(.5, .5) == "#65adff"
+        for cycle in (2, 3):
+            press("power", b"\x04\xfb\x08\xf7")
+            assert board.power == (cycle, cycle-1) and board.tasks == {"mcu": original["mcu"]}
+            assert not window.remote.bridge.key("home") and pixel(.5, .5) == "#000000"
+            press("power", b"\x04\xfb\x08\xf7")
+            startup("IR wake")
+            assert board.power == (cycle, cycle) and connections() == plugs
+        print("PASS  Held rear Power, IR Input ordering and IR Power from bars and startup", flush=True)
     if pause:
         wait(window.pause.isEnabled, "pause after wake")
         window.pause.trigger()

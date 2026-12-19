@@ -533,6 +533,16 @@ pages.reset = ["Reset layout", () => {
   content.append(action("Cancel", back));
 }];
 pages.guide = ["Lumo Remote", () => {
+  if (config.demo) {
+    note("The CPU demo receives virtual infrared through the C52 controller.", "tip");
+    block("Orange diamond");
+    note("Choose an HDMI source under Current input. Try volume or mute, then press OK for the blue background.");
+    block("Color bars");
+    note("On the blue background choose Current input → TV input list, or press Input below the screen.");
+    block("Power");
+    note("Press Power on any screen for standby. Press it again to restart the demo.");
+    return;
+  }
   note("This remote sends virtual infrared. The test driver handles HDMI, Input, volume, mute, screen and power. Other keys exercise the receiver. Apps and menus need a guest OS.", "tip");
   for (const [title, body] of [
     ["Current input","Tap to choose a source. The meter shows the amplifier register scaled from 0 to 100."],

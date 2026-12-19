@@ -358,7 +358,7 @@ class Window(QMainWindow):
         self.native.toggled.connect(self.panel.inspect)
         footer.addWidget(self.native)
         viewer.addLayout(footer)
-        self.keys = KeyStrip(driver=board.driver)
+        self.keys = KeyStrip(driver=board.driver, demo=board.demo)
         self.keys.send.connect(board.keypad.command)
         middle.addWidget(self.keys)
         self.remote = WebRemote(self)
@@ -605,11 +605,11 @@ class Window(QMainWindow):
         self.panel.blank(board.screen_off or board.standby)
         if board.demo:
             if board.standby:
-                text = "TV buttons  ·  Press Power to wake"
+                text = "Remote or TV  ·  Press Power to wake"
             elif self.last and self.last[1]:
-                text = "TV buttons  ·  Press Input" if self.last[0] else "Remote  ·  Press OK or select HDMI"
+                text = "Remote or TV  ·  Press Input" if self.last[0] else "Remote  ·  Press OK or select HDMI"
             elif self.last and self.last[0]:
-                text = "TV buttons  ·  Press Power for standby"
+                text = "Remote or TV  ·  Press Power for standby"
         self.status.setText(status)
         self.activity.setText(text)
         restyle(self.status, "on", bool(self.current))

@@ -358,7 +358,7 @@ check_ok:
     ldr     r3, =RESULTS
     str     r2, [r3, #44]
 
-    /* A rear Input press is measured by the C52 on ADC channel 2. */
+    /* Wait for Input from the C52's ADC ladder or IR decoder. */
 1:  wait_frame
     ldr     r0, =MCU
     ldrb    r1, [r0, #0x32]
@@ -531,6 +531,10 @@ finished:
     .byte 0xe5,0xb1            /* MOV A,ADC_HI */
 .endm
 
+.macro jump52 target
+    .byte 0x02, (\target-controller) >> 8, (\target-controller) & 255
+.endm
+
 /* The virtual receiver drives P3.2 low for each mark. Time each high
  * space with Timer 0 in 16-bit mode. At 12 clocks per timer count
  * one NEC unit is 6912 counts, or 27 in TH0. */
@@ -567,17 +571,20 @@ load_ddc:
     .byte 0x90,0xfb,0x04,0x74,0x0f,0xf0
     .byte 0x43,0x80,0x07       /* ORL P0,#7 */
     .byte 0xd2,0x93            /* SETB P1.3 */
-    .byte 0x90,0xf8,0x03,0xe4,0xf0
+    .byte 0x90,0xf8,0x01,0xe4,0xf0   /* Clear OK, Input and HDMI on wake */
+    .byte 0xa3,0xf0,0xa3,0xf0
     .byte 0x90,0xf8,0x08,0xf0  /* Unmuted, attenuation 0x30 */
     .byte 0xa3,0x74,0x30,0xf0
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
     .byte 0x75,0x89,0x01       /* MOV TMOD,#1 */
     .byte 0x7a,0xff,0x7b,0     /* R2 = last ladder sample, R3 = divider */
+    sample_key
+    .byte 0xfd,0x7c,0          /* R5 = current power contact, R4 = stage */
 ir_wait:
-    .byte 0x30,0xb2,0x04       /* JNB P3.2,leader */
+    .byte 0x30,0xb2,0x05       /* JNB P3.2,leader */
     .byte 0xdb, (ir_wait - . - 1) & 0xff
-    .byte 0x80, (rear_volume - . - 1) & 0xff
+    jump52 rear_keys
     measure_space
     .byte 0x24,0x5e            /* ADD A,#-162 (leader space >= 6 units) */
     .byte 0x50                 /* JNC ir_wait */
@@ -605,8 +612,16 @@ ir_bit:
     .byte 0xe5,0x32,0x65,0x33  /* MOV A,cmd / XRL A,inverse */
     .byte 0xb4,0xff
     .byte (ir_wait - . - 1) & 0xff
-    .byte 0xe5,0x32,0xb4,0x44,0x02
-    .byte 0x80, (ir_ok - . - 1) & 0xff
+    /* Power works in every stage. Only Power can wake this program. */
+    .byte 0xe5,0x32,0xb4,0x08,3
+    jump52 power_toggle
+    .byte 0x30,0xb7, (ir_again - . - 1) & 0xff
+    .byte 0xb4,0x44,3
+    jump52 ir_ok
+    .byte 0xb4,0x2f,3
+    jump52 input_press
+    .byte 0xec,0x70, (ir_again - . - 1) & 0xff
+    .byte 0xe5,0x32
 ir_selection:
     /* Only commands 81..85 can change the input selection. */
     .byte 0xc3,0x94,0x81       /* CLR C / SUBB A,#0x81 */
@@ -614,8 +629,21 @@ ir_selection:
     .byte (ir_audio - . - 1) & 0xff
     .byte 0xe5,0x32,0x90,0xf8,0x03,0xf0
 ir_again:
-    .byte 0x80, (ir_wait - . - 1) & 0xff
+    jump52 ir_wait
+rear_keys:
+    /* Compare channel 2 against the previous contact. A held Power
+     * button must be released before it can toggle the supply again. */
+    sample_key
+    .byte 0x6d,0x60, (rear_volume - . - 1) & 0xff
+    .byte 0x6d,0xfd             /* XRL A,R5 / MOV R5,A */
+    .byte 0x70,3               /* JNZ check_input */
+    jump52 power_toggle
+    .byte 0x30,0xb7, (ir_again - . - 1) & 0xff
+    .byte 0xb4,0x3e, (rear_volume - . - 1) & 0xff
+    jump52 input_press
 rear_volume:
+    .byte 0x30,0xb7, (ir_again - . - 1) & 0xff
+    .byte 0xec,0x70, (ir_again - . - 1) & 0xff
     /* Sample SAR channel 3 once per 256 idle polls. Only a new
      * contact changes the level. Keep timing the IR frame in full. */
     .byte 0x75,0xf1,10,0x75,0xf1,11
@@ -645,29 +673,26 @@ ir_down:
     .byte 0x74,0xff
 ir_level:
     .byte 0xf0                 /* Publish the new byte */
-    .byte 0x80, (ir_again - . - 1) & 0xff
+ir_return:
+    jump52 ir_wait
 ir_ok:
-    .if rear_volume - ir_wait > 128
-    .error "C52 branch from ir_again to ir_wait is out of range"
+    .byte 0xec,0x70, (ir_return - . - 1) & 0xff
+    .byte 0x0c,0x90,0xf8,0x01   /* Advance to stage 1 and signal OK */
+    .byte 0x74,0x49,0xf0
+    .byte 0x80, (ir_return - . - 1) & 0xff
+input_press:
+    .byte 0xec,0xb4,1, (ir_return - . - 1) & 0xff
+    .byte 0x0c,0x90,0xf8,0x02   /* Advance to stage 2 and signal Input */
+    .byte 0x74,0x4b,0xf0
+    .byte 0x80, (ir_return - . - 1) & 0xff
+power_toggle:
+    .if ir_return - ir_again > 128
+    .error "C52 return branch out of range"
     .endif
-    .if ir_ok - ir_selection > 127
-    .error "C52 volume handler branch is out of range"
-    .endif
-    .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
-    .byte 0xa3,0x74,0x49,0xf0  /* INC DPTR / MOV A,#'I' / MOVX @DPTR,A */
-    sample_key
-    .byte 0xb4,0x3e,0xf5       /* CJNE A,#62,repeat sample until Input */
-    .byte 0xa3,0x74,0x4b,0xf0  /* INC DPTR / MOV A,#'K' / MOVX @DPTR,A */
-    sample_key
-    .byte 0x70,0xf6            /* JNZ, wait for Power */
+    .byte 0x20,0xb7,3          /* JB P3.7,power_off */
+    jump52 controller
     .byte 0xc2,0xb7            /* CLR P3.7 (standby) */
-    sample_key
-    .byte 0x60,0xf6            /* JZ, wait for release */
-    sample_key
-    .byte 0x70,0xf6            /* JNZ, wait for a second press */
-    .byte 0x90,0xf8,0x01       /* Clear the two events before wake */
-    .byte 0xe4,0xf0,0xa3,0xf0  /* CLR A / MOVX @DPTR,A / INC DPTR / MOVX @DPTR,A */
-    .byte 0x02,0x00,0x00       /* LJMP 0 (controller) */
+    jump52 ir_wait
 #include "../hardware/lumo-demo-sink.h"
 converter_sink:
     .byte 2,0xfe,3,20,5,5,1, 0,1,0,0

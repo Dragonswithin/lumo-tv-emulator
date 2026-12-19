@@ -25,9 +25,11 @@ class Bridge(QObject):
     pressed = Signal(str)
     notice = Signal(str)
 
-    def __init__(self, parent, model):
+    def __init__(self, parent, model, *, demo=False):
         super().__init__(parent)
         self.model = model
+        self.demo = demo
+        self.wake_buttons = ("power",) if demo else sx7a_remote.WAKE_BUTTONS
         self.preferences_key = f"remote/{model.code}"
         self.remote = self.pulse = None
         self.state = {}
@@ -49,7 +51,7 @@ class Bridge(QObject):
         except (TypeError, ValueError, RecursionError):
             prefs = handset.DEFAULTS
         return json.dumps(dict(model=self.model.code, inputs=handset.INPUTS, apps=handset.APPS,
-                               wakeButtons=sx7a_remote.WAKE_BUTTONS,
+                               demo=self.demo, wakeButtons=self.wake_buttons,
                                prefs=prefs, defaults=handset.DEFAULTS, maxText=MAX_TEXT))
 
     @Slot(str, result=bool)
@@ -73,7 +75,7 @@ class Bridge(QObject):
 
     @Slot(str, result=bool)
     def key(self, name):
-        if not self.remote or (self.wake and name not in sx7a_remote.WAKE_BUTTONS):
+        if not self.remote or (self.wake and name not in self.wake_buttons):
             return False
         if name == "power" and (self.remote.queue or time.monotonic() < self.power_after):
             return False
@@ -175,7 +177,7 @@ class WebRemote(QWebEngineView):
                        attr.LocalContentCanAccessFileUrls, attr.LocalContentCanAccessRemoteUrls,
                        attr.NavigateOnDropEnabled):
             page.settings().setAttribute(option, False)
-        self.bridge = Bridge(self, parent.board.model)
+        self.bridge = Bridge(self, parent.board.model, demo=parent.board.demo)
         self.channel = QWebChannel(self)
         self.channel.registerObject("remote", self.bridge)
         page.setWebChannel(self.channel)

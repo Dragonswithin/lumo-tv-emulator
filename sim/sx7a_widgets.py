@@ -362,9 +362,10 @@ class KeyStrip(QFrame):
 
     send = Signal(bytes)
 
-    def __init__(self, *, driver=False):
+    def __init__(self, *, driver=False, demo=False):
         super().__init__()
         self.driver = driver
+        self.demo = demo
         self.setObjectName("keyStrip")
         self.mask = 0
         self.live = False
@@ -400,8 +401,9 @@ class KeyStrip(QFrame):
             self.wire(obj, mask)
             self.buttons[mask] = obj
             row.addWidget(obj)
-        self.buttons[keys.INPUT].setToolTip("Cycle HDMI inputs." if self.driver else
-                                              "Tap for inputs. Holding Input can reopen setup.")
+        self.buttons[keys.INPUT].setToolTip("Cycle HDMI inputs." if driver else
+                                           "Show color bars after OK." if demo else
+                                           "Tap for inputs. Holding Input can reopen setup.")
         combo = layout(right, gap=8)
         captions = layout(None, True)
         captions.addWidget(label("Hold together", "section"))
@@ -444,7 +446,7 @@ class KeyStrip(QFrame):
     def combination(self):
         mask = self.chord.currentData()
         reset = mask == keys.INPUT | keys.DOWN
-        if self.driver:
+        if self.driver or self.demo:
             reset = False
             text = "ADC test"
             detail = "Closes both contacts. Setup actions require a guest OS."
