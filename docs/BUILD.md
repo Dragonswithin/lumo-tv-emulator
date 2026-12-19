@@ -156,6 +156,17 @@ the previous build stays in place. If `build/engines` contains extra
 files or local modifications, move that directory to a safe location
 before rebuilding. Reopen the app to use the new engines.
 
+### Code-entry observations
+
+The ARM engine can report when the guest first runs chosen code pages,
+for research tools that study a particular stock OS. Before QEMU starts,
+set `LUMO_SX7_MARKERS` to a text file with one `M <offset> <sha256> <kind>`
+line per marker and optional `T <name> <offset>` lines for the Turing
+counters. See [`hardware/lumo-markers.h`](../hardware/lumo-markers.h)
+for the format and the observation page layout. The project ships no
+table and the app never sets the variable, so normal sessions generate
+no observation code. A malformed table stops the machine.
+
 ## Firmware-free boot check
 
 After building the CPU engines, install Clang and LLVM with ARM and MIPS

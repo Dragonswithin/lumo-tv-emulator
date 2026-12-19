@@ -1,0 +1,11 @@
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6606,0 +6607,2 @@
++#include "hw/misc/lumo-execution.h"
++
+@@ -6612,0 +6615,2 @@
++
++    sx7b_observe_entry(dc, env);
+@@ -6706,0 +6711,2 @@
++
++    sx7b_observe_entry(dc, env);

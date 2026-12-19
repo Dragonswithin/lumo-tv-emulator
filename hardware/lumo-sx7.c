@@ -3,7 +3,10 @@
 /* Experimental Sigma TRIX-SX7 machine for an isolated QEMU build. */
 #include "qemu/osdep.h"
 #include "hw/misc/lumo-bus.h"
+#include "hw/misc/lumo-polls.h"
+#include "hw/misc/lumo-markers.h"
 #include "hw/misc/lumo-otp.h"
+#include "hw/misc/lumo-turing.h"
 #include "qapi/error.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
@@ -34,6 +37,11 @@
 #include "hw/misc/lumo-2d.h"
 #ifdef LUMO_SX7B_DRAW
 uint8_t *sx7b_observation_page;
+/* Set only when the host opts in before boot (SX7A_TLS_ACTIVE == 1). */
+uint8_t *sx7a_tls_page;
+SX7BMarker sx7b_markers[SX7B_MARKER_LIMIT];
+unsigned sx7b_marker_count;
+unsigned sx7a_turing_offset[4];
 #include "hw/misc/lumo-amp.h"
 #include "hw/misc/lumo-frcx.h"
 #include "hw/misc/lumo-gmac.h"
@@ -63,6 +71,7 @@ typedef struct {
     uint8_t *video;
     uint32_t lamp;
     SX7Amp amp;
+    SX7ATuring turing;
     SX7Frcx frcx;
     SX7GMAC ethernet;
     SX7Light light;
@@ -171,6 +180,9 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
     uint32_t reg = IO_BASE + offset;
     sx7a_mixer_access(s, reg);
     uint32_t value = sx7_get(s->registers, reg, size);
+    unsigned cpu = current_cpu ? current_cpu->cpu_index : 4;
+    sx7a_count_poll(sx7a_tls_page, reg, cpu);
+    value |= sx7a_turing_access(&s->turing, sx7a_tls_page, reg, size, false, cpu);
     if (reg - SX7_OTP_ARM < 0x40) {
         sx7_otp_read(s->video, reg - SX7_OTP_ARM, current_cpu ? current_cpu->cpu_index : 5, size);
     }
@@ -263,9 +275,11 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     uint32_t reg = IO_BASE + offset;
     sx7a_mixer_access(s, reg);
     unsigned cpu = current_cpu ? current_cpu->cpu_index : 5;
+    value &= ~(uint64_t)sx7a_turing_access(&s->turing, sx7a_tls_page, reg, size, true, cpu);
     if (reg - SX7_OTP_ARM < 0x40) {
         bool handled = sx7_otp_write(s->registers, s->video, reg, SX7_OTP_ARM,
                                      cpu, size, value);
+        sx7a_turing_otp(&s->turing, sx7a_tls_page, cpu);
         if (handled) {
             return;
         }
@@ -559,6 +573,8 @@ static void sx7_common(MachineState *ms, bool installer)
 #ifdef LUMO_SX7B_DRAW
     s->video = sx7_backend("/objects/sx7video", MiB);
     sx7b_observation_page = s->video;
+    sx7a_tls_page = s->video[SX7A_TLS_ACTIVE] == 1 ? s->video : NULL;
+    sx7_markers_load();
     sx7_lan_init(&s->ethernet, memory_region_get_ram_ptr(ms->ram), s->irq);
 #endif
     if (!installer) {
