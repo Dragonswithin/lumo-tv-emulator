@@ -6,7 +6,7 @@ import contextlib
 from pathlib import Path
 import sys
 
-from . import backends, firmware, profile
+from . import backends, engines, firmware, profile
 from .machine import CLOCK_DIVISORS
 
 
@@ -53,7 +53,7 @@ def main():
     if args.demo and backend.example is None:
         parser.error("No demo is available for the selected model")
     if cpu and not (backend.programs / "SHA256SUMS").is_file():
-        parser.error("Build the local CPU engines with 'make engines' first")
+        parser.error("Booting requires CPU engines. " + engines.setup_hint())
     if not cpu and not backend.bench.library.is_file():
         parser.error("Build the hardware driver with 'make bench' first")
     try:

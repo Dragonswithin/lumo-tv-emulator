@@ -30,8 +30,8 @@ the bench library. The web remote saves layout preferences under
 The preview lets someone run the bench without a compiler or source
 checkout. The destination PC needs x86-64 Linux with glibc, Python 3.11+
 and the PySide6 components listed above. The archive has no CPU engine
-binaries, TV software or settings. For card mode, use the source build
-with the [optional engines](#cpu-engines).
+binaries, TV software or settings. To run a card or the CPU demo, add
+locally built engines to the same app.
 
 ### Build an archive
 
@@ -67,6 +67,33 @@ validation.
 The preview and source shortcut share a launcher ID. Use `make uninstall`
 in the original checkout to retire its shortcut before installing the
 preview. The installer refuses to replace a different shortcut.
+
+### Add CPU support to the same app
+
+Check the [engine build requirements](#cpu-engines). In the extracted
+preview folder, run the following commands. Keep the installed directory
+free of build files.
+
+```sh
+make fetch
+JOBS=4 make engines
+./install --with-engines
+```
+
+This works on a first install or an existing preview of the same revision.
+Reopen the app and choose **Firmware…**. An installation from a source
+checkout already uses the engines from that checkout.
+
+The installer reads four known build outputs, checks their local hashes
+and records what it copied. Build the engines yourself from the matching
+sources. A checksum check only detects a difference from the local manifest.
+Cards, unlisted files and downloaded archives stay out of the installation.
+Removing the preview also removes its verified engine copies.
+
+For an installed CPU check from a clean checkout, run `make preview`
+after building the engines. Then run `python3 -B -m tests.preview_check --cpu`.
+This uses a temporary profile, moves the extracted folder, boots a synthetic
+card through the installed engines and removes the test installation.
 
 ## Tests
 

@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
-from . import backends, firmware, library, light, machine, profile, sx7a_cables as cables
+from . import backends, engines, firmware, library, light, machine, profile, sx7a_cables as cables
 from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
@@ -181,9 +181,9 @@ class CardDialog(QDialog):
         self.note.setMinimumHeight(42)
         box.addWidget(self.note)
         if not self.available:
-            missing = label("The library works without CPU engines. To boot, run make fetch and make engines "
-                            "in the source checkout.", "status")
+            missing = label("Booting requires CPU engines. " + engines.setup_hint(), "status")
             missing.setWordWrap(True)
+            missing.setTextInteractionFlags(Qt.TextSelectableByMouse)
             restyle(missing, "warning", True)
             box.addWidget(missing)
         self.meter = QProgressBar()

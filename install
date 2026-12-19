@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -BEP
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Install the extracted hardware preview for this user or remove the matching build."""
+"""Install the preview with optional local CPU engines or remove the matching app."""
 
 import argparse
 import ctypes
@@ -15,7 +15,12 @@ SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE / "tools"))
 from shortcut import APP_ID, data_root, launcher
 
+sys.path.insert(0, str(SOURCE))
+from sim import engines
+
 MANIFEST = "PREVIEW.sha256"
+ENGINES = Path("build/engines")
+RECEIPT = "LOCAL.sha256"
 
 
 def read_manifest():
@@ -33,7 +38,7 @@ def read_manifest():
             raise ValueError("Invalid preview path")
         files[name] = digest
     required = {"REVISION", "LICENSE", "install", "tools/shortcut.py", "desktop/lumo-tv-emulator",
-                "build/bench.so", "sim/__main__.py", "sim/sx7a_icon.svg"}
+                "build/bench.so", "sim/__main__.py", "sim/engines.py", "sim/sx7a_icon.svg"}
     if not required <= files.keys():
         raise ValueError("Incomplete preview")
     files[MANIFEST] = hashlib.sha256(data).hexdigest()
@@ -49,33 +54,73 @@ def checked(path, expected):
     return data
 
 
+def local_build(root, files):
+    """Include only the fixed build products, never source caches or user media."""
+    programs = engines.load(root / ENGINES / "programs")
+    sums = engines.checksums(programs)
+    version = files[MANIFEST].encode("ascii")
+    receipt = hashlib.sha256(version + sums).hexdigest().encode("ascii") + b"\n"
+    return {**{"programs/" + name: data for name, data in programs.items()},
+            "programs/SHA256SUMS": sums, RECEIPT: receipt}
+
+
+def add_engines(target, payload):
+    directory = target / ENGINES
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix=".lumo-cpu-") as folder:
+        stage = Path(folder) / "engines"
+        (stage / "programs").mkdir(mode=0o700, parents=True)
+        for name, data in payload.items():
+            path = stage / name
+            path.write_bytes(data)
+            path.chmod(0o500 if path.name in engines.ENGINE_NAMES[1:] else 0o400)
+            checked(path, hashlib.sha256(data).hexdigest())
+        if directory.exists() or directory.is_symlink():
+            raise ValueError("Local CPU files already exist. Leaving them unchanged.")
+        stage.rename(directory)
+
+
 def verify_copy(target, files):
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError("Expected an ordinary installation directory.")
     paths = {target / name for name in files}
     folders = {path.parent for path in paths} - {target}
-    if (target.is_symlink() or not target.is_dir() or set(target.rglob("*")) != paths | folders
+    directory = target / ENGINES
+    receipt = None
+    if directory.exists():
+        local = local_build(target, files)
+        receipt = local[RECEIPT]
+        checked(directory / RECEIPT, hashlib.sha256(receipt).hexdigest())
+        paths.update(directory / name for name in local)
+        folders.update((directory, directory / "programs"))
+    if (set(target.rglob("*")) != paths | folders
             or any(p.is_symlink() or not p.is_dir() for p in folders)):
         raise ValueError(f"Unexpected contents at {target}. Files have been left in place.")
     for name, digest in files.items():
         checked(target / name, digest)
-    return paths, folders
+    return paths, folders, receipt
 
 
 def remove_copy(target, files):
-    paths, folders = verify_copy(target, files)
+    paths, folders, _ = verify_copy(target, files)
     launcher(target, remove=True)
     for path in paths:
         path.unlink()
-    for folder in folders:
+    for folder in sorted(folders, key=lambda p: len(p.parts), reverse=True):
         folder.rmdir()
     target.rmdir()
 
 
-def install_copy(target, files):
+def install_copy(target, files, *, with_engines):
     # A complete release is staged next to its destination. Nothing else in
     # the unpacked folder (including any local cards) is part of the app.
     launcher(target, check_only=True)
+    payload = local_build(SOURCE, files) if with_engines else None
     if target.exists() or target.is_symlink():
-        verify_copy(target, files)
+        _, _, installed = verify_copy(target, files)
+        if payload and installed and installed != payload[RECEIPT]:
+            raise ValueError("A different local CPU build is installed. Remove that preview first.")
+        if payload and not installed:
+            add_engines(target, payload)
         launcher(target)
         return
     target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -87,6 +132,8 @@ def install_copy(target, files):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             dest.chmod(0o755 if (SOURCE / name).stat().st_mode & 0o100 else 0o644)
+        if payload:
+            add_engines(stage, payload)
         verify_copy(stage, files)
         ctypes.CDLL(str(stage / "build/bench.so"))
         stage.rename(target)
@@ -99,7 +146,10 @@ def install_copy(target, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--remove", action="store_true", help="Remove this preview and its launcher")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--remove", action="store_true", help="Remove this preview and its launcher")
+    action.add_argument("--with-engines", action="store_true",
+                        help="Include the CPU engines built with make engines in this folder")
     args = parser.parse_args()
     try:
         files = read_manifest()
@@ -111,7 +161,7 @@ def main():
                 launcher(target, remove=True)
         else:
             from PySide6 import QtSvg, QtWebChannel, QtWebEngineWidgets
-            install_copy(target, files)
+            install_copy(target, files, with_engines=args.with_engines)
             print(f"Installed Lumo TV Emulator in {target}")
     except (ImportError, ValueError, OSError) as exc:
         parser.error(str(exc))

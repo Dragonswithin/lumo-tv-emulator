@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check the archive, the per-user installation and a visible bench in a temporary profile."""
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 
 from tools.preview import ROOT, MANIFEST, git
 from tools.shortcut import APP_ID, shortcut
+from sim import engines
 
 
 def unpack(directory):
@@ -40,7 +42,7 @@ def unpack(directory):
     return source
 
 
-def check(tmp):
+def check(tmp, *, cpu=False):
     source = unpack(tmp)
     data = tmp / "user data"
     env = dict(os.environ, XDG_DATA_HOME=str(data), XDG_CONFIG_HOME=str(tmp / "settings"),
@@ -60,6 +62,8 @@ def check(tmp):
     run("./install", fails=True)
     assert not app.exists() and menu.read_text() == "existing"
     menu.unlink()
+    run("./install", "--with-engines", fails=True)
+    assert not (menu.exists() or app.exists())
     library = source / "build/bench.so"
     library.rename(source / "saved")
     library.symlink_to(source / "saved")
@@ -87,11 +91,41 @@ def check(tmp):
     run("./install", "--remove", fails=True)
     assert menu.is_file() and logo.read_bytes() == b"changed"
     logo.write_bytes(original)
+    # Even when the CPU build is present, copying it is opt-in. Only the
+    # four named outputs and their manifest may follow the app.
+    local = source / "build/engines/programs"
+    local.mkdir(parents=True)
+    binaries = engines.load() if cpu else {name: b"inert test" + name.encode() for name in engines.ENGINE_NAMES}
+    for name, data in binaries.items():
+        (local / name).write_bytes(data)
+    (local / "SHA256SUMS").write_bytes(engines.checksums(binaries))
+    (local / marker).touch()
+    installed = app / "build/engines/programs"
+    run("./install")
+    assert not installed.exists()
+    bad = local / "ucsim_51"
+    bad.write_bytes(b"modified")
+    run("./install", "--with-engines", fails=True)
+    assert not installed.exists()
+    bad.write_bytes(binaries[bad.name])
+    run("./install", "--with-engines")
+    run("./install", "--with-engines")
+    assert not (installed / marker).exists() and engines.load(installed) == binaries
+    (installed / bad.name).chmod(0o700)
+    (installed / bad.name).write_bytes(b"changed")
+    run(app / "install", "--remove", fails=True)
+    assert menu.exists() and (installed / bad.name).read_bytes() == b"changed"
+    (installed / bad.name).write_bytes(binaries[bad.name])
+    run("./install", "--remove")
+    assert not (menu.exists() or app.exists()) and bad.exists()
+    run("./install", "--with-engines")
+    assert engines.load(installed) == binaries
+    print("PASS  Local CPU opt-in, upgrade, checksums, unexpected file and removal guards", flush=True)
     source.rename(tmp / "moved")
     run(app / "desktop/lumo-tv-emulator", "--help", cwd=tmp)
     print("PASS  Independent launcher, unrelated files, symlink and changed file checks", flush=True)
-    subprocess.run([sys.executable, "-B", "-m", "tests.desktop_check"], cwd=app, env=env,
-                   check=True, timeout=25)
+    test = "tests.boot_check" if cpu else "tests.desktop_check"
+    subprocess.run([sys.executable, "-B", "-m", test], cwd=app, env=env, check=True, timeout=30)
     run(app / "install", "--remove", cwd=tmp)
     assert not (menu.exists() or app.exists())
     print("PASS  Preview removed from the temporary user profile")
@@ -100,5 +134,7 @@ def check(tmp):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpu", action="store_true", help="Exercise the installed app with a real local CPU build")
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as folder:
-        check(Path(folder))
+        check(Path(folder), **vars(parser.parse_args()))

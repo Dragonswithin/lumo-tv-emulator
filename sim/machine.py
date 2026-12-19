@@ -4,7 +4,6 @@
 import contextlib
 import fcntl
 import gzip
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -12,26 +11,13 @@ import tempfile
 
 from . import firmware, light, media, process, profile, sx7_controller as controller, usb
 from .board import Board
+from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
 from .sx7b_display import converter_output, graphics_activity, scanout_map
 
 CARD_BYTES = profile.DEFAULT.card_bytes
 COPY_CHUNK = 4 * profile.MIB
 CLOCK_DIVISORS = (1, 2, 4, 6, 8, 16)  # hardware/lumo-clock.h
-PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
-ENGINE_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
-
-
-def engines(folder=PROGRAMS):
-    """Check the developer's local build for missing, stale or partial copies."""
-    manifest = (folder / "SHA256SUMS").read_text("ascii").splitlines()
-    binaries = {}
-    for name in ENGINE_NAMES:
-        data = (folder / name).read_bytes()
-        if not data or f"{hashlib.sha256(data).hexdigest()}  {name}" not in manifest:
-            raise ValueError(f"Rebuild the CPU engines. Local checksum failed for {name}.")
-        binaries[name] = data
-    return binaries
 
 
 def _stream_card(reader, session, total, progress):

@@ -55,6 +55,8 @@ Use `make install` for a per-user launcher pointing to this checkout.
 To build a **Linux hardware preview** with a standalone per-user install,
 run `make preview` in a clean checkout. The archive includes the bench
 and its source. It requires Python and PySide6 on the destination PC.
+You can add locally built CPU engines to the same installation with
+`./install --with-engines`.
 See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
 ## Bring your own firmware
