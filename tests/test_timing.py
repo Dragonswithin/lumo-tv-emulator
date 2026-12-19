@@ -5,7 +5,7 @@ from dataclasses import replace
 import os
 import unittest
 
-from sim import media, sx7a_timing as timing
+from sim import board_monitor, media, sx7a_timing as timing
 
 
 class TimingTest(unittest.TestCase):
@@ -41,3 +41,22 @@ class TimingTest(unittest.TestCase):
         short = self.enterContext(media.trial_disk("sx7video", timing.OFFSET + timing.REPORT.size - 1))
         with self.assertRaises(ValueError):
             timing.read(short)
+
+    def test_unanswered_i2c_by_bus_and_direction(self):
+        self.assertEqual(board_monitor.missing_starts(self.video), ())
+        os.pwrite(self.video, bytes(range(16)), 0x6ff0)
+        address = 0x44
+        for bus, master in enumerate((1, 2, 3, 0)):
+            at = 0x7000 + master * 1024 + 8 * address
+            os.pwrite(self.video, bytes([bus + 1, 0, 0, 0, 9 - bus, 0, 0, 0]), at)
+        self.assertEqual(board_monitor.missing_starts(self.video),
+                         tuple((i, address, i + 1, 9 - i) for i in range(4)))
+        media.erase(self.video, "sx7video", 1 << 20)
+        self.assertEqual(board_monitor.missing_starts(self.video), ())
+
+    def test_timing_lines_separate_sources_from_shared_irq(self):
+        lines = board_monitor.describe("display", {"timing": timing.read(self.video)}, ())
+        self.assertIn("Source 2 up/ack 23/18", lines)
+        self.assertIn("CPU accepted   23", lines)
+        self.assertIn("IRQ rises      31", lines)
+        self.assertIn("Panel edges    23", lines)

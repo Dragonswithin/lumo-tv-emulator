@@ -160,6 +160,19 @@ def exercise(board, window, *, export=None, pause=False):
         cables_before = board.cables.devices.copy()
         checks.run.click()
         assert not window.sweep and board.cables.devices == cables_before and checks.summary.text()
+        before_panel = window.show_ports.isChecked(), window.show_remote.isChecked()
+        previous = window.inputs.sections.checkedId()
+        window.show_ports.setChecked(True)
+        window.inputs.sections.button(1).click()
+        topic = window.inputs.topic
+        for key, label in (("display", "CPU accepted"), ("gpu", "Rect groups"),
+                           ("i2c", "No unanswered starts"), ("capture", "No routed HDMI"),
+                           ("overview", "Watchdog")):
+            topic.setCurrentIndex(topic.findData(key))
+            assert label in window.inputs.probes.text(), window.inputs.probes.text()
+        window.inputs.sections.button(previous).click()
+        window.show_ports.setChecked(before_panel[0])
+        window.show_remote.setChecked(before_panel[1])
         QTest.qWait(330)
         assert controller.clock_ticks(board.link) == ticks and board.elapsed_ns == before
         assert not window.remote.bridge.key("ok") and not window.inputs.port.isEnabled()

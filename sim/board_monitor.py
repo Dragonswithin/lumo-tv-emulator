@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Group passive hardware readings for the desktop. Never poll a guest driver."""
+
+from functools import lru_cache
+import os
+import struct
+
+from .sx7_controller import CLOCK_HZ
+
+TOPICS = {"overview": "Overview", "display": "Display timing", "gpu": "Graphics",
+          "capture": "HDMI capture", "i2c": "I²C devices"}
+
+
+def missing_starts(video):
+    # lumo-i2c.h only counts START attempts without a modeled responder.
+    page = os.pread(video, 4096, 0x7000)
+    if len(page) != 4096:
+        raise ValueError("Incomplete I²C counter page")
+    return _targets(page)
+
+
+@lru_cache(maxsize=1)
+def _targets(page):
+    # The M60-D1 driver numbers masters 1, 2, 3, 0 as Linux buses 0..3.
+    return tuple((bus, address, writes, reads)
+                 for bus, master in enumerate((1, 2, 3, 0))
+                 for address, (writes, reads) in enumerate(
+                     struct.iter_unpack("<II", page[master * 1024:(master + 1) * 1024]))
+                 if writes or reads)
+
+
+def _time(ms):
+    return f"{ms / 1000:.3f} s" if ms else "—"
+
+
+def _display(frame):
+    irq = frame.irq
+    if not frame.boundaries and not irq.enables:
+        return ["Waiting for display timing"]
+    state = ("enabled" if irq.enabled else "masked") if irq.enables or irq.disables else "—"
+    lines = [f"Mixer edges    {frame.boundaries}",
+             f"Skipped        {frame.skipped}",
+             f"Panel edges    {frame.panel.boundaries}",
+             f"Panel skipped  {frame.panel.skipped}",
+             f"IRQ 116        {state}",
+             f"IRQ rises      {irq.rises}",
+             f"While masked   {irq.masked}",
+             f"CPU accepted   {irq.accepted}"]
+    for bit, (up, down) in enumerate(zip(frame.raised, frame.cleared, strict=True)):
+        if up or down:
+            lines.append(f"Source {bit} up/ack {up}/{down}")
+    if irq.disables or frame.first_ms:
+        lines.extend([f"First mask     {_time(irq.disable_ms)}",
+                      f"Primary flip   {_time(frame.first_ms)}",
+                      f"First unmask   {_time(irq.resume_ms)}"])
+    return lines
+
+
+def _capture(wire):
+    port = wire.get("active")
+    if not port:
+        return ["No routed HDMI signal"]
+    route = "Converter" if port == 5 else "Receiver"
+    lines = [f"HDMI {port} · {route}"]
+    if timing := wire.get("cadence"):
+        lines.extend([f'Input rate   {timing["hz"]:.3f} Hz',
+                      f'Edges        {timing["edges"]}',
+                      f'Sampled      {timing["observed"]}',
+                      f'IRQ posted   {timing["posted"]}',
+                      f'IRQ cleared  {timing["ack"]}'])
+    else:
+        lines.append("Waiting for input timing")
+    if port == 5:
+        status = wire.get("converter_status") or {}
+        lines.append("Status read" if status.get("status_read") else "Awaiting status read")
+    else:
+        avi = wire.get("avi") or {}
+        lines.append("AVI valid" if avi.get("valid") else "AVI unconfirmed")
+    return lines
+
+
+def _graphics(gpu):
+    primary, overlay = gpu["flips"]
+    lines = [f"Primary flips  {primary}",
+             f"Overlay flips  {overlay}",
+             f'GPU passes     {gpu["passes"]}',
+             f'Clears         {gpu["clears"]}',
+             f'Rect groups    {gpu["rectangles"]}',
+             f'Tri groups     {gpu["triangles"]}',
+             f'Combined       {gpu["combined"]}',
+             f'General shader {gpu["programs"]}',
+             f'Rejected       {sum(gpu["rejected"].values())}']
+    lines.extend(f"  {key:<13}{n}" for key, n in gpu["rejected"].items())
+    return lines
+
+
+def _devices(data):
+    light = data["sockets"]["light"]
+    lines = []
+    if light:
+        lines.extend([f'JSA1130 init   {light["inits"]}',
+                      f'Register reads {light["reads"]}',
+                      f'Full samples   {light["samples"]}',
+                      f'Rejected       {light["rejected"]}'])
+    if amp := data["sockets"]["amplifier"]:
+        left, right = amp["channels"]
+        lines.extend([f'TAS5707 trim   {amp["trim"]}', f'Channel levels {left}/{right}',
+                      f'Blocked mask   {amp["blocked"]:#04x}'])
+    missing = data["missing_i2c"]
+    if missing:
+        lines.append("No responder     Write/read")
+        lines.extend(f"i2c-{bus} · {addr:#04x}     {w}/{r}" for bus, addr, w, r in missing)
+    else:
+        lines.append("No unanswered starts")
+    return lines
+
+
+def describe(topic, data, usb):
+    if topic == "display":
+        return _display(data["timing"])
+    if topic == "capture":
+        return _capture(data["sockets"]["cables"])
+    if topic == "gpu":
+        return _graphics(data["graphics"])
+    if topic == "i2c":
+        return _devices(data)
+    sockets = data["sockets"]
+    if probe := data.get("test"):
+        a, b = probe["adc"]
+        lines = [f"ADC 2 / 3   {a} / {b}", f'IR edges    {probe["edges"]}']
+        if probe["sample"] is not None:
+            lines.append(f'Light read  {probe["sample"]}')
+    else:
+        gpu = data["graphics"]
+        primary, overlay = gpu["flips"]
+        lines = [f'C52 clock   {sockets["controller_ticks"] / CLOCK_HZ:.1f} s',
+                 f'Watchdog    {data["watchdog_requests"]} requests',
+                 f"Plane flips {primary} / {overlay}",
+                 f'GPU passes  {gpu["passes"]}',
+                 f'GPU clears  {gpu["clears"]}']
+        for i, count in enumerate(data["usb_reads"]):
+            if usb[i] != "empty":
+                lines.append(f"USB {i+1}       {count} reads")
+        if gpu["rejected"]:
+            lines.append(f'Rejected    {sum(gpu["rejected"].values())} · Graphics')
+    if amp := sockets["amplifier"]:
+        state = "shutdown" if amp["shutdown"] else "mute" if amp["soft_mute"] else "on"
+        lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
+    return lines

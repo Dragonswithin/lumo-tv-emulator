@@ -38,7 +38,8 @@ def graphics_activity(video: int) -> dict:
     totals = GPU_TOTALS.unpack(data)
     rejected = {stage: n for stage, n in zip(GPU_STAGES, totals[6:], strict=True) if n}
     return dict(flips=tuple(word >> 2 for word in switches(video)),
-                passes=totals[1], clears=totals[0], rejected=rejected)
+                passes=totals[1], clears=totals[0], rectangles=totals[2],
+                triangles=totals[3], combined=totals[4], programs=totals[5], rejected=rejected)
 
 
 def layer_status(primary: bytes | None, overlay: bytes | None) -> str:

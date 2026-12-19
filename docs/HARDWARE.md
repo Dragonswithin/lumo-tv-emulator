@@ -35,6 +35,23 @@ count, light readback when attached and the amplifier register when available.
 Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.
 
+Use the **Board monitor** selector to inspect one group at a time. Pausing
+a guest keeps the readings available.
+
+| View | What to check |
+| --- | --- |
+| Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
+| Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
+| Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
+| HDMI capture | Routed input, observed vertical rate, sampled edges, capture interrupt posts and clears. Also available on the bench. |
+| I²C devices | Sensor and amplifier counters, plus bus, address and direction for requests with no virtual responder. |
+
+The display and application processors have independent clock origins.
+The mask, flip and unmask times all use the ARM clock. Times in the same
+millisecond cannot establish ordering. Several source raises can share
+one interrupt. The I²C list records counts only and cannot confirm which
+devices exist on a physical set.
+
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
 and panel share the same transmitter queue.

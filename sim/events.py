@@ -31,6 +31,12 @@ class Changes:
             for name, title in (("display", "Display"), ("av", "AV")):
                 observe(name, name in board.tasks, f"{title} MIPS started")
             observe("watchdog", bool(data["watchdog_requests"]), "Watchdog request")
+            timing = data["timing"]
+            observe("mixer", bool(timing.boundaries), "Mixer clock active")
+            observe("panel", bool(timing.panel.boundaries), "Panel clock active")
+            observe("irq", bool(timing.irq.accepted), "CPU accepted IRQ 116")
+            observe("masked", timing.first_flip_while_masked, "First primary flip during IRQ mask")
+            observe("i2c", bool(data["missing_i2c"]), "Unanswered I²C request")
             gpu = data["graphics"]
             observe("gpu", bool(gpu["passes"]), "First GPU draw")
             for layer, count in zip(("Primary", "Overlay"), gpu["flips"], strict=True):

@@ -10,7 +10,8 @@ import shutil
 import tempfile
 import time
 
-from . import firmware, light, media, process, profile, qmp, sx7_controller as controller, usb
+from . import board_monitor, firmware, light, media, process, profile, qmp, sx7_controller as controller, usb
+from . import sx7a_timing as timing
 from .board import Board
 from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
@@ -278,6 +279,8 @@ class Machine(Board):
     def observe(self):
         data = super().observe()
         data["graphics"] = graphics_activity(self.video)
+        data["timing"] = timing.read(self.video)
+        data["missing_i2c"] = board_monitor.missing_starts(self.video)
         data["usb_reads"] = self.usb.observe()
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
         return data

@@ -6,10 +6,10 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QScrollArea, QSlider, QStackedWidget, QWidget)
+                               QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
-from . import events, hdmi, light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
-from .sx7_controller import CLOCK_HZ
+from . import board_monitor, events, hdmi, light, profile
+from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7a_devices import Checks, Source
 from .sx7a_web import WebRemote
 from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyle
@@ -96,7 +96,17 @@ class Inputs(QFrame):
             self.refresh_usb()
         box.addStretch(1)
         box = self.section(tab_row, "Board")
-        box.addWidget(label("AMBIENT LIGHT", "category"))
+        box.addWidget(label("BOARD MONITOR", "category"))
+        topics = board_monitor.TOPICS
+        if board.driver:
+            topics = {key: topics[key] for key in ("overview", "capture")}
+        self.topic = Choice("Board monitor", topics)
+        box.addWidget(self.topic)
+        self.observations = None
+        self.ambient = QFrame()
+        controls = layout(self.ambient, gap=6)
+        controls.addWidget(label("AMBIENT LIGHT", "category"))
+        box.addWidget(self.ambient)
         self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
         self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
         self.sensor.setEnabled(board.driver)
@@ -105,15 +115,17 @@ class Inputs(QFrame):
         self.slider.setValue((light.light_status(board.video) or {"level": 512})["level"])
         self.slider.setAccessibleName("Ambient light level")
         self.readout = label("", "muted")
-        box.addWidget(self.sensor)
-        box.addWidget(self.slider)
-        box.addWidget(self.readout)
+        controls.addWidget(self.sensor)
+        controls.addWidget(self.slider)
+        controls.addWidget(self.readout)
+        self.sensor.setVisible(board.driver)
         self.slider.valueChanged.connect(self.light_changed)
         self.sensor.currentIndexChanged.connect(self.light_changed)
         self.light_changed()
-        box.addWidget(label("BOARD MONITOR", "category"))
         self.probes = label("", "clock")
+        self.probes.setWordWrap(True)
         box.addWidget(self.probes)
+        self.topic.currentIndexChanged.connect(self.show_probes)
         box.addWidget(label("RECENT EVENTS", "category"))
         self.changes = events.Changes()
         self.history = QPlainTextEdit()
@@ -121,7 +133,8 @@ class Inputs(QFrame):
         self.history.setAccessibleName("Recent hardware events")
         self.history.setToolTip("Last 64 hardware changes. Times are observed in simulated seconds.")
         self.history.setMaximumBlockCount(64)
-        self.history.setMinimumHeight(124)
+        self.history.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        self.history.setMinimumHeight(98)
         box.addWidget(self.history, 1)
         self.checks = Checks(board.driver)
         self.section(tab_row, "Checks").addWidget(self.checks, 1)
@@ -219,37 +232,23 @@ class Inputs(QFrame):
                                   ports.get("converter_status" if i == 4 else "audio"))
         raw = sockets["light"]
         if raw is None:
-            note = "No sensor attached" if self.board.driver else "Use --light at startup to attach"
+            note = "No sensor attached" if self.board.driver else "Attach on the bench before boot."
         else:
             samples = raw["samples"]
             note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
         self.readout.setText(note)
-        lines = []
-        if probe := data.get("test"):
-            a, b = probe["adc"]
-            lines.extend([f"ADC 2 / 3   {a} / {b}", f'IR edges    {probe["edges"]}'])
-            if probe["sample"] is not None:
-                lines.append(f'Light read  {probe["sample"]}')
-        else:
-            gpu = data["graphics"]
-            primary, overlay = gpu["flips"]
-            lines.extend([f'C52 clock   {sockets["controller_ticks"] / CLOCK_HZ:.1f} s',
-                          f'Watchdog    {data["watchdog_requests"]} requests',
-                          f"Plane flips {primary} / {overlay}",
-                          f'GPU passes  {gpu["passes"]}',
-                          f'GPU clears  {gpu["clears"]}'])
-            for i, count in enumerate(data["usb_reads"]):
-                if self.board.usb.selected[i] != "empty":
-                    lines.append(f"USB {i+1}       {count} reads")
-            if gpu["rejected"]:
-                lines.append("GPU rejected")
-                lines.extend(f"  {key:<10}{n}" for key, n in gpu["rejected"].items())
-        if amp := sockets["amplifier"]:
-            state = "mute" if amp["soft_mute"] else "shutdown" if amp["shutdown"] else "on"
-            lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
-        self.probes.setText("\n".join(lines))
+        self.observations = data
+        self.show_probes()
         if changes := self.changes.sample(self.board, data):
             self.record(*changes)
+
+    def show_probes(self):
+        if self.observations is not None:
+            usb = () if self.board.driver else self.board.usb.selected
+            topic = self.topic.currentData()
+            self.ambient.setVisible(topic == "overview")
+            lines = board_monitor.describe(topic, self.observations, usb)
+            self.probes.setText("\n".join(lines))
 
     def record(self, *changes):
         stamp = f"{self.board.elapsed_ns / 1e9:.1f}s"

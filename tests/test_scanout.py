@@ -19,7 +19,8 @@ class Scanout(unittest.TestCase):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
         self.assertEqual(planes.graphics_activity(self.video), {
-            "flips": (7, 3), "clears": 1, "passes": 2, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
+            "flips": (7, 3), "clears": 1, "passes": 2, "rectangles": 3, "triangles": 4,
+            "combined": 5, "programs": 6, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
         })
 
     def test_status_requires_visible_pixels(self):
