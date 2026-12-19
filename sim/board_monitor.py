@@ -6,10 +6,93 @@ import os
 import struct
 from typing import NamedTuple
 
-from .sx7_controller import CLOCK_HZ
+from . import sx7b_display as planes
+from .sx7_controller import CLOCK_HZ, PANEL
 
 TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "media": "Media processors",
-          "gpu": "Graphics", "capture": "HDMI capture", "i2c": "I²C devices"}
+          "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "i2c": "I²C devices"}
+
+
+class BootReport(NamedTuple):
+    seconds: float
+    divisor: int
+    topics: dict
+
+
+def snapshot(data, usb, elapsed_ns, divisor):
+    """Keep only formatted counter readings, never guest buffers, files or input events."""
+    return BootReport(elapsed_ns / 1e9, divisor,
+                      {topic: tuple(describe(topic, data, usb)) for topic in TOPICS})
+
+
+class PanelActivity(NamedTuple):
+    primary: int
+    overlay: int
+    transfers: int
+    spi_bytes: int
+    ignored: int
+    commands: int
+    echoes: int
+    malformed: int
+    status_reads: int
+    reply_bytes: int
+    rejected: int
+    untracked: int
+    cover: int
+    reads: int
+    writes: int
+
+    @property
+    def cover_name(self):
+        index = self.cover & 255
+        if index < 2:
+            return "Clear" if index else "No request"
+        if index < len(planes.FRCX_PALETTE):
+            return planes.FRCX_COLORS[planes.FRCX_PALETTE[index]].title()
+        return "Other"
+
+
+def panel_activity(video, link):
+    # Read only host observations from lumo-flip.h, lumo-dimming.h,
+    # frcx_report() and the C52 panel bus. Omit the converter command table.
+    layers = os.pread(video, 20, 0)
+    converter = os.pread(video, 32, planes.FRCX_COUNT)
+    bus = os.pread(link, 8, PANEL)
+    if len(layers) != 20 or len(converter) != 32 or len(bus) != 8:
+        raise ValueError("Incomplete panel observations")
+    first, second, *spi = struct.unpack("<5I", layers)
+    return PanelActivity(first & 3, second & 3, *spi, *struct.unpack("<8I", converter),
+                         *struct.unpack("=2I", bus))
+
+
+def _panel(panel, sockets):
+    primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
+    overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
+    wire = sockets["cables"]
+    route = {"main": "Receiver", "converter": "HDMI 5"}.get(wire.get("route"), "—")
+    active = wire.get("active")
+    return [f'Blanked       {"Yes" if sockets["screen_off"] else "No"}',
+            f"Primary       {primary}",
+            f"Overlay       {overlay}",
+            f"Input path    {route}",
+            f'HDMI routed   {active or "—"}',
+            f"Video cover   {panel.cover_name}",
+            f"Cover count   {panel.cover >> 8:,}",
+            "", "Panel converter",
+            f"Commands      {panel.commands:,}",
+            f"Echoes        {panel.echoes:,}",
+            f"Status reads  {panel.status_reads:,}",
+            f"Reply bytes   {panel.reply_bytes:,}",
+            f"Malformed     {panel.malformed:,}",
+            f"Rejected      {panel.rejected:,}",
+            f"Untracked     {panel.untracked:,}",
+            "", "C52 panel bus",
+            f"Reads         {panel.reads:,}",
+            f"Writes        {panel.writes:,}",
+            "", "Dimming SPI",
+            f"Transfers     {panel.transfers:,}",
+            f"Bytes         {panel.spi_bytes:,}",
+            f"Ignored       {panel.ignored:,}"]
 
 # lumo-media-stats.h. Each counter has one writer. Never read the live
 # register file, where a read can claim a semaphore or consume a reply.
@@ -220,6 +303,10 @@ def describe(topic, data, usb):
         return _display(data["timing"])
     if topic == "media":
         return _media(data["media"])
+    if topic == "panel":
+        if data.get("standby"):
+            return ["Standby · panel off"]
+        return _panel(data["panel"], data["sockets"])
     if topic == "capture":
         wire = data["sockets"]["cables"]
         lines = _capture(wire)

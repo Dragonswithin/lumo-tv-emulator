@@ -125,6 +125,7 @@ class Machine(Board):
         self.tasks = {}
         self.clocks = {"arm": self.usb.monitor, "display": qmp.Monitor(), "av": qmp.Monitor()}
         self.held = None
+        self.last_boot = None
         self.power = controller.power_events(self.link)
         self.cpu = stack.enter_context(contextlib.ExitStack())
         self.start_arm()
@@ -315,6 +316,10 @@ class Machine(Board):
             return
         if "arm" in self.tasks:
             self.cpu.close()
+            # The CPU-owned pages are now stable. Read them before the
+            # reset, even if a wake also arrived during this poll interval.
+            self.last_boot = board_monitor.snapshot(self.observe(), self.usb.selected,
+                                                    self.elapsed_ns, self.clock_divisor)
             for name in ("arm", "display", "av"):
                 self.tasks.pop(name, None)
             self.display = False
@@ -325,10 +330,13 @@ class Machine(Board):
         self.power = events
 
     def observe(self):
+        self.screen_off, self.cover = converter_output(self.video)
         data = super().observe()
+        data["standby"] = self.standby
         data["graphics"] = graphics_activity(self.video)
         data["timing"] = timing.read(self.video)
         data["media"] = board_monitor.media_activity(self.video)
+        data["panel"] = board_monitor.panel_activity(self.video, self.link)
         data["missing_i2c"] = board_monitor.missing_starts(self.video)
         rows = self.clocks["arm"].poll_blocks()
         if rows is not None:
@@ -340,7 +348,6 @@ class Machine(Board):
 
     def advance(self, ns):
         self.cycle()
-        self.screen_off, self.cover = converter_output(self.video)
         for name, task in self.tasks.items():
             # Drain, discard and bound work per tick. Never retain the guest console.
             for _ in range(16):

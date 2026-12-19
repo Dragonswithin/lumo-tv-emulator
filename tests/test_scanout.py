@@ -6,7 +6,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from sim import media, sx7_display as display, sx7b_display as planes
+from sim import board_monitor, media, sx7_controller as controller, sx7_display as display, sx7b_display as planes
 
 
 class Scanout(unittest.TestCase):
@@ -22,6 +22,29 @@ class Scanout(unittest.TestCase):
             "flips": (7, 3), "clears": 1, "passes": 2, "rectangles": 3, "triangles": 4,
             "combined": 5, "programs": 6, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
         })
+
+    def test_panel_report_uses_only_counters(self):
+        link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
+        os.pwrite(link, struct.pack("=2I", 1275, 33), controller.PANEL)
+        os.pwrite(self.video, struct.pack("<5I", 18, 11, 45, 1123, 6), 0)
+        os.pwrite(self.video, struct.pack("<8I", 72, 9, 3, 18, 59, 5, 4, (13 << 8) | 2),
+                  planes.FRCX_COUNT)
+        os.pwrite(self.video, b"private", planes.FRCX_COUNT + 32)
+        sockets = dict(cables=dict(route="main"), screen_off=False)
+        data = dict(sockets=sockets, panel=board_monitor.panel_activity(self.video, link))
+        lines = board_monitor.describe("panel", data, ())
+        for text in ("Primary       Page 2", "Overlay       Startup", "Commands      72",
+                     "Cover count   13", "Video cover   Black", "Bytes         1,123",
+                     "Reads         1,275", "Writes        33", "Rejected      5", "Malformed     3",
+                     "Input path    Receiver", "HDMI routed   —"):
+            self.assertIn(text, lines)
+        self.assertNotIn("private", "\n".join(lines))
+        data["panel"] = data["panel"]._replace(cover=0xff)
+        self.assertIn("Video cover   Other", board_monitor.describe("panel", data, ()))
+        self.assertEqual(board_monitor.describe("panel", dict(standby=True), ()), ["Standby · panel off"])
+        with self.assertRaisesRegex(ValueError, "Incomplete panel"):
+            short = self.enterContext(media.trial_disk("sx7video", planes.FRCX_COVER + 3))
+            board_monitor.panel_activity(short, link)
 
     def test_status_requires_visible_pixels(self):
         clear = b"\xff\xff\xff\x00"

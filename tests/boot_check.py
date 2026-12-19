@@ -382,6 +382,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         hint("Press OK")
         wait(lambda: transfers_complete(board), "eMMC counters (run make engines to update)")
         check_storage(board, boots)
+        if boots == 1:
+            assert board.last_boot is None and window.inputs.period.isHidden()
         assert not window.cold_boot.isEnabled()
         assert "First eMMC write" in window.inputs.history.toPlainText()
 
@@ -607,6 +609,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         window.inputs.sections.button(1).click()
         topic = window.inputs.topic
         for key, label in (("storage", "Bytes written  512"), ("display", "CPU accepted"), ("gpu", "Rect groups"),
+                           ("panel", "Overlay       Startup"),
                            ("media", "Port 3   1 / 1 / 1"),
                            ("i2c", "No unanswered starts" if initial else "i2c-1 · 0x44"),
                            ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
@@ -694,6 +697,23 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert not board_monitor.media_activity(board.video)
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
+    controls = window.inputs
+    report = board.last_boot
+    assert report is not None and set(report.topics) == set(board_monitor.TOPICS)
+    assert 0 < report.seconds <= board.elapsed_ns / 1e9 and report.divisor == board.clock_divisor
+    assert not controls.period.isHidden() and controls.live.isChecked()
+    controls.topic.setCurrentIndex(controls.topic.findData("panel"))
+    assert "Standby · panel off" in controls.probes.text()
+    controls.previous.click()
+    for topic, expected in (("panel", "Primary       Page 2"), ("gpu", "GPU passes     1"),
+                            ("storage", "Bytes written  512"), ("media", "Port 3   1 / 1 / 1"),
+                            ("overview", "Plane flips")):
+        controls.topic.setCurrentIndex(controls.topic.findData(topic))
+        assert expected in controls.probes.text() and "At " in controls.probes.text(), controls.probes.text()
+    assert controls.ambient.isHidden()
+    controls.live.click()
+    assert "At " not in controls.probes.text() and not controls.ambient.isHidden()
+    print("PASS  Last boot retained panel, GPU, AV and storage readings after power loss", flush=True)
     hint("Press Power to wake")
     assert pixel(.5, .5) == "#000000" and connections() == plugs
 
@@ -721,6 +741,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     if export:
         assert not window.save_card.isEnabled()
     assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
+    assert board.last_boot is report
     log = window.inputs.history.toPlainText()
     assert "Standby" in log and "Main power on" in log and log.count("ARM started") == 2, log
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))

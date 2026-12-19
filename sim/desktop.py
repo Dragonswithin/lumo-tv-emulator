@@ -105,6 +105,18 @@ class Inputs(QFrame):
             topics = {key: topics[key] for key in ("overview", "capture")}
         self.topic = Choice("Board monitor", topics)
         box.addWidget(self.topic)
+        self.period = frame("tabs")
+        periods = layout(self.period, True, margins=(3, 3, 3, 3), gap=3)
+        self.live = button("Live", role="tab")
+        self.previous = button("Last boot", role="tab")
+        for choice in (self.live, self.previous):
+            choice.setCheckable(True)
+            choice.setAutoExclusive(True)
+            periods.addWidget(choice, 1)
+        self.live.setChecked(True)
+        self.previous.setToolTip("Readings at the last main board power loss in this session.")
+        self.period.hide()
+        box.addWidget(self.period)
         self.observations = None
         self.ambient = QFrame()
         controls = layout(self.ambient, gap=6)
@@ -129,6 +141,7 @@ class Inputs(QFrame):
         self.probes.setWordWrap(True)
         box.addWidget(self.probes)
         self.topic.currentIndexChanged.connect(self.show_probes)
+        self.previous.toggled.connect(self.show_probes)
         box.addWidget(label("RECENT EVENTS", "category"))
         self.changes = events.Changes()
         self.history = QPlainTextEdit()
@@ -258,10 +271,17 @@ class Inputs(QFrame):
 
     def show_probes(self):
         if self.observations is not None:
-            usb = () if self.board.driver else self.board.usb.selected
             topic = self.topic.currentData()
-            self.ambient.setVisible(topic == "overview")
-            lines = board_monitor.describe(topic, self.observations, usb)
+            last = None if self.board.driver else self.board.last_boot
+            self.period.setVisible(last is not None)
+            review = last is not None and self.previous.isChecked()
+            self.ambient.setVisible(topic == "overview" and not review)
+            if review:
+                rate = "1×" if last.divisor == 1 else f"1/{last.divisor}×"
+                lines = [f"At {last.seconds:.1f} s  ·  {rate}", "", *last.topics[topic]]
+            else:
+                usb = () if self.board.driver else self.board.usb.selected
+                lines = board_monitor.describe(topic, self.observations, usb)
             self.probes.setText("\n".join(lines))
 
     def record(self, *changes):

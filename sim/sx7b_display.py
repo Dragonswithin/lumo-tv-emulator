@@ -20,8 +20,9 @@ STARTUP_BYTES = STARTUP_SIZE[0] * STARTUP_SIZE[1] * 4
 STARTUP_OFFSET = SX7A_LOGO_AREA + 16
 # Host observations from frcx_report(). The palette covers the video input
 # underneath the graphics planes. Screen power applies to the whole panel.
-FRCX_COVER = 12288 + 28
-FRCX_SCREEN = 12288 + 32 + 64 * 12
+FRCX_COUNT = 12288
+FRCX_COVER = FRCX_COUNT + 28
+FRCX_SCREEN = FRCX_COUNT + 32 + 64 * 12
 FRCX_PALETTE = (None, None, "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff")
 FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blue"), strict=True))
 # Keep these in enum order from SX7Stage in lumo-raster.h.

@@ -34,6 +34,8 @@ class Changes:
             timing = data["timing"]
             observe("mixer", bool(timing.boundaries), "Mixer clock active")
             observe("panel", bool(timing.panel.boundaries), "Panel clock active")
+            panel = data["panel"]
+            observe("cover", panel.cover & 255, f"Video cover · {panel.cover_name}")
             observe("irq", bool(timing.irq.accepted), "CPU accepted IRQ 116")
             observe("masked", timing.first_flip_while_masked, "First primary flip during IRQ mask")
             observe("i2c", bool(data["missing_i2c"]), "Unanswered I²C request")

@@ -89,6 +89,10 @@ in standby and choose **Session → Cold boot**. The working copy and
 connected devices stay in place. Use **Save card…** separately to keep
 changes after closing the app.
 
+After standby, use **Hardware → Board → Last boot** to compare the last
+readings with the running TV. **Panel output** shows the graphics pages,
+HDMI path and any solid color covering the input.
+
 To identify a file without starting the TV, use
 
 ```sh

@@ -36,7 +36,12 @@ Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.
 
 Use the **Board monitor** selector to inspect one group at a time. Pausing
-a guest keeps the readings available.
+a guest keeps the readings available. After the first main board power
+loss, switch between **Live** and **Last boot**. The latter holds the
+readings just before the emulator cleared the main board. The time is
+in simulated seconds from the start of the session. The event list stays
+live. A wake or cold boot preserves this report until the next power loss.
+The app keeps only one report in memory and discards it at session end.
 
 To check light reads, attach **JSA1130** in **Overview** on the bench
 before launching a guest. The slider supplies a raw value from 0 to
@@ -54,6 +59,7 @@ assumed.
 | Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
+| Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
 | I²C devices | Sensor and amplifier counters, plus bus, address and direction for requests with no virtual responder. |
 
@@ -85,8 +91,17 @@ that consume a pending answer. **Replaced** counts new queries before
 the previous reply was consumed on the same port. These observations
 exclude message contents, register values and guest addresses. They
 do not establish that a decoder ran or an audio stream reached the
-speakers. Standby clears both reports. Older engines can show
+speakers. Standby clears both live reports. Older engines can show
 **No counter report** even while running.
+
+**Panel output** separates screen blanking from the color the converter
+places behind the graphics. A selected graphics page can be transparent.
+**Cover count** includes repeated requests for the same color. **Recent
+events** records changes in the observed color. The converter tracks up
+to 64 distinct command and argument combinations. **Untracked** counts
+commands beyond that table. The C52 panel bus counters continue through
+standby and reset on a cold boot. The dimming SPI model counts transfers
+without simulating the brightness of individual LEDs.
 
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
