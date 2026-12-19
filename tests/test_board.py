@@ -149,6 +149,77 @@ class Storage(unittest.TestCase):
             self.assertEqual(os.fstat(fd).st_nlink, 0)
         self.assertEqual(source.read_bytes(), b"demo")
 
+    def standby_card(self):
+        card = machine.Machine.__new__(machine.Machine)
+        card.standby = True
+        card.tasks = {"mcu": object()}
+        card.link = self.enterContext(media.trial_disk("sx7mcu", profile.MIB))
+        card.power = controller.power_events(card.link)
+        card.model = self.geometry(15)
+        source = self.folder / "source.img"
+        source.write_bytes(b"boot" + bytes(11))
+        card.card = machine.copy_card(self.enterContext(ExitStack()), source, model=card.model)
+        os.pwrite(card.card, b"edit", 4)
+        return card, source
+
+    def test_export_standby_card(self):
+        board, source = self.standby_card()
+        with patch.object(machine, "COPY_CHUNK", 4), patch.object(machine.fcntl, "ioctl", side_effect=OSError):
+            for name in ("saved.img", "saved.img.gz"):
+                target = self.folder / name
+                steps = []
+                board.save_card(target, progress=lambda done, total: steps.append((done, total)))
+                self.assertEqual(steps, [(n, 15) for n in (0, 4, 8, 12, 15)])
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                with ExitStack() as stack:
+                    copy = machine.copy_card(stack, target, model=board.model)
+                    self.assertEqual(os.read(copy, 16), b"bootedit" + bytes(7))
+                self.assertEqual(os.lseek(board.card, 0, os.SEEK_CUR), 0)
+        self.assertEqual(source.read_bytes(), b"boot" + bytes(11))
+
+    def test_export_never_overwrites(self):
+        board, source = self.standby_card()
+        link = self.folder / "symlink.img"
+        link.symlink_to(source)
+        for target in (source, link):
+            with self.assertRaises(FileExistsError):
+                board.save_card(target)
+        dest = self.folder / "race.img"
+
+        def race(done, total):
+            if done == total:
+                dest.write_bytes(b"other")
+
+        with self.assertRaises(FileExistsError):
+            board.save_card(dest, progress=race)
+        self.assertEqual(dest.read_bytes(), b"other")
+        self.assertEqual(source.read_bytes(), b"boot" + bytes(11))
+        self.assertEqual(set(self.folder.iterdir()), {source, link, dest})
+
+    def test_export_requires_continuous_standby(self):
+        board, source = self.standby_card()
+        dest = self.folder / "out.img.gz"
+        board.tasks["arm"] = object()
+        with self.assertRaisesRegex(ValueError, "standby"):
+            board.save_card(dest)
+        del board.tasks["arm"]
+        with self.assertRaises(ValueError):
+            board.save_card(self.folder / "card.zip")
+
+        def cancel(done, total):
+            if done == total:
+                raise InterruptedError
+
+        def wake(done, total):
+            if done == total:
+                os.pwrite(board.link, controller.POWER.pack(1, 1), controller.POWER_EVENTS)
+
+        with self.assertRaises(InterruptedError):
+            board.save_card(dest, progress=cancel)
+        with self.assertRaisesRegex(ValueError, "standby"):
+            board.save_card(dest, progress=wake)
+        self.assertEqual(set(self.folder.iterdir()), {source})
+
     def test_streamed_cards_keep_trailing_holes_and_originals(self):
         image = b"demo" + bytes(9)
         for name, data in (("test card", image), ("test card.gz", gzip.compress(image))):

@@ -13,7 +13,7 @@ python3 -B -m sim --light 512
 ```
 
 `make run` starts with the light sensor disconnected. It can be attached
-under **Ports** during bench operation. The input is an uncalibrated
+under **Hardware → Board** during bench operation. The input is an uncalibrated
 12-bit value between 0 and 4095.
 
 `make install` adds a launcher for this checkout in the current user's
@@ -184,17 +184,17 @@ given a bare `.utv` or an archive without a selector, it uses the
 filename as the selector. Keep the original filename. The update limit
 is 1 GiB. Use a trusted package intended for your exact TV.
 
-Under **Ports**, disconnect the drive and select **Firmware update**
+Under **Hardware → Ports**, disconnect the drive and select **Firmware update**
 again if the guest expects insertion after startup. Only one socket
 can hold that drive at a time. Each socket also offers an independent
 **Sample drive** with a generated color chart and text. The board
-monitor counts USB reads. The socket numbering is provisional.
+monitor under **Hardware → Board** counts USB reads. The socket numbering is provisional.
 
 The guest sees a read-only FAT32 disk. The TV software decides whether
 to recognize and install an update. The emulator cannot confirm a
 successful installation from insertion or read counters. The temporary
 card and USB selection survive virtual standby. Closing the guest
-discards its changes. No physical drive or TV is involved.
+discards unsaved changes. No physical drive or TV is involved.
 Use `python3 -B -m tests.boot_check --usb` to exercise both ports with
 a synthetic package, including rapid swaps and standby.
 
@@ -205,9 +205,10 @@ building the CPU engines. Drop a local file or a pair of files on the
 bench or in the dialog. A full card and a USB update go in separate
 fields. Check the selected model and guest speed before booting.
 
-**Save…** remembers a label and absolute path under the current user's
+**Remember…** saves a label and absolute path under the current user's
 configuration directory in `LumoTV/firmware/`, separately for each TV
-model. **Rename…** changes that label. **Forget** removes the reference
+model. Select a saved file to access **Manage → Rename…** and
+**Manage → Forget**. Forgetting a file removes the reference
 even if the file moved. Opening a file once does not add it to the
 library. Files are checked again at boot. Keep source files private.
 
@@ -242,7 +243,26 @@ untrusted software.
 
 The public launcher is experimental. Release of a processor confirms only
 that the corresponding launch event occurred. It does not establish that an
-OS, wizard, application or service works. **End session** returns to
+OS, wizard, application or service works. **Session → End session** returns to
 the hardware bench when available. Closing the window quits the app.
 Both discard the working copy. To test the library with a synthetic
 ZIP card and update, run `python3 -B -m tests.boot_check --library`.
+
+### Keep a changed card
+
+Once the guest finishes writing and any updates or restarts have
+completed, use **Power** to put the TV in standby. Wait for **Standby**
+and select **Session → Save card…**. If the screen goes dark but the main processors
+are still running, the button stays unavailable.
+
+Choose a new name on a local filesystem that supports hard links.
+Use `.img` for a full raw card or `.img.gz` for a compressed copy.
+The file appears only after the copy completes. Existing files are
+never replaced. The copy contains the whole TV storage, including any
+settings or personal data. Keep it private.
+
+Open that file as a **Base card** in a new session. It starts from power
+on. RAM, USB attachments and processor state are excluded. Saving a card
+cannot verify that the guest installed an update successfully. The
+**Remember…** button inside the firmware library just stores a filename
+and label. Use **Session → Save card…** in standby to preserve guest writes.

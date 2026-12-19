@@ -30,7 +30,7 @@ def check_diamond(pixels):
         assert pixels[4 * width * y:4 * width * (y + 1)] == row, f"Unexpected GPU writeback on row {y}"
 
 
-def exercise(board, window):
+def exercise(board, window, *, export=None):
     from PySide6.QtTest import QTest
 
     def mailbox():
@@ -158,6 +158,8 @@ def exercise(board, window):
     # Only the uploaded controller drives power. Observe the real processes
     # and the device-facing cable words, independently of the UI state.
     original = board.tasks.copy()
+    if export:
+        assert window.save_card in window.session_menu.actions() and not window.save_card.isEnabled()
     ticks = controller.clock_ticks(board.link)
     plugs = connections()
     window.keys.buttons[keys.POWER].click()
@@ -171,8 +173,26 @@ def exercise(board, window):
     hint("Press Power to wake")
     assert pixel(.5, .5) == "#000000" and connections() == plugs
 
+    if export:
+        from unittest.mock import patch
+        from sim import firmware
+        assert window.save_card.isEnabled()
+        with (patch("sim.launcher.QFileDialog.getSaveFileName", return_value=(str(export), "")),
+              patch("sim.launcher.QMessageBox.information") as saved,
+              patch("sim.launcher.QMessageBox.warning") as warning):
+            window.save_card.trigger()
+        warning.assert_not_called()
+        saved.assert_called_once()
+        assert window.timer.isActive() and board.standby
+        with firmware.open_image(export, board.model) as (info, stream):
+            assert info.format == "raw" and info.size == board.model.card_bytes
+            assert stream.read(6144) == os.pread(board.card, 6144, 0)
+        print("PASS  Save card in standby, full size and boot region", flush=True)
+
     window.keys.buttons[keys.POWER].click()
     startup("wake and redraw")
+    if export:
+        assert not window.save_card.isEnabled()
     assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))
     assert connections() == plugs and not board.standby and not window.panel.screen_off
@@ -200,6 +220,8 @@ def through_picker(lifetime, app, programs, card, package=None):
     first.raise_()
     first.activateWindow()
     QTest.qWait(350)
+    first.inputs.sections.button(1).click()
+    first.inputs.port.setCurrentIndex(2)
     source = first.inputs.source(0)
     initial = source.word
     source.size.setCurrentIndex(source.size.count() - 1)
@@ -245,7 +267,8 @@ def through_picker(lifetime, app, programs, card, package=None):
                 dialog.base.saved.setCurrentIndex(1)
                 dialog.base.saved.activated.emit(1)
                 assert dialog.base.location() == card
-                dialog.base.forget.click()
+                assert dialog.base.manage.isVisible() and not dialog.base.save.isVisible()
+                dialog.base.forget.trigger()
                 assert not dialog.library.entries() and card.is_file()
                 dialog.start.click()
             else:
@@ -275,6 +298,8 @@ def through_picker(lifetime, app, programs, card, package=None):
     assert board.cables.devices[0] == word == window.inputs.source(0).word
     assert board.cables.audio[0] == audio == window.inputs.source(0).audio.currentData()
     assert light.light_status(board.video)["level"] == 1234
+    assert window.inputs.sections.checkedId() == 1 and window.inputs.port.currentIndex() == 2
+    window.inputs.sections.button(0).click()
     scene = ("ZIP card, library and update" if package else
              "Missing compiler, CPU demo" if card is None else "Cancel, gzip card")
     print(f"PASS  {scene}, clock, HDMI settings and light sensor handoff", flush=True)
@@ -325,9 +350,9 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window.raise_()
                 window.activateWindow()
             try:
-                exercise(board, window)
+                exercise(board, window, export=work / "new card.img" if picker or library else None)
                 if session:
-                    window.end_session.click()
+                    window.end_session.trigger()
                     assert session.window is not window and session.window.board.driver
                     assert session.window.isVisible() and session.window.timer.isActive()
                     assert all(task.poll() is not None for task in board.tasks.values())

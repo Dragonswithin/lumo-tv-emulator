@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
-                               QLineEdit, QProgressBar)
+                               QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
 from . import demo, firmware, library, light, machine, sx7a_cables as cables
 from .board import Bench
@@ -31,11 +31,15 @@ class FileSlot(QFrame):
         self.saved.setMaximumWidth(230)
         self.saved.activated.connect(self.select_saved)
         row.addWidget(self.saved)
-        self.forget = button("Forget")
-        self.forget.setAccessibleName(f"Forget selected {kind.lower()}")
-        self.forget.setToolTip("Remove the saved name and path. The original file stays in place.")
-        self.forget.clicked.connect(self.remove)
-        row.addWidget(self.forget)
+        self.manage = button("Manage  ▾")
+        self.manage.setAccessibleName(f"Manage saved {kind.lower()}")
+        menu = QMenu(self.manage)
+        menu.addAction("Rename…").triggered.connect(self.remember)
+        self.forget = menu.addAction("Forget")
+        self.forget.triggered.connect(self.remove)
+        self.manage.setMenu(menu)
+        self.manage.setToolTip("Rename or forget this entry. The file stays in place.")
+        row.addWidget(self.manage)
         box.addLayout(row)
         row = layout(None, True, gap=8)
         self.path = QLineEdit()
@@ -51,14 +55,15 @@ class FileSlot(QFrame):
         self.browse.setAccessibleName(f"Browse for {kind.lower()}")
         self.browse.clicked.connect(lambda: owner.choose(self))
         row.addWidget(self.browse)
-        self.save = button("Save…")
+        self.save = button("Remember…")
         self.save.setAccessibleName(f"Save {kind.lower()} to library")
         self.save.setToolTip("Remember a name and location on this PC. No copy will be made.")
         self.save.clicked.connect(self.remember)
         row.addWidget(self.save)
         box.addLayout(row)
-        self.save.setEnabled(False)
-        self.forget.setEnabled(False)
+        self.save.hide()
+        self.saved.hide()
+        self.manage.hide()
 
     def location(self):
         if not self.path.text().strip():
@@ -72,7 +77,7 @@ class FileSlot(QFrame):
         for entry in matching:
             self.saved.addItem(entry.name, entry.path)
             self.saved.setItemData(self.saved.count() - 1, entry.path, Qt.ToolTipRole)
-        self.saved.setEnabled(bool(matching))
+        self.saved.setVisible(bool(matching))
         self.changed()
 
     def changed(self):
@@ -82,9 +87,8 @@ class FileSlot(QFrame):
             path = None
         index = self.saved.findData(str(path)) if path else -1
         self.saved.setCurrentIndex(max(0, index))
-        self.forget.setEnabled(index > 0)
-        self.save.setEnabled(bool(path))
-        self.save.setText("Rename…" if index > 0 else "Save…")
+        self.manage.setVisible(index > 0)
+        self.save.setVisible(index < 1 and bool(path))
         self.owner.changed()
 
     def select_saved(self):
@@ -142,7 +146,7 @@ class CardDialog(QDialog):
         self.setObjectName("files")
         self.setAcceptDrops(True)
         self.setMinimumWidth(575)
-        self.resize(640, 510)
+        self.resize(640, 465)
         box = layout(self, margins=(20, 18, 20, 18), gap=11)
         row = layout(None, True)
         row.addWidget(label("Firmware", "brand"))
@@ -150,8 +154,7 @@ class CardDialog(QDialog):
         model = self.bench.model
         row.addWidget(label(f"{model.title}   ·   {model.board}", "state"))
         box.addLayout(row)
-        note = label("Drop files here or browse. Choose a full image to boot, then add an update if needed. "
-                     "Only Save remembers a file location.", "muted")
+        note = label("Drop a card, an update, or both. Remember saves a name and path on this PC.", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         self.base = FileSlot(self, update=False)
@@ -228,10 +231,10 @@ class CardDialog(QDialog):
             self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
         elif update:
             self.message("USB 1 will hold a read-only update. The guest decides whether to install it. "
-                         "Ending the session discards changes.")
+                         "Use Save card in standby to keep the result.")
         else:
-            self.message("Use trusted images without personal data. The TV stays offline. "
-                         "Ending the session discards its working copy.")
+            self.message("Use trusted images without personal data. Changes are temporary unless you "
+                         "save a copy in standby.")
 
     def choose(self, slot):
         filters = ("TV updates (*.zip *.utv)" if slot.update else "TV cards (*.img *.raw *.bin *.gz *.zip)")
@@ -349,7 +352,8 @@ class Session:
     def _window(self, board):
         if board.driver:
             return Window(board, load_card=self.open_card)
-        return Window(board, end_session=self.end_session if Bench.library.is_file() else None)
+        return Window(board, save_card=self.save_card,
+                      end_session=self.end_session if Bench.library.is_file() else None)
 
     def _shutdown(self):
         self.window.board.stack.close()
@@ -359,6 +363,9 @@ class Session:
         try:
             current = self._window(board)
             current.resize(prior.size())
+            if board.model == prior.board.model:
+                current.inputs.port.setCurrentIndex(prior.inputs.port.currentIndex())
+                current.inputs.sections.button(prior.inputs.sections.checkedId()).click()
             current.show_ports.setChecked(prior.show_ports.isChecked())
             current.show_remote.setChecked(prior.show_remote.isChecked())
             current.show()
@@ -387,6 +394,52 @@ class Session:
             dialog.deleteLater()
             if self.window is bench and bench.isVisible() and not bench.board.error:
                 bench.timer.start()
+
+    def save_card(self):
+        window = self.window
+        guest = window.board
+        if guest.driver or guest.error or not guest.standby:
+            return
+        path, selected = QFileDialog.getSaveFileName(
+            window, "Save a new card · Keep TV images private", guest.model.code + "-copy",
+            "Raw card (*.img *.raw *.bin);;Compressed card (*.img.gz)",
+            options=QFileDialog.DontConfirmOverwrite | QFileDialog.DontResolveSymlinks)
+        if not path:
+            return
+        target = Path(path)
+        if not target.suffix:
+            target = target.with_suffix(".img.gz" if "*.img.gz" in selected else ".img")
+        meter = QProgressDialog("Saving a private card copy…", "Cancel", 0, 100, window)
+        meter.setWindowTitle("Save card")
+        meter.setWindowModality(Qt.WindowModal)
+        meter.setAutoClose(False)
+        meter.setAutoReset(False)
+        meter.setMinimumDuration(200)
+
+        def report(done, total):
+            percent = done * 100 // total
+            if percent != meter.value():
+                meter.setValue(percent)
+                QApplication.processEvents()
+            if meter.wasCanceled() or not window.isVisible():
+                raise InterruptedError("Save cancelled")
+
+        window.timer.stop()
+        try:
+            guest.save_card(target, progress=report)
+        except InterruptedError:
+            return
+        except (OSError, ValueError) as exc:
+            meter.hide()
+            QMessageBox.warning(window, "Could not save card", str(exc))
+            return
+        finally:
+            meter.hide()
+            meter.deleteLater()
+            if window.isVisible() and not guest.error:
+                window.timer.start()
+        QMessageBox.information(window, "Card saved", "Open this new file as a base card in Firmware. "
+                                "It includes the full TV storage. Keep it private.")
 
     def end_session(self):
         guest = self.window.board

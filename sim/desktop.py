@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QIcon, QShortcut
-from PySide6.QtWidgets import (QApplication, QFrame, QMainWindow, QScrollArea, QSlider,
-                               QStackedWidget, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QScrollArea,
+                               QSlider, QStackedWidget, QWidget)
 
 from . import light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7_controller import CLOCK_HZ
@@ -47,15 +47,17 @@ class Inputs(QFrame):
         self.board = board
         self.setObjectName("side")
         self.setFixedWidth(269)
-        root = layout(self, margins=(4, 10, 4, 8))
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        root.addWidget(scroll)
-        content = QWidget()
-        scroll.setWidget(content)
-        box = layout(content, margins=(9, 3, 10, 8), gap=8)
-        box.addWidget(label("Virtual ports", "section"))
+        root = layout(self, margins=(9, 10, 9, 8), gap=6)
+        tabs = frame("tabs")
+        tab_row = layout(tabs, True, margins=(3, 3, 3, 3), gap=3)
+        self.sections = QButtonGroup(self)
+        self.pages = QStackedWidget()
+        root.addWidget(tabs)
+        root.addWidget(self.pages, 1)
+        self.sections.idClicked.connect(self.pages.setCurrentIndex)
+        box = self.section(tab_row, "Ports")
+        self.sections.button(0).setChecked(True)
+        box.addWidget(label("VIDEO & AUDIO", "category"))
         self.port = Choice("Connector", {i: p.name for i, p in enumerate(cables.SOCKETS)})
         self.plug = Choice("Attached device", {})
         box.addWidget(self.port)
@@ -92,6 +94,8 @@ class Inputs(QFrame):
             self.usb_note.setWordWrap(True)
             box.addWidget(self.usb_note)
             self.refresh_usb()
+        box.addStretch(1)
+        box = self.section(tab_row, "Board")
         box.addWidget(label("AMBIENT LIGHT", "category"))
         self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
         self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
@@ -114,6 +118,18 @@ class Inputs(QFrame):
         self.port.currentIndexChanged.connect(self.change_port)
         self.plug.currentIndexChanged.connect(self.change_plug)
         self.change_port()
+
+    def section(self, row, name):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        scroll.setWidget(content)
+        tab = button(name, role="tab")
+        tab.setCheckable(True)
+        self.sections.addButton(tab, self.pages.addWidget(scroll))
+        row.addWidget(tab, 1)
+        return layout(content, margins=(3, 0, 5, 6), gap=8)
 
     def source(self, index):
         return self.sources.widget(index)
@@ -222,7 +238,9 @@ class Inputs(QFrame):
 
 
 class Window(QMainWindow):
-    def __init__(self, board, *, load_card=None, end_session=None):
+    BOTH_PANELS = 1150
+
+    def __init__(self, board, *, load_card=None, end_session=None, save_card=None):
         super().__init__()
         self.board = board
         self.current = None
@@ -235,25 +253,27 @@ class Window(QMainWindow):
         self.setCentralWidget(main)
         root = layout(main)
         bar = frame("bar")
-        header = layout(bar, True, margins=(18, 10, 16, 10), gap=14)
-        header.addWidget(label(TITLE, "brand"))
+        header = layout(bar, True, margins=(16, 9, 14, 9), gap=10)
+        self.brand = label(TITLE, "brand")
+        header.addWidget(self.brand)
+        header.addSpacing(6)
         self.model = Choice("Hardware model", {code: model.title for code, model in profile.MODELS.items()})
         self.model.setCurrentIndex(self.model.findData(board.model.code))
         self.model.setToolTip(board.model.board)
         self.model.setEnabled(board.driver)
         self.model.setFixedWidth(170)
         header.addWidget(self.model)
-        header.addStretch()
-        mode = "Hardware bench  ·  No guest OS" if board.driver else "Local card  ·  Isolated"
+        mode = "Hardware bench" if board.driver else "Local card  ·  Offline"
         if board.demo:
-            mode = "CPU demo  ·  No TV firmware"
+            mode = "CPU demo"
         if board.clock_divisor != 1:
             mode += f"  ·  1/{board.clock_divisor} speed"
         self.mode = label(mode, "state")
         restyle(self.mode, "on", True)
-        header.addWidget(self.mode)
         self.open_card = None
+        self.save_card = None
         self.end_session = None
+        self.session_menu = None
         self.load_card = load_card
         if load_card is not None:
             self.setAcceptDrops(True)
@@ -261,23 +281,40 @@ class Window(QMainWindow):
             self.open_card.setToolTip("Choose a base card, add an optional USB update or run the CPU demo.")
             self.open_card.clicked.connect(lambda: load_card())
             header.addWidget(self.open_card)
-        if end_session is not None:
-            self.end_session = button("End session")
-            self.end_session.setToolTip("Discard the temporary card and return to the hardware bench.")
-            self.end_session.clicked.connect(end_session)
-            header.addWidget(self.end_session)
-        self.show_ports = button("Ports", "ports")
-        self.show_remote = button("Remote", "remote")
+        if save_card or end_session:
+            session = button("Session  ▾", "folder")
+            session.setAccessibleName("Session")
+            menu = self.session_menu = QMenu(session)
+            if save_card:
+                self.save_card = menu.addAction("Save card · Standby required")
+                self.save_card.setEnabled(False)
+                self.save_card.triggered.connect(save_card)
+            if end_session:
+                menu.addSeparator()
+                self.end_session = menu.addAction("End session")
+                self.end_session.triggered.connect(end_session)
+            session.setMenu(menu)
+            session.setToolTip("Save a copy in standby or discard the working card by ending the session.")
+            header.addWidget(session)
+        header.addStretch()
+        header.addWidget(self.mode)
+        header.addSpacing(4)
+        views = frame("tabs")
+        group = layout(views, True, margins=(3, 3, 3, 3), gap=3)
+        self.show_ports = button("Hardware", "ports", role="view")
+        self.show_ports.setToolTip("Show ports, board sensors and diagnostics")
+        self.show_remote = button("Remote", "remote", role="view")
         for obj in (self.show_ports, self.show_remote):
             obj.setCheckable(True)
             obj.setChecked(True)
-            header.addWidget(obj)
+            group.addWidget(obj)
+        header.addWidget(views)
         root.addWidget(bar)
         area = layout(None, True, margins=(12, 12, 12, 12), gap=12)
         root.addLayout(area, 1)
         self.inputs = Inputs(board)
         area.addWidget(self.inputs)
-        self.show_ports.toggled.connect(self.inputs.setVisible)
+        self.show_ports.toggled.connect(lambda show: self.view(self.inputs, self.show_remote, show))
         middle = layout(None, gap=10)
         area.addLayout(middle, 1)
         screen = frame("screen")
@@ -303,7 +340,7 @@ class Window(QMainWindow):
         self.remote = WebRemote(self)
         self.remote.setFixedWidth(332)
         area.addWidget(self.remote)
-        self.show_remote.toggled.connect(self.remote.setVisible)
+        self.show_remote.toggled.connect(lambda show: self.view(self.remote, self.show_ports, show))
         self.panel.expand.connect(self.expand)
         self.restore = QShortcut("Escape", self)
         self.restore.activated.connect(self.shrink)
@@ -311,11 +348,24 @@ class Window(QMainWindow):
         available = self.screen().availableGeometry()
         if available.width() < 1320:
             self.show_ports.setChecked(False)
+        self.setMinimumWidth(780)
         self.resize(min(1480, available.width() - 24), min(870, available.height() - 60))
         self.timer = QTimer(self, interval=16)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
         self.tick()
+
+    def view(self, panel, other, show):
+        if show and self.width() < self.BOTH_PANELS:
+            other.setChecked(False)
+        panel.setVisible(show)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = event.size().width()
+        self.brand.setVisible(width >= 940)
+        if width < self.BOTH_PANELS and self.show_remote.isChecked():
+            self.show_ports.setChecked(False)
 
     def dragEnterEvent(self, event):
         if self.load_card and local_files(event):
@@ -356,6 +406,8 @@ class Window(QMainWindow):
             self.panel.message("Emulation stopped", str(exc))
             self.status.setText("Stopped")
             self.inputs.setEnabled(False)
+            if self.save_card:
+                self.save_card.setEnabled(False)
             self.board.error = str(exc)
             self.board.stack.close()
 
@@ -367,6 +419,11 @@ class Window(QMainWindow):
         self.inputs.update_state(data)
         self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
         self.remote.update_state(board, standby=board.standby, data=data)
+        if self.save_card:
+            can_save = board.standby and set(board.tasks) == {"mcu"}
+            if self.save_card.isEnabled() != can_save:
+                self.save_card.setEnabled(can_save)
+                self.save_card.setText("Save card…" if can_save else "Save card · Standby required")
         picture = (active, ports["devices"][active-1]) if active and not board.standby else None
         if picture != self.current:
             self.current = None

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Optional CPU-backed M60-D1. Local cards are explicit, session-only inputs."""
+"""Optional CPU-backed M60-D1. Original card files stay read-only."""
 
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -54,6 +55,16 @@ def _stream_card(reader, session, total, progress):
     session.truncate(total)
 
 
+def _clone(destination, source):
+    try:
+        fcntl.ioctl(destination.fileno(), getattr(fcntl, "FICLONE", 0x40049409), source.fileno())
+        return True
+    except OSError:
+        destination.truncate(0)
+        destination.seek(0)
+        return False
+
+
 def copy_card(stack, path, *, model=profile.DEFAULT, progress=None):
     """Make an unlinked writable copy on disk. Never pass the input fd to QEMU."""
     total = model.card_bytes
@@ -64,15 +75,7 @@ def copy_card(stack, path, *, model=profile.DEFAULT, progress=None):
             progress(0, total)
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         session = stack.enter_context(tempfile.TemporaryFile(dir=directory, buffering=0))
-        cloned = False
-        if info.format == "raw":
-            try:
-                fcntl.ioctl(session.fileno(), getattr(fcntl, "FICLONE", 0x40049409), reader.fileno())
-                cloned = True
-            except OSError:
-                session.truncate(0)
-                session.seek(0)
-        if not cloned:
+        if info.format != "raw" or not _clone(session, reader):
             if shutil.disk_usage(directory).free < total:
                 raise OSError(f"Allow at least {total:,} bytes of free space in /var/tmp")
             _stream_card(reader, session, total, progress)
@@ -82,6 +85,19 @@ def copy_card(stack, path, *, model=profile.DEFAULT, progress=None):
             raise OSError("Incorrect disposable card size")
         session.seek(0)
         return session.fileno()
+
+
+def _compress_card(source, dest, total, progress):
+    with gzip.GzipFile(filename="", fileobj=dest, mode="wb", compresslevel=1, mtime=0) as packed:
+        copied = 0
+        while copied < total:
+            block = source.read(min(COPY_CHUNK, total - copied))
+            if not block:
+                raise ValueError("Incomplete virtual card")
+            packed.write(block)
+            copied += len(block)
+            if progress and copied < total:
+                progress(copied, total)
 
 
 def uploaded(link):
@@ -122,6 +138,42 @@ class Machine(Board):
         self.power = controller.power_events(self.link)
         self.cpu = stack.enter_context(contextlib.ExitStack())
         self.start_arm()
+
+    def _require_standby(self):
+        # Only the ARM engine can write the card. In standby its entire
+        # process group has exited. The C52 never inherits this descriptor.
+        if (self.error or not self.standby or set(self.tasks) != {"mcu"}
+                or controller.power_events(self.link) != self.power):
+            raise ValueError("Wait until the TV is in standby before saving a card.")
+
+    def save_card(self, target, *, progress=None):
+        """Publish a separate full eMMC image. Never overwrite any file or link."""
+        self._require_standby()
+        target = Path(target)
+        total = self.model.card_bytes
+        suffix = target.suffix.lower()
+        if suffix not in (".img", ".raw", ".bin", ".gz"):
+            raise ValueError("Use .img for a raw card or .img.gz for a compressed card.")
+        if os.path.lexists(target):
+            raise FileExistsError("Choose a new filename. Existing files cannot be replaced.")
+        if os.fstat(self.card).st_size != total:
+            raise ValueError("Incomplete virtual card")
+        if progress:
+            progress(0, total)
+        # A fresh read descriptor leaves the session's file offset alone.
+        # Link the completed file only after checking the controller again.
+        with (open(f"/proc/self/fd/{self.card}", "rb", buffering=0) as source,
+              tempfile.NamedTemporaryFile(prefix=".lumo-card-", dir=target.parent) as dest):
+            if suffix == ".gz":
+                _compress_card(source, dest, total, progress)
+            elif not _clone(dest, source):
+                _stream_card(source, dest, total, progress)
+            dest.flush()
+            os.fsync(dest.fileno())
+            if progress:
+                progress(total, total)
+            self._require_standby()
+            os.link(dest.name, target)
 
     def launch(self, name, binary, arguments, descriptors, rom=None):
         inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"rom.hex": rom}

@@ -4,7 +4,7 @@ QWidget {
     font-family: "Noto Sans", "Open Sans", sans-serif;
     font-size: 13px;
 }
-QWidget#desktop, QDialog#files { background-color: #0c1016; }
+QWidget#desktop, QDialog#files, QProgressDialog, QMessageBox { background-color: #0c1016; }
 QDialog#files QFrame#entry {
     background-color: #141d28; border: 1px solid #2b394b; border-radius: 12px;
 }
@@ -22,6 +22,12 @@ QDialog#files QProgressBar {
 QDialog#files QProgressBar::chunk { background: #68e4c1; border-radius: 3px; }
 QDialog#files QPushButton#boot:enabled { color: #0c2526; background: #68e4c1; }
 QDialog#files QPushButton#boot:hover:enabled { background: #8ce8ca; }
+QPushButton::menu-indicator { image: none; width: 0; }
+QMenu { background: #18212c; color: #e6eef6; border: 1px solid #344253; padding: 5px; }
+QMenu::item { padding: 8px 22px 8px 12px; border-radius: 5px; }
+QMenu::item:disabled { color: #99a8bb; }
+QMenu::item:selected:enabled { color: #a7f5db; background: #244440; }
+QMenu::separator { height: 1px; margin: 4px 7px; background: #344253; }
 QFrame#bar { background: #121820; border-bottom: 1px solid #272f3a; }
 QLabel#brand { font-size: 19px; font-weight: 650; letter-spacing: -0.5px; }
 QLabel#section { color: #e6eef6; font-size: 14px; font-weight: 600; }
@@ -46,6 +52,13 @@ QFrame#screen, QFrame#side, QFrame#keyStrip {
 QFrame#screen { background: #11171f; }
 QFrame#divider { background: #2c3846; border: 0; }
 QFrame#tabs { background: #0f151d; border: 1px solid #273240; border-radius: 10px; }
+QFrame#tabs QPushButton#view {
+    font-size: 12px; color: #a5b5c6; border: 0; min-height: 32px; padding: 0 10px;
+    border-radius: 7px; background: transparent;
+}
+QFrame#tabs QPushButton#view:hover { background: #1d2936; }
+QFrame#tabs QPushButton#view:checked { color: #eafff9; background: #273644; }
+QFrame#tabs QPushButton:focus { border: 1px solid #65cdb6; }
 QPushButton, QComboBox, QSpinBox {
     background: #212c38;
     border: 1px solid #344253;

@@ -30,7 +30,7 @@ selection, Input cycling, power, volume, mute, screen blanking and Exit.
 Other keys can exercise transmission and edge counting. The bench cannot
 launch apps or run reset or setup flows. Those behaviors require guest software.
 
-**Board monitor** shows the two ADC channels, the most recent infrared edge
+The monitor under **Hardware → Board** shows the two ADC channels, the most recent infrared edge
 count, light readback when attached and the amplifier register when available.
 Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.

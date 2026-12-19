@@ -16,11 +16,13 @@ def main():
     with contextlib.ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         os.environ.update(XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
-        from PySide6.QtCore import QTimer
-        from sim.desktop import Window, application
+        from PySide6.QtCore import QTimer, Qt
+        from PySide6.QtTest import QTest
+        from sim.desktop import application
+        from sim.launcher import Session
         app = application()
         board = Bench(stack, level=532)
-        window = Window(board)
+        window = Session(stack, board).window
         window.show()
         window.raise_()
         window.activateWindow()
@@ -40,10 +42,31 @@ def main():
             assert window.panel.pattern.size().width() == 1920
             assert board.values[3] & 4095 == 532
             assert window.remote.bridge.remote == board.remote
+            assert window.open_card and window.session_menu is None
+            window.resize(965, 610)
+            yield
             window.show_ports.setChecked(True)
+            yield
+            assert window.width() == 965 and window.inputs.isVisible() and not window.remote.isVisible()
+            assert window.inputs.port.isVisible() and not window.inputs.probes.isVisible()
             window.inputs.port.setCurrentIndex(4)
             window.inputs.plug.setCurrentIndex(2)
+            QTest.keyClick(window.inputs.sections.button(1), Qt.Key_Space)
+            assert window.inputs.probes.isVisible() and not window.inputs.port.isVisible()
             window.inputs.slider.setValue(2244)
+            window.show_remote.setChecked(True)
+            yield
+            assert window.remote.isVisible() and not window.inputs.isVisible()
+            window.resize(1180, 620)
+            yield
+            window.show_ports.setChecked(True)
+            window.inputs.sections.button(0).click()
+            yield
+            assert window.remote.isVisible() and window.inputs.isVisible()
+            assert window.inputs.port.currentIndex() == 4 and window.inputs.slider.value() == 2244
+            assert window.keys.chord.width() > 160
+            assert all(key.width() >= 72 for key in window.keys.buttons.values())
+            print("PASS  Compact and wide layouts, grouped controls and retained settings")
             window.native.click()
             assert window.panel.native
             window.native.click()

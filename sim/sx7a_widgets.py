@@ -7,7 +7,7 @@ import math
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QRadialGradient
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QBoxLayout, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from . import profile, sx7_display, sx7a_keypad as keys, sx7b_display as planes
@@ -127,7 +127,7 @@ class Panel(QWidget):
 
     def __init__(self, model=profile.DEFAULT):
         super().__init__()
-        self.setMinimumSize(420, 236)
+        self.setMinimumSize(360, 203)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("Emulated TV display")
@@ -363,6 +363,7 @@ class KeyStrip(QFrame):
         line = QFrame()
         line.setObjectName("divider")
         line.setFixedWidth(1)
+        self.divider = line
         root.addWidget(line)
         root.addWidget(right, 10)
         title = layout(left, gap=8)
@@ -412,6 +413,19 @@ class KeyStrip(QFrame):
         actions.addWidget(self.hold)
         self.combination()
         self.update_contacts({}, False)
+
+    def resizeEvent(self, event):
+        # Keep the contact names and the chosen combination readable beside
+        # both side panels. Neither the inputs nor their wiring change.
+        stacked = event.size().width() < 680
+        direction = QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight
+        box = self.layout()
+        if box.direction() != direction:
+            self.divider.setVisible(not stacked)
+            box.setDirection(direction)
+            box.setSpacing(9 if stacked else 16)
+            self.updateGeometry()
+        super().resizeEvent(event)
 
     def combination(self):
         mask = self.chord.currentData()

@@ -38,13 +38,16 @@ make run
 An in-process driver exercises the emulator's device models. This mode has
 no guest OS, setup wizard or TV apps.
 
-1. Open **Ports** and select **HDMI 5**. Choose **Test pattern** and then
+1. Open **Hardware → Ports** and select **HDMI 5**. Choose **Test pattern** and then
    **Select HDMI 5**. The remote sends a virtual infrared frame.
 2. Change the resolution, refresh rate or color sampling. Use **1∶1** and
    drag the chart to inspect fine detail. Unplug the source with **Disconnected**.
-3. Attach the light sensor, move the slider and compare the raw sample in
-   **Board monitor**. Hold two rear buttons to inspect the keypad voltages
-   as ADC counts.
+3. Under **Hardware → Board**, attach the light sensor and compare the
+   slider with the raw sample. Hold two rear buttons to inspect their
+   voltages as ADC counts.
+
+**Hardware** and **Remote** can be open together. In a narrow window
+these buttons switch between panels, keeping the display in view.
 
 Use `make install` for a per-user launcher pointing to this checkout.
 `make uninstall` removes that shortcut.
@@ -57,13 +60,15 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 ## Bring your own firmware
 
 1. Select your TV and open **Firmware…**. Drop your files on the bench
-   or browse for them. **Save…** remembers a name and path on your PC.
+   or browse for them. **Remember…** saves a name and path on your PC.
 2. Choose a complete card as your **Base card**. The first model takes
    a raw, gzip or ZIP image. You can try any release built for that hardware.
 3. For a retail update, add the ZIP or UTV as a **USB update** alongside
    the compatible base card. The guest decides whether to install it.
 4. With the [CPU engines](docs/BUILD.md#cpu-engines) installed, choose
-   **Boot card** or **Boot with USB**. **End session** discards the
+   **Boot card** or **Boot with USB**. To keep changes, wait until all
+   updates finish, put the TV in standby and choose **Session → Save card…**.
+   Use the new file as your next base card. **Session → End session** discards the
    working copy and returns to the bench.
 
 To identify a file without starting the TV, use
