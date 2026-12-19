@@ -44,6 +44,10 @@ class Changes:
             for stage in planes.GPU_STAGES:
                 if gpu["rejected"].get(stage):
                     observe(stage, True, f"GPU rejected · {stage}")
+            if io := data.get("card_io"):
+                observe("read", bool(io.reads), "First eMMC read")
+                observe("write", bool(io.writes), "First eMMC write")
+                observe("io_error", bool(io.read_errors or io.write_errors), "eMMC error · See Storage")
             for i, reads in enumerate(data["usb_reads"], 1):
                 observe(f"usb{i}", bool(reads), f"USB {i} read")
         sensor = sockets["light"]

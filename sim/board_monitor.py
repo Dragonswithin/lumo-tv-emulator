@@ -7,7 +7,7 @@ import struct
 
 from .sx7_controller import CLOCK_HZ
 
-TOPICS = {"overview": "Overview", "display": "Display timing", "gpu": "Graphics",
+TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "gpu": "Graphics",
           "capture": "HDMI capture", "i2c": "I²C devices"}
 
 
@@ -143,7 +143,29 @@ def _devices(data):
     return lines
 
 
+def _storage(data, usb):
+    io = data["card_io"]
+    lines = ["eMMC · last sample"]
+    if io is None:
+        lines.append("Waiting for card counters")
+    elif not (io.reads or io.writes or io.read_errors or io.write_errors):
+        lines.append("No transfers reported")
+    else:
+        lines.extend([f"Reads          {io.reads:,}",
+                      f"Bytes read     {io.read_bytes:,}",
+                      f"Writes         {io.writes:,}",
+                      f"Bytes written  {io.written_bytes:,}",
+                      f"Read errors    {io.read_errors:,}",
+                      f"Write errors   {io.write_errors:,}"])
+    lines.append("USB · read only")
+    for i, (kind, reads) in enumerate(zip(usb, data["usb_reads"], strict=True), 1):
+        lines.append(f"USB {i}  " + ("Disconnected" if kind == "empty" else f"{kind} · {reads:,} reads"))
+    return lines
+
+
 def describe(topic, data, usb):
+    if topic == "storage":
+        return _storage(data, usb)
     if topic == "display":
         return _display(data["timing"])
     if topic == "capture":
@@ -166,6 +188,11 @@ def describe(topic, data, usb):
                  f"Plane flips {primary} / {overlay}",
                  f'GPU passes  {gpu["passes"]}',
                  f'GPU clears  {gpu["clears"]}']
+        if io := data.get("card_io"):
+            if io.read_errors or io.write_errors:
+                lines.append("eMMC errors · See Storage")
+            elif io.reads or io.writes:
+                lines.append(f"eMMC R/W    {io.reads:,} / {io.writes:,}")
         for i, count in enumerate(data["usb_reads"]):
             if usb[i] != "empty":
                 lines.append(f"USB {i+1}       {count} reads")

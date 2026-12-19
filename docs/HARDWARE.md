@@ -50,6 +50,7 @@ assumed.
 | View | What to check |
 | --- | --- |
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
+| Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
@@ -61,12 +62,21 @@ millisecond cannot establish ordering. Several source raises can share
 one interrupt. The I²C list records counts only and cannot confirm which
 devices exist on a physical set.
 
+**Storage** samples the ARM engine over its private monitor about once
+per host second. Counts start over on each main processor launch. Standby
+keeps the last sample, which can miss the final transfers before shutdown.
+The reset ROM's first twelve sectors are outside the counts. An eMMC
+operation can transfer one sector or a whole buffered page. The totals
+exclude RPMB transactions and say nothing about the contents of the card
+or whether an update succeeded. Older engines can report zero transfers
+throughout a boot. Rebuild with `make engines` to enable the counters.
+
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
 and panel share the same transmitter queue.
 
 **Hardware → Board** also keeps the most recent 64 changes in this session.
-The timeline covers processor starts, power changes, graphics, USB reads,
+The timeline covers processor starts, power changes, graphics, card and USB activity,
 light samples and HDMI activity. Times record when the emulator observed
 the change in simulated seconds. A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file

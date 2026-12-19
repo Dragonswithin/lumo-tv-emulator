@@ -2,7 +2,6 @@
 """Connect fixed, read-only media to the emulated USB sockets."""
 
 from contextlib import contextmanager
-import time
 
 from . import qmp, usb_media
 
@@ -21,7 +20,6 @@ class Ports:
             self.selected[0] = UPDATE
         self.monitor = qmp.Monitor()
         self.reads = [0] * len(self.buses)
-        self.poll_at = 0
 
     @staticmethod
     def _node(port, choice):
@@ -45,7 +43,6 @@ class Ports:
                     driver = device.pop("driver")
                     args += ["-device", ",".join([driver, *(f"{k}={v}" for k, v in device.items())])]
             yield args, fds
-        self.poll_at = 0
         self.reads[:] = [0] * len(self.buses)
 
     def options(self, index):
@@ -71,7 +68,6 @@ class Ports:
             if self.monitor.channel:
                 self.monitor.request("device_add", **self._device(index, choice))
             self.selected[index] = choice
-        self.poll_at = 0
 
     def inserted(self):
         """Query actual block backends, independently of the desktop selection."""
@@ -79,12 +75,9 @@ class Ports:
                 if row.get("inserted", {}).get("node-name") in self.drives
                 and row["inserted"].get("ro")}
 
-    def observe(self):
-        if (self.monitor.channel and any(m != EMPTY for m in self.selected)
-                and time.monotonic() >= self.poll_at):
-            self.poll_at = time.monotonic() + 1
-            counts = {row.get("node-name"): row["stats"]["rd_operations"]
-                      for row in self.monitor.request("query-blockstats")}
+    def observe(self, rows):
+        if rows is not None:
+            counts = {row.get("node-name"): row["stats"]["rd_operations"] for row in rows}
             for index, choice in enumerate(self.selected):
                 self.reads[index] = counts.get(self._node(index, choice), 0)
         return tuple(self.reads)

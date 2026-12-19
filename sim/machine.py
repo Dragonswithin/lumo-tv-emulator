@@ -182,10 +182,11 @@ class Machine(Board):
         self.tasks[name] = task
 
     def start_arm(self):
+        self.card_io = None
         args = [
             *process.common(), *process.shared("sx7io", self.bus, process.BUS_MIB),
             "-cpu", "cortex-a9,midr=0x414fc091", "-m", f"{process.RAM_MIB}M", "-smp", "4",
-            "-drive", f"if=sd,format=raw,file=/proc/self/fd/{self.card}",
+            "-drive", f"id=emmc,if=sd,format=raw,file=/proc/self/fd/{self.card}",
             *process.shared("sx7video", self.video, 1),
             *process.shared(self.monitor.NAME, self.monitor.fd, self.monitor.MIB),
             *process.shared("sx7lan", self.lan, 1), *process.shared("sx7wifi", self.wifi, 1),
@@ -281,7 +282,11 @@ class Machine(Board):
         data["graphics"] = graphics_activity(self.video)
         data["timing"] = timing.read(self.video)
         data["missing_i2c"] = board_monitor.missing_starts(self.video)
-        data["usb_reads"] = self.usb.observe()
+        rows = self.clocks["arm"].poll_blocks()
+        if rows is not None:
+            self.card_io = qmp.CardIO.sample(rows)
+        data["card_io"] = self.card_io
+        data["usb_reads"] = self.usb.observe(rows)
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
         return data
 

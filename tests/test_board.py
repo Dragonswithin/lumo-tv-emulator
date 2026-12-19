@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sim.board import Bench, cables, ir, keys, light, signals
-from sim import board_monitor, machine, media, profile, sx7_controller as controller, sx7a_handset as handset
+from sim import board_monitor, engines, machine, media, profile, sx7_controller as controller, sx7a_handset as handset
 
 
 class Devices(unittest.TestCase):
@@ -123,7 +123,7 @@ class Clock(unittest.TestCase):
     def test_clock_option_reaches_every_processor_and_wake(self):
         # Inspect the actual sandbox commands without spawning an engine.
         guest = machine.Machine.__new__(machine.Machine)
-        guest.programs = {name: b"fixture" for name in machine.ENGINE_NAMES}
+        guest.programs = {name: b"fixture" for name in engines.ENGINE_NAMES}
         guest.link, guest.bus, guest.tasks = 9, 10, {}
         guest.cpu = guest.stack = None
         with patch.object(machine.process, "launch_isolated") as launch, patch.object(os, "set_blocking"):
