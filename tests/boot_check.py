@@ -42,6 +42,21 @@ def create_card(work):
     return card
 
 
+def check_diamond(pixels):
+    """Pixel centers on the left edge belong to the shape. The right edge is exclusive."""
+    background, clear, orange = (struct.pack("<I", c) for c in (0xff54e3ba, 0xff10202e, 0xffff8000))
+    width, height = planes.STARTUP_SIZE
+    assert len(pixels) == 4 * width * height
+    for y in range(height):
+        row = background * width
+        if 72 <= y < 72 + 128:
+            local_y = y - 72
+            radius = min(local_y, 127 - local_y)
+            tile = clear * (63 - radius) + orange * (2 * radius + 1) + clear * (64 - radius)
+            row = background * 172 + tile + background * (width - 172 - 128)
+        assert pixels[4 * width * y:4 * width * (y + 1)] == row, f"Unexpected GPU writeback on row {y}"
+
+
 def exercise(board, window):
     from PySide6.QtTest import QTest
 
@@ -76,15 +91,21 @@ def exercise(board, window):
     assert mailbox()[0] == 0x52 and controller.clock_ticks(board.link) > 0
     assert window.status.text() == "Startup layer"
     assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
-    assert pixel(.5, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
-    print("PASS  ARM × 4, display and AV MIPS, C52 and centered startup layer", flush=True)
+    gp, pp = struct.unpack("<2I", os.pread(board.ram, 8, 0x10018))
+    gpu = planes.graphics_activity(board.video)
+    assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
+    assert gpu["passes"] == 1 and not gpu["rejected"], gpu
+    check_diamond(window.last[1])
+    assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
+    assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
+    print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     QTest.qWait(400)
 
     assert window.remote.bridge.key("ok")
     wait(lambda: board.remote.transmitted == 1 and window.panel.image.width() == 1920,
          "IR edge and direct display")
     assert mailbox()[:2] == b"RI"
-    assert pixel(.5, .5) == "#54e3ba" and pixel(.25, .5) == "#163159"
+    assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#163159"
     print("PASS  IR edge at C52, guest mailbox and direct 4K target with overlay", flush=True)
     QTest.qWait(400)
 

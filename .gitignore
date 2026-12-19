@@ -37,6 +37,7 @@
 !/tests/preview_check.py
 !/tests/boot_check.py
 !/tests/sx7a_boot.S
+!/tests/sx7a_boot_gpu.S
 !/tests/sx7a_boot_media.S
 !/tests/sx7*.c
 !/tests/sx7*.cpp

@@ -53,7 +53,7 @@ You can cancel while the working copy is being prepared.
 Run `make check-boot` after [building the engines](docs/BUILD.md#cpu-engines)
 to boot an original test program without a TV image. It exercises all four
 ARM cores, both media processors, the C52, virtual IR, the rear Input
-contact and three display stages.
+contact, an Utgard shader draw and three display stages.
 
 **Experimental.** The public engines reached the language wizard on a
 private offline checkpoint. Right and Left on the virtual remote changed

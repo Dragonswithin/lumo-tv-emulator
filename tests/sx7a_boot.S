@@ -60,6 +60,8 @@
     bne     1b
 .endm
 
+#include "sx7a_boot_gpu.S"
+
 boot:
     /* Each secondary independently identifies itself and parks. */
     ldr     r0, =0xf502415c
@@ -96,7 +98,7 @@ boot:
     cmpeq   r2, #0x41
     bne     1b
 
-    /* A centered green rectangle with no artwork or file header. */
+    /* Use GE2D for the background and Utgard for a two-triangle diamond. */
     ldr     r0, =GE
     set 0x2c, 0x5000
     set 0x70, 0x80000000
@@ -105,6 +107,7 @@ boot:
     set 0x68, (SMALL >> 4)
     set 0x6c, 480
     paint 0, 0, 480, 270, 0xff54e3ba
+    draw_diamond
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
     /* A virtual IR frame reaches the C52, which sets mailbox byte 1. */
@@ -169,3 +172,8 @@ display_end:
 audio:
 .incbin "audio.text"
 audio_end:
+
+.balign 16
+gpu_data:
+    diamond_commands
+gpu_end:

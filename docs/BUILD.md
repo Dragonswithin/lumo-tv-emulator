@@ -110,7 +110,11 @@ temporary card. It runs the same CPU launcher and display used by
 `--card`. No TV files, physical remote or network are required.
 
 1. Four ARM cores and both MIPS processors report in through shared RAM.
-   The ARM guest starts its own C52 program. GE2D draws a green rectangle.
+   The ARM guest starts its own C52 program. GE2D paints the background.
+   A [synthetic Utgard job](../tests/sx7a_boot_gpu.S) maps GPU memory and
+   draws an orange diamond from two triangles across 64 tiles. The check
+   verifies both GPU completion registers, every startup pixel and the
+   composition in the window.
 2. A virtual OK transmission drives the C52 IR pin. The program reacts
    to the first falling edge. It does not decode the whole key.
    The ARM guest draws a blue background on the direct display path.
