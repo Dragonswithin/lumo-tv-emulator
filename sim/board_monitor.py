@@ -4,11 +4,61 @@
 from functools import lru_cache
 import os
 import struct
+from typing import NamedTuple
 
 from .sx7_controller import CLOCK_HZ
 
-TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "gpu": "Graphics",
-          "capture": "HDMI capture", "i2c": "I²C devices"}
+TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "media": "Media processors",
+          "gpu": "Graphics", "capture": "HDMI capture", "i2c": "I²C devices"}
+
+# lumo-media-stats.h. Each counter has one writer. Never read the live
+# register file, where a read can claim a semaphore or consume a reply.
+MEDIA = struct.Struct("<18I")
+MEDIA_V1 = 0x3154414d
+
+
+class MediaActivity(NamedTuple):
+    raises: int
+    timers: int
+    timer_clears: int
+    reads: int
+    clears: int
+    ports: tuple
+
+
+def media_activity(video):
+    raw = os.pread(video, 128 + MEDIA.size, 0x6600)
+    if len(raw) != 128 + MEDIA.size:
+        raise ValueError("Incomplete media processor counters")
+    active = {}
+    for name, offset in (("display", 0), ("av", 128)):
+        version, *values = MEDIA.unpack_from(raw, offset)
+        if version == MEDIA_V1:
+            ports = tuple(tuple(values[i:i + 4]) for i in range(5, 17, 4)) if name == "av" else ()
+            active[name] = MediaActivity(*values[:5], ports)
+    return active
+
+
+def _media(active):
+    lines = []
+    for name, label in (("display", "Display MIPS"), ("av", "AV MIPS")):
+        lines.append(label)
+        if not (stats := active.get(name)):
+            lines.append("No counter report")
+            continue
+        lines.extend([f"IRQ raises    {stats.raises:,}",
+                      f"Timer events  {stats.timers:,}",
+                      f"Timer clears  {stats.timer_clears:,}",
+                      f"Inbox reads   {stats.reads:,}",
+                      f"Inbox clears  {stats.clears:,}"])
+        if stats.ports:
+            lines.extend(["", "AV registers", "Writes / queries / replies"])
+            for i, (writes, requests, replies, replaced) in enumerate(stats.ports, 1):
+                lines.append(f"Port {i}   {writes} / {requests} / {replies}")
+                if replaced:
+                    lines.append(f"Replaced      {replaced}")
+        lines.append("")
+    return lines
 
 
 def missing_starts(video):
@@ -168,12 +218,14 @@ def describe(topic, data, usb):
         return _storage(data, usb)
     if topic == "display":
         return _display(data["timing"])
+    if topic == "media":
+        return _media(data["media"])
     if topic == "capture":
         wire = data["sockets"]["cables"]
         lines = _capture(wire)
         if (tone := data.get("tone")) and tone.port == wire.get("active"):
             if tone.interrupts:
-                lines.append(f"AV IRQs      {tone.interrupts}")
+                lines.append(f"AV messages  {tone.interrupts}")
             lines.append(f"Test loop    {tone.rate // 100} frames")
         return lines
     if topic == "gpu":

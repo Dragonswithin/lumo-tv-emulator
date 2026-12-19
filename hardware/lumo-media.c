@@ -52,6 +52,7 @@ typedef struct {
 } SX7Media;
 
 #include "hw/misc/lumo-panel.h"
+#include "hw/misc/lumo-media-stats.h"
 
 static void media_reset(void *opaque)
 {
@@ -95,7 +96,7 @@ static uint64_t media_pending(SX7Media *s)
         }
         sources |= panel_pending(s);
     }
-    uint32_t mbox = s->display ? 0x15024058 : 0x15024038;
+    uint32_t mbox = media_inbox(s);
     for (unsigned i = 0; i < 4; ++i) {
         if (sx7_get(s->registers, mbox + 4 * i, 4) >> 31) {
             sources |= 1u << (4 + i);
@@ -117,6 +118,9 @@ static void media_lines(SX7Media *s)
         active &= active - 1;
     }
     if (irq != s->level) {
+        if (irq && !s->level) {
+            media_count(s, MEDIA_RAISES);
+        }
         for (int i = 0; i < 6; ++i) {
             qemu_set_irq(s->cpu->env.irq[i + 2], (irq >> i) & 1);
         }
@@ -203,6 +207,7 @@ static void media_tick(void *opaque)
     uint32_t duration = sx7_get(s->registers, s->timer_base + offset, 4);
     uint32_t control = sx7_get(s->registers, s->timer_base + offset + 8, 4);
     if (duration && (control & 1) && now >= s->next) {
+        media_count(s, MEDIA_TIMERS);
         s->timer_pending = true;
         s->next = now + (int64_t)duration * (s->display ? 10 : 5);
     }
@@ -223,33 +228,6 @@ static void media_tick(void *opaque)
     }
 #endif
     timer_mod(s->clock, now + 200000);
-}
-
-/* Three ports share an indirect 16-bit AV register file. The upper half
- * of a request selects the register. Status bits 2, 5 and 8 latch until
- * the AV guest consumes the corresponding response. No audio samples. */
-#define AV_PORT 0x11004000u
-
-static void av_access(SX7Media *s, uint32_t reg, unsigned size, bool write, uint32_t *value)
-{
-    uint32_t offset = reg - AV_PORT;
-    if (s->display || size != 4 || offset < 4 || offset > 24 || (offset & 3)) {
-        return;
-    }
-    unsigned index = (offset - 4) / 8;
-    uint16_t addr = *value >> 16;
-    uint32_t status = sx7_get(s->registers, AV_PORT, 4);
-    uint32_t bit = 1u << (index * 3 + 2);
-    if (offset & 4) {
-        if (write) {
-            s->avbank[addr] = (uint16_t)*value;
-        }
-    } else if (write) {
-        *value = (*value & 0xffff0000u) | s->avbank[addr];
-        sx7_put(s->registers, AV_PORT, 4, status | bit);
-    } else {
-        sx7_put(s->registers, AV_PORT, 4, status & ~bit);
-    }
 }
 
 static uint64_t media_read(void *opaque, hwaddr offset, unsigned size)
@@ -291,6 +269,7 @@ static uint64_t media_read(void *opaque, hwaddr offset, unsigned size)
     if (reg == s->intc + 0x120 || reg == s->intc + 0x124) {
         value = media_pending(s) >> (reg == s->intc + 0x120 ? 32 : 0);
     }
+    media_message(s, reg, size, false, value);
     av_access(s, reg, size, false, &value);
     media_trace(s, reg, false, value);
     return value;
@@ -317,6 +296,7 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
     }
     media_trace(s, reg, true, value);
     uint32_t data = value;
+    media_message(s, reg, size, true, data);
     av_access(s, reg, size, true, &data);
 #ifdef LUMO_SX7A_488
     if (s->display && size == 1) {
@@ -338,13 +318,15 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
         uint32_t period = sx7_get(s->registers, reg - 8, 4);
         s->next = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)period * (s->display ? 10 : 5);
     }
-    if ((reg == s->timer_base + 0x18 && (value & (s->display ? 1 : 2))) ||
-        (reg == s->intc + 0x124 && (value & (1u << (s->display ? 18 : 1))))) {
+    bool timer_clear = reg == s->timer_base + 0x18 && (value & (s->display ? 1 : 2));
+    if (s->timer_pending && (timer_clear ||
+        (reg == s->intc + 0x124 && (value & (1u << (s->display ? 18 : 1)))))) {
+        media_count(s, MEDIA_TIMER_CLEARS);
         s->timer_pending = false;
     }
     if (s->display && panel_write(s, reg, data)) {
         media_lines(s);
-    } else if (reg - 0x15024038u < 48 || reg - (s->intc + 0x100u) < 8 ||
+    } else if (timer_clear || reg - SX7_AV_INBOX < 48 || reg - (s->intc + 0x100u) < 8 ||
                reg - (s->intc + 0x120u) < 8) {
         media_lines(s);
     }
@@ -377,8 +359,12 @@ static void media_init(MachineState *ms, uint32_t entry)
     s->low_ram = memory_region_get_ram_ptr(ms->ram);
 #endif
 #ifdef LUMO_SX7B_DRAW
-    if (s->display) {
+    /* Older launchers only supplied this page to the display CPU. */
+    if (s->display || object_resolve_path("/objects/sx7video", NULL)) {
         s->video = sx7_backend("/objects/sx7video", MiB);
+        sx7_put(s->video, media_base(s), 4, SX7_MEDIA_V1);
+    }
+    if (s->display) {
         s->led_page = (uint8_t *)memory_region_get_ram_ptr(ms->ram) + DIMMER_PAGE;
     }
 #endif

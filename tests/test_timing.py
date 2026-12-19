@@ -16,6 +16,26 @@ class TimingTest(unittest.TestCase):
                   11, 3, 4, 5, 200, 290, 6, 100]
         os.pwrite(self.video, timing.REPORT.pack(*values), timing.OFFSET)
 
+    def test_private_media_counters(self):
+        def panel():
+            return board_monitor.describe("media", dict(media=board_monitor.media_activity(self.video)), ())
+
+        self.assertEqual(panel().count("No counter report"), 2)
+        report = board_monitor.MEDIA
+        os.pwrite(self.video, report.pack(1, *range(17)), 0x6600)
+        self.assertEqual(board_monitor.media_activity(self.video), {})
+        os.pwrite(self.video, report.pack(board_monitor.MEDIA_V1, 100, 200, 80, 70, 62, *range(12)), 0x6600)
+        self.assertEqual(panel().count("No counter report"), 1)
+        os.pwrite(self.video, report.pack(board_monitor.MEDIA_V1, 12, 15, 14, 3, 1, *range(12)), 0x6680)
+        stats = board_monitor.media_activity(self.video)
+        self.assertEqual(stats["display"].raises, 100)
+        self.assertEqual(stats["display"].ports, ())
+        self.assertEqual(stats["av"].timer_clears, 14)
+        self.assertEqual(stats["av"].ports[2], (8, 9, 10, 11))
+        self.assertIn("Inbox reads   3", panel())
+        self.assertIn("Port 2   4 / 5 / 6", panel())
+        self.assertIn("Replaced      11", panel())
+
     def test_sources_are_not_cpu_interrupt_counts(self):
         report = timing.read(self.video)
         self.assertEqual(report.raised[2:4], (23, 31))

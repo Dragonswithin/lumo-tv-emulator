@@ -179,7 +179,10 @@ loader to stop before any write.
    composition in the window. The display MIPS sets a 1080p timing,
    enables interrupt 35 and sleeps. Its exception handler reads the
    panel clock and clears each sampled flag. The test verifies that the
-   timestamp advances on startup and again after wake.
+   timestamp advances on startup and again after wake. The AV core
+   writes through all three indirect ports and reads each value
+   through a different port. The test compares the readbacks and
+   ready flags with the separate hardware counters.
 2. The test clicks **Left** and **OK** on the web remote. The C52 uses
    Timer 0 to measure the spaces on its IR pin. It reports all 32 bits
    of each NEC frame through the mailbox. Left keeps the startup image.
@@ -251,8 +254,9 @@ bus. It selects HDMI 1 while both are connected, drops the clock with
 the cable still powered and checks recovery. It verifies the native
 chart and window pixels. HDMI 1 also cycles through all nine PCM
 settings. The test compares every AV sample with the bench generator,
-checks the next mailbox interrupt and waits for format release after
-unplugging. For an audible check see [Stereo test](HARDWARE.md#stereo-test).
+checks the mailbox interrupt, verifies frame counts against timer
+acknowledgments and waits for format release after unplugging. For
+an audible check see [Stereo test](HARDWARE.md#stereo-test).
 
 ## Local guest
 

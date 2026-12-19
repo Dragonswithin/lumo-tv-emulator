@@ -208,10 +208,8 @@ class Machine(Board):
             args = [*process.common(single_thread=True), *process.shared("sx7io", self.bus, process.BUS_MIB),
                     *process.shared("sx7ram", self.ram, process.RAM_MIB),
                     "-M", f"lumo-{name},memory-backend=sx7ram", "-m", f"{process.RAM_MIB}M", "-smp", "1"]
-            descriptors = [self.bus, self.ram]
-            if name == "display":
-                args.extend(process.shared("sx7video", self.video, 1))
-                descriptors.append(self.video)
+            descriptors = [self.bus, self.ram, self.video]
+            args.extend(process.shared("sx7video", self.video, 1))
             with self.clocks[name].opening(self.cpu) as (extra, fds):
                 self.launch(name, "qemu-system-mipsel", args + extra, descriptors + fds)
         self.display = True
@@ -330,6 +328,7 @@ class Machine(Board):
         data = super().observe()
         data["graphics"] = graphics_activity(self.video)
         data["timing"] = timing.read(self.video)
+        data["media"] = board_monitor.media_activity(self.video)
         data["missing_i2c"] = board_monitor.missing_starts(self.video)
         rows = self.clocks["arm"].poll_blocks()
         if rows is not None:

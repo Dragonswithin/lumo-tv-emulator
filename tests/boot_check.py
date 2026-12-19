@@ -86,6 +86,8 @@ def check_loader_rejection(path, programs):
 
 def check_receivers(board, window, wait, pixel, check_volume):
     """Use the port controls and IR. Check both guest RAM and independent hardware counters."""
+    from PySide6.QtTest import QTest
+
     controls = window.inputs
     window.show_ports.setChecked(True)
     controls.sections.button(1).click()
@@ -125,6 +127,12 @@ def check_receivers(board, window, wait, pixel, check_volume):
         assert loop.samples == pcm.reference(port + 1, mode).samples
         wait(lambda: (again := pcm.read_av(board.ram, port + 1, mode)) and again.interrupts > loop.interrupts,
              "AV IRQ acknowledgment and next request")
+        wait(lambda: machine.read32(board.ram, pcm.REPORT + 16) >= 2, "AV sample timer")
+        blocks, frames = struct.unpack("<2I", os.pread(board.ram, 8, pcm.REPORT + 16))
+        assert frames == blocks * (loop.rate // 100)
+        stats = board_monitor.media_activity(board.video)["av"]
+        assert stats.timers >= stats.timer_clears >= blocks and stats.raises
+        assert stats.reads >= stats.clears >= loop.interrupts
 
     wait(lambda: wire().get("ddc") == [True] * 4 and all(wire()["profiles"][:4]), "C52 EDID publication")
     assert all(wire()["hpd"]) and all(p["stereo"] == 511 for p in wire()["profiles"][:4])
@@ -180,6 +188,9 @@ def check_receivers(board, window, wait, pixel, check_volume):
             wait(lambda: not wire().get("audio") and not machine.read32(board.ram, pcm.REPORT),
                  "PCM stopped while the picture stayed active")
             assert window.current == (1, signal.word)
+            before = board_monitor.media_activity(board.video)["av"].timers
+            QTest.qWait(100)
+            assert board_monitor.media_activity(board.video)["av"].timers == before
             for setting in range(1, 10):
                 source.audio.setCurrentIndex(source.audio.findData(setting))
                 source.audio.activated.emit(source.audio.currentIndex())
@@ -346,6 +357,11 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: panel_report()[0] >= count + 2, "display MIPS panel interrupts")
         _, later, cause = panel_report()
         assert later > stamp and (cause >> 10) & 63 == 1 and not cause & 0x7c, panel_report()
+        activity = board_monitor.media_activity(board.video)
+        assert set(activity) == {"display", "av"}, "Rebuild the engines to enable media counters"
+        assert activity["display"].raises >= 2 and activity["av"].ports == ((1, 1, 1, 0),) * 3, activity
+        ports = struct.unpack("<5I", os.pread(board.ram, 20, pcm.REPORT + 24))
+        assert ports == (0x124, 0x6001aa55, 0x60020f0f, 0x600055aa, 0), ports
         clock = timing.read(board.video)
         assert clock.panel.boundaries >= 2 and clock.panel.cleared >= 2, clock.panel
         assert clock.irq.cpu[0] >= 2 and clock.irq.cpu[1:] == (0, 0, 0), clock
@@ -459,7 +475,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             assert test.loop.interrupts and test.loop.samples == pcm.reference(1, 1).samples
             controls.sections.button(1).click()
             controls.topic.setCurrentIndex(controls.topic.findData("capture"))
-            wait(lambda: "AV IRQs" in controls.probes.text(), "AV interrupt monitor")
+            wait(lambda: "AV messages" in controls.probes.text(), "AV interrupt monitor")
             controls.sections.button(0).click()
             output.assert_not_called()
             player = output.return_value
@@ -526,6 +542,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
+    print("PASS  AV shared register writes and cross-port replies with independent counters", flush=True)
     if hdmi:
         assert window.inputs.stereo.isHidden() and not board.demo
         check_receivers(board, window, wait, pixel, check_volume)
@@ -590,6 +607,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         window.inputs.sections.button(1).click()
         topic = window.inputs.topic
         for key, label in (("storage", "Bytes written  512"), ("display", "CPU accepted"), ("gpu", "Rect groups"),
+                           ("media", "Port 3   1 / 1 / 1"),
                            ("i2c", "No unanswered starts" if initial else "i2c-1 · 0x44"),
                            ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
                            ("overview", "Watchdog")):
@@ -673,6 +691,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert controller.clock_ticks(board.link) > ticks and original["mcu"].poll() is None
     assert cores() == (0,) * 6 and planes.switches(board.video) == (0, 0)
     assert panel_report() == (0, 0, 0) and timing.read(board.video).panel.cleared == 0
+    assert not board_monitor.media_activity(board.video)
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
     hint("Press Power to wake")

@@ -55,6 +55,33 @@
     addiu   $9, $zero, 0x44
     sw      $9, 16($8)
 #else
+    /* Three test registers in the shared indirect bank. Request each
+     * through a different port and check the ready bits around reads. */
+    lui     $16, 0xb100
+    ori     $16, $16, 0x4000
+    lui     $10, 0x6000
+    lui     $11, 0x6001
+    lui     $12, 0x6002
+    ori     $13, $10, 0x55aa
+    ori     $14, $11, 0xaa55
+    ori     $15, $12, 0x0f0f
+    sw      $13, 4($16)
+    sw      $14, 12($16)
+    sw      $15, 20($16)
+    sw      $11, 8($16)
+    sw      $12, 16($16)
+    sw      $10, 24($16)
+    lw      $9, 0($16)
+    lw      $13, 8($16)
+    lw      $14, 16($16)
+    lw      $15, 24($16)
+    lw      $10, 0($16)
+    sw      $9, 0x218($8)
+    sw      $13, 0x21c($8)
+    sw      $14, 0x220($8)
+    sw      $15, 0x224($8)
+    sw      $10, 0x228($8)
+
     lui     $9, 0x8cc0
     mtc0    $9, $15, 1
     mtc0    $zero, $13
@@ -63,10 +90,14 @@
     lui     $17, 0xb001            /* AV interrupt controller */
     addiu   $9, $zero, -1
     sw      $9, 0x100($17)
-    addiu   $9, $zero, -17
-    sw      $9, 0x104($17)         /* unmask only mailbox input 4 */
+    addiu   $9, $zero, -19
+    sw      $9, 0x104($17)         /* unmask timer 1 and mailbox 4 */
     addiu   $9, $zero, 1
+    sw      $9, 4($17)
     sw      $9, 0x10($17)
+    lui     $10, 0x001e
+    ori     $10, $10, 0x8480
+    sw      $10, 0x100c($17)       /* 2,000,000 ticks at 5 ns per tick */
     sync
     mtc0    $9, $12
     ehb
@@ -218,6 +249,19 @@ finish:
     /* The AV core synthesizes a diagnostic, not the silent HDMI input.
      * Keep a 10 ms loop in shared RAM until the format changes. */
     mfc0    $26, $13
+    lw      $11, 0x1018($17)
+    andi    $11, $11, 2
+    beqz    $11, mailbox
+    nop
+    sw      $11, 0x1018($17)       /* acknowledge an elapsed 10 ms block */
+    lw      $12, 0x208($8)
+    lw      $13, 0x214($8)
+    addu    $13, $13, $12
+    sw      $13, 0x214($8)
+    lw      $13, 0x210($8)
+    addiu   $13, $13, 1
+    sw      $13, 0x210($8)
+mailbox:
     lw      $10, 0x4038($16)
     bgez    $10, finish
     andi    $10, $10, 0xffff
@@ -226,6 +270,9 @@ finish:
     nop
     sw      $zero, 0x200($8)       /* invalidate before changing samples */
     sync
+    sw      $zero, 0x1014($17)     /* stop the timer when PCM stops */
+    sw      $zero, 0x210($8)
+    sw      $zero, 0x214($8)
     sw      $zero, 0x208($8)
     andi    $11, $10, 0xff
     andi    $12, $11, 3            /* 1..3 = 16, 20, 24 bits */
@@ -274,6 +321,8 @@ next:
     sw      $15, 0x208($8)
     sync
     sw      $10, 0x200($8)        /* publish only a complete loop */
+    addiu   $11, $zero, 1
+    sw      $11, 0x1014($17)       /* pace the diagnostic at the new rate */
 acknowledge:
     sw      $26, 0x20c($8)
     lw      $11, 0x204($8)

@@ -52,6 +52,7 @@ assumed.
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
+| Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
 | I²C devices | Sensor and amplifier counters, plus bus, address and direction for requests with no virtual responder. |
@@ -70,6 +71,22 @@ operation can transfer one sector or a whole buffered page. The totals
 exclude RPMB transactions and say nothing about the contents of the card
 or whether an update succeeded. Older engines can report zero transfers
 throughout a boot. Rebuild with `make engines` to enable the counters.
+
+**Media processors** counts rising interrupt levels separately from
+timer expirations. One interrupt can serve several sources. Timers
+can expire again while a flag is pending. Each processor has four
+inbound mailboxes. Reads count full words with a pending command.
+Clears count writes by that processor that drop the pending bit.
+Polling by the hardware model is excluded.
+
+The three AV ports share a bank of 16-bit registers. **Writes** store
+a value, **queries** request a register and **replies** count reads
+that consume a pending answer. **Replaced** counts new queries before
+the previous reply was consumed on the same port. These observations
+exclude message contents, register values and guest addresses. They
+do not establish that a decoder ran or an audio stream reached the
+speakers. Standby clears both reports. Older engines can show
+**No counter report** even while running.
 
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
@@ -159,8 +176,9 @@ In the CPU demo the display processor sends the receiver channel and
 format to AV mailbox 0. The AV core handles interrupt 4 and builds
 10 ms of signed stereo samples at 32, 44.1 or 48 kHz. The samples
 retain the selected 16, 20 or 24 bits in 32-bit words. **Board → HDMI
-capture** shows the loop size and AV interrupt count. On unplug, the AV
-core clears the format and the desktop discards the old samples.
+capture** shows the loop size and AV mailbox count. The AV core also
+starts a 10 ms timer to count blocks at the chosen rate. Turning audio
+off or unplugging stops this timer and invalidates the old loop.
 
 Qt Multimedia opens the default host output only on request. The
 desktop converts the test to 16-bit stereo, resampling the loop if
