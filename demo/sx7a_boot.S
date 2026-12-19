@@ -10,6 +10,10 @@
 
 .equ BOOT,      0xfffe0100
 .equ RESULTS,   0x00010000
+/* Shared reports through byte 159 cover startup, capture and light. */
+.equ TIMING_REPORT, 160                  /* 17 bytes */
+.equ STATUS_REPORT, TIMING_REPORT + 20  /* 14 bytes */
+.equ AMP_REPORT,    STATUS_REPORT + 16  /* trim, shutdown, mute, master */
 .equ MCU,       0xf5000000
 .equ GE,        0xf6001000
 .equ STARTUP,   0xf9540800
@@ -92,16 +96,23 @@
 8:
 .endm
 
-/* The two light registers are separate, single-byte I²C reads.
- * Read the high byte first so a slider change cannot tear the pair. */
-.macro light_read reg, offset
-    mov     r1, #0x88
+/* Write the subaddress, then issue a repeated START on the same port. */
+.macro register_read wire, reg, offset, size=1
+    mov     r1, #\wire
     strb    r1, [r9, #4]
     mov     r1, #\reg
     strb    r1, [r9, #8]
-    mov     r5, #1
+    mov     r5, #\size
     ldr     r6, =RESULTS + \offset
     mov     r7, #0x13
+    adr     r12, 8f
+    b       issue
+8:
+.endm
+
+.macro write_ready
+    mov     r5, #0
+    mov     r7, #3
     adr     r12, 8f
     b       issue
 8:
@@ -191,11 +202,7 @@ init_light:
     strb    r11, [r9, #8]
     ldrb    r1, [r10], #1
     strb    r1, [r9, #8]
-    mov     r5, #0
-    mov     r7, #3
-    adr     r12, configured
-    b       issue
-configured:
+    write_ready
     cmp     r0, #0
     beq     input_ready
     add     r11, r11, #1
@@ -205,12 +212,58 @@ configured:
     mov     r1, #1
     str     r1, [r0, #148]
 input_ready:
+    /* Run oscillator trim once before taking the amplifier out of
+     * shutdown. Poll the completion bit for a bounded number of frames. */
+    mov     r1, #0x36
+    strb    r1, [r9, #4]
+    mov     r1, #0x1b
+    strb    r1, [r9, #8]
+    mov     r1, #0
+    strb    r1, [r9, #8]
+    write_ready
+    mov     r11, #4
+trim_poll:
+    register_read 0x36, 0x1b, AMP_REPORT
+    ldr     r0, =RESULTS
+    ldrb    r1, [r0, #AMP_REPORT]
+    tst     r1, #0x40
+    bne     trim_done
+    subs    r11, r11, #1
+    bne     trim_poll
+trim_done:
+    mov     r1, #0xff
+    strb    r1, [r0, #(AMP_REPORT+2)]   /* Force an initial control write. */
     /* A discrete HDMI button selects a socket while the diamond is
      * visible. Only clear the video cover after a fresh capture. */
     mov     r10, #0
     mov     r11, #0
 startup_loop:
     wait_frame
+    /* C52 mailbox 8..9 carries the requested gates and inverted
+     * master level. Compare against actual I²C readback, so adjacent
+     * presses can accumulate while the bus serves another device. */
+    ldr     r0, =RESULTS
+    ldrb    r1, [r0, #AMP_REPORT]
+    tst     r1, #0x40
+    beq     sample_light
+    ldr     r2, =MCU
+    ldrb    r3, [r2, #0x38]
+    ldrb    r4, [r2, #0x39]
+    orr     r2, r3, r4, lsl #8
+    ldrh    r1, [r0, #(AMP_REPORT+2)]
+    cmp     r1, r2
+    beq     sample_light
+    mov     r1, #0x36
+    strb    r1, [r9, #4]
+    mov     r1, #5
+    strb    r1, [r9, #8]
+    mov     r1, #0
+    strb    r1, [r9, #8]         /* exit shutdown */
+    strb    r3, [r9, #8]         /* soft mute */
+    strb    r4, [r9, #8]         /* master */
+    write_ready
+    register_read 0x36, 5, (AMP_REPORT+1), 3
+sample_light:
     ldr     r0, =RESULTS
     ldr     r1, [r0, #148]
     cmp     r1, #0
@@ -221,10 +274,11 @@ startup_loop:
     cmp     r2, #15
     blo     input_key
     str     r1, [r0, #152]
-    light_read 7, 157
+    /* Read high first so a slider change cannot tear the pair. */
+    register_read 0x88, 7, 157
     cmp     r0, #0
     beq     input_key
-    light_read 6, 156
+    register_read 0x88, 6, 156
 input_key:
     ldr     r0, =MCU
     ldrb    r1, [r0, #0x33]
@@ -269,9 +323,9 @@ converter_poll:
     subs    r11, r11, #1
     bgt     check_ok
     send    converter_timing
-    reply   17, 160
+    reply   17, TIMING_REPORT
     send    converter_status
-    reply   14, 180
+    reply   14, STATUS_REPORT
     mov     r11, #8
 check_ok:
     /* The C52 sets mailbox byte 1 only after decoding an OK frame. */
@@ -352,7 +406,7 @@ frame_irq:
     str     r4, [r3, #48]
     bx      lr
 
-/* Master 2, addresses 0x36 (converter) and 0x44 (light sensor).
+/* Master 2, addresses 0x1b (amp), 0x36 (converter) and 0x44 (light).
  * Sleep on the mixer between FIFO
  * operations. r7 holds a local phase in its high nibble and the
  * controller's command bits in its low nibble. */
@@ -405,10 +459,14 @@ failed:
     strb    r1, [r9]             /* reset the port and record the failure */
     ldr     r0, =RESULTS
     bic     r2, r2, #1
+    cmp     r2, #0x36
+    strbeq  r1, [r0, #AMP_REPORT]   /* amplifier absent, leave video running */
+    beq     no_reply
     cmp     r2, #0x88
     streq   r1, [r0, #148]       /* sensor absent, stop polling */
     movne   r1, #1
     strne   r1, [r0, #144]
+no_reply:
     mov     r0, #0
     bx      r12
 completed:
@@ -511,11 +569,16 @@ load_ddc:
     .byte 0x43,0x80,0x07       /* ORL P0,#7 */
     .byte 0xd2,0x93            /* SETB P1.3 */
     .byte 0x90,0xf8,0x03,0xe4,0xf0
+    .byte 0x90,0xf8,0x08,0xf0  /* Unmuted, attenuation 0x30 */
+    .byte 0xa3,0x74,0x30,0xf0
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
     .byte 0x75,0x89,0x01       /* MOV TMOD,#1 */
+    .byte 0x7a,0xff,0x7b,0     /* R2 = last ladder sample, R3 = divider */
 ir_wait:
-    .byte 0x20,0xb2,0xfd       /* JB P3.2,$ */
+    .byte 0x30,0xb2,0x04       /* JNB P3.2,leader */
+    .byte 0xdb, (ir_wait - . - 1) & 0xff
+    .byte 0x80, (rear_volume - . - 1) & 0xff
     measure_space
     .byte 0x24,0x5e            /* ADD A,#-162 (leader space >= 6 units) */
     .byte 0x50                 /* JNC ir_wait */
@@ -545,13 +608,52 @@ ir_bit:
     .byte (ir_wait - . - 1) & 0xff
     .byte 0xe5,0x32,0xb4,0x44,0x02
     .byte 0x80, (ir_ok - . - 1) & 0xff
+ir_selection:
     /* Only commands 81..85 can change the input selection. */
     .byte 0xc3,0x94,0x81       /* CLR C / SUBB A,#0x81 */
-    .byte 0x24,0xfb,0x40       /* ADD A,#-5 / JC ir_wait */
-    .byte (ir_wait - . - 1) & 0xff
+    .byte 0x24,0xfb,0x40       /* ADD A,#-5 / JC ir_audio */
+    .byte (ir_audio - . - 1) & 0xff
     .byte 0xe5,0x32,0x90,0xf8,0x03,0xf0
+ir_again:
     .byte 0x80, (ir_wait - . - 1) & 0xff
+rear_volume:
+    /* Sample SAR channel 3 once per 256 idle polls. Only a new
+     * contact changes the level. Keep timing the IR frame in full. */
+    .byte 0x75,0xf1,10,0x75,0xf1,11
+    .byte 0xe5,0xb1,0x6a       /* MOV A,ADC_HI / XRL A,R2 */
+    .byte 0x60, (ir_again - . - 1) & 0xff
+    .byte 0x6a,0xfa            /* XRL A,R2 / MOV R2,A */
+    .byte 0x90,0xf8,0x08
+    .byte 0xb4,87,0x04         /* 350 >> 2 */
+    .byte 0x74,2,0x80, (ir_volume - . - 1) & 0xff
+    .byte 0xb4,152, (ir_again - . - 1) & 0xff  /* 610 >> 2 */
+    .byte 0x74,3,0x80, (ir_volume - . - 1) & 0xff
+ir_audio:
+    .byte 0x90,0xf8,0x08       /* DPTR = mute mask */
+    .byte 0xe5,0x32,0xb4,0x09, (ir_volume - . - 1) & 0xff
+    .byte 0xe0,0x64,0x03       /* MOVX A,@DPTR / XRL A,#3 */
+    .byte 0x80, (ir_level - . - 1) & 0xff
+ir_volume:
+    .byte 0xa3,0xb4,0x02, (ir_down - . - 1) & 0xff
+    .byte 0xe0,0xc3,0x94,0x02  /* Subtract 2 with saturation */
+    .byte 0x50, (ir_level - . - 1) & 0xff
+    .byte 0xe4
+    .byte 0x80, (ir_level - . - 1) & 0xff
+ir_down:
+    .byte 0xb4,0x03, (ir_again - . - 1) & 0xff
+    .byte 0xe0,0x24,0x02       /* Volume Down, add 2 with saturation */
+    .byte 0x50, (ir_level - . - 1) & 0xff
+    .byte 0x74,0xff
+ir_level:
+    .byte 0xf0                 /* Publish the new byte */
+    .byte 0x80, (ir_again - . - 1) & 0xff
 ir_ok:
+    .if rear_volume - ir_wait > 128
+    .error "C52 branch from ir_again to ir_wait is out of range"
+    .endif
+    .if ir_ok - ir_selection > 127
+    .error "C52 volume handler branch is out of range"
+    .endif
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0xa3,0x74,0x49,0xf0  /* INC DPTR / MOV A,#'I' / MOVX @DPTR,A */
     sample_key

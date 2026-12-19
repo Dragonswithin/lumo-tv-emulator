@@ -101,9 +101,11 @@ your current virtual connections.
 - **Run CPU demo** boots an [original program](demo/) without a TV
   image. With Clang and LLVM installed you can also run `make demo`.
   While the orange diamond is visible, connect a test pattern and
-  select any HDMI input to display it behind the diamond. Press
-  **OK** for a blue background, then **Input** below the screen for
-  three color bars. Press the rear
+  select any HDMI input to display it behind the diamond. Try the
+  remote or rear volume keys and **Mute**. The meter follows the
+  virtual amplifier controls. The demo is silent. Press **OK** for
+  a blue background, then **Input** below the screen for three color
+  bars. Press the rear
   **Power** button twice, once for standby and once to wake.
 - **Boot card** starts a disposable copy of your own compatible full
   card. You can cancel while the working copy is being prepared.

@@ -200,6 +200,15 @@ They also exercise the JSA1130 on the I²C bus and compare the guest's
 two-byte measurements with zero, full scale and the original setting.
 Rebuild older CPU engines to get the complete sensor readback.
 
+While the diamond is visible, `--demo` also checks volume and mute.
+The C52 decodes infrared frames and samples the rear volume contacts
+on ADC channel 3. Each press changes the requested master setting by
+two counts, with one step per contact. The ARM program waits for the
+TAS5707 oscillator trim, writes the controls over I²C and reads them
+back. The test compares this reply with the C52 mailbox, amplifier
+registers and remote meter. Changing the level while muted keeps both
+channels muted. The meter scales the control value to 0–100.
+
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the
 hot-plug pins. The display MIPS selects a powered socket and handles
@@ -207,11 +216,13 @@ capture interrupt 33. The test reads the guest's timing measurements,
 video and audio packets, and PCM clock counters. It also checks a 5 V
 plug with no picture and loss of each signal on unplug. On HDMI 5 the
 ARM guest uses I²C to program the converter and read its timing and
-audio status. The test retunes HDMI 5 from 1080p120 to 2160p60, selects
-HDMI 1 while both are connected, drops the clock with the cable still
-powered and checks recovery. It verifies the native chart and window
-pixels. The synthetic source sends silent PCM. This exercise does not
-verify speaker output.
+audio status. The test retunes HDMI 5 from 1080p120 to 2160p60, verifies
+that amplifier settings and write counts stay stable across the retune,
+then checks the controls again while the sensor and converter share the
+bus. It selects HDMI 1 while both are connected, drops the clock with
+the cable still powered and checks recovery. It verifies the native
+chart and window pixels. The synthetic source sends silent PCM.
+Speaker output remains unverified.
 
 ## Local guest
 

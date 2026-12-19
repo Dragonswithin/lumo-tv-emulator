@@ -17,7 +17,7 @@ from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as plan
 from sim import sx7a_signals as signals
 
 
-def check_receivers(board, window, wait, pixel):
+def check_receivers(board, window, wait, pixel, check_volume):
     """Use the port controls and IR. Check both guest RAM and independent hardware counters."""
     controls = window.inputs
     window.show_ports.setChecked(True)
@@ -132,6 +132,8 @@ def check_receivers(board, window, wait, pixel):
         assert status[4:7] == bytes([1, 1, 48]) and status[10] == (5 if signal.color == 3 else 1)
         print(f"PASS  HDMI 5  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  converter status", flush=True)
     wait(lambda: "PCM status   48 kHz" in controls.probes.text(), "converter indication")
+    check_volume()
+    assert window.current == (5, signal.word)
     raw = light.light_status(board.video)
     assert raw["samples"] > samples and raw["measured"] == 0xabc and not raw["rejected"], raw
     assert not board_monitor.missing_starts(board.video)
@@ -216,6 +218,16 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         if board.demo:
             assert text in window.activity.text(), window.activity.text()
 
+    def amplifier(master, mute):
+        # Independent observations from the C52, ARM I²C readback and device.
+        desired = bytes((mute, master))
+        readback = os.pread(board.ram, 4, 0x100c4)
+        amp = board.observe()["sockets"]["amplifier"]
+        return (mailbox()[8:10] == desired and readback[0] & 0x40 and
+                readback[1:] == b"\0" + desired and amp and not amp["shutdown"] and
+                amp["trim"] == "complete" and amp["master"] == master and
+                amp["soft_mute"] == amp["blocked"] == mute)
+
     def startup(stage):
         wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
@@ -239,6 +251,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert clock.irq.edge and clock.irq.enabled and not clock.irq.untargeted, clock
         assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
         assert frame_report()[4] & 0xc == 0xc
+        wait(lambda: amplifier(0x30, 0), "TAS5707 trim and initial control readback")
         if raw := light.light_status(board.video):
             wait(lambda: light_read(raw["level"]), "sensor initialization and high/low byte read")
             current = light.light_status(board.video)
@@ -261,7 +274,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         count = board.remote.transmitted
         clicked = [False]
         script = f"""(() => {{
-            const key = document.querySelector('#wheel [data-key={name}]')
+            const key = document.querySelector('.pad [data-key={name}]')
             if (!key || key.disabled) return false
             key.click()
             return true
@@ -283,11 +296,41 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         frame = mailbox()[4:8]
         assert frame == expected, f"C52 received {frame.hex()} for {name}"
 
+    def check_volume():
+        assert amplifier(0x30, 0)
+        assert struct.unpack("<6I", os.pread(board.video, 24, 40)) == (1, 1, 1, 0, 0, 0)
+        for key, code, level, mask in (("volumeup", 2, 0x2e, 0), ("mute", 9, 0x2e, 3),
+                                       ("volumedown", 3, 0x30, 3), ("mute", 9, 0x30, 0)):
+            press(key, bytes((4, 251, code, code ^ 255)))
+            wait(lambda: amplifier(level, mask), f"amplifier control readback after {key}")
+            meter = [False]
+            script = f"""document.getElementById('volume').textContent === '{round((255 - level) * 100 / 255)}'
+                && document.getElementById('meter').classList.contains('muted') === {str(bool(mask)).lower()}"""
+
+            def shown():
+                if not meter:
+                    return False
+                if meter.pop():
+                    return True
+                window.remote.page().runJavaScript(script, meter.append)
+                return False
+
+            wait(shown, f"amplifier meter after {key}")
+        before = board.remote.transmitted
+        for key, level in ((keys.DOWN, 0x32), (keys.UP, 0x30)):
+            window.keys.buttons[key].click()
+            wait(lambda: not board.keypad.mask and amplifier(level, 0), f"rear {keys.BUTTONS[key]}")
+        assert board.remote.transmitted == before
+        assert mailbox()[:3] == b"R\0\0"
+        counts = struct.unpack("<6I", os.pread(board.video, 24, 40))
+        assert counts == (1, 7, 7, 0, 0, 0), counts
+        print("PASS  IR and rear volume, mute, TAS5707 control readback and web remote meter", flush=True)
+
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
     if hdmi:
-        check_receivers(board, window, wait, pixel)
+        check_receivers(board, window, wait, pixel, check_volume)
         press("ok", b"\x04\xfb\x44\xbb")
         wait(lambda: window.panel.image.width() == 1920, "direct plane after HDMI")
         assert pixel(.25, .5) == "#163159" and pixel(.5, .5) == "#ff8000"
@@ -373,6 +416,9 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
 
     press("left", b"\x04\xfb\x47\xb8")
     assert mailbox()[:3] == b"R\0\0" and window.panel.image.isNull()
+    assert amplifier(0x30, 0)
+    if board.demo:
+        check_volume()
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
     press("ok", b"\x04\xfb\x44\xbb")
     wait(lambda: window.panel.image.width() == 1920, "IR command and direct display")
