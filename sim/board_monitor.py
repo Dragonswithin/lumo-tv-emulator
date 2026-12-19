@@ -169,7 +169,13 @@ def describe(topic, data, usb):
     if topic == "display":
         return _display(data["timing"])
     if topic == "capture":
-        return _capture(data["sockets"]["cables"])
+        wire = data["sockets"]["cables"]
+        lines = _capture(wire)
+        if (tone := data.get("tone")) and tone.port == wire.get("active"):
+            if tone.interrupts:
+                lines.append(f"AV IRQs      {tone.interrupts}")
+            lines.append(f"Test loop    {tone.rate // 100} frames")
+        return lines
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":

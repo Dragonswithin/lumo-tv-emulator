@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, 
                                QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
 from . import board_monitor, events, hdmi, light, profile
+from .stereo import StereoTest
 from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7a_devices import Checks, Source
 from .sx7a_web import WebRemote
@@ -76,6 +77,8 @@ class Inputs(QFrame):
         self.route.setToolTip("Send a discrete infrared input key")
         self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
         box.addWidget(self.route)
+        self.stereo = StereoTest()
+        box.addWidget(self.stereo)
         self.info = label("", "muted")
         self.info.setWordWrap(True)
         box.addWidget(self.info)
@@ -173,6 +176,7 @@ class Inputs(QFrame):
         self.refresh_usb()
 
     def change_port(self):
+        self.stereo.stop()
         i = self.port.currentIndex()
         if i < len(cables.HDMI) and not self.checks.results:
             self.checks.port.setCurrentIndex(i)
@@ -192,6 +196,10 @@ class Inputs(QFrame):
 
     def refresh(self):
         i = self.port.currentIndex()
+        diagnostic = i < 4 and (self.board.demo or self.board.driver)
+        show = diagnostic and self.plug.currentData() == 2 and bool(self.board.cables.audio[i])
+        self.stereo.setVisible(show)
+        self.info.setVisible(not show)
         self.sources.setVisible(i < 5 and self.plug.currentData() == 2)
         self.route.setVisible(i < 5)
         restyle(self.plug, "connected", bool(self.plug.currentData()))
@@ -200,7 +208,8 @@ class Inputs(QFrame):
         elif self.plug.currentData() == 1:
             self.info.setText("5 V presence only. Select Test pattern for a video signal.")
         elif self.plug.currentData() == 2:
-            self.info.setText("SDR chart with optional silent PCM. Select the input to view it.")
+            self.info.setText("Choose an audio format to enable the stereo test." if diagnostic else
+                              "SDR chart with optional silent PCM. Select the input to view it.")
         else:
             self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
 
@@ -211,11 +220,14 @@ class Inputs(QFrame):
         self.refresh()
 
     def set_device(self, i, device):
+        self.stereo.stop()
         self.board.cables.connect(self.board.video, cables.packet(i, device))
 
     def audio(self, i):
+        self.stereo.stop()
         mode = self.source(i).audio.currentData()
         self.board.cables.connect(self.board.video, cables.audio_packet(i, mode))
+        self.refresh()
 
     def light_changed(self):
         attached = bool(self.sensor.currentData())
@@ -227,6 +239,8 @@ class Inputs(QFrame):
         ports = sockets["cables"]
         i = self.port.currentIndex()
         self.route.setEnabled(self.board.remote.ready)
+        if not self.stereo.isHidden():
+            self.stereo.update_state(self.board, data, i + 1)
         if i < 5 and self.sources.isVisible():
             self.source(i).report(ports.get("profiles", [None] * 5)[i],
                                   ports.get("converter_status" if i == 4 else "audio"))
@@ -434,6 +448,7 @@ class Window(QMainWindow):
             if board.held is None:
                 if self.remote.bridge.text or not board.can_pause():
                     return
+                self.inputs.stereo.stop()
                 board.pause()
                 self.timer.stop()
                 self.active_mode = self.mode.text()
@@ -479,6 +494,7 @@ class Window(QMainWindow):
                 return
             if self.remote.bridge.text:
                 raise ValueError("Wait for the remote to finish typing.")
+            self.inputs.stereo.stop()
             self.sweep = hdmi.Sweep(self.board, port, plan)
         except (ValueError, OSError, RuntimeError) as exc:
             checks.report(str(exc), True)
@@ -526,6 +542,7 @@ class Window(QMainWindow):
 
     def fail(self, exc):
         self.timer.stop()
+        self.inputs.stereo.stop()
         self.keys.cancel()
         self.keys.update_contacts({}, False)
         self.remote.update_state(None)
@@ -630,6 +647,7 @@ class Window(QMainWindow):
 
     def closeEvent(self, e):
         self.timer.stop()
+        self.inputs.stereo.stop()
         self.keys.cancel()
         self.remote.update_state(None)
         super().closeEvent(e)

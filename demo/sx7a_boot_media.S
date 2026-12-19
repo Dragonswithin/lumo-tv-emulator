@@ -55,6 +55,21 @@
     addiu   $9, $zero, 0x44
     sw      $9, 16($8)
 #else
+    lui     $9, 0x8cc0
+    mtc0    $9, $15, 1
+    mtc0    $zero, $13
+    ehb
+    lui     $16, 0xb502            /* AV mailbox 0 at +0x4038 */
+    lui     $17, 0xb001            /* AV interrupt controller */
+    addiu   $9, $zero, -1
+    sw      $9, 0x100($17)
+    addiu   $9, $zero, -17
+    sw      $9, 0x104($17)         /* unmask only mailbox input 4 */
+    addiu   $9, $zero, 1
+    sw      $9, 0x10($17)
+    sync
+    mtc0    $9, $12
+    ehb
     addiu   $9, $zero, 0x41
     sw      $9, 20($8)
 #endif
@@ -171,6 +186,104 @@ publish:
     ori     $11, $11, 0x80
     sb      $11, 77($8)
 done:
+    /* Notify the AV core of the selected receiver channel and audio
+     * InfoFrame byte 2. Zero means no PCM. Never change a pending
+     * request. A later panel boundary retries the current format. */
+    lui     $12, 0xb502
+    lw      $11, 0x4038($12)
+    bltz    $11, finish
+    lbu     $10, 84($8)
+    andi    $10, $10, 8
+    beqz    $10, no_pcm
+    nop
+    lbu     $10, 85($8)
+    lbu     $11, 125($8)
+    sll     $10, $10, 8
+    or      $10, $10, $11
+    b       notify_av
+    nop
+no_pcm:
+    lw      $11, 0x200($8)
+    beqz    $11, finish
+    nop
+notify_av:
+    lui     $11, 0x8000
+    or      $10, $10, $11
+    sw      $10, 0x4038($12)
+finish:
     sync
     eret
+#else
+    .org 0x180
+    /* The AV core synthesizes a diagnostic, not the silent HDMI input.
+     * Keep a 10 ms loop in shared RAM until the format changes. */
+    mfc0    $26, $13
+    lw      $10, 0x4038($16)
+    bgez    $10, finish
+    andi    $10, $10, 0xffff
+    lw      $11, 0x200($8)
+    beq     $10, $11, acknowledge
+    nop
+    sw      $zero, 0x200($8)       /* invalidate before changing samples */
+    sync
+    sw      $zero, 0x208($8)
+    andi    $11, $10, 0xff
+    andi    $12, $11, 3            /* 1..3 = 16, 20, 24 bits */
+    beqz    $12, acknowledge
+    srl     $11, $11, 2            /* 1..3 = 32, 44.1, 48 kHz */
+    addiu   $11, $11, -1
+    sltiu   $13, $11, 3
+    beqz    $13, acknowledge
+    sll     $12, $12, 2
+    addiu   $13, $zero, 20
+    subu    $13, $13, $12
+    addiu   $12, $zero, -1
+    sllv    $12, $12, $13          /* quantize left-aligned samples */
+    lui     $14, 0xacc0
+    addiu   $14, $14, 0x400        /* one sine cycle per sample rate */
+    beqz    $11, synth
+    addiu   $15, $zero, 320
+    addiu   $14, $14, 320*4
+    addiu   $11, $11, -1
+    beqz    $11, synth
+    addiu   $15, $zero, 441
+    addiu   $14, $14, 441*4
+    addiu   $15, $zero, 480
+synth:
+    move    $18, $14
+    move    $19, $14
+    addiu   $20, $8, 0x2000
+    move    $21, $15
+    sll     $22, $15, 2
+    addu    $23, $14, $22
+.macro sample_channel ptr, stride, offset
+    lw      $24, 0(\ptr)
+    addiu   \ptr, \ptr, \stride*4
+    and     $24, $24, $12
+    sw      $24, \offset($20)
+    sltu    $24, \ptr, $23
+    subu    $25, \ptr, $22
+    movz    \ptr, $25, $24
+.endm
+next:
+    sample_channel $18, 4, 0      /* left, 400 Hz */
+    sample_channel $19, 6, 4      /* right, 600 Hz */
+    addiu   $21, $21, -1
+    bnez    $21, next
+    addiu   $20, $20, 8
+    sw      $15, 0x208($8)
+    sync
+    sw      $10, 0x200($8)        /* publish only a complete loop */
+acknowledge:
+    sw      $26, 0x20c($8)
+    lw      $11, 0x204($8)
+    addiu   $11, $11, 1
+    sw      $11, 0x204($8)
+    sync
+    sw      $zero, 0x4038($16)
+finish:
+    sync
+    eret
+    .org 0x400
+    .incbin "pcm.table"
 #endif

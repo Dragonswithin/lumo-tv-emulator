@@ -53,11 +53,79 @@ def model_switch(session):
     print("PASS  Model switch, unavailable backend, per-model library and remote")
 
 
+def stereo_checks(window):
+    """The normal desktop check never opens a host sound device."""
+    controls = window.inputs
+    controls.sections.button(0).click()
+    controls.port.setCurrentIndex(0)
+    test = controls.stereo
+    choice = controls.source(0).audio
+    assert test.isHidden()
+
+    def select(mode):
+        choice.setCurrentIndex(choice.findData(mode))
+        choice.activated.emit(choice.currentIndex())
+
+    with patch("sim.stereo.Output") as output:
+        select(9)
+        while not test.play.isEnabled():
+            yield
+        output.assert_not_called()
+        assert test.isVisible() and test.loop.rate == 48000 and not test.loop.interrupts
+        output.side_effect = ImportError("missing")
+        test.play.click()
+        yield
+        assert "Qt Multimedia" in test.note.text() and not test.output
+        output.side_effect = RuntimeError("No test device")
+        test.play.click()
+        yield
+        assert test.note.text() == "No test device" and not test.output
+        output.side_effect = None
+        player = output.return_value
+        player.poll.return_value = 0
+        test.play.click()
+        yield
+        assert "Left" in test.note.text() and test.output is player
+        player.poll.return_value = 1
+        yield
+        assert "Right" in test.note.text()
+        player.poll.return_value = 2
+        yield
+        assert "Both" in test.note.text()
+        player.poll.return_value = None
+        yield
+        player.close.assert_called_once()
+        assert not test.output and test.play.isEnabled()
+        player.poll.return_value = 0
+        test.play.click()
+        select(5)
+        assert not test.output and player.close.call_count == 2
+        while not test.play.isEnabled():
+            yield
+        assert test.loop.rate == 44100
+        test.play.click()
+        controls.port.setCurrentIndex(4)
+        assert not test.output and test.isHidden() and player.close.call_count == 3
+        controls.port.setCurrentIndex(0)
+        while not test.play.isEnabled():
+            yield
+        test.play.click()
+        controls.plug.setCurrentIndex(0)
+        assert not test.output and test.isHidden() and player.close.call_count == 4
+        controls.plug.setCurrentIndex(2)
+        select(0)
+        while not window.current:
+            yield
+        assert test.isHidden()
+    print("PASS  Stereo test, unavailable output, live format change and disconnect")
+
+
 def hdmi_checks(window):
     board = window.board
     while window.current is None or not window.remote.bridge.remote:
         yield
     window.show_ports.setChecked(True)
+    yield from stereo_checks(window)
     window.inputs.sections.button(2).click()
     checks = window.inputs.checks
     initial = (board.port, board.cables.devices.copy(), board.cables.audio.copy(), window.current)

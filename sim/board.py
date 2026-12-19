@@ -6,7 +6,7 @@ import mmap
 import socket
 import time
 
-from . import amp, light, media, profile
+from . import amp, light, media, pcm, profile
 from . import sx7a_cables as cables, sx7a_keypad as keys, sx7a_remote as ir, sx7a_signals as signals
 
 
@@ -143,6 +143,7 @@ class Bench(Board):
 
     def observe(self):
         data = super().observe()
+        data["tone"] = pcm.observe(data["sockets"]["cables"])
         adc2, adc3, edges, sample = self.values
         data["test"] = dict(adc=(adc2, adc3), edges=edges,
                             sample=sample & light.LIGHT_MAX if sample & light.LIGHT_PRESENT else None)

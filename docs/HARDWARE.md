@@ -13,7 +13,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Graphics | 2D operations, parts of the Utgard graphics pipeline, plane flips and timing | Supported shader, texture and blend cases are limited. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets and silent stereo PCM status | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path | Reports sampled rates in whole kHz. No bit-depth readback. |
-| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls and mute status | Raw light counts have no lux calibration. The meter scales a register. There is no audible output. |
+| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The meter scales a register. No stock audio playback. |
 | Other connectors | Component, composite, line audio and optical cable state | No analog waveforms or optical streams. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. Insertion and reads do not establish update acceptance or playback. |
 | Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio and synthetic Bluetooth controller fixtures | Isolated. No external network, physical Bluetooth, pairing or phone control. |
@@ -139,6 +139,36 @@ The EDID line is independent. A forced signal can pass the virtual circuit
 even when its EDID omits that format. A passing result does not establish
 firmware acceptance, physical panel support, HDR or protected playback.
 
+## Stereo test
+
+On the bench or while the CPU demo shows the diamond, open **Hardware →
+Ports**. Connect **Test pattern** on HDMI 1–4, choose **Audio** and
+press **Select HDMI**. After the picture appears, **Play stereo test**
+plays 400 Hz on the left, 600 Hz on the right, then both. Each step
+lasts one host second, regardless of the guest clock divisor. **Stop
+stereo test**, mute, pause, standby or changing the source stops playback.
+Unmuting or resuming leaves playback off.
+
+The test needs a routed picture, valid PCM clock and packet reads, and
+an active amplifier. HDMI 5 reports only converter status. The HDMI
+generator itself carries silence. The tones come from the bench driver
+or the original AV test program. Local cards cannot use this output.
+The test does not emulate the stock audio decoder, DSP or speakers.
+
+In the CPU demo the display processor sends the receiver channel and
+format to AV mailbox 0. The AV core handles interrupt 4 and builds
+10 ms of signed stereo samples at 32, 44.1 or 48 kHz. The samples
+retain the selected 16, 20 or 24 bits in 32-bit words. **Board → HDMI
+capture** shows the loop size and AV interrupt count. On unplug, the AV
+core clears the format and the desktop discards the old samples.
+
+Qt Multimedia opens the default host output only on request. The
+desktop converts the test to 16-bit stereo, resampling the loop if
+needed. Volume and mute follow the channel and master settings in
+[TAS5707 tables 11–12](https://www.ti.com/lit/ds/symlink/tas5707.pdf#page=40).
+The test suppresses reserved settings and limits peaks to −18 dBFS.
+At the demo's initial volume they are about −30 dBFS.
+
 ## Startup and scanout
 
 The CPU demo exercises the mixer's two frame sources and their shared
@@ -208,7 +238,7 @@ the stock installation read the 1080p timing, audio packet and PCM
 clock counters. The chart never reached the panel. The viewer showed
 color fills and transparent graphics again. An IR Power press at about
 190 host seconds led to C52-only standby at 223 seconds. The last
-storage sample showed 392,791 sector reads, 92,142 writes and no
+storage sample showed 392,791 read operations, 92,142 writes and no
 reported transfer errors. The original compressed card was unchanged.
 
 **Prepared offline checkpoint.** A separate private fixture had already

@@ -14,7 +14,7 @@ import zipfile
 
 from sim import board_monitor, demo, light, machine, profile, qmp, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
-from sim import sx7a_remote as ir, sx7a_signals as signals
+from sim import pcm, sx7a_remote as ir, sx7a_signals as signals
 
 
 def counter(boots):
@@ -119,6 +119,13 @@ def check_receivers(board, window, wait, pixel, check_volume):
                 and sound.get("mode") == mode and sound.get("clock_read")
                 and packet()[4:6] == bytes([10, cables.SWITCH[port]]))
 
+    def check_av(port, mode):
+        wait(lambda: pcm.read_av(board.ram, port + 1, mode), f"AV mailbox HDMI {port+1} mode {mode}")
+        loop = pcm.read_av(board.ram, port + 1, mode)
+        assert loop.samples == pcm.reference(port + 1, mode).samples
+        wait(lambda: (again := pcm.read_av(board.ram, port + 1, mode)) and again.interrupts > loop.interrupts,
+             "AV IRQ acknowledgment and next request")
+
     wait(lambda: wire().get("ddc") == [True] * 4 and all(wire()["profiles"][:4]), "C52 EDID publication")
     assert all(wire()["hpd"]) and all(p["stereo"] == 511 for p in wire()["profiles"][:4])
     controls.plug.setCurrentIndex(1)
@@ -163,11 +170,25 @@ def check_receivers(board, window, wait, pixel, check_volume):
         assert int.from_bytes(read[54:57], "little") == sound["n"]
         assert int.from_bytes(read[57:60], "little") == sound["cts"]
         assert read[61] >> 4 == 1 + (mode - 1) // 3
+        check_av(port, mode)
         wait(lambda: "Audio data read" in controls.probes.text(), "capture observation")
         print(f"PASS  HDMI {port+1}  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  "
               f'{sound["rate"]} Hz {sound["depth"]}-bit PCM', flush=True)
+        if port == 0:
+            source.audio.setCurrentIndex(0)
+            source.audio.activated.emit(0)
+            wait(lambda: not wire().get("audio") and not machine.read32(board.ram, pcm.REPORT),
+                 "PCM stopped while the picture stayed active")
+            assert window.current == (1, signal.word)
+            for setting in range(1, 10):
+                source.audio.setCurrentIndex(source.audio.findData(setting))
+                source.audio.activated.emit(source.audio.currentIndex())
+                wait(lambda: ready(port, setting), "HDMI 1 PCM retune")
+                check_av(port, setting)
+            print("PASS  AV mailbox IRQ and stereo samples at all nine PCM settings", flush=True)
         controls.plug.setCurrentIndex(0)
         wait(lambda: wire()["released"][port] and not packet()[4] and window.current is None, "unplug and release")
+        wait(lambda: not machine.read32(board.ram, pcm.REPORT), "AV cleared the old PCM format")
         assert window.panel.pattern.isNull() and pixel(.1, .25) == "#000000"
         assert not {"receiver", "audio", "active"} & wire().keys()
 
@@ -305,9 +326,13 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
         assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
         assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
-        log = window.inputs.history.toPlainText()
-        assert all(label in log for label in ("ARM started", "C52 clock active", "Display MIPS started",
-                                               "AV MIPS started", "First GPU draw")), log
+        log = window.inputs.history.toPlainText().rsplit("Main power on", 1)[-1]
+        assert all(label in log for label in ("ARM started", "Display MIPS started", "AV MIPS started",
+                                               "First GPU draw")), log
+        # The always-on controller starts once. After several cycles
+        # that event will have rolled out of the bounded history.
+        if not board.power[1]:
+            assert "C52 clock active" in log, log
         gp, pp = struct.unpack("<2I", os.pread(board.ram, 8, 0x10018))
         gpu = planes.graphics_activity(board.video)
         assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
@@ -346,6 +371,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
 
     def press(name, expected):
         page = window.remote.page()
+        wait(lambda: not board.remote.queue, "release preceding IR key")
         count = board.remote.transmitted
         previous = ir.state(board.link)[0]
         standby = board.standby
@@ -414,10 +440,57 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert counts == (1, 7, 7, 0, 0, 0), counts
         print("PASS  IR and rear volume, mute, TAS5707 control readback and web remote meter", flush=True)
 
+    def check_stereo():
+        from unittest.mock import patch
+        controls = window.inputs
+        window.show_ports.setChecked(True)
+        controls.sections.button(0).click()
+        controls.port.setCurrentIndex(0)
+        test = controls.stereo
+        with patch("sim.stereo.Output") as output:
+            wait(lambda: test.loop is None and "Select HDMI" in test.note.text(), "off-screen stereo disabled")
+            controls.route.click()
+            wait(test.play.isEnabled, "routed AV PCM loop")
+            assert test.loop.interrupts and test.loop.samples == pcm.reference(1, 1).samples
+            controls.sections.button(1).click()
+            controls.topic.setCurrentIndex(controls.topic.findData("capture"))
+            wait(lambda: "AV IRQs" in controls.probes.text(), "AV interrupt monitor")
+            controls.sections.button(0).click()
+            output.assert_not_called()
+            player = output.return_value
+            player.poll.return_value = 0
+            test.play.click()
+            wait(lambda: player.poll.called, "stereo output started")
+            assert player.poll.call_args.args == (.25,)
+            press("volumeup", b"\x04\xfb\x02\xfd")
+            wait(lambda: player.poll.call_args.args[0] > .25, "live amplifier volume")
+            press("mute", b"\x04\xfb\x09\xf6")
+            wait(lambda: not test.play.isEnabled() and not test.output, "mute stopped output")
+            player.close.assert_called_once()
+            press("mute", b"\x04\xfb\x09\xf6")
+            wait(test.play.isEnabled, "unmute enabled manual playback")
+            assert not test.output
+            test.play.click()
+            wait(window.pause.isEnabled, "running before pause")
+            window.pause.trigger()
+            assert board.held and not test.output and player.close.call_count == 2
+            window.pause.trigger()
+            wait(test.play.isEnabled, "stereo ready after resume")
+            assert not test.output
+            test.play.click()
+            press("power", b"\x04\xfb\x08\xf7")
+            assert not test.output and player.close.call_count == 3 and not test.play.isEnabled()
+            press("power", b"\x04\xfb\x08\xf7")
+            controls.topic.setCurrentIndex(controls.topic.findData("overview"))
+            startup("redraw after stereo check")
+            assert not test.output and output.call_count == 3
+        print("PASS  AV guest samples through the stereo control, live volume, mute, pause and standby", flush=True)
+
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
     if hdmi:
+        assert window.inputs.stereo.isHidden() and not board.demo
         check_receivers(board, window, wait, pixel, check_volume)
         press("ok", b"\x04\xfb\x44\xbb")
         wait(lambda: window.panel.image.width() == 1920, "direct plane after HDMI")
@@ -618,6 +691,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             startup("IR wake")
             assert board.power == (cycle, cycle) and connections() == plugs
         print("PASS  Held rear Power, IR Input ordering and IR Power from bars and startup", flush=True)
+        check_stereo()
     if pause:
         wait(window.pause.isEnabled, "pause after wake")
         window.pause.trigger()

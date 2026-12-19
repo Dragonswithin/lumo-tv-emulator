@@ -4,6 +4,8 @@
 
 The reference environment is x86-64 CachyOS (Arch Linux family). The desktop uses Python
 3.11 or newer with PySide6 including WebEngine, WebChannel and SVG.
+Qt Multimedia is optional. Only **Play stereo test** opens an audio
+output. The automated desktop and CPU checks run without one.
 The bench needs GNU Make, a C17 compiler and Linux memory files. Run as
 a regular user in a desktop session. The bench has no runtime downloads.
 
@@ -225,7 +227,10 @@ The same test sends **Input** before and after **OK**, holds the rear
 **Power** contact through standby, then checks two more power cycles
 through the web remote. The C52 ignores early Input, samples the rear
 contact once per press and keeps decoding IR in standby. Only **Power**
-wakes the demo. The boot counter reaches 4 after the final wake.
+wakes the demo. The boot counter reaches 4 at this point. The stereo
+test then connects the guest samples to a simulated output and checks
+live volume, mute, pause and one more standby cycle. The final boot
+counter reads 5.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the
@@ -239,8 +244,10 @@ that amplifier settings and write counts stay stable across the retune,
 then checks the controls again while the sensor and converter share the
 bus. It selects HDMI 1 while both are connected, drops the clock with
 the cable still powered and checks recovery. It verifies the native
-chart and window pixels. The synthetic source sends silent PCM.
-Speaker output remains unverified.
+chart and window pixels. HDMI 1 also cycles through all nine PCM
+settings. The test compares every AV sample with the bench generator,
+checks the next mailbox interrupt and waits for format release after
+unplugging. For an audible check see [Stereo test](HARDWARE.md#stereo-test).
 
 ## Local guest
 

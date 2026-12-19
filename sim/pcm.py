@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Stereo diagnostic for the bench and original AV program."""
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+from math import sin, tau
+import os
+import struct
+
+from . import sx7a_cables as cables
+
+REPORT = 0x10200
+HEADER = struct.Struct("<4I")  # channel and InfoFrame byte 2, IRQs, loop frames, Cause
+BUFFER = 0x12000
+FRAME = struct.Struct("<ii")  # stereo, signed and left-aligned
+OUTPUT = struct.Struct("<hh")
+PEAK = 4096  # even at full host gain the preview peaks at -18 dBFS
+
+
+def cycle(rate):
+    """One 100 Hz sine cycle at 24-bit precision."""
+    count = rate // 100
+    return tuple(round(0x7fffff * sin(tau * i / count)) << 8 for i in range(count))
+
+
+def table():
+    """Sample ROM included in the AV program, in rate code order."""
+    return b"".join(struct.pack("<i", value) for rate in (32000, 44100, 48000) for value in cycle(rate))
+
+
+@dataclass(frozen=True)
+class Loop:
+    port: int  # physical HDMI number
+    mode: int
+    samples: bytes = field(repr=False)
+    interrupts: int = 0
+
+    @property
+    def rate(self):
+        return cables.PCM[self.mode - 1][0]
+
+
+@lru_cache(maxsize=36)
+def reference(port, mode):
+    """The bench uses a local generator in place of the AV processor."""
+    rate, depth = cables.PCM[mode - 1]
+    wave = cycle(rate)
+    mask = -1 << (32 - depth)
+    samples = b"".join(FRAME.pack(wave[4 * i % len(wave)] & mask, wave[6 * i % len(wave)] & mask)
+                       for i in range(len(wave)))
+    return Loop(port, mode, samples)
+
+
+def read_av(ram, port, mode):
+    """Copy a published loop for exactly this receiver and format."""
+    rate, depth = divmod(mode - 1, 3)
+    expected = (cables.SWITCH[port - 1] << 8) | ((rate + 1) << 2) | (depth + 1)
+    raw = os.pread(ram, HEADER.size, REPORT)
+    if len(raw) != HEADER.size:
+        return None
+    tag, count, frames, cause = HEADER.unpack(raw)
+    if (tag != expected or frames != cables.PCM[mode - 1][0] // 100 or not count
+            or (cause >> 10) & 63 != 1 or cause & 0x7c):
+        return None
+    size = frames * FRAME.size
+    samples = os.pread(ram, size, BUFFER)
+    if (len(samples) != size or os.pread(ram, 4, REPORT) != raw[:4]
+            or samples != os.pread(ram, size, BUFFER)):
+        return None
+    return Loop(port, mode, samples, count)
+
+
+def observe(wire, ram=None):
+    """HDMI 5 is status only. A main receiver can be sampled off screen."""
+    audio = wire.get("audio")
+    if not audio or not all(audio[k] for k in ("valid", "packet_read", "clock_read", "rate_read", "detector_read")):
+        return None
+    port, mode = audio["port"], audio["mode"]
+    if not 1 <= port <= 4 or not 1 <= mode <= len(cables.PCM):
+        return None
+    return reference(port, mode) if ram is None else read_av(ram, port, mode)
+
+
+def levels(amp):
+    """Return relative L/R gains and a live volume, or None for silence.
+
+    TAS5707 SLOS556B tables 11-12. The diagnostic adds 30 dB of
+    headroom at unity and silences reserved control values.
+    """
+    if not amp or amp["shutdown"] or amp["trim"] != "complete" or amp["master"] >= 0xcf:
+        return None
+    mute = amp["blocked"] | amp["soft_mute"]
+    left, right = (0 if mute & (1 << i) or value >= 0xcf else 10 ** ((48 - value) / 40)
+                   for i, value in enumerate(amp["channels"]))
+    peak = max(left, right)
+    if not peak:
+        return None
+    master = 10 ** ((48 - amp["master"]) / 40)
+    return (left / peak, right / peak), min(1, master * peak / 4)
+
+
+def render(loop, balance, rate):
+    """Three one-second bursts. Resample the short loop for a fixed-rate sink."""
+    frames = list(FRAME.iter_unpack(loop.samples))
+    length = rate // 100
+    if len(frames) != loop.rate // 100 or rate not in (32000, 44100, 48000):
+        raise ValueError("Invalid stereo test format")
+    # Interpolate across the seam as well. All three rates give an
+    # integral number of frames per 10 ms and both channels end in phase.
+    samples = []
+    for i in range(length):
+        index, remainder = divmod(i * len(frames), length)
+        a, b = frames[index], frames[(index + 1) % len(frames)]
+        samples.append(tuple((x + (y - x) * remainder / length) * gain * PEAK / (1 << 31)
+                             for x, y, gain in zip(a, b, balance, strict=True)))
+
+    def burst(left, right):
+        def block(start, step):
+            out = bytearray()
+            for i, (l, r) in enumerate(samples):
+                gain = start + i * step
+                out.extend(OUTPUT.pack(round(l * left * gain), round(r * right * gain)))
+            return bytes(out)
+
+        step = 1 / (length - 1)
+        return block(0, step) + block(1, 0) * 98 + block(1, -step)
+
+    return burst(1, 0) + burst(0, 1) + burst(1, 1)

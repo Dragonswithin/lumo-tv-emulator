@@ -7,7 +7,7 @@ import struct
 import subprocess
 import tempfile
 
-from . import machine, profile
+from . import machine, pcm, profile
 
 SOURCES = profile.PROJECT / "demo"
 HANDOFF = 12 * 512
@@ -37,6 +37,7 @@ def create_card(work):
             raise ValueError(f"Unexpected relocation in {source}")
         tool("llvm-objcopy", "-O", "binary", "-j", ".text", obj, name + ".text")
 
+    (work / "pcm.table").write_bytes(pcm.table())
     build("display", "mipsel-none-elf", "sx7a_boot_media.S", "-DDISPLAY")
     build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
     address = f"-DDEMO_ADDRESS={ADDRESS}"
@@ -71,3 +72,9 @@ class Demo(machine.Machine):
     def __init__(self, stack, **options):
         with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as work:
             super().__init__(stack, create_card(Path(work)), **options)
+
+    def observe(self):
+        data = super().observe()
+        if self.display:
+            data["tone"] = pcm.observe(data["sockets"]["cables"], self.ram)
+        return data

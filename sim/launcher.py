@@ -517,6 +517,7 @@ class Session:
         if not bench.board.driver:
             return
         bench.timer.stop()
+        bench.inputs.stereo.stop()
         bench.keys.cancel()
         bench.remote.update_state(None)
         dialog = CardDialog(bench, self.programs, paths)

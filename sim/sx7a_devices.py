@@ -121,7 +121,7 @@ class Source(QFrame):
         self.controls = []
         for name in ("Resolution", "Refresh", "Color", "Audio"):
             row = layout(None, True, gap=4)
-            row.addWidget(label(name, "socket"), 4)
+            row.addWidget(label(name, "socket"), 3)
             obj = Choice(f"HDMI {port + 1} · {name}", {})
             obj.setObjectName("port")
             obj.setMinimumContentsLength(1)
@@ -214,7 +214,7 @@ class Source(QFrame):
             reads = [title for title, field in (("packet", "packet_read"), ("clock", "clock_read"),
                                                  ("rate", "rate_read"), ("detector", "detector_read")) if audio[field]]
             stage = "driver read " + ", ".join(reads) if reads else "waiting for driver read"
-            line = f"Silent PCM · {stage}"
+            line = f"PCM · {stage}"
         if line != self.sound.text():
             self.sound.setText(line)
             restyle(self.sound, "warning", warning)

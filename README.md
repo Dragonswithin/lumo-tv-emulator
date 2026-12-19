@@ -50,6 +50,12 @@ no guest OS, setup wizard or TV apps.
    The bench restores your input when the check ends or you press **Stop check**.
    A pass applies to the [virtual signal path](docs/HARDWARE.md#hdmi-checks).
 
+For an optional [stereo test](docs/HARDWARE.md#stereo-test), select a
+test pattern on HDMI 1–4, choose an **Audio** format and select that
+input. **Play stereo test** plays three seconds on your computer's
+default output, first left, then right, then both. This uses PySide6
+Qt Multimedia. The emulator stays silent until you press Play.
+
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.
 
@@ -103,7 +109,8 @@ your current virtual connections.
   While the orange diamond is visible, connect a test pattern and
   select any HDMI input to display it behind the diamond. Try the
   remote or rear volume keys and **Mute**. The meter follows the
-  virtual amplifier controls. The demo is silent. Press **OK** for
+  virtual amplifier controls. You can also run the stereo test while
+  the diamond is visible. Press **OK** for
   a blue background, then **Input** below the screen or **Current
   input → TV input list** on the remote for three color bars.
   **Power** works on any screen, from the remote or the TV buttons.
