@@ -132,7 +132,32 @@ def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel
     return addr
 
 
-def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False, pages: mmap.mmap | None = None) -> bytes | None:
+def scanout_map(ram: int) -> mmap.mmap:
+    """Only the graphics pool and startup pixels, shared read-only across power cycles."""
+    start = SX7A_BUFFERS[0]
+    return mmap.mmap(ram, STARTUP_OFFSET + STARTUP_BYTES - start, access=mmap.ACCESS_READ, offset=start)
+
+
+def _pixels(fd, address, size, pages, previous):
+    if pages is None:
+        frame = os.pread(fd, size, address)
+        return frame if len(frame) == size and frame == os.pread(fd, size, address) else None
+    start = address - SX7A_BUFFERS[0]
+    end = start + size
+    if start < 0 or end > len(pages):
+        return None
+    # The guest can redraw in place. Compare the full range on every poll
+    # even when the slot and flip count are unchanged. An exact-size search
+    # cannot match the same picture at a different address.
+    if previous is not None and len(previous) == size and pages.find(previous, start, end) == start:
+        frame = previous
+    else:
+        frame = pages[start:end]
+    return frame if pages.find(frame, start, end) == start else None
+
+
+def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False,
+                 pages: mmap.mmap | None = None, previous=None) -> bytes | None:
     """Confirm a complete page, both addresses and the latched switch before and after two reads."""
     index = int(secondary)
     switch = switches(guest.video)[index] if frcx_panel is not None or secondary else None
@@ -140,20 +165,9 @@ def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False, pages
     address = selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video)
     if address is None:
         return None
-    if pages is not None and frcx_panel == 39:
-        # Take an immutable snapshot, then compare the same bytes in place.
-        # An exact-length search cannot match a neighbour or another slot.
-        start = address - SX7A_BUFFERS[0]
-        end = start + display.SIZE
-        if start < 0 or end > len(pages):
-            return None
-        frame = pages[start:end]
-        if len(frame) != display.SIZE or pages.find(frame, start, end) != start:
-            return None
-    else:
-        frame = os.pread(guest.ram, display.SIZE, address)
-        if len(frame) != display.SIZE or frame != os.pread(guest.ram, display.SIZE, address):
-            return None
+    frame = _pixels(guest.ram, address, display.SIZE, pages if frcx_panel is not None else None, previous)
+    if frame is None:
+        return None
     if (selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video) != address
             or (switch is not None and switches(guest.video)[index] != switch)):
         return None
@@ -179,28 +193,29 @@ def _startup_selected(bus):
             and w[8] == 0x800017 and w[12] == 0x01e0010e)
 
 
-def _startup(guest):
+def _startup(guest, pages=None, previous=None):
     if not _startup_selected(guest.bus):
         return None
-    pixels = os.pread(guest.ram, STARTUP_BYTES, STARTUP_OFFSET)
-    if (len(pixels) == STARTUP_BYTES and os.pread(guest.ram, STARTUP_BYTES, STARTUP_OFFSET) == pixels
-            and _startup_selected(guest.bus)):
+    pixels = _pixels(guest.ram, STARTUP_OFFSET, STARTUP_BYTES, pages, previous)
+    if pixels is not None and _startup_selected(guest.bus):
         return pixels
     return None
 
 
-def stable_layers(guest):
+def stable_layers(guest, previous=None):
     """Capture the pair together. None means retry, (None, None) means blank."""
     before = switches(guest.video)
     direct = _direct(guest.bus)
+    pages = getattr(guest, "scanout_pages", None)
+    old_primary, old_overlay = previous or (None, None)
     primary = overlay = None
     if before[0] & 3:
-        primary = stable_plane(guest, 0xff if direct else 39)
+        primary = stable_plane(guest, 0xff if direct else 39, pages=pages, previous=old_primary)
         if primary is None:
             return None
     if before[1] & 3:
-        overlay = (_startup(guest) if before[1] & 3 == 3
-                   else stable_plane(guest, 39, secondary=True))
+        overlay = (_startup(guest, pages, old_overlay) if before[1] & 3 == 3
+                   else stable_plane(guest, 39, secondary=True, pages=pages, previous=old_overlay))
         if overlay is None:
             return None
     if direct != _direct(guest.bus) or switches(guest.video) != before:

@@ -108,14 +108,58 @@ class Scanout(unittest.TestCase):
         self.switches(5, 7)
         original = planes._startup
 
-        def change_primary(guest):
+        def change_primary(guest, *args):
             self.switches(9, 7)
-            return original(guest)
+            return original(guest, *args)
 
         with patch.object(planes, "_startup", change_primary):
             self.assertIsNone(planes.stable_layers(self))
         first, second = planes.stable_layers(self)
         self.assertEqual((len(first), len(second)), (display.SIZE, planes.STARTUP_BYTES))
+
+    def test_read_only_mapping_follows_in_place_redraws_and_reset(self):
+        self.scanout_pages = self.enterContext(planes.scanout_map(self.ram))
+        with self.assertRaises(TypeError):
+            self.scanout_pages[0] = 0
+        self.startup()
+        primary = planes.SX7A_BUFFERS[0]
+        self.table(display.PLANE, primary, direct_4k=True)
+        self.switches(5, 7)
+        old = planes.stable_layers(self)
+        same = planes.stable_layers(self, old)
+        self.assertIs(old[0], same[0])
+        self.assertIs(old[1], same[1])
+        os.pwrite(self.ram, b"last", primary + display.SIZE - 4)
+        os.pwrite(self.ram, b"next", planes.STARTUP_OFFSET)
+        new = planes.stable_layers(self, old)
+        self.assertEqual((new[0][-4:], new[1][:4]), (b"last", b"next"))
+        self.assertNotEqual(old, new)
+        media.erase(self.ram, "sx7ram", 1024 << 20)
+        blank = planes.stable_layers(self, new)
+        self.assertEqual((blank[0][-4:], blank[1][:4]), (bytes(4), bytes(4)))
+        self.assertEqual(new[0][-4:], b"last")
+
+    def test_recheck_in_place_write_during_frame_read(self):
+        pages = self.enterContext(planes.scanout_map(self.ram))
+        addr = planes.SX7A_BUFFERS[0]
+        self.table(planes.SX7A_OSD, addr)
+        self.switches(5, 0)
+        self.scanout_pages = pages
+        previous = planes.stable_layers(self)
+
+        class ChangeOnFirstRead:
+            def __len__(self):
+                return len(pages)
+
+            def find(inner, *args):
+                answer = pages.find(*args)
+                os.pwrite(self.ram, b"late", addr)
+                return answer
+
+        self.scanout_pages = ChangeOnFirstRead()
+        self.assertIsNone(planes.stable_layers(self, previous))
+        self.scanout_pages = pages
+        self.assertEqual(planes.stable_layers(self, previous)[0][:4], b"late")
 
     def test_full_overlay_needs_the_acknowledged_address(self):
         page = 0x2a000000

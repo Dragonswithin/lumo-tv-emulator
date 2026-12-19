@@ -43,7 +43,10 @@ is included in the source tree.
 
 The viewer checks both switch counters around the whole pair of layers.
 A change during a read keeps the preceding frame until a stable pair is
-available. Turning both planes off clears the graphics. Run
+available. The CPU viewer maps the graphics pool read-only and compares
+the bytes at each selected address twice. It can reuse an unchanged
+image while still picking up edits made without a flip.
+Turning both planes off clears the graphics. Run
 `python3 -m unittest tests.test_scanout` to exercise these cases in
 anonymous memory.
 

@@ -15,7 +15,7 @@ import zlib
 from . import light, media, process, profile, sx7_controller as controller
 from .board import Board
 from .isolated import sandbox
-from .sx7b_display import converter_output, graphics_activity
+from .sx7b_display import converter_output, graphics_activity, scanout_map
 
 CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
 COPY_CHUNK = 4 * profile.MIB
@@ -132,6 +132,7 @@ class Machine(Board):
         self.card = copy_card(stack, path, progress=copy_progress)
         super().__init__(stack, connections, level)
         self.ram = self.disk("sx7ram", process.RAM_MIB)
+        self.scanout_pages = stack.enter_context(scanout_map(self.ram))
         self.lan = self.disk("sx7lan", 1)
         self.wifi = self.disk("sx7wifi", 1)
         self.tasks = {}

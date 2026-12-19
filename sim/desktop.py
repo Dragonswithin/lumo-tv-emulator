@@ -355,7 +355,7 @@ class Window(QMainWindow):
         restyle(self.status, "on", bool(self.current))
 
     def render_planes(self):
-        layers = planes.stable_layers(self.board)
+        layers = planes.stable_layers(self.board, self.last)
         if layers is not None and (self.panel.slate or layers != self.last):
             self.panel.present(layers[0], self.board.cover, layers[1])
             self.last = layers
