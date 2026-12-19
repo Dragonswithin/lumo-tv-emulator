@@ -5,6 +5,8 @@
 #ifndef LUMO_RASTER_H
 #define LUMO_RASTER_H
 
+#include <float.h>
+
 #include "lumo-tiles.h"
 #include "lumo-vertex.h"
 #include "lumo-texture.h"
@@ -612,7 +614,8 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
         (d->fragment == SX7_FS_EDGE || d->fragment == SX7_FS_SAMPLE_CLAMP)) {
         return false;
     }
-    bool edges = d->fragment == SX7_FS_SAMPLE_EDGE || d->fragment == SX7_FS_EDGE;
+    bool solid_edge = d->fragment == SX7_FS_SOLID_EDGE;
+    bool edges = solid_edge || d->fragment == SX7_FS_SAMPLE_EDGE || d->fragment == SX7_FS_EDGE;
     if (!edges && d->fragment != SX7_FS_SAMPLE && d->fragment != SX7_FS_SAMPLE_CLAMP &&
         d->fragment != SX7_FS_RGB) {
         return false;
@@ -625,6 +628,24 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
         if (!(a == b && c == e) && !(a == c && b == e)) {
             return false;
         }
+        if (solid_edge && !(fabsf(a) <= 0x1p24f && fabsf(e) <= 0x1p24f)) {
+            return false;
+        }
+    }
+    if (solid_edge) {
+        /* Cover a 4096-pixel target at 1/8192 pixel precision. Scaled
+         * differences fit in 26 bits, products in 52 and the subtraction
+         * in 53, keeping sx7_edge exact in double. Do not round vertices
+         * onto this grid. Other positions use the triangles. */
+        for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned k = 0; k < 2; ++k) {
+                float pos = v[3 * i]->position.c[k] * 8192;
+                if (fabsf(pos) > 0x1p25f || pos != truncf(pos)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     /* Reuse the samples of one axis only if the other axis cannot
      * influence it. Rotations and shears still use the triangles. */
@@ -635,25 +656,41 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
            v[2]->varying[uv].c[1] == v[3]->varying[uv].c[1];
 }
 
-/* The saturated minimum commutes with quantizing positive coverage. */
-static void sx7_rect_weights(uint16_t *out, unsigned start, unsigned end,
-                             const SX7Vertex *v[4], unsigned k, float alpha)
+/* The saturated minimum commutes with quantizing positive coverage.
+ * For a solid fill, only reuse a row if single-precision barycentric
+ * rounding cannot change the 0..256 coverage weight. */
+static inline bool sx7_rect_weights(uint16_t *out, unsigned start, unsigned end,
+                                    const SX7Vertex *v[4], unsigned k, float alpha, bool solid)
 {
     double origin = v[0]->position.c[k];
     double length = (double)v[3]->position.c[k] - origin;
     for (unsigned i = start; i < end; ++i) {
         double f = (i + .5 - origin) / length;
-        double coverage = 1;
+        double coverage = 1, upper = 1;
         for (unsigned j = 0; j < 8; ++j) {
             double a = v[0]->varying[j / 4].c[j % 4];
             double b = v[1 << k]->varying[j / 4].c[j % 4];
             double other = v[1 << (1 - k)]->varying[j / 4].c[j % 4];
             if (other == a) {
-                coverage = fmin(coverage, a + (b - a) * f);
+                double sample = a + (b - a) * f;
+                if (solid) {
+                    /* Bound the rounded edge weights, products, two
+                     * additions and division by area. Use magnitudes
+                     * before cancellation, including opposite signs. */
+                    double scale = fabs(a) * (1 - f) + fabs(b) * f;
+                    double error = 8 * FLT_EPSILON * (1 + scale);
+                    upper = fmin(upper, sample + error);
+                    sample -= error;
+                }
+                coverage = fmin(coverage, sample);
             }
         }
         out[i] = sx7_clampf(fmax(coverage, 0) * alpha, 0, 1) * 256 + 0.5f;
+        if (solid && out[i] != (unsigned)(sx7_clampf(upper, 0, 1) * 256 + 0.5f)) {
+            return false;
+        }
     }
+    return true;
 }
 
 static bool sx7_rect_axis(SX7Axis *out, unsigned start, unsigned end, const SX7Draw *d,
@@ -1189,8 +1226,8 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
     float alpha = rgb ? 1 : d->uniform[mapped ? 8 : 4];
     unsigned weight = (unsigned)(sx7_clampf(alpha, 0, 1) * 256 + 0.5f);
     if (edges) {
-        sx7_rect_weights(r->x_weight, clip.left, clip.right, v, 0, alpha);
-        sx7_rect_weights(r->y_weight, clip.top, clip.bottom, v, 1, alpha);
+        sx7_rect_weights(r->x_weight, clip.left, clip.right, v, 0, alpha, false);
+        sx7_rect_weights(r->y_weight, clip.top, clip.bottom, v, 1, alpha, false);
     }
     for (unsigned y = clip.top; y < clip.bottom; ++y) {
         uint32_t *dst = r->pixels + y * pass->width;
@@ -1205,8 +1242,7 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
     return true;
 }
 
-static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, const SX7Draw *d,
-                          const SX7Vertex *v[4], unsigned *budget)
+static SX7Scissor sx7_rect_bounds(const SX7Pass *pass, const SX7Draw *d, const SX7Vertex *v[4])
 {
     unsigned x0 = sx7_pixel_boundary(v[0]->position.c[0], pass->width);
     unsigned y0 = sx7_pixel_boundary(v[0]->position.c[1], pass->height);
@@ -1216,6 +1252,13 @@ static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, con
     y0 = y0 < d->clip.top ? d->clip.top : y0;
     x1 = x1 > d->clip.right ? d->clip.right : x1;
     y1 = y1 > d->clip.bottom ? d->clip.bottom : y1;
+    return (SX7Scissor){x0, y0, x1, y1};
+}
+
+static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, const SX7Draw *d,
+                          const SX7Vertex *v[4], SX7Scissor clip, unsigned *budget)
+{
+    unsigned x0 = clip.left, y0 = clip.top, x1 = clip.right, y1 = clip.bottom;
     if (x0 >= x1 || y0 >= y1) {
         return true;
     }
@@ -1225,8 +1268,31 @@ static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, con
         return false;
     }
     *budget -= pixels * cost;
+    if (d->fragment == SX7_FS_SOLID_EDGE) {
+        uint32_t color = sx7_solid(d->uniform);
+        unsigned previous = 257;
+        for (unsigned y = y0; y < y1; ++y) {
+            /* Only source colors repeat. Each destination row must
+             * still undergo its own alpha test, blend and color mask. */
+            unsigned weight = r->y_weight[y];
+            if (weight != previous) {
+                for (unsigned x = x0; x < x1; ++x) {
+                    unsigned w = r->x_weight[x] < weight ? r->x_weight[x] : weight;
+                    r->fragments[x] = sx7_mix(0, color, w);
+                }
+                previous = weight;
+            }
+            uint32_t *dst = r->pixels + y * pass->width + x0;
+            if (d->blend == SX7_COMBINE) {
+                sx7_combine_span(&d->color, dst, r->fragments + x0, x1 - x0);
+            } else {
+                sx7_shade_span(dst, r->fragments + x0, NULL, x1 - x0, 0, 256, d->blend == SX7_OVER);
+            }
+        }
+        return true;
+    }
     if (d->fragment != SX7_FS_SOLID) {
-        return sx7_rect_texture(mem, pass, r, d, v, (SX7Scissor){x0, y0, x1, y1});
+        return sx7_rect_texture(mem, pass, r, d, v, clip);
     }
     uint32_t color = sx7_solid(d->uniform);
     if (d->blend == SX7_COMBINE) {
@@ -1571,6 +1637,14 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
         }
         const SX7Vertex *v[4];
         bool rect = sx7_rectangle(draw, v) && sx7_rect_program(draw, v);
+        SX7Scissor clip = {0};
+        if (rect) {
+            clip = sx7_rect_bounds(pass, draw, v);
+            if (draw->fragment == SX7_FS_SOLID_EDGE) {
+                rect = sx7_rect_weights(r->x_weight, clip.left, clip.right, v, 0, 1, true) &&
+                       sx7_rect_weights(r->y_weight, clip.top, clip.bottom, v, 1, 1, true);
+            }
+        }
         r->counts.rectangles += rect;
         r->counts.triangles += !rect;
         r->counts.combined_rectangles += rect && draw->blend == SX7_COMBINE;
@@ -1600,7 +1674,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
             }
         }
         if (rect) {
-            if (!sx7_rect_draw(mem, pass, r, draw, v, &budget)) {
+            if (!sx7_rect_draw(mem, pass, r, draw, v, clip, &budget)) {
                 return false;
             }
         } else if (!sx7_triangle(mem, pass, r, draw, 0, &budget) ||

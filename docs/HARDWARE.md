@@ -169,6 +169,16 @@ overlay flip counts, GPU passes and clears. A rejected GPU submission is
 counted under the stage that declined it. These are device observations.
 They cannot confirm that an OS service started.
 
+### Antialiased solid fills
+
+The software GPU can reuse edge coverage across an axis-aligned rectangle
+when each edge distance varies along just one axis. It checks both
+triangles, the pixel centers inside the scissor and the precision of the
+coverage calculation. A possible change in the rounded weight sends the
+draw through the triangle renderer. Each row still blends against its
+own destination pixels. The raster checks compare both paths with both
+diagonals, fractional edges, clipping and color masks.
+
 ### Local boot observations
 
 Both runs used the same public engines and desktop, a disposable card,

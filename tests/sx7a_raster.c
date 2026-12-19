@@ -296,6 +296,55 @@ static void rectangles(void)
     assert(!render(0));
 }
 
+static void solid_edge_rectangles(void)
+{
+    SX7Draw *d = raster.draws;
+    *d = (SX7Draw){.fragment = SX7_FS_SOLID_EDGE, .clip = {0, 0, 16, 16},
+        .uniform = {.375f, .5f, .125f, .625f}};
+    for (unsigned i = 0; i < 4; ++i) {
+        float x = i == 1 || i == 2 ? 16 : 0, y = i >= 2 ? 16 : 0;
+        d->vertices[i].position = (SX7Vec){{x + .25f, y - .25f, 0, 1}};
+        d->vertices[i].varying[0] = (SX7Vec){{x - .125f, 16 - x - .375f,
+                                             y - .375f, 16 - y - .125f}};
+        d->vertices[i].varying[1] = (SX7Vec){{1, 1, 1, 1}};
+    }
+    uint32_t state[16] = {0, 0, 0x5cbb5ad2, 0x3e, 0, 7, 7, 0x500000, 0xf807};
+    const uint16_t orders[][6] = {{0, 1, 2, 3, 2, 0}, {0, 1, 3, 2, 1, 3}};
+    for (unsigned j = 0; j < 2; ++j) {
+        memcpy(d->indices, orders[j], sizeof(d->indices));
+        d->clip = j ? (SX7Scissor){1, 1, 15, 16} : (SX7Scissor){0, 0, 16, 16};
+        d->blend = SX7_REPLACE;
+        compare_triangles();
+        assert(raster.counts.rectangles == 1);
+        d->blend = SX7_OVER;
+        compare_triangles();
+        assert(raster.counts.rectangles == 1);
+        assert(sx7_color_state(state, &d->color, &d->blend) && d->blend == SX7_COMBINE);
+        compare_triangles();
+        assert(raster.counts.combined_rectangles == 1);
+    }
+    /* A constant half-step is ambiguous after float interpolation, even
+     * though each vertex agrees. A sloping diagonal is not separable. */
+    d->blend = SX7_OVER;
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[1].c[0] = .5f / 256;
+    }
+    compare_triangles();
+    assert(raster.counts.triangles == 1);
+    d->vertices[3].varying[1].c[0] = 1;
+    compare_triangles();
+    assert(raster.counts.triangles == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[1].c[0] = 1;
+    }
+    d->vertices[0].position.c[0] = d->vertices[3].position.c[0] = 165.f / 8192;
+    compare_triangles();
+    assert(raster.counts.rectangles == 1);
+    d->vertices[0].position.c[0] = d->vertices[3].position.c[0] = .1f;
+    compare_triangles();
+    assert(raster.counts.triangles == 1);
+}
+
 static void rectangle_textures(void)
 {
     SX7Draw *d = raster.draws;
@@ -1780,6 +1829,7 @@ int main(void)
     vertex();
     quad();
     rectangles();
+    solid_edge_rectangles();
     rectangle_textures();
     split_sampler();
     split_packed();
