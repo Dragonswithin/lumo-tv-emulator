@@ -85,15 +85,30 @@
     addiu   $13, $13, 1
     sw      $13, 64($8)
 
-    /* Keep the selected input while its cable is powered. Otherwise
+    /* The main CPU forwards discrete HDMI keys. Stay on that socket
+     * even when it is unplugged. Otherwise keep a powered input or
      * pick the first powered socket in physical order 1,2,3,4. */
+    lbu     $14, 76($8)
+    lbu     $12, 0x376($18)
+    beqz    $14, check_power
+    andi    $13, $14, 7
+    beq     $13, $12, check_power
+    nop
+    sb      $zero, 77($8)
+    sb      $zero, 84($8)
+    sb      $13, 0x376($18)
+    b       done
+    nop
+check_power:
     lbu     $10, 1($18)
     andi    $10, $10, 0x60
     bnez    $10, capture
     nop
     sb      $zero, 84($8)         /* discard the old packet flags */
+    sb      $zero, 77($8)
+    bnez    $14, capture
+    nop
     lbu     $11, 0x360($18)
-    lbu     $12, 0x376($18)
     srlv    $13, $11, $12
     andi    $13, $13, 1
     bnez    $13, capture
@@ -152,6 +167,9 @@ publish:
     sw      $11, 80($8)
     sync
     sb      $10, 84($8)
+    lbu     $11, 85($8)
+    ori     $11, $11, 0x80
+    sb      $11, 77($8)
 done:
     sync
     eret

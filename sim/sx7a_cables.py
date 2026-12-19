@@ -242,6 +242,10 @@ class Cables:
                 if report := audio_read(video, clock, self.audio[selected]):
                     result["audio"] = report
             if result["clock"][4]:
+                converter = dict(port=5, sampled=result["sampled"][4])
+                if timing := cadence(video, (5 << 16) | clock5):
+                    converter["cadence"] = timing
+                result["converter"] = converter
                 if report := converter_read(video, clock5, self.audio[4]):
                     result["converter_status"] = report
             route, size, active = ROUTING.unpack(os.pread(video, ROUTING.size, FRC))
@@ -258,12 +262,10 @@ class Cables:
                     and result["clock"][port] and result["sampled"][port]
                     and self.devices[port] == (active & 0xffff)):
                 result["active"] = port + 1
-                if port < 4:
-                    for field in ("cadence", "avi"):
-                        if field in result["receiver"]:
-                            result[field] = result["receiver"][field]
-                elif timing := cadence(video, active):
-                    result["cadence"] = timing
+                path = result["receiver" if port < 4 else "converter"]
+                for field in ("cadence", "avi"):
+                    if field in path:
+                        result[field] = path[field]
                 if port < 4 and size:
                     # This is the size used by the firmware for its SSR
                     # setting. Interlaced height is in lines per field.

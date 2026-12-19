@@ -23,6 +23,7 @@
 .equ MIX_CTRL,  0xf954180c
 .equ MIX_IRQ,   116
 .equ MIX_LINE,  (1 << (MIX_IRQ - 96))
+.equ CONVERTER, 0xf502d080
 
 .macro set offset, value
     ldr     r1, =\value
@@ -73,6 +74,22 @@
     adr     lr, 9f
     b       frame_irq
 9:
+.endm
+
+.macro send frame
+    ldr     r6, =BOOT + (\frame - boot)
+    ldr     r5, =(\frame\()_end - \frame)
+    adr     r12, 8f
+    b       converter_write
+8:
+.endm
+
+.macro reply length, offset
+    mov     r5, #\length
+    ldr     r6, =RESULTS + \offset
+    adr     r12, 8f
+    b       converter_read
+8:
 .endm
 
 boot:
@@ -148,12 +165,66 @@ controller_running:
     set 0, 0xc00
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
+    /* A discrete HDMI button selects a socket while the diamond is
+     * visible. Only clear the video cover after a fresh capture. */
+    ldr     r9, =CONVERTER
+    mov     r10, #0
+    mov     r11, #0
+startup_loop:
+    wait_frame
+    ldr     r0, =MCU
+    ldrb    r1, [r0, #0x33]
+    sub     r1, r1, #0x81
+    cmp     r1, #4
+    bhi     check_ok
+    ldr     r0, =BOOT + (channels - boot)
+    ldrb    r1, [r0, r1]
+    cmp     r1, r10
+    beq     check_lock
+    mov     r10, r1
+    mov     r11, #0
+    ldr     r0, =RESULTS
+    cmp     r10, #0x84
+    beq     converter_input
+    strb    r10, [r0, #76]
+    send    main_video
+check_lock:
+    cmp     r10, #0x84
+    beq     converter_poll
+    ldr     r0, =RESULTS
+    ldrb    r1, [r0, #77]
+    cmp     r1, r10
+    movne   r11, #0
+    bne     check_ok
+    cmp     r11, r10
+    beq     check_ok
+    send    reveal
+    mov     r11, r10
+    b       check_ok
+
+    /* HDMI 5 terminates here, outside the four-channel receiver.
+     * Program its own EDID, then periodically request both timing
+     * and status. Each reply includes a four-byte frame header. */
+converter_input:
+    strb    r11, [r0, #76]       /* release the main receiver selection */
+    send    converter_video
+    send    converter_sink
+    send    converter_on
+    send    reveal
+converter_poll:
+    subs    r11, r11, #1
+    bgt     check_ok
+    send    converter_timing
+    reply   17, 160
+    send    converter_status
+    reply   14, 180
+    mov     r11, #8
+check_ok:
     /* The C52 sets mailbox byte 1 only after decoding an OK frame. */
-1:  wait_frame
     ldr     r0, =MCU
     ldrb    r1, [r0, #0x31]
     cmp     r1, #0x49
-    bne     1b
+    bne     startup_loop
     ldr     r0, =GE
     set 0x68, (PAGE1 >> 4)
     set 0x6c, 1920
@@ -227,6 +298,97 @@ frame_irq:
     str     r4, [r3, #48]
     bx      lr
 
+/* Master 2, 7-bit address 0x36. Sleep on the mixer between FIFO
+ * operations. r7 holds a local phase in its high nibble and the
+ * controller's command bits in its low nibble. */
+converter_read:
+    mov     r1, #0x6c
+    strb    r1, [r9, #4]
+    mov     r1, #0
+    strb    r1, [r9, #8]         /* select reply subaddress */
+    mov     r7, #0x13
+    b       issue
+repeated_start:
+    mov     r1, #0x6d
+    strb    r1, [r9, #4]
+    strb    r5, [r9, #44]
+    mov     r7, #0x23
+    b       issue
+read_fifo:
+    ldrb    r1, [r9, #8]
+    strb    r1, [r6], #1
+    subs    r5, r5, #1
+    bne     read_fifo
+    b       stop
+converter_write:
+    mov     r1, #0x6c
+    strb    r1, [r9, #4]
+    mov     r7, #3               /* enable + START */
+fifo:
+    mov     r0, #32
+1:  ldrb    r1, [r6], #1
+    strb    r1, [r9, #8]
+    subs    r5, r5, #1
+    beq     issue
+    subs    r0, r0, #1
+    bne     1b
+issue:
+    and     r1, r7, #15
+    strb    r1, [r9]
+    mov     r8, #4
+transfer:
+    wait_frame
+    ldrb    r1, [r9, #12]
+    tst     r1, #7
+    bne     completed
+    subs    r8, r8, #1
+    bne     transfer
+failed:
+    mov     r1, #0
+    strb    r1, [r9]             /* reset the port and record the failure */
+    ldr     r0, =RESULTS
+    mov     r1, #1
+    str     r1, [r0, #144]
+    bx      r12
+completed:
+    strb    r1, [r9, #12]
+    tst     r1, #4
+    bne     failed
+    cmp     r7, #5
+    bxeq    r12
+    cmp     r7, #0x13
+    beq     repeated_start
+    cmp     r7, #0x23
+    beq     read_fifo
+    cmp     r5, #0
+    movne   r7, #9               /* NEXT */
+    bne     fifo
+stop:
+    mov     r7, #5               /* STOP commits the message */
+    b       issue
+
+channels:
+    .byte 0x82,0x80,0x81,0x83,0x84  /* main channels, then external input */
+/* Command subaddress, FE, sequence, opcode, length, parameters, sum. */
+main_video:
+    .byte 2,0xfe,1,14,5,6,0, 5,0,0,0,0, 31
+main_video_end:
+reveal:
+    .byte 2,0xfe,2,2,4,5,0, 0,0,0,0, 13
+reveal_end:
+converter_video:
+    .byte 2,0xfe,5,14,5,6,0, 6,0,0,0,0, 36
+converter_video_end:
+converter_on:
+    .byte 2,0xfe,4,29,5,1,0, 39
+converter_on_end:
+converter_timing:
+    .byte 2,0xfe,6,6,5,2,0, 0, 19
+converter_timing_end:
+converter_status:
+    .byte 2,0xfe,7,18,5,1,0, 31
+converter_status_end:
+
 .balign 16
 secondary:
     mrc     p15, 0, r1, c0, c0, 5
@@ -284,6 +446,7 @@ load_ddc:
     .byte 0x90,0xfb,0x04,0x74,0x0f,0xf0
     .byte 0x43,0x80,0x07       /* ORL P0,#7 */
     .byte 0xd2,0x93            /* SETB P1.3 */
+    .byte 0x90,0xf8,0x03,0xe4,0xf0
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
     .byte 0x75,0x89,0x01       /* MOV TMOD,#1 */
@@ -313,10 +476,18 @@ ir_bit:
     .byte (ir_wait - . - 1) & 0xff
     .byte 0xe5,0x31,0xb4,0xfb
     .byte (ir_wait - . - 1) & 0xff
-    .byte 0xe5,0x32,0xb4,0x44
+    .byte 0xe5,0x32,0x65,0x33  /* MOV A,cmd / XRL A,inverse */
+    .byte 0xb4,0xff
     .byte (ir_wait - . - 1) & 0xff
-    .byte 0xe5,0x33,0xb4,0xbb
+    .byte 0xe5,0x32,0xb4,0x44,0x02
+    .byte 0x80, (ir_ok - . - 1) & 0xff
+    /* Only commands 81..85 can change the input selection. */
+    .byte 0xc3,0x94,0x81       /* CLR C / SUBB A,#0x81 */
+    .byte 0x24,0xfb,0x40       /* ADD A,#-5 / JC ir_wait */
     .byte (ir_wait - . - 1) & 0xff
+    .byte 0xe5,0x32,0x90,0xf8,0x03,0xf0
+    .byte 0x80, (ir_wait - . - 1) & 0xff
+ir_ok:
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0xa3,0x74,0x49,0xf0  /* INC DPTR / MOV A,#'I' / MOVX @DPTR,A */
     sample_key
@@ -333,6 +504,8 @@ ir_bit:
     .byte 0xe4,0xf0,0xa3,0xf0  /* CLR A / MOVX @DPTR,A / INC DPTR / MOVX @DPTR,A */
     .byte 0x02,0x00,0x00       /* LJMP 0 (controller) */
 #include "../hardware/lumo-demo-sink.h"
+converter_sink:
+    .byte 2,0xfe,3,20,5,5,1, 0,1,0,0
 sink:
     .byte 0
     .fill 6,1,255
@@ -346,6 +519,8 @@ sink:
     .space 255 - (. - sink)
     .byte checksum & 255
 controller_end:
+    .byte 35                   /* Each EDID block sums to zero */
+converter_sink_end:
 .balign 4
 display:
 .incbin "display.text"

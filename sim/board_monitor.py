@@ -60,7 +60,12 @@ def _display(frame):
 
 def _capture(wire):
     routed = wire.get("active")
-    report = wire if routed else wire.get("receiver", {})
+    if routed:
+        report = wire
+    elif wire.get("route") == "converter":
+        report = wire.get("converter", {})
+    else:
+        report = wire.get("receiver") or wire.get("converter", {})
     port = routed or report.get("port")
     if not port:
         return ["Waiting for HDMI lock"]
@@ -75,14 +80,20 @@ def _capture(wire):
     if timing := report.get("cadence"):
         lines.extend([f'Input rate   {timing["hz"]:.3f} Hz',
                       f'Edges        {timing["edges"]}',
-                      f'Sampled      {timing["observed"]}',
-                      f'IRQ posted   {timing["posted"]}',
-                      f'IRQ cleared  {timing["ack"]}'])
+                      f'Sampled      {timing["observed"]}'])
+        if port != 5:
+            lines.extend([f'IRQ posted   {timing["posted"]}',
+                          f'IRQ cleared  {timing["ack"]}'])
     else:
         lines.append("Waiting for input timing")
     if port == 5:
         status = wire.get("converter_status") or {}
-        lines.append("Status read" if status.get("status_read") else "Awaiting status read")
+        if status.get("status_read"):
+            lines.append("Status read" if status["valid"] else "Invalid status")
+            if status["khz"]:
+                lines.append(f'PCM status   {status["khz"]} kHz')
+        else:
+            lines.append("Awaiting status read")
     else:
         avi = report.get("avi") or {}
         lines.append("AVI valid" if avi.get("valid") else "AVI unconfirmed")

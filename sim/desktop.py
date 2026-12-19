@@ -607,7 +607,7 @@ class Window(QMainWindow):
             if board.standby:
                 text = "TV buttons  ·  Press Power to wake"
             elif self.last and self.last[1]:
-                text = "TV buttons  ·  Press Input" if self.last[0] else "Remote  ·  Press OK"
+                text = "TV buttons  ·  Press Input" if self.last[0] else "Remote  ·  Press OK or select HDMI"
             elif self.last and self.last[0]:
                 text = "TV buttons  ·  Press Power for standby"
         self.status.setText(status)

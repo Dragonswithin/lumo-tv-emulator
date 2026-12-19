@@ -71,6 +71,18 @@ hardware transition that leaves the C52 running.
 
 ## HDMI checks
 
+In **Run CPU demo**, use **Hardware → Ports** while the orange diamond
+is visible. Choose a socket and **Test pattern**, then **Select HDMI**
+for that port. The remote's HDMI shortcuts send the same infrared keys.
+Press **OK** to leave input selection and continue the graphics demo.
+
+The C52 decodes the infrared command. The ARM guest selects the video
+path over I²C. The display MIPS handles HDMI 1–4 through a shared
+receiver. HDMI 5 uses the separate converter. Both receivers can hold
+a signal at the same time. Only the selected picture appears behind
+the graphics. This demo uses a small synthetic EDID. Its advertised
+modes do not establish a physical TV's capabilities.
+
 In **Hardware → Checks**, select an HDMI input. **Current signal** samples
 the test pattern connected under **Ports** without switching inputs. Allow
 the receiver to lock and collect at least 250 ms of virtual timing first.

@@ -64,10 +64,13 @@ def read(board, port, wire=None, *, released=None):
         raise ValueError("Select a test pattern for this HDMI port under Ports.")
     routed = (wire.get("active") == port + 1 and not board.standby and not board.screen_off
               and wire.get("route") == ("main" if port < 4 else "converter"))
-    timing = wire.get("cadence") if routed else None
+    report = wire if routed else wire.get("receiver" if port < 4 else "converter", {})
+    if not routed and report.get("port") != port + 1:
+        report = {}
+    timing = report.get("cadence")
     rate = timing["hz"] if timing and timing["ns"] >= MEASURE_NS and timing["observed"] > 1 else None
     if port < 4:
-        packet = routed and signal.matches_avi(wire.get("avi"))
+        packet = signal.matches_avi(report.get("avi"))
     else:
         status = wire.get("converter_status") or {}
         packet = bool(status.get("valid") and status.get("status_read"))

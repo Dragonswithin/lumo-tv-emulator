@@ -64,3 +64,13 @@ class Checks(unittest.TestCase):
         self.wire["devices"][4] = 0
         with self.assertRaises(ValueError):
             hdmi.read(self.board, 4, self.wire)
+
+    def test_current_signal_before_route_and_during_switch(self):
+        self.wire.pop("active")
+        self.wire["receiver"] = dict(port=1, cadence=self.wire.pop("cadence"), avi=self.wire.pop("avi"))
+        self.assertEqual(hdmi.read(self.board, 0, self.wire).failures, ("route", "detail"))
+        self.assertIsNone(hdmi.read(self.board, 1, self.wire).rate)
+        self.assertFalse(hdmi.read(self.board, 1, self.wire).packet)
+        self.wire["converter"] = dict(port=5, cadence=self.wire["receiver"]["cadence"])
+        self.assertEqual(hdmi.read(self.board, 4, self.wire).rate, 60)
+        self.board.monitor.read.assert_not_called()

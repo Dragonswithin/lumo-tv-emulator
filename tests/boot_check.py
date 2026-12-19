@@ -17,8 +17,8 @@ from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as plan
 from sim import sx7a_signals as signals
 
 
-def check_receivers(board, window, wait):
-    """Only change the virtual plugs. Read both guest RAM and independent hardware counters."""
+def check_receivers(board, window, wait, pixel):
+    """Use the port controls and IR. Check both guest RAM and independent hardware counters."""
     controls = window.inputs
     window.show_ports.setChecked(True)
     controls.sections.button(1).click()
@@ -29,6 +29,20 @@ def check_receivers(board, window, wait):
 
     def packet():
         return os.pread(board.ram, 62, 0x10050)
+
+    def select(port):
+        before = board.remote.transmitted
+        controls.route.click()
+        wait(lambda: board.remote.transmitted == before + 1, f"HDMI {port + 1} infrared key")
+        assert controller.HEADER.unpack(os.pread(board.link, controller.HEADER.size, 0))[-1][3] == 0x81 + port
+
+    def picture(port, signal):
+        assert os.pread(board.ram, 4, 0x10090) == bytes(4), "I²C transfer error"
+        pixels = board.monitor.read(port, signal.word)
+        assert signals.pattern_sampling(pixels, signal.mode) == signal.sampling
+        assert window.panel.pattern.width() == signal.mode.image_width
+        assert window.panel.pattern.height() == signal.mode.height
+        assert pixel(.5, .5) == "#ff8000" and pixel(.1, .25) == "#bfbfbf"
 
     def ready(port, mode):
         data = wire()
@@ -54,11 +68,18 @@ def check_receivers(board, window, wait):
         source.audio.setCurrentIndex(source.audio.findData(mode))
         source.audio.activated.emit(source.audio.currentIndex())
         controls.plug.setCurrentIndex(2)
+        if port == 0:
+            wait(lambda: ready(port, mode), "receiver before selection")
+            assert not wire().get("active") and window.current is None
+        select(port)
         wait(lambda: ready(port, mode), f"HDMI {port + 1} guest capture")
+        wait(lambda: window.current == (port + 1, signal.word), "converter output")
         read = packet()
         data = wire()
         rx, sound = data["receiver"], data["audio"]
         assert data["switch"] == port + 1 and signal.matches_avi(rx["avi"]), rx
+        assert data["active"] == port + 1 and data["route"] == "main"
+        picture(port, signal)
         assert abs(rx["cadence"]["hz"] - float(signal.hz)) < .001, rx
         assert read[4:6] == bytes([10, cables.SWITCH[port]]) and int.from_bytes(read[:4], "little")
         count = int.from_bytes(read[8:12], "little")
@@ -79,8 +100,58 @@ def check_receivers(board, window, wait):
         print(f"PASS  HDMI {port+1}  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  "
               f'{sound["rate"]} Hz {sound["depth"]}-bit PCM', flush=True)
         controls.plug.setCurrentIndex(0)
-        wait(lambda: wire()["released"][port] and not packet()[4], "unplug and release")
+        wait(lambda: wire()["released"][port] and not packet()[4] and window.current is None, "unplug and release")
+        assert window.panel.pattern.isNull() and pixel(.1, .25) == "#000000"
         assert not {"receiver", "audio", "active"} & wire().keys()
+
+    # HDMI 5 has its own converter, timing format, EDID and status.
+    controls.port.setCurrentIndex(4)
+    source = controls.source(4)
+    source.audio.setCurrentIndex(source.audio.findData(7))
+    source.audio.activated.emit(source.audio.currentIndex())
+    for signal in (signals.Signal(signals.TIMINGS[63]), signals.Signal(signals.TIMINGS[97], color=3)):
+        source.select(signal.word)
+        if controls.plug.currentData() == 2:
+            source.changed.emit()  # retune the same cable without pressing the IR key again
+        else:
+            controls.plug.setCurrentIndex(2)
+            select(4)
+        wait(lambda: window.current == (5, signal.word) and
+             wire().get("converter_status", {}).get("status_read"), "HDMI 5 converter read")
+        picture(4, signal)
+        data = wire()
+        assert data["route"] == "converter" and data["active"] == 5 and data["profiles"][4]
+        assert data["converter_status"]["valid"] and data["converter_status"]["khz"] == 48
+        assert abs(data["cadence"]["hz"] - float(signal.hz)) < .001
+        timing = os.pread(board.ram, 17, 0x100a0)
+        status = os.pread(board.ram, 14, 0x100b4)
+        assert timing[:4] == bytes([254, 6, 13, 0]) and status[:4] == bytes([254, 7, 10, 0])
+        assert struct.unpack_from("<HHBB", timing, 7) == (
+            signal.mode.width, signal.mode.height, 1, round(signal.hz)), timing
+        assert status[4:7] == bytes([1, 1, 48]) and status[10] == (5 if signal.color == 3 else 1)
+        print(f"PASS  HDMI 5  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  converter status", flush=True)
+    wait(lambda: "PCM status   48 kHz" in controls.probes.text(), "converter indication")
+
+    # Connecting a second cable cannot replace the selected picture.
+    controls.port.setCurrentIndex(0)
+    controls.plug.setCurrentIndex(2)
+    wait(lambda: ready(0, 9), "simultaneous main and converter lock")
+    assert window.current == (5, signal.word) and wire()["active"] == 5
+    select(0)
+    wait(lambda: window.current == (1, signals.DEFAULT), "IR switch while both inputs are active")
+    controls.port.setCurrentIndex(4)
+    controls.plug.setCurrentIndex(0)
+    wait(lambda: wire()["released"][4], "converter unplug")
+    assert window.current == (1, signals.DEFAULT)
+    controls.port.setCurrentIndex(0)
+    controls.plug.setCurrentIndex(1)
+    wait(lambda: window.current is None and not packet()[4], "loss of clock with cable powered")
+    assert wire()["sense"][0]
+    controls.plug.setCurrentIndex(2)
+    wait(lambda: window.current == (1, signals.DEFAULT), "reacquisition without a second IR command")
+    _, _, malformed, _, received, rejected, untracked = struct.unpack("<7I", os.pread(board.video, 28, 0x3000))
+    assert received >= 62 and not (malformed or rejected or untracked)
+    print("PASS  Simultaneous locks, IR switch, 5 V without clock and recovery", flush=True)
 
 
 def check_diamond(pixels):
@@ -200,7 +271,10 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
     if hdmi:
-        check_receivers(board, window, wait)
+        check_receivers(board, window, wait, pixel)
+        press("ok", b"\x04\xfb\x44\xbb")
+        wait(lambda: window.panel.image.width() == 1920, "direct plane after HDMI")
+        assert pixel(.25, .5) == "#163159" and pixel(.5, .5) == "#ff8000"
         return
     QTest.qWait(400)
 
@@ -548,7 +622,7 @@ if __name__ == "__main__":
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
     variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
-    variant.add_argument("--hdmi", action="store_true", help="Check HDMI 1–4 on the display MIPS")
+    variant.add_argument("--hdmi", action="store_true", help="Test five HDMI inputs, IR and scanout through the guest")
     variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
     variant.add_argument("--library", action="store_true", help="Load a zipped full card and a USB update together")
     parser.add_argument("--pause", action="store_true", help="Pause, resume and close with the CPUs stopped")
