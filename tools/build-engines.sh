@@ -102,4 +102,4 @@ if [[ -d $publish ]]; then
     exit 1
 fi
 publish=
-echo "M60-D1 emulation engines are in $(realpath "$target/programs")"
+echo "Built and verified the M60-D1 emulation engines."

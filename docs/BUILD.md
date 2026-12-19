@@ -131,7 +131,20 @@ You can instead supply the three files under `sources/` using the
 builder checks them, applies the patches and builds the ARM, MIPS and
 C52 programs. It checks the QEMU machine registrations and stores the
 programs and their checksums under `build/engines/programs/`.
-For a rebuild move the existing `build/engines` aside first.
+
+After a source update, run `make engines` in the checkout again. The
+command verifies the previous binaries and checks whether the hardware
+sources, patches, builder or dependency list changed. An older build
+without a source record rebuilds once. An unchanged build skips
+compilation. Use `make rebuild-engines` after changing your compiler
+or system libraries. Run `make fetch` first if an archive is missing.
+
+The builder stages the replacement separately and uses GNU
+`mv --exchange --no-copy` to swap directories on the same filesystem.
+If the compiler fails or the filesystem cannot perform the exchange,
+the previous build stays in place. If `build/engines` contains extra
+files or local modifications, move that directory to a safe location
+before rebuilding. Reopen the app to use the new engines.
 
 ## Firmware-free boot check
 

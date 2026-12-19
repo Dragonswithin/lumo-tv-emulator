@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run demo test check check-models check-ui check-boot check-preview fetch engines install uninstall preview clean
+.PHONY: bench run demo test check check-models check-ui check-boot check-preview fetch engines rebuild-engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -39,7 +39,10 @@ fetch:
 	./tools/fetch-engines.sh
 
 engines:
-	./tools/build-engines.sh
+	$(PYTHON) -B -m sim.engine_build
+
+rebuild-engines:
+	$(PYTHON) -B -m sim.engine_build --force
 
 install: bench
 	$(PYTHON) -B tools/shortcut.py install

@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise CPU build replacement in temporary checkouts, without compiling QEMU."""
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sim import engine_build as builder, engines
+
+
+def fixture(target, version):
+    files = target / "programs"
+    files.mkdir(parents=True)
+    blobs = {name: name.encode() + version for name in engines.ENGINE_NAMES}
+    for name, payload in blobs.items():
+        (files / name).write_bytes(payload)
+    (files / "SHA256SUMS").write_bytes(engines.checksums(blobs))
+
+
+class EngineUpdate(unittest.TestCase):
+    def setUp(self):
+        work = self.enterContext(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
+        self.root = Path(work) / "public checkout"
+        self.target = self.root / "build/engines"
+        self.header = self.root / "hardware/lumo-light.h"
+        for relative in ("hardware/lumo-light.h", "hardware/sx7-test.patch",
+                         "tools/build-engines.sh", "tools/engines.sha256"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"test input")
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.compile = self.enterContext(patch.object(builder, "compile_engines"))
+        self.compile.side_effect = lambda root, sources, stage: fixture(stage, self.header.read_bytes())
+
+    def tearDown(self):
+        if self.target.parent.is_dir():
+            self.assertEqual(list(self.target.parent.glob(".lumo-*")), [])
+
+    def test_first_build_and_reuse(self):
+        self.assertTrue(builder.build(self.root))
+        first = builder.inspect(self.target)
+        self.assertFalse(builder.build(self.root))
+        self.compile.assert_called_once()
+        (self.root / "README.md").touch()
+        self.assertFalse(builder.build(self.root))
+        self.header.write_bytes(b"new hardware")
+        self.assertTrue(builder.build(self.root))
+        second = builder.inspect(self.target)
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+        self.assertTrue(builder.build(self.root, force=True))
+        self.assertEqual(self.compile.call_count, 3)
+
+    def test_legacy_build_refreshes_once_and_only_after_replacement_is_ready(self):
+        fixture(self.target, b"old")
+        self.assertIsNone(builder.inspect(self.target)[0])
+        original = engines.load(self.target / "programs")
+
+        def compile_new(root, sources, stage):
+            fixture(stage, b"new")
+            self.assertEqual(engines.load(self.target / "programs"), original)
+
+        self.compile.side_effect = compile_new
+        self.assertTrue(builder.build(self.root))
+        self.assertFalse(builder.build(self.root))
+        self.assertNotEqual(engines.load(self.target / "programs"), original)
+
+    def test_failure_keeps_previous_build(self):
+        fixture(self.target, b"unchanged")
+        previous = builder.inspect(self.target)
+
+        def fail(root, sources, stage):
+            stage.mkdir()
+            (stage / "unfinished").touch()
+            raise subprocess.CalledProcessError(1, "compiler")
+
+        self.compile.side_effect = fail
+        with self.assertRaises(subprocess.CalledProcessError):
+            builder.build(self.root)
+        self.assertEqual(builder.inspect(self.target), previous)
+
+    def test_no_replacement_after_a_source_or_target_change(self):
+        fixture(self.target, b"unchanged")
+        previous = builder.inspect(self.target)
+        marker = self.target / "keep.txt"
+        for path in (self.header, marker):
+            def changed(root, sources, stage):
+                fixture(stage, b"new")
+                path.write_bytes(b"edited during build")
+
+            self.compile.side_effect = changed
+            with self.assertRaises(ValueError):
+                builder.build(self.root)
+            self.assertEqual(path.read_bytes(), b"edited during build")
+            if path == marker:
+                marker.unlink()
+            self.assertEqual(builder.inspect(self.target), previous)
+
+    def test_unknown_or_modified_files_prevent_rebuild(self):
+        fixture(self.target, b"original")
+        marker = self.target / "programs/unrelated"
+        marker.write_bytes(b"preserve")
+        with self.assertRaises(ValueError):
+            builder.build(self.root, force=True)
+        self.assertEqual(marker.read_bytes(), b"preserve")
+        marker.unlink()
+        program = self.target / "programs/ucsim_51"
+        program.write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            builder.build(self.root)
+        self.assertEqual(program.read_bytes(), b"modified")
+        program.unlink()
+        program.symlink_to(self.header)
+        with self.assertRaises(ValueError):
+            builder.build(self.root)
+        self.assertTrue(program.is_symlink())
+        self.compile.assert_not_called()
+
+    def test_second_builder_leaves_first_alone(self):
+        self.target.parent.mkdir()
+        with builder.lock(self.target.parent), self.assertRaisesRegex(ValueError, "already running"):
+            builder.build(self.root)
+        self.compile.assert_not_called()
+
+    def test_unavailable_atomic_exchange_keeps_the_working_set(self):
+        fixture(self.target, b"previous")
+        previous = builder.inspect(self.target)
+        with patch.object(builder.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "mv")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                builder.build(self.root)
+        self.assertEqual(builder.inspect(self.target), previous)
+
+    def test_changed_binary_and_manifest_do_not_match_build_record(self):
+        builder.build(self.root)
+        programs = self.target / "programs"
+        blobs = engines.load(programs)
+        blobs["ucsim_51"] = b"custom"
+        (programs / "ucsim_51").write_bytes(blobs["ucsim_51"])
+        (programs / "SHA256SUMS").write_bytes(engines.checksums(blobs))
+        with self.assertRaisesRegex(ValueError, "record"):
+            builder.build(self.root, force=True)
+        self.assertEqual(engines.load(programs), blobs)
