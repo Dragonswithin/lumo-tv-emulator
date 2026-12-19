@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sim.board import Bench, cables, ir, keys, light, signals
-from sim import board_monitor, engines, machine, media, profile, sx7_controller as controller, sx7a_handset as handset
+from sim import board_monitor, engines, events, machine, media, profile, sx7_controller as controller, sx7a_handset as handset
 
 
 class Devices(unittest.TestCase):
@@ -178,6 +178,31 @@ class Devices(unittest.TestCase):
         lines = board_monitor.describe("amp", b.observe(), ())
         for text in ("Slew        Reserved", "Serial      Reserved", "Word size   —", "Fine gain   0.375 dB"):
             self.assertIn(text, lines)
+
+    def test_standby_keeps_the_screen_off_after_converter_reset(self):
+        b = self.board
+        changes = events.Changes()
+
+        def observe():
+            return changes.sample(b, b.observe())
+
+        self.assertIn("Amplifier shutdown", observe())
+        self.step()
+        self.assertIn("Amplifier unmuted", observe())
+        b.action("mute")
+        self.step()
+        self.assertIn("Both channels muted", observe())
+        self.assertEqual(observe(), [])
+        b.action("screenoff")
+        self.assertIn("Screen off", observe())
+        b.action("power")
+        b.screen_off = False  # The CPU machine resets the converter here.
+        self.assertEqual(observe(), ["Standby"])
+        self.assertEqual(observe(), [])
+        b.action("power")
+        wake = observe()
+        self.assertIn("Main power on", wake)
+        self.assertIn("Screen on", wake)
 
 
 class Clock(unittest.TestCase):

@@ -55,7 +55,12 @@ class Changes:
         sensor = sockets["light"]
         observe("light", sensor is not None, "Light sensor attached", "Light sensor removed")
         observe("sample", bool(sensor and sensor["samples"]), "First light sample")
-        observe("amp", bool(sockets["amplifier"]), "Amplifier configured")
+        if not board.standby and (amp := sockets["amplifier"]):
+            gates = ("Amplifier unmuted", "Channel 1 muted", "Channel 2 muted", "Both channels muted")
+            state = "Amplifier shutdown" if amp["shutdown"] else gates[amp["blocked"]]
+            observe("amp", state, state)
+            if counts := amp.get("transfers"):
+                observe("amp_error", bool(counts.rejected), "Amplifier transfer rejected")
         wire = sockets["cables"]
         for path in ("receiver", "converter"):
             if (report := wire.get(path)) and report.get("sampled"):
@@ -63,6 +68,8 @@ class Changes:
                 observe(path, (port, wire["devices"][port - 1]), f"HDMI {port} timing read")
         port = wire.get("active")
         observe("hdmi", port, f"HDMI {port} active", "HDMI inactive")
-        observe("blank", sockets["screen_off"], "Screen off", "Screen on")
+        # The converter page clears on power loss. Its reset value cannot
+        # turn the screen back on while the main board is still off.
+        observe("blank", board.standby or sockets["screen_off"], "Screen off", "Screen on")
         self.previous = current
         return messages

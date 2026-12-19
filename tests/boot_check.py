@@ -829,6 +829,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
     controls = window.inputs
+    events = controls.history.toPlainText()
+    assert "Screen off" in events and "Screen on" not in events.rsplit("Standby", 1)[-1], events
     report = board.last_boot
     assert report is not None and set(report.topics) == set(board_monitor.TOPICS)
     assert 0 < report.seconds <= board.elapsed_ns / 1e9 and report.divisor == board.clock_divisor

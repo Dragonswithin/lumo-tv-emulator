@@ -129,7 +129,8 @@ and panel share the same transmitter queue.
 
 **Hardware → Board** also keeps the most recent 64 changes in this session.
 The timeline covers processor starts, power changes, graphics, card and USB activity,
-light samples and HDMI activity. Times record when the emulator observed
+light samples, amplifier mute and shutdown changes, rejected amplifier
+transfers and HDMI activity. Times record when the emulator observed
 the change in simulated seconds. A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file
 paths, remote input and guest console text. Scroll up to read earlier events
