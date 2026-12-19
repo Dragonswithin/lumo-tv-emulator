@@ -7,7 +7,8 @@
 #   word, the full middle RAM channel and the C52 panel controller.
 #   BOARD sx7b is the SX7B comparison board for stock-OS research: the same
 #   device models without the profile 488 additions, the SX7B model word
-#   (hardware/lumo-model.h) and a 256 MiB middle RAM channel.
+#   (hardware/lumo-model.h) and a 256 MiB middle RAM channel. Its machine
+#   option -M lumo-sx7,ram-layout=448|measured selects the staged RAM maps.
 set -euo pipefail
 umask 077
 # SPDX-License-Identifier: GPL-2.0-or-later
@@ -134,4 +135,4 @@ if [[ -d $publish ]]; then
     exit 1
 fi
 publish=
-echo "Built and verified the M60-D1 emulation engines."
+echo "Built and verified the $board emulation engines."

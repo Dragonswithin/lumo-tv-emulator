@@ -162,6 +162,9 @@ before rebuilding. Reopen the app to use the new engines.
 comparison board under `build/engines-sx7b/programs/`. It uses the same
 device models without the M60-D1 additions (profile 488), reports the
 SX7B chip model to both CPUs and maps 256 MiB on the middle RAM channel.
+`-M lumo-sx7,ram-layout=448` or `ram-layout=measured` selects the two
+staged maps those tools also compare. The installer machine with a running
+controller object restarts only the ARM cluster beside it.
 It exists for research tools that compare a different stock board. The
 app always runs `build/engines`. The [builder](../tools/build-engines.sh)
 documents what each board selects.

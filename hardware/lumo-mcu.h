@@ -33,13 +33,10 @@ static void controller_irq(SX7Controller *mc, qemu_irq *irq)
     }
 }
 
-#ifdef LUMO_SX7A_488
-/* Both stock boot stages read bit 0 here before they upload or release
- * the controller, and skip both when it is set. */
-#define MCU_RUNNING 0x20u
-
+#if defined(LUMO_SX7A_488) || defined(LUMO_SX7B_BOARD)
 /* A board that starts beside a running controller must not replay the
- * interrupt edges of the start before it. */
+ * interrupt edges of the start before it. The SX7B board uses this only
+ * when its ARM cluster restarts beside a running controller. */
 static void controller_attach(SX7Controller *mc)
 {
     if (mc->link && qatomic_load_acquire(&mc->link->released)) {
@@ -47,6 +44,12 @@ static void controller_attach(SX7Controller *mc)
         mc->interrupts = qatomic_load_acquire(&mc->link->interrupts);
     }
 }
+#endif
+
+#ifdef LUMO_SX7A_488
+/* Both stock boot stages read bit 0 here before they upload or release
+ * the controller, and skip both when it is set. */
+#define MCU_RUNNING 0x20u
 
 /* The control byte and the host mailbox live on the controller's side of
  * the bridge. Other offsets keep their ordinary register storage. */

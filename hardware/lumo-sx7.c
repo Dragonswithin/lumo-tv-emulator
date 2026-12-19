@@ -543,6 +543,35 @@ static void sx7b_cpu_mode(ARMCPU *cpu, void *opaque)
     sx7b_mode_change(board->video, CPU(cpu)->cpu_index, arm_is_secure(&cpu->env));
 }
 
+#ifdef LUMO_SX7B_BOARD
+/* SX7B board RAM maps, chosen with -M lumo-sx7,ram-layout=NAME:
+ *   288       the board's own map: 256 MiB middle channel, aliased above
+ *   448       the comparison loader's 448 profile: 512 MiB top channel,
+ *             aliased above
+ *   measured  the M60-D1 map: 512 MiB middle and 1 GiB top channels
+ * The backing offsets never change, so shared RAM lines up across
+ * restarts that switch layouts. One machine runs per process. */
+static const char *const sx7b_layouts[] = { "288", "448", "measured" };
+enum { SX7B_RAM_288, SX7B_RAM_448, SX7B_RAM_MEASURED };
+static unsigned sx7b_ram_layout = SX7B_RAM_288;
+
+static char *sx7b_layout_get(Object *obj, Error **errp)
+{
+    return g_strdup(sx7b_layouts[sx7b_ram_layout]);
+}
+
+static void sx7b_layout_set(Object *obj, const char *value, Error **errp)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(sx7b_layouts); i++) {
+        if (!strcmp(value, sx7b_layouts[i])) {
+            sx7b_ram_layout = i;
+            return;
+        }
+    }
+    error_setg(errp, "ram-layout must be 288, 448 or measured");
+}
+#endif
+
 static void sx7_common(MachineState *ms, bool installer)
 {
     SX7 *s = g_new0(SX7, 1);
@@ -561,15 +590,24 @@ static void sx7_common(MachineState *ms, bool installer)
     }
     sx7_ram(s, ms, 0, 0, 0, GiB);
 #ifdef LUMO_SX7B_BOARD
-    /* The SX7B board's middle channel has 256 MiB. The next 256 MiB
-     * aliases it during the guest's memory sizing pass. The backing
-     * offsets match the M60-D1 layout, so shared RAM lines up. */
-    sx7_ram(s, ms, 1, 0x40000000, GiB, 256 * MiB);
-    sx7_ram(s, ms, 3, 0x50000000, GiB, 256 * MiB);
+    if (sx7b_ram_layout == SX7B_RAM_288) {
+        /* The next 256 MiB aliases the middle channel during the guest's
+         * memory sizing pass. */
+        sx7_ram(s, ms, 1, 0x40000000, GiB, 256 * MiB);
+        sx7_ram(s, ms, 3, 0x50000000, GiB, 256 * MiB);
+    } else {
+        sx7_ram(s, ms, 1, 0x40000000, GiB, 512 * MiB);
+    }
+    if (sx7b_ram_layout == SX7B_RAM_448) {
+        sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, 512 * MiB);
+        sx7_ram(s, ms, 3, 0xa0000000, 1536 * MiB, 512 * MiB);
+    } else {
+        sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, GiB);
+    }
 #else
     sx7_ram(s, ms, 1, 0x40000000, GiB, 512 * MiB);
-#endif
     sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, GiB);
+#endif
     /* The graphics profile supplies the backing offset for its bounded pool. */
     s->pool = memory_region_get_ram_ptr(ms->ram) + SURFACE_OFFSET;
 
@@ -615,6 +653,20 @@ static void sx7_common(MachineState *ms, bool installer)
         controller_attach(&s->controller);
 #endif
     }
+#ifdef LUMO_SX7B_BOARD
+    else if (object_resolve_path("/objects/sx7mcu", NULL)) {
+        /* Restart only the ARM cluster beside the controller and media
+         * processors of an earlier start. Each new Linux instance
+         * releases its own secondary CPUs, so clear that latch. */
+        s->controller.link = sx7_backend("/objects/sx7mcu", LINK_BYTES);
+        sx7_put(s->registers, 0xf502415c, 4, 0);
+        if (!qatomic_load_acquire(&s->controller.link->released)) {
+            error_report("Missing running secondary controller");
+            exit(1);
+        }
+        controller_attach(&s->controller);
+    }
+#endif
     s->mailbox = timer_new_ns(QEMU_CLOCK_VIRTUAL, mail_tick, s);
 #ifdef LUMO_SX7A_488
     if (object_resolve_path("/objects/sx7pattern", NULL)) {
@@ -663,6 +715,11 @@ static void sx7_machine(MachineClass *mc)
     mc->default_ram_size = 2560 * MiB;
     mc->default_ram_id = "sx7.ram";
     mc->ignore_memory_transaction_failures = true;
+#ifdef LUMO_SX7B_BOARD
+    object_class_property_add_str(OBJECT_CLASS(mc), "ram-layout", sx7b_layout_get, sx7b_layout_set);
+    object_class_property_set_description(OBJECT_CLASS(mc), "ram-layout",
+                                          "SX7B RAM map: 288 (default), 448 or measured");
+#endif
 }
 
 static void sx7_install_machine(MachineClass *mc)
