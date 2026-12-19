@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ import tempfile
 import time
 import zipfile
 
-from sim import demo, light, machine, sx7_controller as controller, sx7a_cables as cables, usb
+from sim import demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7b_display as planes
 
 
@@ -340,7 +341,7 @@ def through_picker(lifetime, app, programs, card, package=None):
     assert light.light_status(board.video)["level"] == 1234
     assert window.inputs.sections.checkedId() == 1 and window.inputs.port.currentIndex() == 2
     window.inputs.sections.button(0).click()
-    scene = ("ZIP card, library and update" if package else
+    scene = ("Four-region ZIP card, library and update" if package else
              "Missing compiler, CPU demo" if card is None else "Cancel, gzip card")
     print(f"PASS  {scene}, clock, HDMI settings and light sensor handoff", flush=True)
     return session
@@ -362,8 +363,15 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
             card = packed
         if library:
             packed = work / "test card.zip"
-            with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-                archive.write(card, "example.img")
+            with card.open("rb") as source, zipfile.ZipFile(
+                    packed, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                offset = profile.DEFAULT.card_bytes
+                for name, size in reversed(profile.DEFAULT.regions):
+                    offset -= size
+                    source.seek(offset)
+                    with archive.open(f"example/{name}.img", "w", force_zip64=True) as dest:
+                        for pos in range(0, size, machine.COPY_CHUNK):
+                            dest.write(source.read(min(machine.COPY_CHUNK, size - pos)))
             card.unlink()
             card = packed
         before = card.stat() if card else None
@@ -373,6 +381,11 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
             with zipfile.ZipFile(package, "w") as archive:
                 archive.writestr("demo.utv", b"USB storage test")
                 archive.writestr("updatelogic.txt", b"demo.utv")
+        originals = {}
+        for path in (card if picker or library else None, package):
+            if path:
+                with path.open("rb") as stream:
+                    originals[path] = hashlib.file_digest(stream, "sha256").digest()
         os.environ.update(XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory, XDG_CACHE_HOME=directory)
         from sim.desktop import Window, application
         app = application()
@@ -405,6 +418,11 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
         assert all(task.poll() is not None for task in board.tasks.values())
         if card:
             assert os.path.samestat(before, card.stat()) and before.st_mtime_ns == card.stat().st_mtime_ns
+        for path, digest in originals.items():
+            with path.open("rb") as stream:
+                assert hashlib.file_digest(stream, "sha256").digest() == digest
+        if originals:
+            print("PASS  All selected archives unchanged")
         print("PASS  CPU processes stopped and disposable session closed")
 
 

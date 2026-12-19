@@ -77,6 +77,51 @@ class Images(unittest.TestCase):
         with ExitStack() as session, self.assertRaisesRegex(ValueError, "archive"):
             machine.copy_card(session, path, model=self.model)
 
+    def test_region_streams_in_card_order(self):
+        chunks = {"boot0": b"First", "boot1": b"Other", "rpmb": b"12", "user": self.payload}
+        model = replace(self.model, regions=tuple((key, len(data)) for key, data in chunks.items()))
+        expected = b"".join(chunks.values())
+        for prefix in ("", "mmcblk0", "mmcblk2"):
+            with self.subTest(prefix=prefix):
+                files = {}
+                for key in reversed(chunks):
+                    name = prefix if prefix and key == "user" else prefix + key
+                    files[f"card/{name}.IMG"] = chunks[key]
+                path = self.archive(files, compression=zipfile.ZIP_DEFLATED)
+                original = path.read_bytes()
+                with firmware.open_image(path, model) as (info, stream):
+                    self.assertEqual(info.format, "ZIP regions")
+                    self.assertEqual(info.size, len(expected))
+                    self.assertEqual(stream.read(0), b"")
+                    self.assertEqual(stream.read(11), expected[:11])
+                    self.assertEqual(stream.read(), expected[11:])
+                    self.assertEqual(stream.read(1), b"")
+                with ExitStack() as session, patch.object(machine, "COPY_CHUNK", 7):
+                    fd = machine.copy_card(session, path, model=model)
+                    self.assertEqual(os.read(fd, info.size), expected)
+                    os.pwrite(fd, b"edited", 3)
+                self.assertEqual(original, path.read_bytes())
+                self.assertFalse((self.work / "card").exists())
+
+    def test_region_archive_requires_one_complete_card(self):
+        model = replace(self.model, regions=(("boot0", 5), ("boot1", 5), ("rpmb", 2), ("user", 4)))
+        card = dict(boot0=b"First", boot1=b"Other", rpmb=b"12", user=b"Lumo")
+        for files in (dict(user=b"Lumo"), dict(card, boot0=b""), dict(card, boot1=b"too big"),
+                      dict(card, **{"BOOT0.bin": b"First"}), dict(card, **{"other.img": bytes(16)}),
+                      dict(card, **{"update.utv": b"x"}), dict(card, **{"updatelogic.txt": b""}),
+                      dict(mmcblk1=b"Lumo", mmcblk1boot0=b"First", mmcblk1boot1=b"Other", mmcblk0rpmb=b"12"),
+                      dict(boot0=b"First", boot1=b"Other", user=b"Lumo", **{"folder/rpmb": b"12"})):
+            with self.subTest(files=tuple(files)), self.assertRaises(ValueError):
+                firmware.inspect(self.archive(files), model)
+        path = self.archive(card)
+        path.write_bytes(path.read_bytes().replace(b"Other", b"Error"))
+        with ExitStack() as session, self.assertRaisesRegex(ValueError, "archive"):
+            machine.copy_card(session, path, model=model)
+        path = self.work / "user.img"
+        path.write_bytes(card["user"])
+        with self.assertRaisesRegex(ValueError, "user area"):
+            firmware.inspect(path, model)
+
     def test_update_selection(self):
         for text in (b"", b"example.utv", b"example.utv\r\n"):
             with self.subTest(text=text):

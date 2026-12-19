@@ -188,8 +188,8 @@ the M60-D1. The selected model also identifies the board backend, USB
 sockets and update format. Each new model requires working device and
 boot support in addition to its registry entry.
 
-Choose a raw card, a gzip copy of one card, or a ZIP with a single
-full-size card member. ZIP members can be stored or deflated.
+Choose a raw card, a gzip copy of one card, or a ZIP containing a full
+card. ZIP members can be stored or deflated.
 The launcher streams the card into the disposable session file and
 checks the expanded size and archive checksum before booting.
 It never extracts an archive tree.
@@ -200,6 +200,26 @@ It also identifies a UTV file or a ZIP containing one UTV update.
 A retail update requires an already bootable, compatible base card.
 The selected TV determines the expected layout. No filename or size
 check can prove that a particular build belongs to that TV or will run.
+
+### A card in separate files
+
+If your image is split by storage region, place all regions together in
+one ZIP and choose that ZIP as **Base card**. The M60-D1 accepts either
+column of names below. The files may also have a `.bin`, `.img` or `.raw`
+extension. Use a consistent device number for Linux names.
+
+| Region name | Linux name | Expected bytes |
+| --- | --- | ---: |
+| `boot0` | `mmcblk0boot0` | 2,097,152 |
+| `boot1` | `mmcblk0boot1` | 2,097,152 |
+| `rpmb` | `mmcblk0rpmb` | 524,288 |
+| `user` | `mmcblk0` | 3,959,422,976 |
+
+Keep the four files in the same folder in the archive. The importer reads
+them in model order regardless of ZIP order and checks each size. It does
+not guess missing regions. Keep any USB update in a separate file.
+Use `python3 -B -m tests.boot_check --library` to try this with a generated
+card and a synthetic update after building the engines.
 
 ### USB updates
 

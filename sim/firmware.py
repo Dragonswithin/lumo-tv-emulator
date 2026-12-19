@@ -2,6 +2,7 @@
 """Read local image containers and identify update media without unpacking into the host."""
 
 import contextlib
+from collections import deque
 from dataclasses import dataclass
 import gzip
 import os
@@ -88,7 +89,58 @@ def _update(model, name, size, selector):
     return Image("UTV", size, name, selector)
 
 
-def _member(archive, model, card_size):
+def _regions(files, model):
+    """Match a complete set by name, never by guessing the order of equal-sized regions."""
+    if len(model.regions) < 2:
+        return ()
+    expected = dict(model.regions)
+    members = {}
+    group = None
+    for entry in files:
+        path = PurePosixPath(entry.filename)
+        label = path.stem if path.suffix.lower() in (".img", ".raw", ".bin") else path.name
+        label = label.lower()
+        prefix = ""
+        if device := re.fullmatch(r"(mmcblk[0-9]+)(boot0|boot1|rpmb)?", label):
+            prefix = device[1]
+            label = device[2] or "user"
+        if label not in expected or entry.file_size == model.card_bytes:
+            continue
+        if group is not None and group != (path.parent, prefix):
+            raise ValueError("Keep all card regions from one device together in one ZIP folder.")
+        group = (path.parent, prefix)
+        if label in members:
+            raise ValueError(f"Choose a ZIP with just one {label} region.")
+        if entry.file_size != expected[label]:
+            raise ValueError(f"Expected {expected[label]:,} bytes for the {model.code} {label} region.")
+        members[label] = entry
+    if not members:
+        return ()
+    if missing := [name for name in expected if name not in members]:
+        raise ValueError(f"Incomplete {model.code} card. Missing " + ", ".join(missing) + ".")
+    return tuple(members[name] for name in expected)
+
+
+class _CardReader:
+    """Forward-only reads can span two or more adjacent ZIP members."""
+
+    def __init__(self, streams):
+        self.streams = deque(streams)
+
+    def read(self, size=-1):
+        chunks = []
+        while size and self.streams:
+            block = self.streams[0].read(size)
+            if not block:
+                self.streams.popleft()
+                continue
+            chunks.append(block)
+            if size > 0:
+                size -= len(block)
+        return b"".join(chunks)
+
+
+def _members(archive, model, card_size):
     files = []
     for entry in archive.infolist():
         path = PurePosixPath(entry.filename)
@@ -100,13 +152,17 @@ def _member(archive, model, card_size):
     cards = [e for e in files if e.file_size == card_size and not e.filename.lower().endswith(".utv")]
     updates = [e for e in files if e.filename.lower().endswith(".utv")]
     selectors = [e for e in files if PurePosixPath(e.filename).name.lower() == SELECTOR]
-    if len(cards) + len(updates) != 1 or len(selectors) > 1:
-        raise ValueError("Choose a ZIP with one full card or one UTV update.")
-    for entry in cards + updates + selectors:
+    regions = _regions(files, model)
+    if (len(cards) + len(updates) + bool(regions) != 1 or len(selectors) > 1
+            or (selectors and not updates)):
+        raise ValueError("Choose a ZIP with one full card, one complete region set or one UTV update.")
+    for entry in (*cards, *updates, *selectors, *regions):
         if entry.flag_bits & 1 or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
             raise ValueError("Use an unencrypted ZIP with stored or deflated members.")
     if cards:
-        return Image("ZIP", card_size), cards[0]
+        return Image("ZIP", card_size), cards
+    if regions:
+        return Image("ZIP regions", card_size), regions
     entry = updates[0]
     selector = None
     if selectors:
@@ -114,7 +170,7 @@ def _member(archive, model, card_size):
         if sel.file_size > 256 or PurePosixPath(sel.filename).parent != PurePosixPath(entry.filename).parent:
             raise ValueError("Expected the update selector beside the UTV file.")
         selector = archive.read(sel)
-    return _update(model, PurePosixPath(entry.filename).name, entry.file_size, selector), entry
+    return _update(model, PurePosixPath(entry.filename).name, entry.file_size, selector), updates
 
 
 @contextlib.contextmanager
@@ -132,8 +188,9 @@ def open_image(path, model=profile.DEFAULT):
             elif suffix == ".zip" or magic.startswith(b"PK\x03\x04"):
                 _directory(source, size)
                 archive = stack.enter_context(zipfile.ZipFile(source))
-                info, member = _member(archive, model, card_size)
-                reader = stack.enter_context(archive.open(member))
+                info, members = _members(archive, model, card_size)
+                streams = [stack.enter_context(archive.open(member)) for member in members]
+                reader = streams[0] if len(streams) == 1 else _CardReader(streams)
             elif suffix == ".gz" or magic.startswith(b"\x1f\x8b\x08"):
                 if (size < 18 or not magic.startswith(b"\x1f\x8b\x08")
                         or int.from_bytes(os.pread(source.fileno(), 4, size - 4), "little") != card_size % (1 << 32)):
@@ -142,6 +199,9 @@ def open_image(path, model=profile.DEFAULT):
                 reader = stack.enter_context(gzip.GzipFile(fileobj=source, mode="rb"))
             elif size == card_size:
                 info = Image("raw", card_size)
+            elif size == dict(model.regions).get("user"):
+                raise ValueError(f"This matches the {model.code} user area alone. "
+                                 "Choose a complete card or a ZIP with all card regions.")
             else:
                 raise ValueError(f"Expected a {card_size:,}-byte {model.code} card or a compatible update file.")
             yield info, reader
