@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Packet policy fixture. No sockets, forwarding or external interfaces. */
+/* Outbound policy for the optional user-mode uplink in native/router.c.
+ *
+ * Each virtual adapter gets its own /24: Ethernet 10.0.2.0, Wi-Fi 10.0.3.0
+ * (selected by assigning `subnet`). The router is .2, the resolver .3 and
+ * the single DHCP lease .15. outbound() accepts only ARP, DHCP from the
+ * guest to the router, DNS to the resolver and TCP/UDP to public IPv4
+ * addresses; every other frame is dropped before it reaches libslirp.
+ * tests/sx7a_network.c checks this policy without opening sockets.
+ */
+#ifndef LUMO_ROUTER_POLICY_H
+#define LUMO_ROUTER_POLICY_H
 #include "../hardware/lumo-net.h"
 
 /* Each adapter has an independent NAT and DHCP lease. */
@@ -57,3 +67,5 @@ static bool outbound(const SX7Packet *frame)
     }
     return src == GUEST && ((dst == RESOLVER && port == 53) || public_address(dst));
 }
+
+#endif

@@ -72,7 +72,7 @@ def add_engines(target, payload):
         for name, data in payload.items():
             path = stage / name
             path.write_bytes(data)
-            path.chmod(0o500 if path.name in engines.ENGINE_NAMES[1:] else 0o400)
+            path.chmod(0o500 if path.name in engines.ENGINE_NAMES and path.name not in engines.LIBRARIES else 0o400)
             checked(path, hashlib.sha256(data).hexdigest())
         if directory.exists() or directory.is_symlink():
             raise ValueError("Local CPU files already exist. Leaving them unchanged.")

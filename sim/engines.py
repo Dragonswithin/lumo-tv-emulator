@@ -7,7 +7,13 @@ from pathlib import Path
 from . import firmware, profile
 
 PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
-ENGINE_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
+# Order matches the SHA256SUMS lines written by tools/build-engines.sh.
+ENGINE_NAMES = ("libfdt.so.1", "libslirp.so.0", "lumo-router", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
+# Shared libraries are installed read-only; every other component is executable.
+LIBRARIES = frozenset({"libfdt.so.1", "libslirp.so.0"})
+# Builds made before the optional network uplink (native/router.c) lack its
+# router and libslirp. engine_build recognizes them so make engines replaces them.
+LEGACY_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
 
 
 def setup_hint():
@@ -18,14 +24,16 @@ def setup_hint():
             f"and run these commands.\n\n{commands}\n\nReopen the firmware library when the build finishes.")
 
 
-def checksums(programs):
+def checksums(programs, names=ENGINE_NAMES):
     return "".join(f"{hashlib.sha256(programs[name]).hexdigest()}  {name}\n"
-                   for name in ENGINE_NAMES).encode("ascii")
+                   for name in names).encode("ascii")
 
 
-def load(folder=PROGRAMS):
+def load(folder=PROGRAMS, names=ENGINE_NAMES):
     """Check the local build and hold the exact verified bytes used by the caller."""
     folder = Path(folder)
+    if names == ENGINE_NAMES and not (folder / "lumo-router").exists() and (folder / "SHA256SUMS").exists():
+        raise ValueError("Rebuild the CPU engines with make engines. This build predates the network uplink.")
     if any(parent.is_symlink() for parent in (folder, folder.parent, folder.parent.parent)):
         raise ValueError("Use an ordinary directory for the CPU engine build.")
     with firmware.readonly(folder / "SHA256SUMS") as (stream, length):
@@ -33,11 +41,11 @@ def load(folder=PROGRAMS):
             raise ValueError("Unexpected CPU build manifest.")
         manifest = stream.read()
     binaries = {}
-    for name in ENGINE_NAMES:
+    for name in names:
         with firmware.readonly(folder / name) as (stream, length):
             if not 0 < length <= 256 * profile.MIB:
                 raise ValueError(f"Unexpected size for CPU component {name}.")
             binaries[name] = stream.read()
-    if manifest != checksums(binaries):
+    if manifest != checksums(binaries, names):
         raise ValueError("Rebuild the CPU engines. The local build checksums do not match.")
     return binaries

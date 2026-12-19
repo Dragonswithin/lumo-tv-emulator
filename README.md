@@ -145,8 +145,9 @@ configuration has yet to reach that screen in the public launcher.
 See [both boot results](docs/HARDWARE.md#local-boot-observations).
 
 The project includes no TV firmware, provisioned device identity, keys,
-accounts, certificates or online services. The launcher keeps guest networking
-isolated. Use only trusted, nonpersonal test images.
+accounts, certificates or online services. Guest networking stays isolated
+unless you choose an optional [network uplink](docs/BUILD.md#network-uplink)
+for a session. Use only trusted, nonpersonal test images.
 
 See the [hardware coverage and limitations](docs/HARDWARE.md) and
 [optional engine build](docs/BUILD.md#cpu-engines).

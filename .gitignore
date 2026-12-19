@@ -23,6 +23,8 @@
 !/hardware/sx7*.patch
 !/native/
 !/native/bench.c
+!/native/router.c
+!/native/router-policy.h
 !/sim/
 !/sim/*.py
 !/sim/sx7a_desktop.qss

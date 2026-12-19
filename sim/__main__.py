@@ -6,7 +6,7 @@ import contextlib
 from pathlib import Path
 import sys
 
-from . import backends, engines, firmware, profile
+from . import backends, engines, firmware, network, profile
 from .machine import CLOCK_DIVISORS
 
 
@@ -25,6 +25,8 @@ def main():
                         help="Attach a UTV or update ZIP to USB 1 with --card")
     parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
                         help="Target host seconds per guest second for CPU boots (default 1)")
+    parser.add_argument("--network", choices=network.NETWORKS, default="offline",
+                        help="Give a --card guest internet access through this PC (default offline)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
     args = parser.parse_args()
     model = profile.resolve(args.model)
@@ -44,6 +46,8 @@ def main():
     cpu = args.card or args.demo
     if args.clock_divisor != 1 and not cpu:
         parser.error("--clock-divisor requires --card or --demo")
+    if args.network != "offline" and not args.card:
+        parser.error("--network requires --card")
     if args.light is not None and not 0 <= args.light <= 4095:
         parser.error("Light level must be between 0 and 4095")
     try:
@@ -70,7 +74,8 @@ def main():
                                         programs=backend.programs)
             elif args.card:
                 board = backend.guest(stack, args.card, model=model, level=args.light, programs=backend.programs,
-                                      clock_divisor=args.clock_divisor, update=args.update)
+                                      clock_divisor=args.clock_divisor, update=args.update,
+                                      network_mode=args.network)
             else:
                 board = backend.bench(stack, model=model, level=args.light)
             app = application()

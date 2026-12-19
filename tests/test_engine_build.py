@@ -11,13 +11,13 @@ from unittest.mock import patch
 from sim import engine_build as builder, engines
 
 
-def fixture(target, version):
+def fixture(target, version, names=engines.ENGINE_NAMES):
     files = target / "programs"
     files.mkdir(parents=True)
-    blobs = {name: name.encode() + version for name in engines.ENGINE_NAMES}
+    blobs = {name: name.encode() + version for name in names}
     for name, payload in blobs.items():
         (files / name).write_bytes(payload)
-    (files / "SHA256SUMS").write_bytes(engines.checksums(blobs))
+    (files / "SHA256SUMS").write_bytes(engines.checksums(blobs, names))
 
 
 class EngineUpdate(unittest.TestCase):
@@ -27,7 +27,8 @@ class EngineUpdate(unittest.TestCase):
         self.target = self.root / "build/engines"
         self.header = self.root / "hardware/lumo-light.h"
         for relative in ("hardware/lumo-light.h", "hardware/sx7-test.patch",
-                         "tools/build-engines.sh", "tools/engines.sha256"):
+                         "tools/build-engines.sh", "tools/engines.sha256",
+                         "native/router.c", "native/router-policy.h"):
             path = self.root / relative
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_bytes(b"test input")
@@ -67,6 +68,20 @@ class EngineUpdate(unittest.TestCase):
         self.assertTrue(builder.build(self.root))
         self.assertFalse(builder.build(self.root))
         self.assertNotEqual(engines.load(self.target / "programs"), original)
+
+    def test_build_without_uplink_is_replaced(self):
+        fixture(self.target, b"before router", engines.LEGACY_NAMES)
+        self.assertIsNotNone(builder.inspect(self.target))
+        with self.assertRaisesRegex(ValueError, "predates the network uplink"):
+            engines.load(self.target / "programs")
+        self.assertTrue(builder.build(self.root))
+        self.assertEqual(set(engines.load(self.target / "programs")), set(engines.ENGINE_NAMES))
+        self.assertFalse(builder.build(self.root))
+
+    def test_router_source_change_triggers_rebuild(self):
+        builder.build(self.root)
+        (self.root / "native/router.c").write_bytes(b"new policy")
+        self.assertTrue(builder.build(self.root))
 
     def test_failure_keeps_previous_build(self):
         fixture(self.target, b"unchanged")

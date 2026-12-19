@@ -133,17 +133,19 @@ JOBS=4 make engines
 ```
 
 Only the explicit fetch step uses curl. It gets QEMU 11.1.4, SDCC
-4.5.0+dfsg with uCsim, and the Arch x86-64 dtc package for libfdt.
-You can instead supply the three files under `sources/` using the
+4.5.0+dfsg with uCsim, and the Arch x86-64 dtc and libslirp 4.9.8
+packages. You can instead supply the four files under `sources/` using the
 [names and SHA-256 checksums](../tools/engines.sha256). The offline
 builder checks them, applies the patches and builds the ARM, MIPS and
-C52 programs. It checks the QEMU machine registrations and stores the
-programs and their checksums under `build/engines/programs/`.
+C52 programs and the optional [network uplink](#network-uplink) router.
+It checks the QEMU machine registrations and stores the programs and
+their checksums under `build/engines/programs/`.
 
 After a source update, run `make engines` in the checkout again. The
 command verifies the previous binaries and checks whether the hardware
 sources, patches, builder or dependency list changed. An older build
-without a source record rebuilds once. An unchanged build skips
+without a source record or without the network router rebuilds once.
+Until then, booting a card reports that the engines need rebuilding. An unchanged build skips
 compilation. Use `make rebuild-engines` after changing your compiler
 or system libraries. Run `make fetch` first if an archive is missing.
 
@@ -410,8 +412,32 @@ read-only, copied to a private temporary file and closed before launching
 the processors. An initial copy can take time before the window appears.
 Each engine runs inside a separate Bubblewrap namespace. No host networking,
 radio, physical input device or shared host directory is connected to the
-guest. Guest consoles are discarded. Use a dedicated test machine for
-untrusted software.
+guest unless you choose a [network uplink](#network-uplink). Guest consoles
+are discarded. Use a dedicated test machine for untrusted software.
+
+### Network uplink
+
+Every session starts **Offline**. The guest's Ethernet and Wi-Fi adapters
+are present but have no upstream. To give a booted card internet access
+through this PC for one session, choose **Ethernet**, **Wi-Fi** or
+**Ethernet + Wi-Fi** under **Network** in the firmware dialog, or pass
+`--network ethernet|wifi|both` with `--card`. The choice is never saved.
+The demo and the hardware bench are always offline.
+
+Each enabled adapter gets its own `lumo-router` process with a separate
+libslirp NAT, DHCP lease and DNS forwarder (Ethernet `10.0.2.0/24`, Wi-Fi
+`10.0.3.0/24`, guest address `.15`). The router runs in its own Bubblewrap
+namespace that shares only the host network and `/etc/resolv.conf`. It
+forwards ARP, DHCP, DNS and TCP or UDP to public IPv4 addresses. It drops
+traffic to private, loopback, link-local, shared and documentation ranges,
+including your LAN and this PC. There is no inbound forwarding, tap or
+bridge. Routers restart with each main-board power-on and stop in standby.
+**Board → Network** shows each link's state and counters, never addresses
+or packet contents.
+
+Stock TV software may contact its maker's servers, including advertising
+and viewing-data services, once online. Use only trusted, nonpersonal test
+images and keep sessions offline unless you need the network.
 
 The public launcher is experimental. Release of a processor confirms only
 that the corresponding launch event occurred. It does not establish that an

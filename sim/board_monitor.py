@@ -13,7 +13,7 @@ from .sx7_controller import CLOCK_HZ, PANEL
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
           "display": "Display timing", "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
-          "amp": "Amplifier", "i2c": "I²C devices"}
+          "amp": "Amplifier", "i2c": "I²C devices", "network": "Network"}
 
 
 class BootReport(NamedTuple):
@@ -394,6 +394,23 @@ def _storage(data, usb):
     return lines
 
 
+def _network(net):
+    if not net or net["mode"] == "offline":
+        return ["Offline · no host networking"]
+    if not net["links"]:
+        return ["Standby · uplink stopped"]
+    lines = []
+    for kind, link in net["links"].items():
+        name = "Ethernet" if kind == "ethernet" else "Wi-Fi"
+        lines.append(f'{name:<11} {link["state"]}')
+        if "sent" in link:
+            lines += [f'  Frames    {link["sent"]:,} out / {link["received"]:,} in',
+                      f'  DHCP/DNS  {link["dhcp"]} / {link["dns"]}',
+                      f'  Internet  {link["outbound"]:,} out / {link["inbound"]:,} in',
+                      f'  Filtered  {link["filtered"]:,}']
+    return lines
+
+
 def describe(topic, data, usb):
     if topic == "controller":
         return _controller(data)
@@ -417,6 +434,8 @@ def describe(topic, data, usb):
         return _graphics(data["graphics"])
     if topic == "i2c":
         return _devices(data)
+    if topic == "network":
+        return _network(data.get("network"))
     sockets = data["sockets"]
     if probe := data.get("test"):
         a, b = probe["adc"]

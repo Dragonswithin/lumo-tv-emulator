@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
-from . import backends, engines, firmware, library, light, machine, profile, sx7a_cables as cables
+from . import backends, engines, firmware, library, light, machine, network, profile, sx7a_cables as cables
 from .desktop import Window, local_files, speed_label
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
@@ -251,6 +251,13 @@ class CardDialog(QDialog):
         self.speed.setMinimumWidth(85)
         self.speed.setCurrentIndex(self.speed.findData(2))
         row.addWidget(self.speed)
+        row.addWidget(label("Network", "socket"))
+        # Offline is the default for every session. The choice is never remembered.
+        self.network = Choice("Guest network", network.NETWORKS)
+        self.network.setToolTip("Offline keeps the guest isolated. Other choices give the booted card "
+                                "internet access through this PC for this session only.")
+        self.network.currentIndexChanged.connect(self.changed)
+        row.addWidget(self.network)
         row.addStretch()
         self.keep = QCheckBox("Keep connected ports and light sensor")
         self.keep.setChecked(True)
@@ -325,8 +332,11 @@ class CardDialog(QDialog):
         problem = self.base.problem or self.update_slot.problem
         self.start.setEnabled(self.can_start())
         self.example.setEnabled(self.available and self.backend.example is not None and not self.loading)
+        online = self.network.currentData() != "offline"
         if problem:
             self.message(problem, warning=True)
+        elif online and self.available:
+            self.message(network.WARNING, warning=True)
         elif update and not base:
             self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
         elif not self.available:
@@ -413,7 +423,7 @@ class CardDialog(QDialog):
         self.cancelled = False
         self.meter.reset()
         self.meter.show()
-        controls = self.base, self.update_slot, self.speed, self.keep, self.start, self.example
+        controls = self.base, self.update_slot, self.speed, self.network, self.keep, self.start, self.example
         for obj in controls:
             obj.setEnabled(False)
         trial = ExitStack()
@@ -436,6 +446,7 @@ class CardDialog(QDialog):
                 if update and not firmware.inspect(update, self.bench.model).update:
                     raise ValueError("Choose a USB update or clear the optional update field.")
                 self.guest = self.backend.guest(trial, base, update=update, **options,
+                                                network_mode=self.network.currentData(),
                                                 update_progress=lambda a, b: self.progress(a, b, usb=True))
             self.accept()
         except (OSError, ValueError, RuntimeError) as exc:

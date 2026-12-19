@@ -258,6 +258,15 @@ def library_dialogs(window, root):
     assert slot.saved.currentText() == "Split card" and slot.location() == relocated
     assert dialog.start.isEnabled() and lib.entries()[0].path == str(relocated)
     yield
+    # Every session starts offline. An uplink choice warns before booting.
+    from sim import network
+    assert dialog.network.currentData() == "offline" and dialog.network.isVisible()
+    assert network.WARNING not in dialog.note.text()
+    dialog.network.setCurrentIndex(dialog.network.findData("wifi"))
+    assert dialog.note.text() == network.WARNING and dialog.start.isEnabled()
+    yield
+    dialog.network.setCurrentIndex(dialog.network.findData("offline"))
+    assert network.WARNING not in dialog.note.text()
     slot.forget.trigger()
     assert not lib.entries() and relocated.is_dir()
     dialog.close()

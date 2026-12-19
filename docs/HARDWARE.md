@@ -16,7 +16,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The meter scales a register. No stock audio playback. |
 | Other connectors | Component, composite, line audio and optical cable state | No analog waveforms or optical streams. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. Insertion and reads do not establish update acceptance or playback. |
-| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio and synthetic Bluetooth controller fixtures | Isolated. No external network, physical Bluetooth, pairing or phone control. |
+| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth, pairing or phone control. |
 
 ## Reading the bench
 

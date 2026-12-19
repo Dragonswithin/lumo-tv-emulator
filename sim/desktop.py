@@ -8,7 +8,7 @@ from PySide6.QtGui import QIcon, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
-from . import board_monitor, events, hdmi, light, profile
+from . import board_monitor, events, hdmi, light, network, profile
 from .machine import CLOCK_DIVISORS
 from .stereo import StereoTest
 from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
@@ -25,7 +25,7 @@ def speed_label(divisor):
 
 
 def mode_label(board):
-    mode = "Hardware bench" if board.driver else "Local card  ·  Offline"
+    mode = "Hardware bench" if board.driver else f"Local card  ·  {network.NETWORKS[board.uplinks.mode]}"
     if board.demo:
         mode = "CPU demo"
     if board.clock_divisor != 1:

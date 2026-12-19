@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build QEMU and uCsim privately from pinned local archives. Never install on the host.
+# Build QEMU, uCsim and the optional uplink router privately from pinned local
+# archives. Never install on the host.
 set -euo pipefail
 umask 077
 # SPDX-License-Identifier: GPL-2.0-or-later
@@ -9,7 +10,8 @@ target=${2:-"$project/build/engines"}
 qemu=qemu-11.1.4.tar.xz
 dtc=dtc-1:1.8.1-1-x86_64.pkg.tar.zst
 sdcc=sdcc_4.5.0+dfsg.orig.tar.xz
-for file in "$qemu" "$dtc" "$sdcc"; do
+slirp=libslirp-4.9.8-1-x86_64.pkg.tar.zst
+for file in "$qemu" "$dtc" "$sdcc" "$slirp"; do
     if [[ ! -f "$lab/$file" || -L "$lab/$file" ]]; then
         echo "Missing upstream source $file. Use make fetch or supply it locally." >&2
         exit 1
@@ -37,9 +39,11 @@ bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --setenv PIP_NO_INDEX 1 --setenv PYTHONNOUSERSITE 1 --setenv PYTHONHASHSEED 0 \
     --ro-bind "$project/hardware" /board --ro-bind "$lab/$qemu" /qemu.tar.xz \
     --ro-bind "$lab/$dtc" /dtc.tar.zst --ro-bind "$lab/$sdcc" /sdcc.tar.xz \
+    --ro-bind "$project/native" /native --ro-bind "$project/hardware" /hardware \
+    --ro-bind "$lab/$slirp" /slirp.tar.zst \
     --bind "$work" /build --chdir /build \
     -- /bin/bash -euo pipefail <<'BUILD'
-mkdir dtc obj programs controller
+mkdir dtc slirp obj programs controller
 bsdtar -xf /sdcc.tar.xz --no-same-owner --no-same-permissions --strip-components=3 \
     -C controller sdcc-4.5.0+dfsg/sim/ucsim
 cd controller
@@ -88,8 +92,15 @@ ninja -j"$JOBS" qemu-system-arm qemu-system-mipsel
 ./qemu-system-mipsel -machine help | grep '^lumo-av '
 install -m 500 qemu-system-arm qemu-system-mipsel ../programs/
 install -m 400 /build/dtc/usr/lib/libfdt.so.1 ../programs/
-cd ../programs
-sha256sum libfdt.so.1 qemu-system-arm qemu-system-mipsel ucsim_51 | tee SHA256SUMS
+cd ..
+# The uplink router links against the pinned libslirp, shipped beside it.
+bsdtar -xf /slirp.tar.zst --no-same-owner --no-same-permissions -C slirp usr
+cc -O2 -std=c17 -Wall -Wextra -Werror -I/build/slirp/usr/include /native/router.c \
+    -L/build/slirp/usr/lib -l:libslirp.so.0 -o programs/lumo-router
+install -m 400 slirp/usr/lib/libslirp.so.0 programs/
+chmod 500 programs/lumo-router
+cd programs
+sha256sum libfdt.so.1 libslirp.so.0 lumo-router qemu-system-arm qemu-system-mipsel ucsim_51 | tee SHA256SUMS
 BUILD
 # Verify on the destination filesystem before publishing. An interrupted
 # cross-device copy must leave the requested directory available for retry.

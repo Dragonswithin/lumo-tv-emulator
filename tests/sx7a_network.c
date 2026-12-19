@@ -2,7 +2,7 @@
 /* Exercise the virtual Ethernet, radio and router without opening any sockets. */
 #define _GNU_SOURCE
 #include <stdlib.h>
-#include "sx7a_packets.h"
+#include "../native/router-policy.h"
 #include <assert.h>
 #include <stddef.h>
 #include <endian.h>

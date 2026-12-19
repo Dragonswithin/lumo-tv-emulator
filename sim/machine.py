@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Optional CPU-backed M60-D1. Original card files stay read-only."""
+"""Optional CPU-backed M60-D1. Original card files stay read-only.
+
+The guest's Ethernet and Wi-Fi adapters are always attached. They stay
+offline unless the session's network choice starts sim/network.py uplinks.
+"""
 
 import contextlib
 import fcntl
@@ -10,7 +14,7 @@ import shutil
 import tempfile
 import time
 
-from . import board_monitor, firmware, light, media, process, profile, qmp, sx7_controller as controller, usb
+from . import board_monitor, firmware, light, media, network, process, profile, qmp, sx7_controller as controller, usb
 from . import sx7a_timing as timing
 from .board import Board
 from .engines import PROGRAMS, load as engines
@@ -114,8 +118,9 @@ class Machine(Board):
 
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
                  clock_divisor=1, copy_progress=None, model=profile.DEFAULT,
-                 update=None, update_progress=None):
+                 update=None, update_progress=None, network_mode="offline"):
         check_divisor(clock_divisor)
+        network.check_mode(network_mode)
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
@@ -126,6 +131,8 @@ class Machine(Board):
         self.scanout_pages = stack.enter_context(scanout_map(self.ram))
         self.lan = self.disk("sx7lan", 1)
         self.wifi = self.disk("sx7wifi", 1)
+        self.uplinks = network.Uplinks(stack, self.programs, {"ethernet": self.lan, "wifi": self.wifi},
+                                       network_mode)
         self.tasks = {}
         self.clocks = {"arm": self.usb.monitor, "display": qmp.Monitor(), "av": qmp.Monitor()}
         self.held = None
@@ -206,6 +213,7 @@ class Machine(Board):
         with self.usb.opening(self.cpu) as (extra, fds):
             self.launch("arm", "qemu-system-arm", args + extra,
                         [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi, self.ram, link, *fds])
+        self.uplinks.start()
         self.standby = False
 
     def start_media(self):
@@ -316,6 +324,7 @@ class Machine(Board):
                 self.started = now - elapsed * clock_divisor
 
     def _clear_main(self):
+        self.uplinks.stop()  # before the adapter files are erased
         sensor = light.light_status(self.video)
         for label, fd, size in (("sx7io", self.bus, process.BUS_MIB),
                                 ("sx7ram", self.ram, process.RAM_MIB),
@@ -364,6 +373,7 @@ class Machine(Board):
         # previous poll. Capture the actual stop in the last boot report.
         data["power"] = controller.power_events(self.link)
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
+        data["network"] = dict(mode=self.uplinks.mode, links=self.uplinks.status())
         return data
 
     def advance(self, ns):

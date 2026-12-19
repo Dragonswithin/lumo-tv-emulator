@@ -16,6 +16,7 @@ from . import engines, profile
 
 RECORD = "BUILD_ID"
 FILES = {*engines.ENGINE_NAMES, "SHA256SUMS"}
+LEGACY_FILES = {*engines.LEGACY_NAMES, "SHA256SUMS"}
 
 
 def inputs(root):
@@ -24,6 +25,7 @@ def inputs(root):
     paths = [root / "tools" / name for name in ("build-engines.sh", "engines.sha256")]
     for pattern in ("lumo-*.c", "lumo-*.h", "lumo.mak", "sx7*.patch"):
         paths.extend(sorted((root / "hardware").glob(pattern)))
+    paths.extend(root / "native" / name for name in ("router.c", "router-policy.h"))
     for path in paths:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected a regular build input at {path}")
@@ -33,17 +35,21 @@ def inputs(root):
 
 
 def inspect(folder):
-    """Only accept the known build layout, including older builds without a record."""
+    """Only accept the known build layout, including older builds without a record
+    or without the network uplink. Either kind is replaced by the next build."""
     if folder.is_symlink():
         raise ValueError("The CPU build folder cannot be a link.")
     if not folder.exists():
         return None
     contents = {p.name for p in folder.iterdir()}
     programs = folder / "programs"
-    if (contents - {RECORD} != {"programs"} or programs.is_symlink()
-            or {p.name for p in programs.iterdir()} != FILES):
+    if contents - {RECORD} != {"programs"} or programs.is_symlink():
         raise ValueError("Unexpected files in the CPU build. Move that folder aside before rebuilding.")
-    output = hashlib.sha256(engines.checksums(engines.load(programs))).hexdigest()
+    present = {p.name for p in programs.iterdir()}
+    if present not in (FILES, LEGACY_FILES):
+        raise ValueError("Unexpected files in the CPU build. Move that folder aside before rebuilding.")
+    names = engines.ENGINE_NAMES if present == FILES else engines.LEGACY_NAMES
+    output = hashlib.sha256(engines.checksums(engines.load(programs, names), names)).hexdigest()
     source = None
     if RECORD in contents:
         record = folder / RECORD
