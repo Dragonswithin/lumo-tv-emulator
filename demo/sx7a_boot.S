@@ -18,6 +18,11 @@
 .equ SMALL,     0x33000010
 .equ PAGE1,     0x25700000
 .equ PAGE2,     0x25ee9000
+.equ GIC_CPU,   0xf2100100
+.equ GIC_DIST,  0xf2101000
+.equ MIX_CTRL,  0xf954180c
+.equ MIX_IRQ,   116
+.equ MIX_LINE,  (1 << (MIX_IRQ - 96))
 
 .macro set offset, value
     ldr     r1, =\value
@@ -62,7 +67,18 @@
 
 #include "sx7a_boot_gpu.S"
 
+/* A local branch with an explicit return address keeps the ROM free
+ * of ARM call relocations, even with an assembler that emits veneers. */
+.macro wait_frame
+    adr     lr, 9f
+    b       frame_irq
+9:
+.endm
+
 boot:
+    /* Mask exception entry. WFI still wakes for an IRQ asserted by
+     * the CPU interface. Acknowledge it here without a vector table. */
+    cpsid   if
     /* Each secondary independently identifies itself and parks. */
     ldr     r0, =0xf502415c
     set 0, (BOOT + (secondary - boot))
@@ -113,22 +129,61 @@ controller_running:
     set 0x6c, 480
     paint 0, 0, 480, 270, 0xff54e3ba
     draw_diamond
+    /* Route just the rising edge of the frame interrupt to CPU 0.
+     * The two mixer sources share a single interrupt at the GIC. */
+    ldr     r0, =GIC_DIST
+    ldr     r1, [r0, #0xc1c]
+    orr     r1, r1, #0x200
+    str     r1, [r0, #0xc1c]
+    mov     r1, #1
+    strb    r1, [r0, #0x874]
+    mov     r1, #0x40
+    strb    r1, [r0, #0x474]
+    set 0x10c, MIX_LINE
+    set 0, 1
+    ldr     r0, =GIC_CPU
+    set 4, 0xf0
+    set 0, 1
+    ldr     r0, =MIX_CTRL
+    set 0, 0xc00
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
     /* The C52 sets mailbox byte 1 only after decoding an OK frame. */
+1:  wait_frame
     ldr     r0, =MCU
-1:  ldrb    r1, [r0, #0x31]
+    ldrb    r1, [r0, #0x31]
     cmp     r1, #0x49
     bne     1b
     ldr     r0, =GE
     set 0x68, (PAGE1 >> 4)
     set 0x6c, 1920
     paint 0, 0, 1920, 1080, 0xff163159
+    /* Exercise the first primary switch with IRQ 116 masked. Clear
+     * earlier pending edges, let the mixer complete the flip and sample
+     * the GIC before unmasking. Read back the result inside the guest. */
+    ldr     r0, =GIC_DIST
+    set 0x18c, MIX_LINE
+    set 0x28c, MIX_LINE
+    dsb sy
     page DIRECT, PAGE1, 0x0f000000, 0x08700000, 0x01e001e0, 0x07800438
+    ldr     r0, =GIC_DIST
+    ldr     r2, [r0, #0x20c]
+    and     r2, r2, #MIX_LINE
+    ldr     r3, =RESULTS
+    str     r2, [r3, #36]
+    ldr     r1, =GIC_CPU
+    ldr     r2, [r1, #0x18]    /* Highest pending ID visible at CPU 0 */
+    str     r2, [r3, #40]
+    set 0x10c, MIX_LINE
+    dsb sy
+    wait_frame
+    ldr     r3, =RESULTS
+    str     r2, [r3, #44]
 
     /* A rear Input press is measured by the C52 on ADC channel 2. */
+1:  wait_frame
     ldr     r0, =MCU
-1:  ldrb    r1, [r0, #0x32]
+    ldrb    r1, [r0, #0x32]
     cmp     r1, #0x4b
     bne     1b
     ldr     r0, =GE
@@ -140,7 +195,37 @@ controller_running:
     page OSD, PAGE2, 0x07800000, 0x04380000, 0x01e001e0, 0x07800438
     ldr     r0, =STARTUP
     set 0x20, 0
+    ldr     r0, =GIC_DIST
+    set 0x18c, MIX_LINE
+    ldr     r0, =MIX_CTRL
+    set 0, 0xc0000
+    set 0, 0
     b       finished
+
+/* Return the interrupt ID in r2. Poll once before sleeping so an edge
+ * already pending on entry can be acknowledged immediately. */
+frame_irq:
+    ldr     r0, =GIC_CPU
+1:  ldr     r2, [r0, #0x0c]
+    cmp     r2, #MIX_IRQ
+    beq     2f
+    dsb sy
+    wfi
+    b       1b
+2:  ldr     r3, =MIX_CTRL
+    ldr     r4, [r3, #0x14]
+    ldr     r1, =0xc0c00
+    str     r1, [r3]
+    mov     r1, #0xc00
+    str     r1, [r3]
+    dsb sy
+    str     r2, [r0, #0x10]
+    ldr     r3, =RESULTS
+    ldr     r1, [r3, #32]
+    add     r1, r1, #1
+    str     r1, [r3, #32]
+    str     r4, [r3, #48]
+    bx      lr
 
 .balign 16
 secondary:

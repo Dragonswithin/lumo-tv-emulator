@@ -87,6 +87,15 @@ firmware acceptance, physical panel support, HDR or protected playback.
 
 ## Startup and scanout
 
+The CPU demo exercises the mixer's two frame sources and their shared
+interrupt. The test program reads the status of IRQ 116 at the ARM
+distributor and CPU interface. Its first primary flip completes while the
+line is masked. The distributor reports a pending edge, the CPU interface
+reports no eligible interrupt, and unmasking makes the interrupt available
+for acknowledgment. The emulator leaves the mask under guest control.
+This test establishes the order of events in the synthetic program.
+Other firmware can use a different order.
+
 The CPU viewer checks the converter and direct display paths at each
 completed switch. The direct path can target 1080p or 4K with a 1080p
 source. The startup plane uses 480 × 270 pixels from the running guest,

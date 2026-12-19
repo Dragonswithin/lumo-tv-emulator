@@ -156,8 +156,11 @@ temporary card. They run the same CPU launcher and display used by
 2. The test clicks **Left** and **OK** on the web remote. The C52 uses
    Timer 0 to measure the spaces on its IR pin. It reports all 32 bits
    of each NEC frame through the mailbox. Left keeps the startup image.
-   OK makes the ARM guest draw a blue background on the direct display
-   path.
+   The ARM program sleeps between mixer interrupts while waiting for
+   the controller. OK makes it draw a blue background on the direct
+   display path. During that first primary switch it masks IRQ 116 in
+   the interrupt distributor. It checks that the interrupt is pending
+   and only reaches CPU 0 when the program unmasks it.
 3. The virtual rear Input contact changes the controller's ADC reading.
    Three bars appear through the converter. The test checks the composed
    pixels.

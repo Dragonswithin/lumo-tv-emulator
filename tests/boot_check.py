@@ -13,7 +13,7 @@ import time
 import zipfile
 
 from sim import demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
-from sim import sx7a_keypad as keys, sx7b_display as planes
+from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
 
 
 def check_diamond(pixels):
@@ -39,6 +39,9 @@ def exercise(board, window, *, export=None, pause=False):
 
     def cores():
         return struct.unpack("<6I", os.pread(board.ram, 24, 0x10000))
+
+    def frame_report():
+        return struct.unpack("<5I", os.pread(board.ram, 20, 0x10020))
 
     def wait(condition, stage):
         deadline = time.monotonic() + 10
@@ -75,6 +78,12 @@ def exercise(board, window, *, export=None, pause=False):
         gpu = planes.graphics_activity(board.video)
         assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
         assert gpu["passes"] == 1 and not gpu["rejected"], gpu
+        wait(lambda: frame_report()[0] > 1, "two display IRQ acknowledgments")
+        clock = timing.read(board.video)
+        assert clock.irq.cpu[0] >= 2 and clock.irq.cpu[1:] == (0, 0, 0), clock
+        assert clock.irq.edge and clock.irq.enabled and not clock.irq.untargeted, clock
+        assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
+        assert frame_report()[4] & 0xc == 0xc
         check_diamond(window.last[1])
         assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
         assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
@@ -170,6 +179,15 @@ def exercise(board, window, *, export=None, pause=False):
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
     press("ok", b"\x04\xfb\x44\xbb")
     wait(lambda: window.panel.image.width() == 1920, "IR command and direct display")
+    wait(lambda: frame_report()[3] != 0, "resumed mixer interrupt")
+    clock = timing.read(board.video)
+    # The guest sees a pending distributor bit yet no eligible interrupt
+    # on the CPU interface until the line is unmasked.
+    assert frame_report()[1:4] == (1 << 20, 1023, 116), (frame_report(), clock)
+    assert clock.first_mask == 0x0c and clock.irq.disabled_pulses, clock
+    assert clock.irq.disable_ms <= clock.first_ms <= clock.irq.resume_ms, clock
+    assert clock.irq.enabled and clock.irq.enables == 2 and clock.irq.disables == 1
+    print("PASS  Primary switch while masked, pending IRQ 116 and CPU acknowledgment after unmask", flush=True)
     hint("Press Input")
     assert mailbox()[:2] == b"RI"
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#163159"

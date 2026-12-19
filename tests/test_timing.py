@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Model the independent mixer, panel and CPU interrupt observations."""
+
+from dataclasses import replace
+import os
+import unittest
+
+from sim import media, sx7a_timing as timing
+
+
+class TimingTest(unittest.TestCase):
+    def setUp(self):
+        self.video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        values = [40, 31, 2, 700, 0, 0, 23, 31, 0, 0, 0, 0, 0, 0, 18, 25, 0, 0, 0, 0,
+                  250, 4, 2, 12, 23, 3, 4, 441, 6, 17, 8, 0, 2, 1, 1, 31, 6, 2, 31, 0,
+                  11, 3, 4, 5, 200, 290, 6, 100]
+        os.pwrite(self.video, timing.REPORT.pack(*values), timing.OFFSET)
+
+    def test_sources_are_not_cpu_interrupt_counts(self):
+        report = timing.read(self.video)
+        self.assertEqual(report.raised[2:4], (23, 31))
+        self.assertEqual(report.cleared[2:4], (18, 25))
+        self.assertEqual(report.irq.accepted, 23)
+        self.assertEqual(report.irq.masked, 6)
+        self.assertEqual(report.pulses, 31)
+        self.assertEqual(report.panel.capture_mmio, 8)
+        self.assertEqual((report.ms, report.panel.ms), (700, 441))
+
+    def test_mask_interval_needs_unambiguous_times(self):
+        report = timing.read(self.video)
+        self.assertTrue(report.first_flip_while_masked)
+        for timestamp in (0, 199, 200, 290, 291):
+            self.assertFalse(replace(report, first_ms=timestamp).first_flip_while_masked)
+        for changes in (dict(disables=0), dict(disabled_pulses=0), dict(resume_ms=0)):
+            self.assertFalse(replace(report, irq=replace(report.irq, **changes)).first_flip_while_masked)
+        masked = replace(report.irq, enabled=False, resume_ms=0, enables=1)
+        self.assertTrue(replace(report, irq=masked).first_flip_while_masked)
+        self.assertFalse(replace(report, irq=replace(masked, disables=2)).first_flip_while_masked)
+
+    def test_short_report(self):
+        short = self.enterContext(media.trial_disk("sx7video", timing.OFFSET + timing.REPORT.size - 1))
+        with self.assertRaises(ValueError):
+            timing.read(short)
