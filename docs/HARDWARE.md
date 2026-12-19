@@ -89,8 +89,9 @@ check with generated graphics.
 
 ## Adding a TV model
 
-The [model registry](../sim/profile.py) connects a TV name to its hardware
-backend, eMMC layout, external USB buses and update format. Firmware
+The [model registry](../sim/profile.py) connects a TV name to its
+[hardware backend](../sim/backends.py), eMMC layout, external USB buses
+and update format. Firmware
 versions belong in the user's library. A new version for the same board
 does not need its own profile.
 
@@ -103,9 +104,15 @@ does not need its own profile.
 3. Test with original synthetic images and observable results. Check a
    cold start, display, controls, standby, wake and removable media
    independently. Document unsupported functions.
-4. Register the model, add it to the supported TV table and describe its
+4. Register the model with a unique code, add it to the supported TV table and describe its
    compatible image layouts. Keep the desktop, installer and firmware
    library shared across models.
+
+The model selector switches benches before a guest starts. A running
+guest keeps its hardware until the session ends. Use
+`python3 -B -m tests.desktop_check --profiles` for a short visible
+switching test with temporary profiles. It checks that an unavailable
+backend leaves the current bench intact.
 
 ## Implementation
 

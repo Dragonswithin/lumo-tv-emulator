@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Local-only Lumo Remote panel for one disposable M60-D1."""
+"""Local Lumo Remote panel for the active virtual TV."""
 
 from collections import deque
 import json
@@ -27,6 +27,7 @@ class Bridge(QObject):
 
     def __init__(self, parent, model):
         super().__init__(parent)
+        self.model = model
         self.preferences_key = f"remote/{model.code}"
         self.remote = self.pulse = None
         self.state = {}
@@ -47,7 +48,7 @@ class Bridge(QObject):
             prefs = handset.preferences(config.value(self.preferences_key, "", type=str))
         except (TypeError, ValueError, RecursionError):
             prefs = handset.DEFAULTS
-        return json.dumps(dict(inputs=handset.INPUTS, apps=handset.APPS,
+        return json.dumps(dict(model=self.model.code, inputs=handset.INPUTS, apps=handset.APPS,
                                wakeButtons=sx7a_remote.WAKE_BUTTONS,
                                prefs=prefs, defaults=handset.DEFAULTS, maxText=MAX_TEXT))
 

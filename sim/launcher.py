@@ -8,8 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
-from . import demo, firmware, library, light, machine, sx7a_cables as cables
-from .board import Bench
+from . import backends, firmware, library, light, machine, profile, sx7a_cables as cables
 from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
@@ -137,6 +136,7 @@ class CardDialog(QDialog):
     def __init__(self, parent, programs, paths=()):
         super().__init__(parent)
         self.bench = parent.board
+        self.backend = backends.for_model(self.bench.model)
         self.library = library.Library(self.bench.model)
         self.programs = programs
         self.available = (programs / "SHA256SUMS").is_file()
@@ -159,6 +159,7 @@ class CardDialog(QDialog):
         box.addWidget(note)
         self.base = FileSlot(self, update=False)
         self.update_slot = FileSlot(self, update=True)
+        self.update_slot.setVisible(bool(model.update_format))
         self.path = self.base.path
         self.browse = self.base.browse
         box.addWidget(self.base)
@@ -192,6 +193,7 @@ class CardDialog(QDialog):
         box.addWidget(self.meter)
         row = layout(None, True, gap=8)
         self.example = button("Run CPU demo")
+        self.example.setVisible(self.backend.example is not None)
         self.example.setToolTip("Assemble a local test card using Clang and LLVM. No TV firmware needed.")
         self.example.clicked.connect(lambda: self.load(example=True))
         row.addWidget(self.example)
@@ -226,7 +228,7 @@ class CardDialog(QDialog):
         update = bool(self.update_slot.path.text().strip())
         self.start.setText("Boot with USB" if update else "Boot card")
         self.start.setEnabled(self.available and base and not self.loading)
-        self.example.setEnabled(self.available and not self.loading)
+        self.example.setEnabled(self.available and self.backend.example is not None and not self.loading)
         if update and not base:
             self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
         elif update:
@@ -316,15 +318,17 @@ class CardDialog(QDialog):
             options = dict(connections=ports, level=level, programs=self.programs, model=self.bench.model,
                            clock_divisor=self.speed.currentData(), copy_progress=self.progress)
             if example:
-                self.guest = demo.Demo(trial, **options)
+                if self.backend.example is None:
+                    raise ValueError("No demo is available for this TV.")
+                self.guest = self.backend.example(trial, **options)
             else:
                 base, update = self.base.location(), self.update_slot.location()
                 if not base or firmware.inspect(base, self.bench.model).update:
                     raise ValueError("Choose a compatible full card in the base card field.")
                 if update and not firmware.inspect(update, self.bench.model).update:
                     raise ValueError("Choose a USB update or clear the optional update field.")
-                self.guest = machine.Machine(trial, base, update=update, **options,
-                                             update_progress=lambda a, b: self.progress(a, b, usb=True))
+                self.guest = self.backend.guest(trial, base, update=update, **options,
+                                                update_progress=lambda a, b: self.progress(a, b, usb=True))
             self.accept()
         except (OSError, ValueError, RuntimeError) as exc:
             if self.cancelled:
@@ -344,16 +348,37 @@ class CardDialog(QDialog):
 class Session:
     """Own the active board. Switching modes always closes the old processes and disks."""
 
-    def __init__(self, lifetime, board, programs=machine.PROGRAMS):
-        self.programs = programs
+    def __init__(self, lifetime, board, programs=None):
+        self._programs = programs
         self.window = self._window(board)
         lifetime.callback(self._shutdown)
 
+    @property
+    def programs(self):
+        return self._programs or backends.for_model(self.window.board.model).programs
+
     def _window(self, board):
+        backend = backends.for_model(board.model)
         if board.driver:
-            return Window(board, load_card=self.open_card)
+            window = Window(board, load_card=self.open_card)
+            window.model.activated.connect(self.change_model)
+            return window
         return Window(board, save_card=self.save_card,
-                      end_session=self.end_session if Bench.library.is_file() else None)
+                      end_session=self.end_session if backend.bench.library.is_file() else None)
+
+    def change_model(self, index):
+        old = self.window
+        if not old.board.driver or old.model.itemData(index) == old.board.model.code:
+            return
+        scope = ExitStack()
+        try:
+            model = profile.resolve(old.model.itemData(index))
+            backend = backends.for_model(model)
+            self._replace(backend.bench(scope, model=model))
+        except (OSError, ValueError, RuntimeError) as exc:
+            scope.close()
+            old.model.setCurrentIndex(old.model.findData(old.board.model.code))
+            QMessageBox.warning(old, "Could not switch TV", str(exc))
 
     def _shutdown(self):
         self.window.board.stack.close()
@@ -449,7 +474,8 @@ class Session:
         try:
             ports = cables.Cables(tuple(guest.cables.devices), tuple(guest.cables.audio))
             sensor = light.light_status(guest.video) if not guest.error else None
-            bench = Bench(scope, ports, sensor["level"] if sensor else None, model=guest.model)
+            backend = backends.for_model(guest.model)
+            bench = backend.bench(scope, ports, sensor["level"] if sensor else None, model=guest.model)
             self._replace(bench)
         except (OSError, ValueError, RuntimeError) as exc:
             scope.close()

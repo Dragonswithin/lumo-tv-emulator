@@ -520,7 +520,7 @@ pages.settings = ["Remote settings", () => {
     content.append(button);
   }
   toggle("channels", "Show channel controls");
-  note("The M60-D1 has no built-in tuner. The channel keys are available for apps that use them.");
+  note("The channel keys work in TV software that supports them.");
   toggle("apps", "Allow TV apps in Lumo");
   note("Turn off to hide app shortcuts and use a separate Home input. Your pins and the TV’s own menus stay intact.");
   block("This PC");
@@ -748,6 +748,8 @@ new QWebChannel(qt.webChannelTransport, channel => {
   const remote = channel.objects.remote;
   remote.setup(raw => {
     config = JSON.parse(raw);
+    $("tvName").textContent = config.model;
+    document.title = "Lumo Remote · " + config.model;
     names = {...config.inputs, ...config.apps};
     prefs = config.prefs;
     bridge = remote;

@@ -18,6 +18,9 @@ under **Hardware → Board** during bench operation. The input is an uncalibrate
 
 `make install` adds a launcher for this checkout in the current user's
 XDG applications directory. Leave the checkout in place while using it.
+`Open firmware library` is available in launchers that support desktop
+actions. Dropping files on the launcher opens them for review. It does
+not set a system file association or automatically start a guest.
 `make uninstall` removes the matching launcher. `make clean` removes
 the bench library. The web remote saves layout preferences under
 `LumoTV/EmulatorPublic` in Qt's per-user settings.
@@ -221,9 +224,14 @@ the bench available. A successful boot replaces the bench in the app.
 The command line also accepts a local card.
 
 ```sh
+python3 -B -m sim --firmware
+python3 -B -m sim --firmware /path/to/board.img /path/to/update.zip
 python3 -B -m sim --card /path/to/board.raw
 python3 -B -m sim --card /path/to/board.img.gz --clock-divisor 2
 ```
+
+`--firmware` opens the library for review, with zero, one or two files.
+`--card` starts a working copy immediately.
 
 If the emulated controller cuts power before startup completes, try
 `--clock-divisor 4`. The CLI default is 1. Options 2, 4, 6, 8 and 16 allow

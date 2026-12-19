@@ -1,18 +1,58 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """A brief visible bench check. No CPU guest, card, device, network or physical input."""
 
+import argparse
 import contextlib
+from dataclasses import replace
 import os
 import sys
 import tempfile
 import time
 import traceback
+from unittest.mock import patch
 
 from sim.board import Bench
-from sim import sx7a_signals as signals, sx7b_display as planes
+from sim import profile, sx7a_signals as signals, sx7b_display as planes
 
 
-def main():
+def model_switch(session):
+    from sim.launcher import CardDialog
+    first = session.window
+    selector = first.model
+    assert selector.count() == 3 and selector.currentData() == profile.DEFAULT.code
+    selector.activated.emit(0)
+    assert session.window is first
+    with patch("sim.launcher.QMessageBox.warning") as warning:
+        selector.setCurrentIndex(2)
+        selector.activated.emit(2)
+    warning.assert_called_once()
+    assert session.window is first and first.timer.isActive() and selector.currentIndex() == 0
+    selector.setCurrentIndex(1)
+    selector.activated.emit(1)
+    second = session.window
+    assert second is not first and second.board.model.code == "LAB-2"
+    assert second.model.currentData() == "LAB-2" and second.model.currentText() == "Test LAB-2"
+    assert second.remote.bridge.preferences_key == "remote/LAB-2"
+    out = []
+    while True:
+        second.remote.page().runJavaScript("document.getElementById('tvName')?.textContent", out.append)
+        while not out:
+            yield
+        if out.pop() == "LAB-2":
+            break
+        yield
+    dialog = CardDialog(second, session.programs)
+    assert dialog.library.path.name == "LAB-2.json" and dialog.update_slot.isHidden()
+    dialog.deleteLater()
+    second.model.setCurrentIndex(0)
+    second.model.activated.emit(0)
+    yield
+    assert session.window.board.model is profile.DEFAULT
+    assert session.window.isVisible() and session.window.timer.isActive()
+    print("PASS  Model switch, unavailable backend, per-model library and remote")
+
+
+def main(*, profiles=False):
     with contextlib.ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         os.environ.update(XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
@@ -21,8 +61,13 @@ def main():
         from sim.desktop import application
         from sim.launcher import Session
         app = application()
-        board = Bench(stack, level=532)
-        window = Session(stack, board).window
+        if profiles:
+            second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)
+            missing = replace(profile.DEFAULT, code="LAB-3", brand="Test", backend="unavailable")
+            stack.enter_context(patch.object(profile, "MODELS", profile.registry(profile.DEFAULT, second, missing)))
+        board = Bench(stack.enter_context(contextlib.ExitStack()), level=532)
+        session = Session(stack, board)
+        window = session.window
         window.show()
         window.raise_()
         window.activateWindow()
@@ -116,14 +161,14 @@ def main():
             assert not errors, errors
             print("PASS  Display, web remote, input, light, key combination, unplug, blanking and cover")
 
-        steps = scenario()
+        steps = model_switch(session) if profiles else scenario()
         deadline = time.monotonic() + 9
 
         def step():
-            if time.monotonic() > deadline or board.error:
-                raise RuntimeError(board.error or f"Desktop timeout at line {steps.gi_frame.f_lineno}, {errors}")
+            if time.monotonic() > deadline or session.window.board.error:
+                raise RuntimeError(session.window.board.error or f"Desktop timeout at line {steps.gi_frame.f_lineno}, {errors}")
             if next(steps, False) is False:
-                window.close()
+                session.window.close()
                 app.exit(0)
             else:
                 QTimer.singleShot(65, step)
@@ -136,4 +181,6 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profiles", action="store_true", help="Switch between synthetic board profiles")
+    raise SystemExit(main(**vars(parser.parse_args())))

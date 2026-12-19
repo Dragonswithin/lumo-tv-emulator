@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from sim import firmware, machine, profile
+from sim import backends, firmware, machine, profile
 
 
 class Images(unittest.TestCase):
@@ -35,6 +35,21 @@ class Images(unittest.TestCase):
             profile.resolve("unknown")
         with self.assertRaises(ValueError):
             profile.require_sx7a(self.model)
+
+    def test_model_registration_and_dispatch(self):
+        self.assertIs(backends.for_model(profile.M60_D1).guest, machine.Machine)
+        with self.assertRaises(ValueError):
+            backends.for_model(self.model)
+        with self.assertRaisesRegex(ValueError, "unique model code"):
+            profile.registry(profile.DEFAULT, replace(profile.DEFAULT, brand="Another manufacturer"))
+        other = replace(profile.DEFAULT, code="SECOND", backend="unavailable")
+        with patch.object(profile, "MODELS", profile.registry(profile.DEFAULT, other)):
+            with self.assertRaisesRegex(ValueError, "No emulator backend"):
+                backends.for_model(profile.resolve("second"))
+        for fields in (dict(code="../OTHER"), dict(regions=(("user", -1),)),
+                       dict(usb_buses=()), dict(usb_buses=(0, 0))):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                replace(profile.DEFAULT, **fields)
 
     def test_cross_model_layout(self):
         path = self.work / "alternate"

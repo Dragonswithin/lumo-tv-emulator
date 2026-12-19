@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 
 from tools.preview import ROOT, MANIFEST, git
-from tools.shortcut import APP_ID
+from tools.shortcut import APP_ID, shortcut
 
 
 def unpack(directory):
@@ -70,6 +70,11 @@ def check(tmp):
     run("./install")
     run("./install")
     assert menu.is_file() and not (app / marker).exists()
+    assert menu.read_text() == shortcut(app)
+    assert "Actions=Firmware;" in menu.read_text() and '" --firmware' in menu.read_text()
+    menu.write_text(shortcut(app, legacy=True))
+    run("./install")
+    assert menu.read_text() == shortcut(app)
     if validator := shutil.which("desktop-file-validate"):
         run(validator, menu)
     (app / marker).touch()
