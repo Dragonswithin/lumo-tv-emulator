@@ -104,7 +104,7 @@ For a rebuild move the existing `build/engines` aside first.
 
 After building the CPU engines, install Clang and LLVM with ARM and MIPS
 targets, `llvm-readelf` and `llvm-objcopy`. In a desktop session, use
-**Boot card… → Run CPU demo** at the bench or start `make demo` directly.
+**Firmware… → Run CPU demo** at the bench or start `make demo` directly.
 Follow the instructions below the picture. The demo waits for each
 button press. You can close the app at any stage.
 
@@ -200,7 +200,18 @@ a synthetic package, including rapid swaps and standby.
 
 ### Starting a card
 
-With the engines built, open `make run` and choose **Boot card…**.
+Open `make run` and choose **Firmware…**. The library works even before
+building the CPU engines. Drop a local file or a pair of files on the
+bench or in the dialog. A full card and a USB update go in separate
+fields. Check the selected model and guest speed before booting.
+
+**Save…** remembers a label and absolute path under the current user's
+configuration directory in `LumoTV/firmware/`, separately for each TV
+model. **Rename…** changes that label. **Forget** removes the reference
+even if the file moved. Opening a file once does not add it to the
+library. Files are checked again at boot. Keep source files private.
+
+With the engines built, select **Boot card** or **Boot with USB**.
 The dialog starts at half speed. The connected cables, source timings,
 audio modes and light sensor carry over by default. Clear the checkbox
 to boot without them. Cancelling or choosing an invalid image leaves
@@ -231,4 +242,7 @@ untrusted software.
 
 The public launcher is experimental. Release of a processor confirms only
 that the corresponding launch event occurred. It does not establish that an
-OS, wizard, application or service works. Exit by closing the window.
+OS, wizard, application or service works. **End session** returns to
+the hardware bench when available. Closing the window quits the app.
+Both discard the working copy. To test the library with a synthetic
+ZIP card and update, run `python3 -B -m tests.boot_check --library`.

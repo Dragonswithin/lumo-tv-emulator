@@ -1,57 +1,189 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Transition from the hardware bench to one isolated CPU guest."""
+"""The local firmware library and the transition between one bench and one guest."""
 
 from contextlib import ExitStack
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QLineEdit, QProgressBar
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
+                               QLineEdit, QProgressBar)
 
-from . import demo, light, machine, sx7a_cables as cables
-from .desktop import Window
+from . import demo, firmware, library, light, machine, sx7a_cables as cables
+from .board import Bench
+from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
 
-class CardDialog(QDialog):
-    def __init__(self, parent, programs):
-        super().__init__(parent)
-        self.bench = parent.board
-        self.programs = programs
-        self.guest = None
-        self.loading = self.cancelled = False
-        heading = f"Boot the {self.bench.model.code}"
-        self.setWindowTitle(heading)
-        self.setObjectName("files")
-        self.setMinimumWidth(490)
-        box = layout(self, margins=(20, 20, 20, 20), gap=11)
-        box.addWidget(label(heading, "brand"))
-        note = label("Run the CPU demo without TV files or choose a trusted, nonpersonal card. "
-                     "The TV stays offline. Closing the window discards the working copy.", "muted")
-        note.setWordWrap(True)
-        box.addWidget(note)
+class FileSlot(QFrame):
+    def __init__(self, owner, *, update):
+        super().__init__()
+        self.owner = owner
+        self.update = update
+        self.setObjectName("entry")
+        box = layout(self, margins=(12, 9, 12, 12), gap=8)
+        row = layout(None, True, gap=8)
+        kind = "USB update" if update else "Base card"
+        row.addWidget(label(kind, "section"))
+        row.addWidget(label("Optional" if update else "Required for TV software", "muted"))
+        row.addStretch()
+        self.saved = Choice(f"Saved {kind.lower()} files", {})
+        self.saved.setMinimumWidth(175)
+        self.saved.setMaximumWidth(230)
+        self.saved.activated.connect(self.select_saved)
+        row.addWidget(self.saved)
+        self.forget = button("Forget")
+        self.forget.setAccessibleName(f"Forget selected {kind.lower()}")
+        self.forget.setToolTip("Remove the saved name and path. The original file stays in place.")
+        self.forget.clicked.connect(self.remove)
+        row.addWidget(self.forget)
+        box.addLayout(row)
         row = layout(None, True, gap=8)
         self.path = QLineEdit()
-        self.path.setPlaceholderText("Raw, gzip or ZIP card")
-        self.path.setAccessibleName("Virtual card file")
+        # Let the dialog classify file drops even over a text field.
+        self.path.setAcceptDrops(False)
+        self.path.setClearButtonEnabled(True)
+        self.path.setAccessibleName(kind + " file")
+        self.path.setPlaceholderText("Original update ZIP or .utv" if update else "Full TV card · Raw, gzip or ZIP")
+        self.path.textChanged.connect(self.changed)
+        self.path.editingFinished.connect(self.review)
         row.addWidget(self.path, 1)
         self.browse = button("Browse…", "folder")
-        self.browse.clicked.connect(self.choose)
+        self.browse.setAccessibleName(f"Browse for {kind.lower()}")
+        self.browse.clicked.connect(lambda: owner.choose(self))
         row.addWidget(self.browse)
+        self.save = button("Save…")
+        self.save.setAccessibleName(f"Save {kind.lower()} to library")
+        self.save.setToolTip("Remember a name and location on this PC. No copy will be made.")
+        self.save.clicked.connect(self.remember)
+        row.addWidget(self.save)
         box.addLayout(row)
+        self.save.setEnabled(False)
+        self.forget.setEnabled(False)
+
+    def location(self):
+        if not self.path.text().strip():
+            return None
+        return Path(self.path.text()).expanduser().absolute()
+
+    def refresh(self, entries):
+        self.saved.clear()
+        matching = [entry for entry in entries if entry.update == self.update]
+        self.saved.addItem(f"Saved files ({len(matching)})", "")
+        for entry in matching:
+            self.saved.addItem(entry.name, entry.path)
+            self.saved.setItemData(self.saved.count() - 1, entry.path, Qt.ToolTipRole)
+        self.saved.setEnabled(bool(matching))
+        self.changed()
+
+    def changed(self):
+        try:
+            path = self.location()
+        except (RuntimeError, ValueError):
+            path = None
+        index = self.saved.findData(str(path)) if path else -1
+        self.saved.setCurrentIndex(max(0, index))
+        self.forget.setEnabled(index > 0)
+        self.save.setEnabled(bool(path))
+        self.save.setText("Rename…" if index > 0 else "Save…")
+        self.owner.changed()
+
+    def select_saved(self):
+        self.path.setText(self.saved.currentData() or "")
+        self.path.setCursorPosition(len(self.path.text()))
+        self.review()
+
+    def review(self):
+        if not self.owner.loading and self.path.text().strip():
+            self.owner.choose_paths([self.path.text()], from_slot=self)
+
+    def remember(self):
+        try:
+            path = self.location()
+            if not path:
+                return
+            info = firmware.inspect(path, self.owner.bench.model)
+            if info.update != self.update:
+                self.owner.choose_paths([path], from_slot=self)
+                return
+            default = self.saved.currentText() if self.saved.currentIndex() > 0 else (info.name or path.name)
+            dialog = QInputDialog(self)
+            dialog.setObjectName("files")
+            dialog.setWindowTitle("Save in firmware library")
+            dialog.setLabelText("Name for this file on this PC")
+            dialog.setTextValue(default[:72])
+            dialog.setOkButtonText("Save")
+            if dialog.exec() == QDialog.Accepted:
+                self.owner.library.remember(dialog.textValue(), path, update=self.update)
+                self.owner.reload_library()
+                self.owner.message("Saved a local reference. The file stays in its original location.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.owner.message(str(exc), warning=True)
+
+    def remove(self):
+        try:
+            if path := self.saved.currentData():
+                self.owner.library.forget(path)
+                self.owner.reload_library()
+                self.owner.message("Removed from the library. The original file is unchanged.")
+        except (OSError, ValueError) as exc:
+            self.owner.message(str(exc), warning=True)
+
+
+class CardDialog(QDialog):
+    def __init__(self, parent, programs, paths=()):
+        super().__init__(parent)
+        self.bench = parent.board
+        self.library = library.Library(self.bench.model)
+        self.programs = programs
+        self.available = (programs / "SHA256SUMS").is_file()
+        self.guest = None
+        self.loading = self.cancelled = False
+        self.setWindowTitle("Firmware library")
+        self.setObjectName("files")
+        self.setAcceptDrops(True)
+        self.setMinimumWidth(575)
+        self.resize(640, 510)
+        box = layout(self, margins=(20, 18, 20, 18), gap=11)
+        row = layout(None, True)
+        row.addWidget(label("Firmware", "brand"))
+        row.addStretch()
+        model = self.bench.model
+        row.addWidget(label(f"{model.title}   ·   {model.board}", "state"))
+        box.addLayout(row)
+        note = label("Drop files here or browse. Choose a full image to boot, then add an update if needed. "
+                     "Only Save remembers a file location.", "muted")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        self.base = FileSlot(self, update=False)
+        self.update_slot = FileSlot(self, update=True)
+        self.path = self.base.path
+        self.browse = self.base.browse
+        box.addWidget(self.base)
+        box.addWidget(self.update_slot)
         row = layout(None, True, gap=12)
-        row.addWidget(label("Guest clock speed", "socket"), 1)
+        row.addWidget(label("Guest speed", "socket"))
         self.speed = Choice("Guest clock speed", {n: "1×" if n == 1 else f"1/{n}×" for n in machine.CLOCK_DIVISORS})
-        self.speed.setMinimumWidth(115)
+        self.speed.setMinimumWidth(85)
         self.speed.setCurrentIndex(self.speed.findData(2))
         row.addWidget(self.speed)
-        box.addLayout(row)
+        row.addStretch()
         self.keep = QCheckBox("Keep connected ports and light sensor")
         self.keep.setChecked(True)
-        box.addWidget(self.keep)
-        self.note = label("Use a full virtual disk. TV update packages cannot boot directly.", "status")
+        row.addWidget(self.keep)
+        box.addLayout(row)
+        self.note = label("", "status")
+        self.note.setTextFormat(Qt.PlainText)
         self.note.setWordWrap(True)
+        self.note.setMinimumHeight(42)
         box.addWidget(self.note)
+        if not self.available:
+            missing = label("The library works without CPU engines. To boot, run make fetch and make engines "
+                            "in the source checkout.", "status")
+            missing.setWordWrap(True)
+            restyle(missing, "warning", True)
+            box.addWidget(missing)
         self.meter = QProgressBar()
-        self.meter.setAccessibleName("Card copy progress")
+        self.meter.setAccessibleName("Card or USB preparation progress")
         self.meter.setTextVisible(False)
         self.meter.hide()
         box.addWidget(self.meter)
@@ -67,17 +199,83 @@ class CardDialog(QDialog):
         self.start = button("Boot card", role="boot")
         self.start.clicked.connect(self.load)
         self.start.setDefault(True)
-        self.start.setEnabled(False)
-        self.path.textChanged.connect(lambda path: self.start.setEnabled(bool(path.strip()) and not self.loading))
         row.addWidget(self.start)
         box.addLayout(row)
+        self.changed()
+        self.reload_library()
+        if paths:
+            self.choose_paths(paths)
 
-    def choose(self):
-        name, _ = QFileDialog.getOpenFileName(self, "Choose a virtual TV card", "",
-                                               "TV cards (*.img *.raw *.gz *.zip);;All files (*)",
-                                               options=QFileDialog.DontResolveSymlinks)
-        if name:
-            self.path.setText(name)
+    def reload_library(self):
+        try:
+            entries = self.library.entries()
+            for slot in (self.base, self.update_slot):
+                slot.refresh(entries)
+        except (OSError, ValueError) as exc:
+            self.message(str(exc), warning=True)
+
+    def message(self, text, warning=False):
+        self.note.setText(text)
+        restyle(self.note, "warning", warning)
+
+    def changed(self):
+        base = bool(self.base.path.text().strip())
+        update = bool(self.update_slot.path.text().strip())
+        self.start.setText("Boot with USB" if update else "Boot card")
+        self.start.setEnabled(self.available and base and not self.loading)
+        self.example.setEnabled(self.available and not self.loading)
+        if update and not base:
+            self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
+        elif update:
+            self.message("USB 1 will hold a read-only update. The guest decides whether to install it. "
+                         "Ending the session discards changes.")
+        else:
+            self.message("Use trusted images without personal data. The TV stays offline. "
+                         "Ending the session discards its working copy.")
+
+    def choose(self, slot):
+        filters = ("TV updates (*.zip *.utv)" if slot.update else "TV cards (*.img *.raw *.bin *.gz *.zip)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Choose TV files", "", filters + ";;All files (*)",
+                                                 options=QFileDialog.DontResolveSymlinks)
+        if paths:
+            self.choose_paths(paths)
+
+    def choose_paths(self, paths, *, from_slot=None):
+        if self.loading:
+            return
+        try:
+            if not 1 <= len(paths) <= 2:
+                raise ValueError("Choose one base image, one update, or one of each.")
+            selected = {}
+            for file in paths:
+                path = Path(file).expanduser().absolute()
+                info = firmware.inspect(path, self.bench.model)
+                slot = self.update_slot if info.update else self.base
+                if slot in selected:
+                    raise ValueError("Choose at most one base image and one update.")
+                selected[slot] = path
+            if from_slot and from_slot not in selected:
+                dest = next(iter(selected))
+                if dest.path.text() and dest.location() != selected[dest]:
+                    raise ValueError("This belongs in the other field. Clear or replace that selection first.")
+                from_slot.path.clear()
+            for slot, path in selected.items():
+                slot.path.setText(str(path))
+                slot.path.setCursorPosition(len(slot.path.text()))
+            self.changed()
+            if not self.update_slot.path.text():
+                self.message(info.description + "  ·  Compatibility will depend on the guest.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.message(str(exc), warning=True)
+
+    def dragEnterEvent(self, event):
+        if not self.loading and local_files(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if not self.loading and (paths := local_files(event)):
+            event.acceptProposedAction()
+            self.choose_paths(paths)
 
     def reject(self):
         if self.loading:
@@ -85,26 +283,26 @@ class CardDialog(QDialog):
         else:
             super().reject()
 
-    def progress(self, done, total):
+    def progress(self, done, total, *, usb=False):
         value = done * 100 // total
         if value != self.meter.value():
             self.meter.setValue(value)
-            self.note.setText(f"Preparing disposable copy  ·  {value}%")
+            action = "USB update drive" if usb else "disposable card"
+            self.message(f"Preparing {action}  ·  {value}%")
             QApplication.processEvents()
         if self.cancelled:
             raise InterruptedError("Card copy cancelled")
 
     def load(self, *, example=False):
-        if self.loading:
+        if self.loading or not self.available:
             return
         self.loading = True
         self.cancelled = False
         self.meter.reset()
         self.meter.show()
-        controls = self.path, self.browse, self.speed, self.keep, self.start, self.example
+        controls = self.base, self.update_slot, self.speed, self.keep, self.start, self.example
         for obj in controls:
             obj.setEnabled(False)
-        restyle(self.note, "warning", False)
         trial = ExitStack()
         try:
             ports = level = None
@@ -117,14 +315,19 @@ class CardDialog(QDialog):
             if example:
                 self.guest = demo.Demo(trial, **options)
             else:
-                self.guest = machine.Machine(trial, Path(self.path.text()).expanduser(), **options)
+                base, update = self.base.location(), self.update_slot.location()
+                if not base or firmware.inspect(base, self.bench.model).update:
+                    raise ValueError("Choose a compatible full card in the base card field.")
+                if update and not firmware.inspect(update, self.bench.model).update:
+                    raise ValueError("Choose a USB update or clear the optional update field.")
+                self.guest = machine.Machine(trial, base, update=update, **options,
+                                             update_progress=lambda a, b: self.progress(a, b, usb=True))
             self.accept()
         except (OSError, ValueError, RuntimeError) as exc:
             if self.cancelled:
                 super().reject()
             else:
-                self.note.setText(str(exc))
-                restyle(self.note, "warning", True)
+                self.message(str(exc), warning=True)
         finally:
             if self.guest is None:
                 trial.close()
@@ -132,40 +335,69 @@ class CardDialog(QDialog):
             self.meter.hide()
             for obj in controls:
                 obj.setEnabled(True)
-            self.start.setEnabled(bool(self.path.text().strip()))
+            self.start.setEnabled(self.available and bool(self.path.text().strip()))
 
 
 class Session:
-    """The guest owns its own ExitStack, including processors started on wake."""
+    """Own the active board. Switching modes always closes the old processes and disks."""
 
     def __init__(self, lifetime, board, programs=machine.PROGRAMS):
-        self.lifetime = lifetime
         self.programs = programs
-        can_boot = board.driver and (programs / "SHA256SUMS").is_file()
-        self.window = Window(board, load_card=self.open_card if can_boot else None)
+        self.window = self._window(board)
+        lifetime.callback(self._shutdown)
 
-    def open_card(self):
+    def _window(self, board):
+        if board.driver:
+            return Window(board, load_card=self.open_card)
+        return Window(board, end_session=self.end_session if Bench.library.is_file() else None)
+
+    def _shutdown(self):
+        self.window.board.stack.close()
+
+    def _replace(self, board):
+        prior = self.window
+        try:
+            current = self._window(board)
+            current.resize(prior.size())
+            current.show_ports.setChecked(prior.show_ports.isChecked())
+            current.show_remote.setChecked(prior.show_remote.isChecked())
+            current.show()
+            current.raise_()
+            current.activateWindow()
+        except BaseException:
+            board.stack.close()
+            raise
+        self.window = current
+        prior.close()
+        prior.board.stack.close()
+        prior.deleteLater()
+
+    def open_card(self, paths=()):
         bench = self.window
+        if not bench.board.driver:
+            return
         bench.timer.stop()
         bench.keys.cancel()
         bench.remote.update_state(None)
-        dialog = CardDialog(bench, self.programs)
+        dialog = CardDialog(bench, self.programs, paths)
         try:
-            if dialog.exec() != QDialog.Accepted:
-                return
-            guest = dialog.guest
-            self.lifetime.callback(guest.stack.close)
-            self.window = Window(guest)
-            self.window.resize(bench.size())
-            self.window.show_ports.setChecked(bench.show_ports.isChecked())
-            self.window.show_remote.setChecked(bench.show_remote.isChecked())
-            self.window.show()
-            self.window.raise_()
-            self.window.activateWindow()
-            bench.close()
-            bench.board.stack.close()
-            bench.deleteLater()
+            if dialog.exec() == QDialog.Accepted:
+                self._replace(dialog.guest)
         finally:
             dialog.deleteLater()
-            if self.window is bench and bench.isVisible():
+            if self.window is bench and bench.isVisible() and not bench.board.error:
                 bench.timer.start()
+
+    def end_session(self):
+        guest = self.window.board
+        if guest.driver:
+            return
+        scope = ExitStack()
+        try:
+            ports = cables.Cables(tuple(guest.cables.devices), tuple(guest.cables.audio))
+            sensor = light.light_status(guest.video) if not guest.error else None
+            bench = Bench(scope, ports, sensor["level"] if sensor else None, model=guest.model)
+            self._replace(bench)
+        except (OSError, ValueError, RuntimeError) as exc:
+            scope.close()
+            self.window.activity.setText(f"Could not open hardware bench. {exc}")

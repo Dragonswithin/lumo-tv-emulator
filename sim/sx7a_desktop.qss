@@ -5,6 +5,12 @@ QWidget {
     font-size: 13px;
 }
 QWidget#desktop, QDialog#files { background-color: #0c1016; }
+QDialog#files QFrame#entry {
+    background-color: #141d28; border: 1px solid #2b394b; border-radius: 12px;
+}
+QDialog#files QFrame#entry QComboBox, QDialog#files QFrame#entry QPushButton {
+    min-height: 30px; font-size: 12px;
+}
 QDialog#files QLineEdit {
     background: #192330; border: 1px solid #344253;
     padding: 0 10px; border-radius: 8px; min-height: 36px;

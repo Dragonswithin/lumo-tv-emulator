@@ -185,9 +185,11 @@ def exercise(board, window):
     print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
 
 
-def through_picker(lifetime, app, programs, card):
-    from PySide6.QtCore import QTimer
+def through_picker(lifetime, app, programs, card, package=None):
+    from PySide6.QtCore import QMimeData, QPointF, QTimer, Qt, QUrl
+    from PySide6.QtGui import QDropEvent
     from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog
     from sim.board import Bench
     from sim.launcher import CardDialog, Session
 
@@ -209,6 +211,12 @@ def through_picker(lifetime, app, programs, card):
     assert audio == 1 and audio == bench.cables.audio[0]
     errors = []
 
+    def name_file():
+        prompt = app.activeModalWidget()
+        if isinstance(prompt, QInputDialog):
+            prompt.setTextValue("Example card")
+            prompt.accept()
+
     def choose(cancel):
         dialog = app.activeModalWidget()
         try:
@@ -221,6 +229,25 @@ def through_picker(lifetime, app, programs, card):
                 assert "Clang" in dialog.note.text() and not dialog.start.isEnabled()
                 assert dialog.guest is None and dialog.example.isEnabled()
                 dialog.example.click()
+            elif package:
+                dialog.choose_paths([package])
+                assert not dialog.start.isEnabled() and "needs" in dialog.note.text()
+                data = QMimeData()
+                data.setUrls([QUrl.fromLocalFile(str(p)) for p in (package, card)])
+                drop = QDropEvent(QPointF(10, 20), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+                dialog.dropEvent(drop)
+                assert drop.isAccepted() and dialog.start.isEnabled()
+                assert dialog.base.location() == card and dialog.update_slot.location() == package
+                QTimer.singleShot(50, name_file)
+                dialog.base.save.click()
+                assert dialog.base.saved.currentText() == "Example card"
+                dialog.path.clear()
+                dialog.base.saved.setCurrentIndex(1)
+                dialog.base.saved.activated.emit(1)
+                assert dialog.base.location() == card
+                dialog.base.forget.click()
+                assert not dialog.library.entries() and card.is_file()
+                dialog.start.click()
             else:
                 dialog.path.setText(str(card))
                 if cancel:
@@ -233,7 +260,7 @@ def through_picker(lifetime, app, programs, card):
             if dialog:
                 dialog.reject()
 
-    for cancel in ((False,) if card is None else (True, False)):
+    for cancel in ((False,) if card is None or package else (True, False)):
         QTimer.singleShot(100, lambda cancel=cancel: choose(cancel))
         first.open_card.click()
         if errors:
@@ -248,12 +275,13 @@ def through_picker(lifetime, app, programs, card):
     assert board.cables.devices[0] == word == window.inputs.source(0).word
     assert board.cables.audio[0] == audio == window.inputs.source(0).audio.currentData()
     assert light.light_status(board.video)["level"] == 1234
-    scene = "Missing compiler, CPU demo" if card is None else "Cancel, gzip card"
+    scene = ("ZIP card, library and update" if package else
+             "Missing compiler, CPU demo" if card is None else "Cancel, gzip card")
     print(f"PASS  {scene}, clock, HDMI settings and light sensor handoff", flush=True)
-    return board, window
+    return session
 
 
-def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False):
+def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -267,9 +295,15 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 shutil.copyfileobj(src, dest, machine.COPY_CHUNK)
             card.unlink()
             card = packed
+        if library:
+            packed = work / "test card.zip"
+            with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                archive.write(card, "example.img")
+            card.unlink()
+            card = packed
         before = card.stat() if card else None
         package = None
-        if update:
+        if update or library:
             package = work / "synthetic.zip"
             with zipfile.ZipFile(package, "w") as archive:
                 archive.writestr("demo.utv", b"USB storage test")
@@ -278,8 +312,11 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
         from sim.desktop import Window, application
         app = application()
         with contextlib.ExitStack() as stack:
-            if picker or example:
-                board, window = through_picker(stack, app, programs, card)
+            session = None
+            if picker or example or library:
+                session = through_picker(stack, app, programs, card, package)
+                window = session.window
+                board = window.board
             else:
                 board = machine.Machine(stack, card, programs=programs, update=package)
                 window = Window(board)
@@ -289,8 +326,16 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window.activateWindow()
             try:
                 exercise(board, window)
+                if session:
+                    window.end_session.click()
+                    assert session.window is not window and session.window.board.driver
+                    assert session.window.isVisible() and session.window.timer.isActive()
+                    assert all(task.poll() is not None for task in board.tasks.values())
+                    assert session.window.board.cables.devices == board.cables.devices
+                    assert light.light_status(session.window.board.video)["level"] == 1234
+                    print("PASS  End session restored the bench and stopped all processors", flush=True)
             finally:
-                window.close()
+                (session.window if session else window).close()
                 app.processEvents()
         assert all(task.poll() is not None for task in board.tasks.values())
         if card:
@@ -304,5 +349,6 @@ if __name__ == "__main__":
     variant.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
     variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
     variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
+    variant.add_argument("--library", action="store_true", help="Load a zipped full card and a USB update together")
     args = parser.parse_args()
-    main(picker=args.picker, example=args.demo, update=args.usb)
+    main(picker=args.picker, example=args.demo, update=args.usb, library=args.library)

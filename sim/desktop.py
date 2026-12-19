@@ -18,6 +18,13 @@ TITLE = "Lumo TV Emulator"
 APP_ID = "org.lumotv.Emulator.Public"
 
 
+def local_files(event):
+    urls = event.mimeData().urls()
+    if 1 <= len(urls) <= 2 and all(url.isLocalFile() and not url.host() for url in urls):
+        return [url.toLocalFile() for url in urls]
+    return []
+
+
 def application():
     app = QApplication([TITLE])
     app.setStyle("Fusion")
@@ -215,7 +222,7 @@ class Inputs(QFrame):
 
 
 class Window(QMainWindow):
-    def __init__(self, board, *, load_card=None):
+    def __init__(self, board, *, load_card=None, end_session=None):
         super().__init__()
         self.board = board
         self.current = None
@@ -246,10 +253,19 @@ class Window(QMainWindow):
         restyle(self.mode, "on", True)
         header.addWidget(self.mode)
         self.open_card = None
+        self.end_session = None
+        self.load_card = load_card
         if load_card is not None:
-            self.open_card = button("Boot card…", "folder")
-            self.open_card.clicked.connect(load_card)
+            self.setAcceptDrops(True)
+            self.open_card = button("Firmware…", "folder")
+            self.open_card.setToolTip("Choose a base card, add an optional USB update or run the CPU demo.")
+            self.open_card.clicked.connect(lambda: load_card())
             header.addWidget(self.open_card)
+        if end_session is not None:
+            self.end_session = button("End session")
+            self.end_session.setToolTip("Discard the temporary card and return to the hardware bench.")
+            self.end_session.clicked.connect(end_session)
+            header.addWidget(self.end_session)
         self.show_ports = button("Ports", "ports")
         self.show_remote = button("Remote", "remote")
         for obj in (self.show_ports, self.show_remote):
@@ -300,6 +316,15 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start()
         self.tick()
+
+    def dragEnterEvent(self, event):
+        if self.load_card and local_files(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if self.load_card and (paths := local_files(event)):
+            event.acceptProposedAction()
+            QTimer.singleShot(0, lambda: self.load_card(paths))
 
     def expand(self):
         if self.expanded is not None:

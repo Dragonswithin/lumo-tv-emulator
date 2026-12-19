@@ -2,11 +2,26 @@
 
 [Project page](https://lumotv.org/emulator/) · [Build guide](docs/BUILD.md) · [Hardware coverage](docs/HARDWARE.md)
 
-Explore the hardware of a VIZIO M60-D1 on a Linux desktop. Connect a
-virtual HDMI source, inspect a test pattern at native resolution, send
-infrared keys and hold combinations of the TV’s rear buttons.
+Lumo TV Emulator is an open-source TV hardware emulator for Linux.
+Try virtual inputs, use an infrared remote and run your own compatible
+firmware without connecting a physical television.
+
+We're building one app for TVs from different manufacturers. Each model
+has a hardware profile that describes its board, storage and connections.
+The [firmware library](#bring-your-own-firmware) keeps your files organized
+by model, so you can try different releases on the same virtual TV.
 
 ![The hardware bench showing a generated test chart, rear buttons and the virtual infrared remote](docs/hardware-bench.png)
+
+## Supported TVs
+
+| Manufacturer | Model | Board | Status |
+| --- | --- | --- | --- |
+| VIZIO | M60-D1 | SX7A 488 | Hardware bench and CPU demo available. [Firmware boot is experimental](docs/HARDWARE.md#local-boot-observations). |
+
+This is the first supported TV. More brands and models are planned.
+See [adding a TV model](docs/HARDWARE.md#adding-a-tv-model) for how to
+contribute hardware support.
 
 ## Try it without firmware
 
@@ -41,10 +56,15 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
 ## Bring your own firmware
 
-**VIZIO M60-D1** is the first supported model. Choose the TV separately
-from its firmware. There is no list of permitted firmware versions.
-The emulator can use a complete eMMC image in raw, gzip or ZIP form.
-A USB update needs a compatible base installation.
+1. Select your TV and open **Firmware…**. Drop your files on the bench
+   or browse for them. **Save…** remembers a name and path on your PC.
+2. Choose a complete card as your **Base card**. The first model takes
+   a raw, gzip or ZIP image. You can try any release built for that hardware.
+3. For a retail update, add the ZIP or UTV as a **USB update** alongside
+   the compatible base card. The guest decides whether to install it.
+4. With the [CPU engines](docs/BUILD.md#cpu-engines) installed, choose
+   **Boot card** or **Boot with USB**. **End session** discards the
+   working copy and returns to the bench.
 
 To identify a file without starting the TV, use
 
@@ -57,13 +77,13 @@ the difference between a card and an update, and what gets checked.
 
 ## CPU emulation
 
-The optional build combines four ARM Cortex-A9 cores and two MIPS media
+The first hardware profile combines four ARM Cortex-A9 cores and two MIPS media
 processors in QEMU with a C52 controller in uCsim. It can attempt a cold
 boot from a compatible card you have the right to use. The original file
 stays read-only. Closing the app discards the working copy.
 
 After [building the engines](docs/BUILD.md#cpu-engines), choose
-**Boot card…** on the bench. You can select the guest speed and keep
+**Firmware…** on the bench. You can select the guest speed and keep
 your current virtual connections.
 
 - **Run CPU demo** boots an [original program](demo/) without a TV
@@ -102,5 +122,5 @@ and the relevant [device checks](docs/BUILD.md#tests) for your change.
 Original work is licensed under [GPL-2.0-or-later](LICENSE). Upstream components
 retain their own terms. See [licensing and attribution](NOTICE.md).
 
-This is an independent emulator. VIZIO and the named services are unaffiliated
-with the project.
+This is an independent project. The manufacturers and services mentioned
+here are unaffiliated with Lumo TV Emulator.

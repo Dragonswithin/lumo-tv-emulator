@@ -1,6 +1,7 @@
 # Hardware coverage
 
-One board is targeted, the SX7A 488 configuration of the VIZIO M60-D1.
+The emulator uses a shared desktop and a registry of TV hardware profiles.
+The first profile models the SX7A 488 board of the VIZIO M60-D1.
 Register behavior is an approximation. A guest request or a positive result
 from the synthetic driver is insufficient evidence of physical TV support.
 
@@ -85,6 +86,26 @@ The initial disk state and service configuration differed. These runs
 cannot isolate the cause of the stock startup delay. Neither image is
 distributed. Use `make check-boot` for the reproducible CPU and scanout
 check with generated graphics.
+
+## Adding a TV model
+
+The [model registry](../sim/profile.py) connects a TV name to its hardware
+backend, eMMC layout, external USB buses and update format. Firmware
+versions belong in the user's library. A new version for the same board
+does not need its own profile.
+
+1. Identify the manufacturer, model, board revision and actual components.
+   Record which details are measured and which are estimates. Keep serial
+   numbers, identifiers, device data and firmware out of submissions.
+2. Match the boot path and device models to the board. Reuse a backend
+   only where the processor, memory map and peripherals agree. Provide
+   separate support for different hardware.
+3. Test with original synthetic images and observable results. Check a
+   cold start, display, controls, standby, wake and removable media
+   independently. Document unsupported functions.
+4. Register the model, add it to the supported TV table and describe its
+   compatible image layouts. Keep the desktop, installer and firmware
+   library shared across models.
 
 ## Implementation
 
