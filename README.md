@@ -1,6 +1,6 @@
 # Lumo TV Emulator
 
-[Project page](https://lumotv.org/emulator/) · [Build guide](docs/BUILD.md) · [Hardware coverage](docs/HARDWARE.md)
+[Project page](https://lumotv.org/emulator/) · [Build guide](docs/BUILD.md) · [Hardware coverage](docs/HARDWARE.md) · [Roadmap](docs/ROADMAP.md)
 
 Lumo TV Emulator is an open-source TV hardware emulator for Linux.
 Try virtual inputs, use an infrared remote and run your own compatible

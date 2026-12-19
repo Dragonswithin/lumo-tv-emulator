@@ -16,6 +16,7 @@
 !/docs/hardware-bench.png
 !/docs/BUILD.md
 !/docs/HARDWARE.md
+!/docs/ROADMAP.md
 !/hardware/
 !/hardware/lumo-*.c
 !/hardware/lab-hevc.c
