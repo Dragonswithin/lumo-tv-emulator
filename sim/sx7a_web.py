@@ -15,7 +15,6 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from . import sx7a_handset as handset, sx7a_remote
 
 BUTTON = {value: name for name, value in sx7a_remote.COMMANDS.items()}
-PREFERENCES = "remote/M60-D1"
 MAX_TEXT = 200
 
 
@@ -26,8 +25,9 @@ class Bridge(QObject):
     pressed = Signal(str)
     notice = Signal(str)
 
-    def __init__(self, parent):
+    def __init__(self, parent, model):
         super().__init__(parent)
+        self.preferences_key = f"remote/{model.code}"
         self.remote = self.pulse = None
         self.state = {}
         self.data = {}
@@ -44,7 +44,7 @@ class Bridge(QObject):
     def setup(self):
         config = QSettings("LumoTV", "EmulatorPublic")
         try:
-            prefs = handset.preferences(config.value(PREFERENCES, "", type=str))
+            prefs = handset.preferences(config.value(self.preferences_key, "", type=str))
         except (TypeError, ValueError, RecursionError):
             prefs = handset.DEFAULTS
         return json.dumps(dict(inputs=handset.INPUTS, apps=handset.APPS,
@@ -58,7 +58,7 @@ class Bridge(QObject):
         except (ValueError, RecursionError):
             return False
         config = QSettings("LumoTV", "EmulatorPublic")
-        config.setValue(PREFERENCES, json.dumps(prefs))
+        config.setValue(self.preferences_key, json.dumps(prefs))
         config.sync()
         return config.status() == QSettings.NoError
 
@@ -174,7 +174,7 @@ class WebRemote(QWebEngineView):
                        attr.LocalContentCanAccessFileUrls, attr.LocalContentCanAccessRemoteUrls,
                        attr.NavigateOnDropEnabled):
             page.settings().setAttribute(option, False)
-        self.bridge = Bridge(self)
+        self.bridge = Bridge(self, parent.board.model)
         self.channel = QWebChannel(self)
         self.channel.registerObject("remote", self.bridge)
         page.setWebChannel(self.channel)

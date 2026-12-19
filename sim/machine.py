@@ -3,21 +3,18 @@
 
 import contextlib
 import fcntl
-import gzip
 import hashlib
 import os
 from pathlib import Path
 import shutil
-import stat
 import tempfile
-import zlib
 
-from . import light, media, process, profile, sx7_controller as controller
+from . import firmware, light, media, process, profile, sx7_controller as controller
 from .board import Board
 from .isolated import sandbox
 from .sx7b_display import converter_output, graphics_activity, scanout_map
 
-CARD_BYTES = (3_866_624 + 2 * 2_048 + 512) * 1024
+CARD_BYTES = profile.DEFAULT.card_bytes
 COPY_CHUNK = 4 * profile.MIB
 CLOCK_DIVISORS = (1, 2, 4, 6, 8, 16)  # hardware/lumo-clock.h
 PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
@@ -36,12 +33,12 @@ def engines(folder=PROGRAMS):
     return binaries
 
 
-def _stream_card(reader, session, progress):
+def _stream_card(reader, session, total, progress):
     """Bound even a compressed input to one card. Leave whole empty chunks sparse."""
-    zeros = bytes(min(COPY_CHUNK, CARD_BYTES))
+    zeros = bytes(min(COPY_CHUNK, total))
     copied = 0
-    while copied < CARD_BYTES:
-        size = min(CARD_BYTES - copied, COPY_CHUNK)
+    while copied < total:
+        size = min(COPY_CHUNK, total - copied)
         block = reader.read(size)
         if len(block) != size:
             raise ValueError("Incomplete virtual card")
@@ -50,56 +47,39 @@ def _stream_card(reader, session, progress):
         elif session.write(block) != size:
             raise OSError("Incomplete virtual card copy")
         copied += size
-        if progress and copied < CARD_BYTES:
-            progress(copied, CARD_BYTES)
-    if reader.read(1):  # Also forces gzip footer and CRC verification.
+        if progress and copied < total:
+            progress(copied, total)
+    if reader.read(1):  # Also forces footer and CRC verification.
         raise ValueError("Virtual card exceeds the supported size")
-    session.truncate(CARD_BYTES)
+    session.truncate(total)
 
 
-def copy_card(stack, path, *, progress=None):
+def copy_card(stack, path, *, model=profile.DEFAULT, progress=None):
     """Make an unlinked writable copy on disk. Never pass the input fd to QEMU."""
-    message = f"Choose a regular {CARD_BYTES:,}-byte M60-D1 card file or its gzip copy"
-    compressed = Path(path).suffix.lower() == ".gz"
-    info = os.lstat(path)
-    valid_size = info.st_size >= 18 if compressed else info.st_size == CARD_BYTES
-    if not stat.S_ISREG(info.st_mode) or not valid_size:
-        raise ValueError(message)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb", buffering=0) as source:
-        opened = os.fstat(fd)
-        if not os.path.samestat(info, opened) or opened.st_size != info.st_size:
-            raise ValueError(message)
-        if compressed and (os.pread(fd, 3, 0) != b"\x1f\x8b\x08" or
-                           os.pread(fd, 4, opened.st_size - 4) != CARD_BYTES.to_bytes(4, "little")):
-            raise ValueError(message)
+    total = model.card_bytes
+    with firmware.open_image(path, model) as (info, reader):
+        if info.update:
+            raise ValueError("A USB update needs a compatible base card. Select a full image to boot.")
         if progress:
-            progress(0, CARD_BYTES)
+            progress(0, total)
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         session = stack.enter_context(tempfile.TemporaryFile(dir=directory, buffering=0))
         cloned = False
-        if not compressed:
+        if info.format == "raw":
             try:
-                fcntl.ioctl(session.fileno(), getattr(fcntl, "FICLONE", 0x40049409), fd)
+                fcntl.ioctl(session.fileno(), getattr(fcntl, "FICLONE", 0x40049409), reader.fileno())
                 cloned = True
             except OSError:
                 session.truncate(0)
                 session.seek(0)
         if not cloned:
-            if shutil.disk_usage(directory).free < CARD_BYTES:
-                raise OSError("Allow at least 4 GB of free space in /var/tmp")
-            try:
-                with (gzip.GzipFile(fileobj=source, mode="rb") if compressed
-                      else contextlib.nullcontext(source)) as reader:
-                    _stream_card(reader, session, progress)
-            except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-                raise ValueError("Invalid or incomplete gzip card") from exc
+            if shutil.disk_usage(directory).free < total:
+                raise OSError(f"Allow at least {total:,} bytes of free space in /var/tmp")
+            _stream_card(reader, session, total, progress)
         if progress:
-            progress(CARD_BYTES, CARD_BYTES)
-        final = os.fstat(fd)
-        if (os.fstat(session.fileno()).st_size != CARD_BYTES or final.st_size != opened.st_size
-                or final.st_mtime_ns != opened.st_mtime_ns or final.st_ctime_ns != opened.st_ctime_ns):
-            raise OSError("The source card changed while being copied")
+            progress(total, total)
+        if os.fstat(session.fileno()).st_size != total:
+            raise OSError("Incorrect disposable card size")
         session.seek(0)
         return session.fileno()
 
@@ -124,13 +104,14 @@ class Machine(Board):
     """Follow guest releases and the always-on controller's power events."""
 
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
-                 clock_divisor=1, copy_progress=None):
+                 clock_divisor=1, copy_progress=None, model=profile.DEFAULT):
         if type(clock_divisor) is not int or clock_divisor not in CLOCK_DIVISORS:
             raise ValueError("Unsupported guest clock divisor")
+        self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
-        self.card = copy_card(stack, path, progress=copy_progress)
-        super().__init__(stack, connections, level)
+        self.card = copy_card(stack, path, model=model, progress=copy_progress)
+        super().__init__(stack, connections, level, model=model)
         self.ram = self.disk("sx7ram", process.RAM_MIB)
         self.scanout_pages = stack.enter_context(scanout_map(self.ram))
         self.lan = self.disk("sx7lan", 1)

@@ -39,12 +39,28 @@ run `make preview` in a clean checkout. The archive includes the bench
 and its source. It requires Python and PySide6 on the destination PC.
 See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
+## Bring your own firmware
+
+**VIZIO M60-D1** is the first supported model. Choose the TV separately
+from its firmware. There is no list of permitted firmware versions.
+The emulator can use a complete eMMC image in raw, gzip or ZIP form.
+A USB update needs a compatible base installation.
+
+To identify a file without starting the TV, use
+
+```sh
+python3 -B -m sim --model M60-D1 --check-firmware path/to/firmware.zip
+```
+
+See the [firmware guide](docs/BUILD.md#local-guest) for the layout,
+the difference between a card and an update, and what gets checked.
+
 ## CPU emulation
 
 The optional build combines four ARM Cortex-A9 cores and two MIPS media
 processors in QEMU with a C52 controller in uCsim. It can attempt a cold
-boot from a compatible raw or gzip-compressed card you have the right to use. The original
-file stays read-only. Closing the app discards the working copy.
+boot from a compatible card you have the right to use. The original file
+stays read-only. Closing the app discards the working copy.
 
 After [building the engines](docs/BUILD.md#cpu-engines), choose
 **Boot card…** on the bench. You can select the guest speed and keep

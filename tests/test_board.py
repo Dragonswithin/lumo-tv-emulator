@@ -2,6 +2,7 @@
 """In-process, synthetic hardware checks. No guest or wall-clock waits."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 import gzip
 import os
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sim.board import Bench, cables, ir, keys, light, signals
-from sim import machine, media, sx7_controller as controller, sx7a_handset as handset
+from sim import machine, media, profile, sx7_controller as controller, sx7a_handset as handset
 
 
 class Devices(unittest.TestCase):
@@ -126,6 +127,9 @@ class Storage(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.")))
 
+    def geometry(self, size):
+        return replace(profile.DEFAULT, regions=(("user", size),))
+
     def test_reject_media(self):
         source = self.folder / "source"
         source.write_bytes(b"short")
@@ -138,8 +142,8 @@ class Storage(unittest.TestCase):
     def test_disposable_copy(self):
         source = self.folder / "card"
         source.write_bytes(b"demo")
-        with patch.object(machine, "CARD_BYTES", 4), ExitStack() as stack:
-            fd = machine.copy_card(stack, source)
+        with ExitStack() as stack:
+            fd = machine.copy_card(stack, source, model=self.geometry(4))
             self.assertEqual(os.pread(fd, 4, 0), b"demo")
             os.pwrite(fd, b"test", 0)
             self.assertEqual(os.fstat(fd).st_nlink, 0)
@@ -153,7 +157,8 @@ class Storage(unittest.TestCase):
             steps = []
             with (self.subTest(name=name), ExitStack() as stack, patch.object(machine, "CARD_BYTES", len(image)),
                   patch.object(machine, "COPY_CHUNK", 4), patch.object(machine.fcntl, "ioctl", side_effect=OSError)):
-                fd = machine.copy_card(stack, source, progress=lambda done, total: steps.append((done, total)))
+                fd = machine.copy_card(stack, source, model=self.geometry(len(image)),
+                                       progress=lambda done, total: steps.append((done, total)))
                 self.assertEqual(os.read(fd, 14), image)
                 self.assertEqual(os.fstat(fd).st_nlink, 0)
                 self.assertEqual(steps, [(n, 13) for n in (0, 4, 8, 12, 13)])
@@ -169,9 +174,8 @@ class Storage(unittest.TestCase):
                  data + data, data[:-10] + data[-4:]]
         for item in cases:
             source.write_bytes(item)
-            with (self.subTest(size=len(item)), patch.object(machine, "CARD_BYTES", 4),
-                  self.assertRaises(ValueError), ExitStack() as stack):
-                machine.copy_card(stack, source)
+            with (self.subTest(size=len(item)), self.assertRaises(ValueError), ExitStack() as stack):
+                machine.copy_card(stack, source, model=self.geometry(4))
 
     def test_cancel_or_source_change_prevents_boot(self):
         source = self.folder / "card.gz"
@@ -186,12 +190,12 @@ class Storage(unittest.TestCase):
             if done == total:
                 source.write_bytes(archive + b"!")
 
-        with patch.object(machine, "CARD_BYTES", 7), patch.object(machine, "COPY_CHUNK", 4):
+        with patch.object(machine, "COPY_CHUNK", 4):
             with self.assertRaises(InterruptedError), ExitStack() as stack:
-                machine.copy_card(stack, source, progress=stop)
+                machine.copy_card(stack, source, model=self.geometry(7), progress=stop)
             self.assertEqual(source.read_bytes(), archive)
             with self.assertRaisesRegex(OSError, "changed"), ExitStack() as stack:
-                machine.copy_card(stack, source, progress=change)
+                machine.copy_card(stack, source, model=self.geometry(7), progress=change)
 
     def test_controller_release(self):
         with media.trial_disk("sx7mcu", 1024 * 1024) as link:

@@ -125,7 +125,7 @@ class Panel(QWidget):
 
     expand = Signal()
 
-    def __init__(self):
+    def __init__(self, model=profile.DEFAULT):
         super().__init__()
         self.setMinimumSize(420, 236)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -141,7 +141,7 @@ class Panel(QWidget):
         self.color = None
         self.slate = None
         self.screen_off = False
-        self.message("Ready to start", f"VIZIO {profile.MODEL}    ·    SX7A")
+        self.message("Ready to start", f"{model.title}    ·    {model.board}")
 
     def message(self, title, detail):
         self.set_pattern(None)

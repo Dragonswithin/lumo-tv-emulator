@@ -18,18 +18,19 @@ class CardDialog(QDialog):
         self.programs = programs
         self.guest = None
         self.loading = self.cancelled = False
-        self.setWindowTitle("Boot the M60-D1")
+        heading = f"Boot the {self.bench.model.code}"
+        self.setWindowTitle(heading)
         self.setObjectName("files")
         self.setMinimumWidth(490)
         box = layout(self, margins=(20, 20, 20, 20), gap=11)
-        box.addWidget(label("Boot the M60-D1", "brand"))
+        box.addWidget(label(heading, "brand"))
         note = label("Run the CPU demo without TV files or choose a trusted, nonpersonal card. "
                      "The TV stays offline. Closing the window discards the working copy.", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         row = layout(None, True, gap=8)
         self.path = QLineEdit()
-        self.path.setPlaceholderText("Raw card or gzip file")
+        self.path.setPlaceholderText("Raw, gzip or ZIP card")
         self.path.setAccessibleName("Virtual card file")
         row.addWidget(self.path, 1)
         self.browse = button("Browse…", "folder")
@@ -73,7 +74,7 @@ class CardDialog(QDialog):
 
     def choose(self):
         name, _ = QFileDialog.getOpenFileName(self, "Choose a virtual TV card", "",
-                                               "TV cards (*.img *.raw *.gz);;All files (*)",
+                                               "TV cards (*.img *.raw *.gz *.zip);;All files (*)",
                                                options=QFileDialog.DontResolveSymlinks)
         if name:
             self.path.setText(name)
@@ -111,7 +112,7 @@ class CardDialog(QDialog):
                 ports = cables.Cables(tuple(self.bench.cables.devices), tuple(self.bench.cables.audio))
                 if sensor := light.light_status(self.bench.video):
                     level = sensor["level"]
-            options = dict(connections=ports, level=level, programs=self.programs,
+            options = dict(connections=ports, level=level, programs=self.programs, model=self.bench.model,
                            clock_divisor=self.speed.currentData(), copy_progress=self.progress)
             if example:
                 self.guest = demo.Demo(trial, **options)

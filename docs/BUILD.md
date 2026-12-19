@@ -151,10 +151,23 @@ Use only a trusted, nonpersonal image you are entitled to run. The CPU
 launcher expects a regular file with 3,964,141,568 uncompressed bytes
 in the virtual eMMC layout, in order of boot area 0 (2 MiB), boot area 1
 (2 MiB), RPMB space (512 KiB) and user area (3,866,624 KiB).
-A vendor update package cannot be used as a raw card.
-Files ending in `.gz` must contain a gzip copy of one full card. The
-launcher checks the expanded size and gzip checksum before starting any
-processors. It streams directly into the disposable session file.
+The [model registry](../sim/profile.py) defines this order and size for
+the M60-D1. The selected model also identifies the board backend, USB
+sockets and update format. Each new model requires working device and
+boot support in addition to its registry entry.
+
+Choose a raw card, a gzip copy of one card, or a ZIP with a single
+full-size card member. ZIP members can be stored or deflated.
+The launcher streams the card into the disposable session file and
+checks the expanded size and archive checksum before booting.
+It never extracts an archive tree.
+
+`python3 -B -m sim --model M60-D1 --check-firmware FILE` is a quick
+layout check. It reads headers and a small update selector if present.
+It also identifies a UTV file or a ZIP containing one UTV update.
+A retail update requires an already bootable, compatible base card.
+The selected TV determines the expected layout. No filename or size
+check can prove that a particular build belongs to that TV or will run.
 
 With the engines built, open `make run` and choose **Boot card…**.
 The dialog starts at half speed. The connected cables, source timings,

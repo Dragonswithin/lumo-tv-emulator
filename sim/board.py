@@ -25,7 +25,8 @@ class Board:
     screen_off = False
     cover = None
 
-    def __init__(self, stack, connections=None, level=None):
+    def __init__(self, stack, connections=None, level=None, *, model=profile.DEFAULT):
+        self.model = profile.require_sx7a(model)
         self.stack = stack
         self.bus = self.disk("sx7io", 256)
         self.video = self.disk("sx7video", 1)
@@ -81,10 +82,10 @@ class Bench(Board):
     display = True
     library = profile.PROJECT / "build" / "bench.so"
 
-    def __init__(self, stack, connections=None, level=None, library=None):
+    def __init__(self, stack, connections=None, level=None, library=None, *, model=profile.DEFAULT):
         if connections is None:
             connections = cables.Cables((signals.DEFAULT,) + cables.EMPTY[1:])
-        super().__init__(stack, connections, level)
+        super().__init__(stack, connections, level, model=model)
         self.lib = lib = ct.CDLL(str(library or self.library))
         lib.bench_new.argtypes = (ct.c_void_p,) * 4
         lib.bench_new.restype = ct.c_void_p
