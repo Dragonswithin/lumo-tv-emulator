@@ -56,6 +56,7 @@ class Signals(unittest.TestCase):
     def test_controls(self):
         amp = dict(master=48, channels=[48, 48], trim="complete", soft_mute=0, shutdown=False, blocked=0)
         self.assertEqual(pcm.levels(amp), ((1, 1), .25))
+        self.assertAlmostEqual(pcm.levels(dict(amp, fine=3))[1], .25 * 10 ** (.375 / 20))
         self.assertIsNone(pcm.levels(None))
         for case in (dict(shutdown=True), dict(trim="busy"), dict(trim="idle"), dict(blocked=3),
                      dict(master=255), dict(master=207), dict(channels=[255, 255]), dict(soft_mute=3)):

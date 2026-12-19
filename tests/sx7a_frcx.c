@@ -43,7 +43,8 @@ static void qemu_set_irq(unsigned index, bool asserted)
 
 #include "../hardware/lumo-i2c.h"
 _Static_assert(SX7A_FRC_CAPS + sizeof(SX7DdcReport) == SX7A_RX_STEREO(0), "HDMI 5 EDID boundary");
-_Static_assert(LIGHT_LAST + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= I2C_MISSING, "TAS report boundary");
+_Static_assert(LIGHT_LAST + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= TAS_CONFIG &&
+               TAS_CONFIG + 4 <= 0x6600 && 0x6600 <= I2C_MISSING, "TAS report boundary");
 _Static_assert(SX7A_HARNESS_END <= I2C_MISSING && I2C_MISSING_END == sizeof(board.video),
                "I2C counter page overlaps the connector observations or exceeds video");
 
@@ -240,8 +241,10 @@ static void test_amp(void)
     run(AMP_START, I2C_DONE | I2C_NACK);
     assert(!a->initialized);
     assert(!sx7_get(board.video, TAS_CONTROL, 4));
+    assert(!sx7_get(board.video, TAS_CONFIG, 4));
     assert(read_amp(1) == 0x70 && read_amp(7) == 0xff);
     assert(sx7_get(board.video, TAS_CONTROL, 4) == 0xb43030ff);
+    assert(sx7_get(board.video, TAS_CONFIG, 4) == 0x80010005);
     select_amp(1);
     post(8, 0);
     run(AMP_START, I2C_DONE);
@@ -267,6 +270,22 @@ static void test_amp(void)
     assert(read_amp(6) == 3 && read_amp(7) == 0x45);
     assert(sx7_get(board.video, TAS_CONTROL, 4) == 0xf7303045);
     assert(sx7_get(board.video, 44, 4) == 1 && sx7_get(board.video, 48, 4) == 1);
+
+    /* An ignored fine setting still completes the transfer. Also check
+     * that a valid channel write before it is committed independently. */
+    select_amp(0x0a);
+    post(8, 0x82);
+    run(AMP_START, I2C_DONE);
+    run(AMP_STOP, I2C_ENDED);
+    assert((read_amp(0x0a) & 3) == 2 && sx7_get(board.video, 48, 4) == 2);
+    select_amp(9);
+    post(8, 0x31);
+    post(8, 0x03);
+    run(AMP_START, I2C_DONE);
+    run(AMP_STOP, I2C_ENDED);
+    assert(read_amp(9) == 0x31 && (read_amp(0x0a) & 3) == 2);
+    assert(sx7_get(board.video, 48, 4) == 3);
+    assert(sx7_get(board.video, TAS_CONFIG, 4) == 0x80010205);
 
     /* Two full filter sections and a truncated one, spanning two FIFOs. */
     select_amp(0x29);

@@ -47,7 +47,8 @@ static void sx7_put(uint8_t *cells, uint32_t addr, unsigned size, uint32_t word)
 #include "../hardware/lumo-frcx.h"
 #include "../hardware/lumo-video.h"
 #include "../hardware/lumo-light.h"
-#include "../hardware/lumo-tas5707.h"
+#include "../hardware/lumo-amp.h"
+#include "../hardware/lumo-amp-report.h"
 
 typedef struct {
     SX7Media display;
@@ -55,7 +56,9 @@ typedef struct {
     SX7Link *controller;
     SX7Infrared ir;
     SX7Light light;
-    TAS5707 amp;
+    SX7Amp amp;
+    bool trimmed;
+    uint8_t controls[3];
     uint32_t light_input, last_key, ir_edges;
     int64_t last_sample;
 } Bench;
@@ -76,9 +79,52 @@ static void sink(SX7Edid *caps)
     sx7a_edid(caps, edid);
 }
 
-static void amp_write(TAS5707 *a, unsigned reg, uint8_t value, int64_t now)
+/* Use the same subaddress, repeated START and FIFO path as the CPU
+ * board. The bench driver completes a transfer in one virtual tick. */
+static bool amp_registers(SX7Amp *a, uint8_t reg, uint8_t *bytes, unsigned count,
+                          bool read, int64_t now)
 {
-    tas5707_access(a, &reg, false, &value, 1, now);
+    amp_restart(a);
+    a->address = AMP_ADDRESS << 1;
+    amp_push(a, reg);
+    if (!read) {
+        for (unsigned i = 0; i < count; ++i) {
+            amp_push(a, bytes[i]);
+        }
+    }
+    a->command = AMP_START;
+    if (!amp_finish(a, now)) {
+        return false;
+    }
+    if (read) {
+        a->address |= 1;
+        a->receive = count;
+        a->command = AMP_START;
+        if (!amp_finish(a, now)) {
+            return false;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            bytes[i] = amp_pop(a);
+        }
+    }
+    a->command = AMP_STOP;
+    return amp_finish(a, now);
+}
+
+static void amplifier(Bench *b, int64_t now, unsigned level, bool mute)
+{
+    if (!b->trimmed) {
+        uint8_t status;
+        if (!amp_registers(&b->amp, 0x1b, &status, 1, true, now) || !(status & 0x40)) {
+            return;
+        }
+        b->trimmed = true;
+    }
+    uint8_t desired[] = {0, mute ? 3 : 0, level};
+    if (memcmp(desired, b->controls, sizeof(desired)) &&
+        amp_registers(&b->amp, 5, desired, sizeof(desired), false, now)) {
+        amp_registers(&b->amp, 5, b->controls, sizeof(b->controls), true, now);
+    }
 }
 
 Bench *bench_new(uint8_t *bus, uint8_t *video, SX7Link *link, uint32_t *pattern)
@@ -99,8 +145,12 @@ Bench *bench_new(uint8_t *bus, uint8_t *video, SX7Link *link, uint32_t *pattern)
     }
     sx7a_report_edid((SX7DdcReport *)(video + SX7A_FRC_CAPS), &b->converter.caps);
     sx7_put(video, SX7A_HDMI5_DISPLAY, 4, b->converter.caps.flags);
-    tas5707_init(&b->amp);
-    amp_write(&b->amp, 0x1b, 0, 0);
+    uint8_t trim = 0;
+    if (!amp_registers(&b->amp, 0x1b, &trim, 1, false, 0)) {
+        free(b);
+        return NULL;
+    }
+    b->controls[0] = 0x40; /* shutdown until the oscillator trim completes */
     return b;
 }
 
@@ -261,17 +311,8 @@ void bench_tick(Bench *b, int64_t now, unsigned port, unsigned level, unsigned m
     out[2] = b->ir_edges;
     sensor(b, now);
     out[3] = b->light_input;
-    tas5707_tick(&b->amp, now);
-    if (b->amp.regs[5][0] && !b->amp.trim_at) {
-        amp_write(&b->amp, 5, 0, now);
-    }
-    if (b->amp.regs[7][0] != level) {
-        amp_write(&b->amp, 7, level, now);
-    }
-    if (b->amp.regs[6][0] != (mute ? 3 : 0)) {
-        amp_write(&b->amp, 6, mute ? 3 : 0, now);
-    }
-    sx7_put(video, TAS_CONTROL, 4, tas5707_control(&b->amp));
+    amplifier(b, now, level, mute);
+    amp_report(&b->amp, video);
     uint32_t lines = sx7a_switch_lines(sx7_get(video, SX7A_CABLES, 4));
     sx7_put(video, SX7A_DDC_LINES, 4, 0xff0 | lines);
     sx7_put(m->registers, SX7A_RX_SELECT, 1, select[port]);

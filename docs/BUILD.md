@@ -227,9 +227,11 @@ While the diamond is visible, `--demo` also checks volume and mute.
 The C52 decodes infrared frames and samples the rear volume contacts
 on ADC channel 3. Each press changes the requested gain by 1 dB,
 with one step per contact. At the lowest gain another step down
-selects master mute. The ARM program waits for the
-TAS5707 oscillator trim, writes the controls over I²C and reads them
-back. The test compares this reply with the C52 mailbox, amplifier
+selects master mute. The ARM program waits for TAS5707 oscillator trim,
+sets fine gain to +0.25 dB and verifies that a write without the enable
+bit leaves it unchanged. It resets fine gain before enabling the outputs,
+writes the controls over I²C and reads them back. The test compares
+this reply with the C52 mailbox, amplifier
 registers and remote meter. Changing the level while muted keeps both
 channels muted. The meter scales the control value to 0–100.
 

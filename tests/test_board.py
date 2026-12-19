@@ -137,6 +137,48 @@ class Devices(unittest.TestCase):
                 self.assertEqual(data["audio"]["level"], max(0, round((208 - master) * 100 / 208)))
                 self.assertFalse(data["audio"]["muted"])
 
+    def test_amplifier_driver_waits_for_trim_and_reads_back_changes(self):
+        b = self.board
+        early = b.observe()["sockets"]["amplifier"]
+        self.assertTrue(early["shutdown"])
+        self.assertEqual((early["trim"], early["transfers"].trims, early["transfers"].volume),
+                         ("busy", 1, 0))
+        self.step()
+        data = b.observe()
+        amp = data["sockets"]["amplifier"]
+        self.assertEqual((amp["trim"], amp["serial"], amp["fine"], amp["slew"]), ("complete", 5, 0, 1))
+        counts = amp["transfers"]
+        self.assertEqual((counts.writes, counts.volume, counts.mute), (2, 1, 1))
+        self.assertEqual(counts.stops, counts.reads + counts.writes)
+        self.step()
+        self.assertEqual(b.observe()["sockets"]["amplifier"]["transfers"], counts)
+        b.action("volumeup")
+        b.action("mute")
+        self.step()
+        data = b.observe()
+        updated = data["sockets"]["amplifier"]["transfers"]
+        self.assertEqual((updated.reads, updated.writes, updated.stops),
+                         (counts.reads + 1, counts.writes + 1, counts.stops + 2))
+        lines = board_monitor.describe("amp", data, ())
+        for text in ("Master      0x2e · 1 dB", "Soft mute   Both", "Slew        1,024 steps",
+                     "Serial      I²S", "Word size   24 bits", "Gain writes   2", "Rejected      0"):
+            self.assertIn(text, lines)
+
+    def test_amplifier_legacy_and_reserved_settings(self):
+        b = self.board
+        self.step()
+        os.pwrite(b.video, bytes((0xcf, 0xff, 0x30, 0x81, 0, 0, 0, 0)), 0x6520)
+        data = b.observe()
+        lines = board_monitor.describe("amp", data, ())
+        self.assertIn("No configuration report", lines)
+        self.assertIn("Master      0xcf · Reserved", lines)
+        self.assertIn("Channel 1   0xff · Mute", lines)
+        self.assertIn("Soft mute   Channel 1", lines)
+        os.pwrite(b.video, bytes((9, 3, 4, 0x80)), 0x6524)
+        lines = board_monitor.describe("amp", b.observe(), ())
+        for text in ("Slew        Reserved", "Serial      Reserved", "Word size   —", "Fine gain   0.375 dB"):
+            self.assertIn(text, lines)
+
 
 class Clock(unittest.TestCase):
     def test_bad_divisor_before_media_access(self):

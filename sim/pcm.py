@@ -8,7 +8,7 @@ import os
 import struct
 
 from . import sx7a_cables as cables
-from .amp import LOWEST_GAIN
+from .amp import LOWEST_GAIN, gain
 
 REPORT = 0x10200
 HEADER = struct.Struct("<4I")  # channel and InfoFrame byte 2, IRQs, loop frames, Cause
@@ -106,12 +106,12 @@ def levels(amp):
     if not amp or amp["shutdown"] or amp["trim"] != "complete" or amp["master"] > LOWEST_GAIN:
         return None
     mute = amp["blocked"] | amp["soft_mute"]
-    left, right = (0 if mute & (1 << i) or value > LOWEST_GAIN else 10 ** ((48 - value) / 40)
+    left, right = (0 if mute & (1 << i) or value > LOWEST_GAIN else 10 ** (gain(value) / 20)
                    for i, value in enumerate(amp["channels"]))
     peak = max(left, right)
     if not peak:
         return None
-    master = 10 ** ((48 - amp["master"]) / 40)
+    master = 10 ** (gain(amp["master"], amp.get("fine", 0)) / 20)
     return (left / peak, right / peak), min(1, master * peak / 4)
 
 

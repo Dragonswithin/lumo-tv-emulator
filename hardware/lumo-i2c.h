@@ -21,6 +21,10 @@
 #define I2C_ENDED 2u
 #define I2C_NACK 4u
 
+#ifdef LUMO_SX7B_DRAW
+#include "lumo-amp-report.h"
+#endif
+
 #ifdef LUMO_SX7A_488
 #include "lumo-cadence.h"
 #include "lumo-video.h"
@@ -106,23 +110,7 @@ static void i2c_tick(SX7 *s, int64_t now)
                 SX7Amp *a = &s->amp;
                 uint8_t done = a->command == AMP_STOP ? I2C_ENDED : I2C_DONE;
                 bool ok = amp_finish(a, now);
-                sx7_put(s->video, 20, 4, a->writes);
-                sx7_put(s->video, 24, 4, a->reads);
-                sx7_put(s->video, 28, 4, a->stops);
-                sx7_put(s->video, 32, 4, a->rejected);
-#ifdef LUMO_SX7A_488
-                /* Host-only counts after the two plane flags, before the
-                 * first execution marker. No audio samples or coefficients. */
-                sx7_put(s->video, 40, 4, a->tas.trims);
-                sx7_put(s->video, 44, 4, a->tas.mute_writes);
-                sx7_put(s->video, 48, 4, a->tas.volume_writes);
-                sx7_put(s->video, 52, 4, a->tas.biquads);
-                sx7_put(s->video, 56, 4, a->tas.partial);
-                sx7_put(s->video, 60, 4, a->tas.unsupported);
-                if (a->initialized) {
-                    sx7_put(s->video, TAS_CONTROL, 4, tas5707_control(&a->tas));
-                }
-#endif
+                amp_report(a, s->video);
                 i2c_status(s, i, ok ? done : I2C_DONE | I2C_NACK);
                 continue;
             }

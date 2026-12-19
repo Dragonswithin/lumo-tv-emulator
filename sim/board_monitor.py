@@ -7,11 +7,12 @@ import struct
 from typing import NamedTuple
 
 from . import sx7b_display as planes
-from .amp import LOWEST_GAIN, MASTER_MUTE
+from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ, PANEL
 
 TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "media": "Media processors",
-          "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "i2c": "I²C devices"}
+          "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
+          "amp": "Amplifier", "i2c": "I²C devices"}
 
 
 class BootReport(NamedTuple):
@@ -268,6 +269,51 @@ def _input(data, port, report):
     return lines
 
 
+def _amplifier(amp):
+    if not amp:
+        return ["Waiting for TAS5707"]
+
+    def setting(code):
+        if code <= LOWEST_GAIN:
+            return f"{code:#04x} · {gain(code):g} dB"
+        return "0xff · Mute" if code == MASTER_MUTE else f"{code:#04x} · Reserved"
+
+    masks = ("Off", "Channel 1", "Channel 2", "Both")
+    first, second = amp["channels"]
+    lines = ["TAS5707 controls",
+             f'Master      {setting(amp["master"])}',
+             f"Channel 1   {setting(first)}",
+             f"Channel 2   {setting(second)}",
+             f'Soft mute   {masks[amp["soft_mute"]]}',
+             f'Shutdown    {"Yes" if amp["shutdown"] else "No"}',
+             f'Trim        {amp["trim"]}']
+    if not (counts := amp.get("transfers")):
+        return lines + ["No configuration report"]
+
+    # SLOS556B tables 9, 13 and 14. These are register settings only.
+    align, depth = divmod(amp["serial"], 3)
+    serial = ("Right-justified", "I²S", "Left-justified")[align] if align < 3 else "Reserved"
+    size = f"{16 + 4 * depth} bits" if align < 3 else "—"
+    index = amp["slew"]
+    slew = f"{(512, 1024, 2048, 256)[index]:,} steps" if index < 4 else "Reserved"
+    return lines + [f'Fine gain   {amp["fine"] / 8:g} dB',
+                    f"Serial      {serial}",
+                    f"Word size   {size}",
+                    f"Slew        {slew}",
+                    "", "I²C transfers",
+                    f"Writes        {counts.writes:,}",
+                    f"Reads         {counts.reads:,}",
+                    f"Stops         {counts.stops:,}",
+                    f"Rejected      {counts.rejected:,}",
+                    "", "Register activity",
+                    f"Trims         {counts.trims:,}",
+                    f"Mute writes   {counts.mute:,}",
+                    f"Gain writes   {counts.volume:,}",
+                    f"Biquads       {counts.filters:,}",
+                    f"Partial       {counts.partial:,}",
+                    f"Unsupported   {counts.unsupported:,}"]
+
+
 def _graphics(gpu):
     primary, overlay = gpu["flips"]
     lines = [f"Primary flips  {primary}",
@@ -339,6 +385,10 @@ def describe(topic, data, usb):
         return _panel(data["panel"], data["sockets"])
     if topic == "capture":
         return _capture(data)
+    if topic == "amp":
+        if data.get("standby"):
+            return ["Standby · amplifier off"]
+        return _amplifier(data["sockets"]["amplifier"])
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":

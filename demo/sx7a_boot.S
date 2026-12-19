@@ -14,6 +14,7 @@
 .equ STATUS_REPORT, TIMING_REPORT + 20  /* 14 bytes */
 .equ AMP_REPORT,    STATUS_REPORT + 16  /* trim, shutdown, mute, master */
 .equ CONVERTER_PCM, AMP_REPORT + 4      /* HDMI 5 diagnostic, display CPU reads word 200 */
+.equ FINE_REPORT,   CONVERTER_PCM + 4   /* ignored write, then reset */
 .equ MCU,       0xf5000000
 .equ GE,        0xf6001000
 .equ STARTUP,   0xf9540800
@@ -118,6 +119,16 @@
 8:
 .endm
 
+.macro amp_write reg, value
+    mov     r1, #0x36
+    strb    r1, [r9, #4]
+    mov     r1, #\reg
+    strb    r1, [r9, #8]
+    mov     r1, #\value
+    strb    r1, [r9, #8]
+    write_ready
+.endm
+
 boot:
     /* Mask exception entry. WFI still wakes for an IRQ asserted by
      * the CPU interface. Acknowledge it here without a vector table. */
@@ -214,13 +225,7 @@ init_light:
 input_ready:
     /* Run oscillator trim once before taking the amplifier out of
      * shutdown. Poll the completion bit for a bounded number of frames. */
-    mov     r1, #0x36
-    strb    r1, [r9, #4]
-    mov     r1, #0x1b
-    strb    r1, [r9, #8]
-    mov     r1, #0
-    strb    r1, [r9, #8]
-    write_ready
+    amp_write 0x1b, 0
     mov     r11, #4
 trim_poll:
     register_read 0x36, 0x1b, AMP_REPORT
@@ -230,7 +235,17 @@ trim_poll:
     bne     trim_done
     subs    r11, r11, #1
     bne     trim_poll
+    b       amp_ready
 trim_done:
+    /* Exercise the fine-gain enable bit in shutdown. A disabled write
+     * must leave +0.25 dB intact. Restore unity before enabling outputs. */
+    amp_write 0x0a, 0x82
+    amp_write 0x0a, 0x01
+    register_read 0x36, 0x0a, FINE_REPORT
+    amp_write 0x0a, 0x80
+    register_read 0x36, 0x0a, (FINE_REPORT+1)
+amp_ready:
+    ldr     r0, =RESULTS
     mov     r1, #0xff
     strb    r1, [r0, #(AMP_REPORT+2)]   /* Force an initial control write. */
     /* A discrete HDMI button selects a socket while the diamond is

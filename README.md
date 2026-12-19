@@ -55,7 +55,8 @@ test pattern on any HDMI port, choose an **Audio** format and select that
 input. **Play stereo test** plays three seconds on your computer's
 default output, first left, then right, then both. This uses PySide6
 Qt Multimedia. HDMI 5 reports only the rate, so its test uses 16-bit
-samples. The emulator stays silent until you press Play.
+samples. **Hardware → Board → Amplifier** shows gain, mute and shutdown
+settings. The emulator stays silent until you press Play.
 
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.

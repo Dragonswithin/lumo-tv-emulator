@@ -13,6 +13,7 @@
 #define TAS_BIQUAD_BYTES 20u
 #define TAS_TRIM_NS INT64_C(50000000)
 #define TAS_CONTROL 0x6520u /* Atomic host snapshot following the optional light device. */
+#define TAS_CONFIG  0x6524u /* Serial format, master fine steps and slew setting. */
 
 typedef struct {
     uint8_t regs[TAS_LAST + 1][TAS_BIQUAD_BYTES];
@@ -103,6 +104,11 @@ static void tas5707_commit(TAS5707 *t, unsigned sub, int64_t now)
         t->mute_writes++;
         break;
     case 0x07: case 0x08: case 0x09: case 0x0a:
+        /* SLOS556B table 13. Writes without D7 leave the previous
+         * fine setting intact, including during a multi-byte transfer. */
+        if (sub == 0x0a && !(value & 0x80)) {
+            return;
+        }
         t->volume_writes++;
         break;
     case 0x1b:

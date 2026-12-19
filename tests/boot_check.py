@@ -425,6 +425,9 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
         assert frame_report()[4] & 0xc == 0xc
         wait(lambda: amplifier(0x30, 0), "TAS5707 trim and initial control readback")
+        fine = os.pread(board.ram, 2, 0x100cc)
+        assert (fine[0] & 3, fine[1] & 3) == (2, 0), "Fine volume readback failed. Run make engines."
+        assert board.observe()["sockets"]["amplifier"]["fine"] == 0
         if raw := light.light_status(board.video):
             wait(lambda: light_read(raw["level"]), "sensor initialization and high/low byte read")
             current = light.light_status(board.video)
@@ -491,7 +494,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
 
     def check_volume():
         assert amplifier(0x30, 0)
-        assert struct.unpack("<6I", os.pread(board.video, 24, 40)) == (1, 1, 1, 0, 0, 0)
+        assert struct.unpack("<6I", os.pread(board.video, 24, 40)) == (1, 1, 3, 0, 0, 0)
         for key, code, level, mask in (("volumeup", 2, 0x2e, 0), ("mute", 9, 0x2e, 3),
                                        ("volumedown", 3, 0x30, 3), ("mute", 9, 0x30, 0)):
             press(key, bytes((4, 251, code, code ^ 255)))
@@ -516,7 +519,15 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert board.remote.transmitted == before
         assert mailbox()[:3] == b"R\0\0"
         counts = struct.unpack("<6I", os.pread(board.video, 24, 40))
-        assert counts == (1, 7, 7, 0, 0, 0), counts
+        assert counts == (1, 7, 9, 0, 0, 0), counts
+        controls = window.inputs
+        previous = controls.topic.currentIndex()
+        controls.topic.setCurrentIndex(controls.topic.findData("amp"))
+        wait(lambda: "Gain writes   9" in controls.probes.text(), "amplifier counter report")
+        for text in ("Serial      I²S", "Word size   24 bits", "Mute writes   7", "Rejected      0",
+                     "Trim        complete"):
+            assert text in controls.probes.text(), controls.probes.text()
+        controls.topic.setCurrentIndex(previous)
         print("PASS  IR and rear volume, mute, TAS5707 control readback and web remote meter", flush=True)
 
     def check_volume_range():
@@ -827,6 +838,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     controls.previous.click()
     for topic, expected in (("panel", "Primary       Page 2"), ("gpu", "GPU passes     1"),
                             ("storage", "Bytes written  512"), ("media", "Port 3   1 / 1 / 1"),
+                            ("amp", "Trims         1"),
                             ("overview", "Plane flips")):
         controls.topic.setCurrentIndex(controls.topic.findData(topic))
         assert expected in controls.probes.text() and "At " in controls.probes.text(), controls.probes.text()

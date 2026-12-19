@@ -158,7 +158,7 @@ class Inputs(QFrame):
         box.addWidget(label("BOARD MONITOR", "category"))
         topics = board_monitor.TOPICS
         if board.driver:
-            topics = {key: topics[key] for key in ("overview", "capture")}
+            topics = {key: topics[key] for key in ("overview", "capture", "amp")}
         self.topic = Choice("Board monitor", topics)
         box.addWidget(self.topic)
         self.period = frame("tabs")

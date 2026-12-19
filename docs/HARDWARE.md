@@ -61,7 +61,8 @@ assumed.
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
-| I²C devices | Sensor and amplifier counters, plus bus, address and direction for requests with no virtual responder. |
+| Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
+| I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
 
 The display and application processors have independent clock origins.
 The mask, flip and unmask times all use the ARM clock. Times in the same
@@ -77,6 +78,20 @@ operation can transfer one sector or a whole buffered page. The totals
 exclude RPMB transactions and say nothing about the contents of the card
 or whether an update succeeded. Older engines can report zero transfers
 throughout a boot. Rebuild with `make engines` to enable the counters.
+
+**Amplifier** shows the requested master and channel gains separately
+from the fine adjustment. Check soft mute and shutdown even if the gain
+looks normal. The serial format and slew setting describe the amplifier
+registers. The emulator does not simulate a serial audio clock, volume
+ramp or filter response. Older builds can show **No configuration report**.
+
+Both the bench and CPU guest use the TAS5707 I²C interface. The bench
+completes each transfer within one tick. A data write can change several
+registers, so **Gain writes** and **Mute writes** can both advance with
+one transfer. Selecting a register for readback does not count as a data
+write. **Biquads** counts complete filter sections. **Partial** counts
+writes interrupted before a register was complete. **Unsupported** counts
+accesses beyond the modeled register map.
 
 **Media processors** counts rising interrupt levels separately from
 timer expirations. One interrupt can serve several sources. **Coalesced**
@@ -198,7 +213,8 @@ Unmuting or resuming leaves playback off.
 
 The test needs a routed picture, a valid audio reading and an active
 amplifier. The HDMI generator itself carries silence. The tones come
-from the bench driver or the original AV test program. Local cards cannot use this output.
+from the bench driver or the original AV test program. Local cards
+cannot use this output.
 The test does not emulate the stock audio decoder, DSP or speakers.
 
 In the CPU demo the display processor sends the selected channel and
@@ -213,8 +229,8 @@ format to AV mailbox 0. The AV core handles interrupt 4 and builds
   silence or unplugging HDMI 5 stops the test even when the main
   receiver continues to read audio from another source.
 
-**Board → HDMI capture** shows the loop size and AV mailbox count. The AV core also
-starts a 10 ms timer to count blocks at the chosen rate. Turning audio
+**Board → HDMI capture** shows the loop size and AV mailbox count.
+The AV core starts a 10 ms timer to count blocks at the chosen rate. Turning audio
 off or unplugging stops this timer, clears any last interrupt and
 invalidates the old loop. The display processor's own 10 ms timer keeps
 running independently of HDMI and the panel frame clock.
@@ -222,7 +238,7 @@ running independently of HDMI and the panel frame clock.
 Qt Multimedia opens the default host output only on request. The
 desktop converts the test to 16-bit stereo, resampling the loop if
 needed. Volume and mute follow the channel and master settings in
-[TAS5707 tables 11–12](https://www.ti.com/lit/ds/symlink/tas5707.pdf#page=40).
+[TAS5707 tables 9–14](https://www.ti.com/lit/ds/symlink/tas5707.pdf#page=39).
 The test suppresses reserved settings and limits peaks to −18 dBFS.
 At the demo's initial volume they are about −30 dBFS. The remote's
 0–100 meter scales the valid master control range. The lowest gain
@@ -312,6 +328,13 @@ reported red. The overlay then became transparent. After an HDMI 5 key
 press the converter selected that path but kept the video covered.
 Neither chart nor the setup wizard appeared before standby. No GPU passes
 or rejections were observed.
+
+In a repeat with both cables connected, the guest configured 24-bit
+left-justified audio and completed oscillator trim. The amplifier briefly
+left shutdown. At the last reading before standby both channels were
+soft-muted and shutdown was asserted. All 33 amplifier data writes had
+completed with no rejected transfers. This run showed control activity
+only. The stock audio stream remains unimplemented.
 
 At normal speed with no HDMI source, the controller dropped main power
 after 67 host seconds, before the first application watchdog request.
