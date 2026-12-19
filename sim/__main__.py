@@ -21,11 +21,15 @@ def main():
     boot.add_argument("--check-firmware", type=Path, metavar="FILE",
                       help="Identify a card or USB update without booting or saving it")
     boot.add_argument("--demo", action="store_true", help="Boot the interactive CPU and GPU demo without TV firmware")
+    parser.add_argument("--update", type=Path, metavar="FILE",
+                        help="Attach a UTV or update ZIP to USB 1 with --card")
     parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
                         help="Target host seconds per guest second for CPU boots (default 1)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
     args = parser.parse_args()
     model = profile.resolve(args.model)
+    if args.update and not args.card:
+        parser.error("Use --card BASE_IMAGE with --update. The TV needs a compatible bootable card.")
     if args.check_firmware:
         try:
             info = firmware.inspect(args.check_firmware, model)
@@ -55,7 +59,8 @@ def main():
             if args.demo:
                 board = Demo(stack, model=model, level=args.light, clock_divisor=args.clock_divisor)
             elif args.card:
-                board = Machine(stack, args.card, model=model, level=args.light, clock_divisor=args.clock_divisor)
+                board = Machine(stack, args.card, model=model, level=args.light,
+                                clock_divisor=args.clock_divisor, update=args.update)
             else:
                 board = Bench(stack, model=model, level=args.light)
             app = application()

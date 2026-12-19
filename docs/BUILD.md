@@ -169,6 +169,37 @@ A retail update requires an already bootable, compatible base card.
 The selected TV determines the expected layout. No filename or size
 check can prove that a particular build belongs to that TV or will run.
 
+### USB updates
+
+Run a disposable copy of a known compatible card with the update on
+the first virtual USB port. For example, from the source checkout run
+
+```sh
+python3 -B -m sim --model M60-D1 --card base.img.gz --update release.zip
+```
+
+The ZIP may contain one UTV file and its matching `updatelogic.txt`.
+The emulator preserves both files, including an empty selector. When
+given a bare `.utv` or an archive without a selector, it uses the
+filename as the selector. Keep the original filename. The update limit
+is 1 GiB. Use a trusted package intended for your exact TV.
+
+Under **Ports**, disconnect the drive and select **Firmware update**
+again if the guest expects insertion after startup. Only one socket
+can hold that drive at a time. Each socket also offers an independent
+**Sample drive** with a generated color chart and text. The board
+monitor counts USB reads. The socket numbering is provisional.
+
+The guest sees a read-only FAT32 disk. The TV software decides whether
+to recognize and install an update. The emulator cannot confirm a
+successful installation from insertion or read counters. The temporary
+card and USB selection survive virtual standby. Closing the guest
+discards its changes. No physical drive or TV is involved.
+Use `python3 -B -m tests.boot_check --usb` to exercise both ports with
+a synthetic package, including rapid swaps and standby.
+
+### Starting a card
+
 With the engines built, open `make run` and choose **Boot card…**.
 The dialog starts at half speed. The connected cables, source timings,
 audio modes and light sensor carry over by default. Clear the checkbox

@@ -70,6 +70,21 @@ class Inputs(QFrame):
         self.info = label("", "muted")
         self.info.setWordWrap(True)
         box.addWidget(self.info)
+        self.usb_controls = []
+        if not board.driver:
+            box.addWidget(label("USB  ·  READ ONLY", "category"))
+            for i in range(len(board.usb.buses)):
+                row = layout(None, True, gap=7)
+                row.addWidget(label(f"USB {i+1}", "socket"))
+                control = Choice(f"USB {i+1}", {})
+                control.activated.connect(lambda _, i=i: self.set_usb(i))
+                self.usb_controls.append(control)
+                row.addWidget(control, 1)
+                box.addLayout(row)
+            self.usb_note = label("", "status")
+            self.usb_note.setWordWrap(True)
+            box.addWidget(self.usb_note)
+            self.refresh_usb()
         box.addWidget(label("AMBIENT LIGHT", "category"))
         self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
         self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
@@ -95,6 +110,21 @@ class Inputs(QFrame):
 
     def source(self, index):
         return self.sources.widget(index)
+
+    def refresh_usb(self):
+        for i, control in enumerate(self.usb_controls):
+            control.clear()
+            for kind, name in self.board.usb.options(i).items():
+                control.addItem(name, kind)
+            control.setCurrentIndex(control.findData(self.board.usb.selected[i]))
+
+    def set_usb(self, index):
+        try:
+            self.board.usb.set_port(index, self.usb_controls[index].currentData())
+            self.usb_note.clear()
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.usb_note.setText(str(exc))
+        self.refresh_usb()
 
     def change_port(self):
         i = self.port.currentIndex()
@@ -172,6 +202,9 @@ class Inputs(QFrame):
                           f"Plane flips {primary} / {overlay}",
                           f'GPU passes  {gpu["passes"]}',
                           f'GPU clears  {gpu["clears"]}'])
+            for i, count in enumerate(data["usb_reads"]):
+                if self.board.usb.selected[i] != "empty":
+                    lines.append(f"USB {i+1}       {count} reads")
             if gpu["rejected"]:
                 lines.append("GPU rejected")
                 lines.extend(f"  {key:<10}{n}" for key, n in gpu["rejected"].items())

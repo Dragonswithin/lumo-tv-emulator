@@ -14,7 +14,8 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | HDMI 5 | Separate converter and status path | Reports sampled rates in whole kHz. No bit-depth readback. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls and mute status | Raw light counts have no lux calibration. The meter scales a register. There is no audible output. |
 | Other connectors | Component, composite, line audio and optical cable state | No analog waveforms or optical streams. |
-| Networking and Bluetooth | Ethernet and WLAN device logic, USB and synthetic Bluetooth controller fixtures | Isolated. No external network, physical Bluetooth, pairing or phone control. |
+| USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. Insertion and reads do not establish update acceptance or playback. |
+| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio and synthetic Bluetooth controller fixtures | Isolated. No external network, physical Bluetooth, pairing or phone control. |
 
 ## Reading the bench
 

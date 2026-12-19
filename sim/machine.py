@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from . import firmware, light, media, process, profile, sx7_controller as controller
+from . import firmware, light, media, process, profile, sx7_controller as controller, usb
 from .board import Board
 from .isolated import sandbox
 from .sx7b_display import converter_output, graphics_activity, scanout_map
@@ -104,13 +104,15 @@ class Machine(Board):
     """Follow guest releases and the always-on controller's power events."""
 
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
-                 clock_divisor=1, copy_progress=None, model=profile.DEFAULT):
+                 clock_divisor=1, copy_progress=None, model=profile.DEFAULT,
+                 update=None, update_progress=None):
         if type(clock_divisor) is not int or clock_divisor not in CLOCK_DIVISORS:
             raise ValueError("Unsupported guest clock divisor")
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
         self.card = copy_card(stack, path, model=model, progress=copy_progress)
+        self.usb = usb.Ports(stack, model, update, update_progress)
         super().__init__(stack, connections, level, model=model)
         self.ram = self.disk("sx7ram", process.RAM_MIB)
         self.scanout_pages = stack.enter_context(scanout_map(self.ram))
@@ -150,8 +152,10 @@ class Machine(Board):
             *process.shared("sx7mcu", self.link, 1),
             "-M", "lumo-sx7,memory-backend=sx7ram", "-serial", "null", "-serial", "null",
         ]
-        self.launch("arm", "qemu-system-arm", args, [self.bus, self.card, self.video, self.monitor.fd,
-                                                   self.lan, self.wifi, self.ram, self.link])
+        with self.usb.opening(self.cpu) as (extra, fds):
+            self.launch("arm", "qemu-system-arm", args + extra,
+                        [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi,
+                         self.ram, self.link, *fds])
         self.standby = False
 
     def start_media(self):
@@ -192,6 +196,7 @@ class Machine(Board):
     def observe(self):
         data = super().observe()
         data["graphics"] = graphics_activity(self.video)
+        data["usb_reads"] = self.usb.observe()
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
         return data
 

@@ -9,8 +9,9 @@ import shutil
 import struct
 import tempfile
 import time
+import zipfile
 
-from sim import demo, light, machine, sx7_controller as controller, sx7a_cables as cables
+from sim import demo, light, machine, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7b_display as planes
 
 
@@ -111,6 +112,26 @@ def exercise(board, window):
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     QTest.qWait(400)
 
+    def connect(index, choice):
+        control = window.inputs.usb_controls[index]
+        position = control.findData(choice)
+        assert position >= 0
+        control.setCurrentIndex(position)
+        control.activated.emit(position)
+        assert not window.inputs.usb_note.text(), window.inputs.usb_note.text()
+
+    has_update = usb.UPDATE in board.usb.drives
+    if has_update:
+        assert board.usb.inserted() == {"update"}
+        connect(1, usb.SAMPLE)
+        assert board.usb.inserted() == {"update", "sample1"}
+        connect(0, usb.EMPTY)
+        assert board.usb.inserted() == {"sample1"}
+        connect(1, usb.UPDATE)
+        connect(0, usb.SAMPLE)
+        assert board.usb.inserted() == {"sample0", "update"}
+        print("PASS  Read-only USB update and sample drive on both sockets", flush=True)
+
     press("left", b"\x04\xfb\x47\xb8")
     assert mailbox()[:3] == b"R\0\0" and window.panel.image.isNull()
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
@@ -155,6 +176,12 @@ def exercise(board, window):
     assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))
     assert connections() == plugs and not board.standby and not window.panel.screen_off
+    if has_update:
+        assert board.usb.inserted() == {"sample0", "update"}
+        connect(1, usb.EMPTY)
+        connect(0, usb.EMPTY)
+        assert board.usb.inserted() == set()
+        print("PASS  Preserved USB media across wake and disconnected both drives", flush=True)
     print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
 
 
@@ -226,7 +253,7 @@ def through_picker(lifetime, app, programs, card):
     return board, window
 
 
-def main(programs=machine.PROGRAMS, *, picker=False, example=False):
+def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -241,6 +268,12 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False):
             card.unlink()
             card = packed
         before = card.stat() if card else None
+        package = None
+        if update:
+            package = work / "synthetic.zip"
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("demo.utv", b"USB storage test")
+                archive.writestr("updatelogic.txt", b"demo.utv")
         os.environ.update(XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory, XDG_CACHE_HOME=directory)
         from sim.desktop import Window, application
         app = application()
@@ -248,7 +281,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False):
             if picker or example:
                 board, window = through_picker(stack, app, programs, card)
             else:
-                board = machine.Machine(stack, card, programs=programs)
+                board = machine.Machine(stack, card, programs=programs, update=package)
                 window = Window(board)
                 window.mode.setText("CPU boot check  ·  Synthetic card")
                 window.show()
@@ -270,5 +303,6 @@ if __name__ == "__main__":
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--picker", action="store_true", help="Load a gzip card through the hardware bench")
     variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
+    variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
     args = parser.parse_args()
-    main(picker=args.picker, example=args.demo)
+    main(picker=args.picker, example=args.demo, update=args.usb)
