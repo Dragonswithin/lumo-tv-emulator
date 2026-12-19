@@ -103,8 +103,8 @@ places behind the graphics. A selected graphics page can be transparent.
 **Cover count** includes repeated requests for the same color. **Recent
 events** records changes in the observed color and graphics layer.
 The converter tracks up to 64 distinct command and argument combinations.
-**Untracked** counts
-commands beyond that table. The C52 panel bus counters continue through
+**Untracked** counts commands beyond that table.
+The C52 panel bus counters continue through
 standby and reset on a cold boot. The dimming SPI model counts transfers
 without simulating the brightness of individual LEDs.
 
@@ -117,7 +117,9 @@ The timeline covers processor starts, power changes, graphics, card and USB acti
 light samples and HDMI activity. Times record when the emulator observed
 the change in simulated seconds. A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file
-paths, remote input and guest console text. Closing the session clears it.
+paths, remote input and guest console text. Scroll up to read earlier events
+across tab changes. Scroll to the bottom to follow new events again.
+Closing the session clears the list.
 
 **Session → Pause** waits for each QEMU instance to stop and for the
 C52 to acknowledge a clock hold between instruction batches. A failed

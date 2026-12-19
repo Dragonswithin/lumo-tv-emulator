@@ -391,6 +391,31 @@ def main(*, profiles=False, hdmi=False, library=False):
             dialog.reject()
             dialog.deleteLater()
             print("PASS  Library-only view hides boot controls and explains the missing base")
+            controls = window.inputs
+            history = controls.history
+            bar = history.verticalScrollBar()
+            for i in range(64):
+                controls.record(f"Event {i}")
+            controls.sections.button(1).click()
+            window.resize(1180, 820)
+            yield
+            assert history.blockCount() == 64 and bar.maximum() == bar.value() > 0
+            window.resize(1180, 620)
+            yield
+            assert bar.value() == bar.maximum()
+            bar.setValue(8)
+            first = history.firstVisibleBlock().text()
+            controls.sections.button(0).click()
+            for i in range(3):
+                controls.record(f"New event {i}")
+            controls.sections.button(1).click()
+            yield
+            assert history.firstVisibleBlock().text() == first
+            bar.setValue(bar.maximum())
+            controls.record("Latest event")
+            yield
+            assert history.blockCount() == 64 and bar.value() == bar.maximum()
+            print("PASS  Recent events follow resizes and retain a scrolled position across tabs")
 
         if profiles:
             steps = model_switch(session)

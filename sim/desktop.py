@@ -4,7 +4,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QIcon, QShortcut
+from PySide6.QtGui import QIcon, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
@@ -54,6 +54,48 @@ def frame(name):
     obj = QFrame()
     obj.setObjectName(name)
     return obj
+
+
+class EventHistory(QPlainTextEdit):
+    """Follow new events unless the reader has scrolled up."""
+
+    def __init__(self):
+        super().__init__()
+        self.saved_top = None
+        self.setReadOnly(True)
+        self.setAccessibleName("Recent hardware events")
+        self.setToolTip("Last 64 hardware changes. Times are observed in simulated seconds.")
+        self.setMaximumBlockCount(64)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        self.setMinimumHeight(98)
+
+    def resizeEvent(self, event):
+        bar = self.verticalScrollBar()
+        follow = bar.value() == bar.maximum()
+        super().resizeEvent(event)
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def hideEvent(self, event):
+        # Qt scrolls to the last appended line on show, even when the
+        # reader had scrolled back before switching tabs. A cursor tracks
+        # the same event as older blocks roll off the front of the log.
+        bar = self.verticalScrollBar()
+        self.saved_top = None
+        if bar.value() < bar.maximum():
+            block = self.firstVisibleBlock()
+            self.saved_top = QTextCursor(block), bar.value() - block.firstLineNumber()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        bar = self.verticalScrollBar()
+        if self.saved_top is None:
+            bar.setValue(bar.maximum())
+        else:
+            cursor, offset = self.saved_top
+            bar.setValue(cursor.block().firstLineNumber() + offset)
+            self.saved_top = None
 
 
 class Inputs(QFrame):
@@ -158,13 +200,7 @@ class Inputs(QFrame):
         self.previous.toggled.connect(self.show_probes)
         box.addWidget(label("RECENT EVENTS", "category"))
         self.changes = events.Changes()
-        self.history = QPlainTextEdit()
-        self.history.setReadOnly(True)
-        self.history.setAccessibleName("Recent hardware events")
-        self.history.setToolTip("Last 64 hardware changes. Times are observed in simulated seconds.")
-        self.history.setMaximumBlockCount(64)
-        self.history.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
-        self.history.setMinimumHeight(98)
+        self.history = EventHistory()
         box.addWidget(self.history, 1)
         self.checks = Checks(board.driver)
         self.section(tab_row, "Checks").addWidget(self.checks, 1)
