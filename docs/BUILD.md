@@ -152,7 +152,10 @@ temporary card. They run the same CPU launcher and display used by
    A [synthetic Utgard job](../demo/sx7a_boot_gpu.S) maps GPU memory and
    draws an orange diamond from two triangles across 64 tiles. The check
    verifies both GPU completion registers, every startup pixel and the
-   composition in the window.
+   composition in the window. The display MIPS sets a 1080p timing,
+   enables interrupt 35 and sleeps. Its exception handler reads the
+   panel clock and clears each sampled flag. The test verifies that the
+   timestamp advances on startup and again after wake.
 2. The test clicks **Left** and **OK** on the web remote. The C52 uses
    Timer 0 to measure the spaces on its IR pin. It reports all 32 bits
    of each NEC frame through the mailbox. Left keeps the startup image.

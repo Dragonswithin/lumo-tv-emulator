@@ -35,17 +35,19 @@ def _time(ms):
 
 def _display(frame):
     irq = frame.irq
-    if not frame.boundaries and not irq.enables:
+    if not frame.boundaries and not irq.enables and not frame.panel.boundaries:
         return ["Waiting for display timing"]
     state = ("enabled" if irq.enabled else "masked") if irq.enables or irq.disables else "—"
     lines = [f"Mixer edges    {frame.boundaries}",
-             f"Skipped        {frame.skipped}",
+             f"Mixer skipped  {frame.skipped}",
              f"Panel edges    {frame.panel.boundaries}",
-             f"Panel skipped  {frame.panel.skipped}",
+             f"Panel clears   {frame.panel.cleared}",
              f"IRQ 116        {state}",
              f"IRQ rises      {irq.rises}",
              f"While masked   {irq.masked}",
              f"CPU accepted   {irq.accepted}"]
+    if frame.panel.skipped:
+        lines.insert(4, f"Panel skipped  {frame.panel.skipped}")
     for bit, (up, down) in enumerate(zip(frame.raised, frame.cleared, strict=True)):
         if up or down:
             lines.append(f"Source {bit} up/ack {up}/{down}")

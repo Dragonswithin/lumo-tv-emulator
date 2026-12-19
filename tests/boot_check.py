@@ -43,6 +43,9 @@ def exercise(board, window, *, export=None, pause=False):
     def frame_report():
         return struct.unpack("<5I", os.pread(board.ram, 20, 0x10020))
 
+    def panel_report():
+        return struct.unpack("<3I", os.pread(board.ram, 12, 0x10040))
+
     def wait(condition, stage):
         deadline = time.monotonic() + 10
         while True:
@@ -79,7 +82,12 @@ def exercise(board, window, *, export=None, pause=False):
         assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
         assert gpu["passes"] == 1 and not gpu["rejected"], gpu
         wait(lambda: frame_report()[0] > 1, "two display IRQ acknowledgments")
+        count, stamp, _ = panel_report()
+        wait(lambda: panel_report()[0] >= count + 2, "display MIPS panel interrupts")
+        _, later, cause = panel_report()
+        assert later > stamp and (cause >> 10) & 63 == 1 and not cause & 0x7c, panel_report()
         clock = timing.read(board.video)
+        assert clock.panel.boundaries >= 2 and clock.panel.cleared >= 2, clock.panel
         assert clock.irq.cpu[0] >= 2 and clock.irq.cpu[1:] == (0, 0, 0), clock
         assert clock.irq.edge and clock.irq.enabled and not clock.irq.untargeted, clock
         assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
@@ -123,6 +131,7 @@ def exercise(board, window, *, export=None, pause=False):
 
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
+    print("PASS  Display MIPS panel interrupts, advancing timestamps and clears", flush=True)
     QTest.qWait(400)
 
     def connect(index, choice):
@@ -233,6 +242,7 @@ def exercise(board, window, *, export=None, pause=False):
     assert all(original[name].poll() is not None for name in ("arm", "display", "av"))
     assert controller.clock_ticks(board.link) > ticks and original["mcu"].poll() is None
     assert cores() == (0,) * 6 and planes.switches(board.video) == (0, 0)
+    assert panel_report() == (0, 0, 0) and timing.read(board.video).panel.cleared == 0
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
     hint("Press Power to wake")

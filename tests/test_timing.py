@@ -60,3 +60,12 @@ class TimingTest(unittest.TestCase):
         self.assertIn("CPU accepted   23", lines)
         self.assertIn("IRQ rises      31", lines)
         self.assertIn("Panel edges    23", lines)
+        self.assertIn("Panel clears   17", lines)
+        self.assertIn("Panel skipped  3", lines)
+
+    def test_panel_activity_before_mixer(self):
+        os.pwrite(self.video, bytes(24 * 4), timing.OFFSET)
+        os.pwrite(self.video, bytes(16 * 4), timing.OFFSET + 32 * 4)
+        lines = board_monitor.describe("display", {"timing": timing.read(self.video)}, ())
+        self.assertIn("Panel clears   17", lines)
+        self.assertIn("CPU accepted   0", lines)

@@ -113,6 +113,12 @@ for acknowledgment. The emulator leaves the mask under guest control.
 This test establishes the order of events in the synthetic program.
 Other firmware can use a different order.
 
+The display MIPS also programs the panel and services its own interrupts.
+**Display timing** shows panel boundaries and successful clears separately.
+If a flag remains set across several boundaries the guest can clear it
+once. The panel clock starts independently of the ARM mixer. Neither
+interrupt count measures how fast a TV application renders.
+
 The CPU viewer checks the converter and direct display paths at each
 completed switch. The direct path can target 1080p or 4K with a 1080p
 source. The startup plane uses 480 × 270 pixels from the running guest,
