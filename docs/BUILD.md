@@ -124,13 +124,17 @@ for a local guest. The SmartCast wizard requires separate guest software.
 ## Local guest
 
 Use only a trusted, nonpersonal image you are entitled to run. The CPU
-launcher expects a regular uncompressed file of 3,964,141,568 bytes
+launcher expects a regular file with 3,964,141,568 uncompressed bytes
 in the virtual eMMC layout, in order of boot area 0 (2 MiB), boot area 1
 (2 MiB), RPMB space (512 KiB) and user area (3,866,624 KiB).
 A vendor update package cannot be used as a raw card.
+Files ending in `.gz` must contain a gzip copy of one full card. The
+launcher checks the expanded size and gzip checksum before starting any
+processors. It streams directly into the disposable session file.
 
 ```sh
 python3 -B -m sim --card /path/to/board.raw
+python3 -B -m sim --card /path/to/board.img.gz --clock-divisor 2
 ```
 
 If the emulated controller cuts power before startup completes, try

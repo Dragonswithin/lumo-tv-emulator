@@ -12,7 +12,7 @@ from .machine import CLOCK_DIVISORS, Machine
 
 def main():
     parser = argparse.ArgumentParser(description="Lumo TV Emulator for the VIZIO M60-D1")
-    parser.add_argument("--card", type=Path, help="Run a disposable copy of a raw M60-D1 card")
+    parser.add_argument("--card", type=Path, help="Run a disposable copy of a raw or gzip (.gz) M60-D1 card")
     parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
                         help="Target host seconds per guest second in card mode (default 1)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")

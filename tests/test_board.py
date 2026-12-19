@@ -2,6 +2,7 @@
 """In-process, synthetic hardware checks. No guest or wall-clock waits."""
 
 from contextlib import ExitStack
+import gzip
 import os
 import tempfile
 import unittest
@@ -143,6 +144,54 @@ class Storage(unittest.TestCase):
             os.pwrite(fd, b"test", 0)
             self.assertEqual(os.fstat(fd).st_nlink, 0)
         self.assertEqual(source.read_bytes(), b"demo")
+
+    def test_streamed_cards_keep_trailing_holes_and_originals(self):
+        image = b"demo" + bytes(9)
+        for name, data in (("test card", image), ("test card.gz", gzip.compress(image))):
+            source = self.folder / name
+            source.write_bytes(data)
+            steps = []
+            with (self.subTest(name=name), ExitStack() as stack, patch.object(machine, "CARD_BYTES", len(image)),
+                  patch.object(machine, "COPY_CHUNK", 4), patch.object(machine.fcntl, "ioctl", side_effect=OSError)):
+                fd = machine.copy_card(stack, source, progress=lambda done, total: steps.append((done, total)))
+                self.assertEqual(os.read(fd, 14), image)
+                self.assertEqual(os.fstat(fd).st_nlink, 0)
+                self.assertEqual(steps, [(n, 13) for n in (0, 4, 8, 12, 13)])
+                os.pwrite(fd, b"edit", 0)
+            self.assertEqual(source.read_bytes(), data)
+
+    def test_gzip_must_match_card_size_and_checksum(self):
+        source = self.folder / "card.gz"
+        data = gzip.compress(b"demo")
+        oversized = gzip.compress(bytes(1024 * 1024))
+        cases = [b"invalid", data[:-1], gzip.compress(b"ab"), gzip.compress(b"excess"),
+                 data[:-8] + bytes(4) + data[-4:], oversized[:-4] + data[-4:],
+                 data + data, data[:-10] + data[-4:]]
+        for item in cases:
+            source.write_bytes(item)
+            with (self.subTest(size=len(item)), patch.object(machine, "CARD_BYTES", 4),
+                  self.assertRaises(ValueError), ExitStack() as stack):
+                machine.copy_card(stack, source)
+
+    def test_cancel_or_source_change_prevents_boot(self):
+        source = self.folder / "card.gz"
+        archive = gzip.compress(b"example")
+        source.write_bytes(archive)
+
+        def stop(done, total):
+            if 0 < done < total:
+                raise InterruptedError("cancelled")
+
+        def change(done, total):
+            if done == total:
+                source.write_bytes(archive + b"!")
+
+        with patch.object(machine, "CARD_BYTES", 7), patch.object(machine, "COPY_CHUNK", 4):
+            with self.assertRaises(InterruptedError), ExitStack() as stack:
+                machine.copy_card(stack, source, progress=stop)
+            self.assertEqual(source.read_bytes(), archive)
+            with self.assertRaisesRegex(OSError, "changed"), ExitStack() as stack:
+                machine.copy_card(stack, source, progress=change)
 
     def test_controller_release(self):
         with media.trial_disk("sx7mcu", 1024 * 1024) as link:

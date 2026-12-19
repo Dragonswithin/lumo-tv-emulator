@@ -43,7 +43,7 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 
 The optional build combines four ARM Cortex-A9 cores and two MIPS media
 processors in QEMU with a C52 controller in uCsim. It can attempt a cold
-boot from a compatible raw card file you have the right to use. The original
+boot from a compatible raw or gzip-compressed card you have the right to use. The original
 file stays read-only. Closing the app discards the working copy.
 
 Run `make check-boot` after [building the engines](docs/BUILD.md#cpu-engines)
