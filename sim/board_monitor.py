@@ -10,7 +10,8 @@ from . import sx7b_display as planes
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ, PANEL
 
-TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "media": "Media processors",
+TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
+          "display": "Display timing", "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
           "amp": "Amplifier", "i2c": "I²C devices"}
 
@@ -65,6 +66,27 @@ def panel_activity(video, link):
     first, second, *spi = struct.unpack("<5I", layers)
     return PanelActivity(first & 3, second & 3, *spi, *struct.unpack("<8I", converter),
                          *struct.unpack("=2I", bus))
+
+
+def _controller(data):
+    stats = data["controller"]
+    stops, restarts = data["power"]
+    ticks = data["sockets"]["controller_ticks"]
+    return ["C52 controller",
+            f"Uploaded      {stats.loaded:,} B",
+            f'Released      {"Yes" if stats.released else "No"}',
+            f"Clock         {ticks / CLOCK_HZ:,.2f} s",
+            f"Instructions  {stats.instructions:,}",
+            f"ADC samples   {stats.adc_samples:,}",
+            "", "Main board",
+            f"Stops         {stops:,}",
+            f"Restarts      {restarts:,}",
+            f'Watchdog req. {data["watchdog_requests"]:,}',
+            "", "Mailbox signals",
+            f"ARM requests  {stats.requests:,}",
+            f"ARM acks      {stats.acknowledgements:,}",
+            f"C52 replies   {stats.responses:,}",
+            f"C52 IRQs      {stats.interrupts:,}"]
 
 
 def _panel(panel, sockets):
@@ -373,6 +395,8 @@ def _storage(data, usb):
 
 
 def describe(topic, data, usb):
+    if topic == "controller":
+        return _controller(data)
     if topic == "storage":
         return _storage(data, usb)
     if topic == "display":

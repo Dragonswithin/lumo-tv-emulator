@@ -94,7 +94,9 @@ Both options keep the working copy and connected devices in place. Use
 
 After standby, use **Hardware → Board → Last boot** to compare the last
 readings with the running TV. **Panel output** shows the graphics pages,
-HDMI path and any solid color covering the input.
+HDMI path and any solid color covering the input. **Standby controller**
+shows whether the C52 clock and button sampling continue after the
+main processors stop.
 
 To identify a file without starting the TV, use
 

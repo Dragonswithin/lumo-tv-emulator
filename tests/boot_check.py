@@ -393,6 +393,9 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
         assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
+        mcu = controller.activity(board.link)
+        assert mcu.released and mcu.loaded and mcu.instructions >= 500000 and mcu.adc_samples, mcu
+        assert board.observe()["power"] == board.power
         assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
         log = window.inputs.history.toPlainText().rsplit("Main power on", 1)[-1]
         assert all(label in log for label in ("ARM started", "Display MIPS started", "AV MIPS started",
@@ -835,12 +838,17 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert report is not None and set(report.topics) == set(board_monitor.TOPICS)
     assert 0 < report.seconds <= board.elapsed_ns / 1e9 and report.divisor == board.clock_divisor
     assert not controls.period.isHidden() and controls.live.isChecked()
+    controls.topic.setCurrentIndex(controls.topic.findData("controller"))
+    assert "Stops         1" in controls.probes.text() and "Restarts      0" in controls.probes.text()
+    asleep = controller.activity(board.link)
+    wait(lambda: controller.activity(board.link).adc_samples > asleep.adc_samples,
+         "C52 still sampling contacts in standby")
     controls.topic.setCurrentIndex(controls.topic.findData("panel"))
     assert "Standby · panel off" in controls.probes.text()
     controls.previous.click()
     for topic, expected in (("panel", "Primary       Page 2"), ("gpu", "GPU passes     1"),
                             ("storage", "Bytes written  512"), ("media", "Port 3   1 / 1 / 1"),
-                            ("amp", "Trims         1"),
+                            ("amp", "Trims         1"), ("controller", "Stops         1"),
                             ("overview", "Plane flips")):
         controls.topic.setCurrentIndex(controls.topic.findData(topic))
         assert expected in controls.probes.text() and "At " in controls.probes.text(), controls.probes.text()
@@ -876,6 +884,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert not window.save_card.isEnabled()
     assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
     assert board.last_boot is report
+    assert "Restarts      0" in report.topics["controller"]
+    assert "Restarts      1" in board_monitor.describe("controller", board.observe(), ())
     log = window.inputs.history.toPlainText()
     assert "Standby" in log and "Main power on" in log and log.count("ARM started") == 2, log
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))

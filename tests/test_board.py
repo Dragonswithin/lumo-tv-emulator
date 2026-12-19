@@ -392,3 +392,24 @@ class Storage(unittest.TestCase):
             os.pwrite(link, b"\2", 4)
             os.pwrite(link, b"\x80\xfe", controller.HEADER.size)
             self.assertEqual(machine.uploaded(link), controller.intel_hex(b"\x80\xfe"))
+
+    def test_controller_counters_stop_before_mailbox_data(self):
+        counts = (1, 3840, 0xffffffff, 17, 12, 5, 2, 44000)
+        with media.trial_disk("sx7mcu", controller.HEADER.size) as link:
+            raw = controller.HEADER.pack(*counts, 3, b"request contents", b"reply contents")
+            os.pwrite(link, raw, 0)
+            with patch("sim.sx7_controller.os.pread", wraps=os.pread) as read:
+                report = controller.activity(link)
+                read.assert_called_once_with(link, 32, 0)
+            self.assertEqual(report, counts)
+        data = dict(controller=report, power=(2, 1), watchdog_requests=7,
+                    sockets=dict(controller_ticks=controller.CLOCK_HZ * 5 // 4))
+        lines = board_monitor.describe("controller", data, ())
+        for text in ("Clock         1.25 s", "Stops         2", "Restarts      1", "Uploaded      3,840 B",
+                     "ADC samples   44,000", "Watchdog req. 7", "ARM requests  17", "ARM acks      12",
+                     "C52 replies   5", "C52 IRQs      2", "Instructions  4,294,967,295"):
+            self.assertIn(text, lines)
+        self.assertNotIn("contents", "\n".join(lines))
+        with media.trial_disk("sx7mcu", 31) as short:
+            with self.assertRaisesRegex(ValueError, "Incomplete controller counters"):
+                controller.activity(short)

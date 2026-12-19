@@ -4,6 +4,8 @@ import os
 import select
 import struct
 import time
+from typing import NamedTuple
+
 from .media import writable_path
 from . import profile as p
 
@@ -11,6 +13,7 @@ SLOT = 64 * 1024
 # Native endian, fixed-width fields from hardware/lumo-link.h. The 64 KiB
 # program starts immediately after the control byte and two 16-byte buffers.
 HEADER = struct.Struct("=8IB16s16s")
+COUNTERS = struct.Struct("=8I")
 LINK = "sx7mcu"
 # The word-aligned fields that follow the program: lamp, lamp reads, panel writes and keypad.
 TRAILER = (HEADER.size + SLOT + 3) & ~3
@@ -26,6 +29,25 @@ WATCHDOG_REQUESTS = CLOCK_TICKS + 8
 # Four 32-bit words (watchdog count, IR pair and HDMI), then four DDC reports.
 HOLD_CLOCK = WATCHDOG_REQUESTS + 16 + 4 * 64
 CLOCK_HELD = HOLD_CLOCK + 4
+
+
+class Activity(NamedTuple):
+    released: int
+    loaded: int
+    instructions: int
+    requests: int
+    acknowledgements: int
+    responses: int
+    interrupts: int
+    adc_samples: int
+
+
+def activity(fd: int) -> Activity:
+    """Read only the observation words preceding the two mailbox buffers."""
+    data = os.pread(fd, COUNTERS.size, 0)
+    if len(data) != COUNTERS.size:
+        raise ValueError("Incomplete controller counters")
+    return Activity(*COUNTERS.unpack(data))
 
 
 def hold_clock(fd, pause):

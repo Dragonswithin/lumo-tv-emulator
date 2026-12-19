@@ -55,6 +55,7 @@ assumed.
 | View | What to check |
 | --- | --- |
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
+| Standby controller | C52 upload size, release state, clock, instruction and ADC counts, main board power events and mailbox signals. |
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
@@ -69,6 +70,20 @@ The mask, flip and unmask times all use the ARM clock. Times in the same
 millisecond cannot establish ordering. Several source raises can share
 one interrupt. The I²C list records counts only and cannot confirm which
 devices exist on a physical set.
+
+**Standby controller** remains live when the main processors stop.
+**Stops** counts supply drops or reset assertions. **Restarts** counts
+subsequent resets released with the supply on. A new cold boot replaces
+the C52 and resets its counters. **Last boot** retains the previous stop.
+The instruction count shows the low 32 bits and can wrap on a long run.
+The clock and ADC counts can help distinguish a running controller from
+a stalled one.
+
+Mailbox counts cover ARM request and acknowledgment transitions and
+C52 reply and interrupt pulses. They exclude the message contents.
+**Watchdog req.** counts application watchdog requests delivered to
+the C52. A request alone cannot establish that the C52 accepted it or
+explain a later power loss.
 
 **Storage** samples the ARM engine over its private monitor about once
 per host second. Counts start over on each main processor launch. Standby

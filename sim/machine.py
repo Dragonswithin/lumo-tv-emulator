@@ -94,7 +94,7 @@ def _compress_card(source, dest, total, progress):
 
 
 def uploaded(link):
-    released, loaded, *_ = controller.HEADER.unpack(os.pread(link, controller.HEADER.size, 0))
+    released, loaded, *_ = controller.activity(link)
     if not released:
         return None
     if released != 1 or not 0 < loaded <= controller.SLOT:
@@ -359,6 +359,10 @@ class Machine(Board):
             self.card_io = qmp.CardIO.sample(rows)
         data["card_io"] = self.card_io
         data["usb_reads"] = self.usb.observe(rows)
+        data["controller"] = controller.activity(self.link)
+        # During cycle() the cached power tuple still describes the
+        # previous poll. Capture the actual stop in the last boot report.
+        data["power"] = controller.power_events(self.link)
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
         return data
 
