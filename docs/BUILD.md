@@ -156,10 +156,18 @@ Follow the instructions below the picture. The demo waits for each
 button press. You can close the app at any stage.
 
 Run `make check-boot` for the automated version. Both paths assemble
-[a test program](../demo/sx7a_boot.S)
+[a loader](../demo/sx7a_loader.S), [a test program](../demo/sx7a_boot.S)
 and [two media programs](../demo/sx7a_boot_media.S) into a sparse
 temporary card. They run the same CPU launcher and display used by
 `--card`. No TV files, physical remote or network are required.
+
+The ARM loader starts in the first twelve sectors. It initializes the
+card, selects boot0 and reads the next 16 KiB over SDHCI. The guest
+resumes SDMA at three 4 KiB boundaries. After checking the complete
+payload it switches to user storage, increments a demo boot counter in
+sector 16 and reads it back. The first boot counts as 1 and the wake
+as 2. The automated check also tries damaged copies and requires the
+loader to stop before any write.
 
 1. Four ARM cores and both MIPS processors report in through shared RAM.
    The ARM guest starts its own C52 program. GE2D paints the background.
@@ -196,7 +204,9 @@ To test the bench dialog, build the bench and engines. Run
 `python3 -B -m tests.boot_check --demo` to verify the interactive
 prompts and recovery from a missing compiler. The `--picker` variant
 compresses the generated disk, checks cancellation and loads it as a
-local card. Both check the transfer of HDMI settings and the sensor value.
+local card. It saves the changed card in standby and starts a fresh
+session from it. The saved copy keeps count 1 while the new session
+reads back count 2. Both variants check the transfer of HDMI settings and the sensor value.
 They also exercise the JSA1130 on the I²C bus and compare the guest's
 two-byte measurements with zero, full scale and the original setting.
 Rebuild older CPU engines to get the complete sensor readback.

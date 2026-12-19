@@ -66,7 +66,7 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 ## Bring your own firmware
 
 1. Select your TV and open **Firmware…**. Drop your card on the bench
-   or browse for them. **Remember…** saves a name and path on your PC.
+   or browse for it. **Remember…** saves a name and path on your PC.
 2. Choose a complete card as your **Base card**. The first model takes
    a raw, gzip or ZIP image, or [separate regions in a folder or ZIP](docs/BUILD.md#a-card-in-separate-files).
    You can try any release built for that hardware.
@@ -110,9 +110,11 @@ your current virtual connections.
 - **Boot card** starts a disposable copy of your own compatible full
   card. You can cancel while the working copy is being prepared.
 
-`make check-boot` checks the demo automatically, including all four
-ARM cores, both media processors, the C52, infrared decoding, a GPU
-shader draw and a standby and wake cycle.
+`make check-boot` checks the demo automatically, including the eMMC
+loader, all four ARM cores, both media processors, the C52, infrared
+decoding, a GPU shader draw and a standby and wake cycle. **Hardware →
+Board → Storage** shows card transfers and USB reads. Run `make engines`
+again to update an older build.
 
 **Experimental.** The public engines reached the language wizard on a
 private offline checkpoint. Right and Left on the virtual remote changed

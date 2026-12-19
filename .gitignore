@@ -38,6 +38,7 @@
 !/tests/boot_check.py
 !/demo/
 !/demo/sx7a_boot.S
+!/demo/sx7a_loader.S
 !/demo/sx7a_boot_gpu.S
 !/demo/sx7a_boot_media.S
 !/tests/sx7*.c

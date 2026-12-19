@@ -3,12 +3,19 @@
 
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
 from . import machine, profile
 
 SOURCES = profile.PROJECT / "demo"
+HANDOFF = 12 * 512
+ADDRESS = 0x100000
+PAYLOAD = 16 * 1024  # Four SDMA pages in boot0.
+COUNTER_SECTOR = 16
+COUNTER_OFFSET = sum(size for _, size in profile.M60_D1.regions[:-1]) + 512 * COUNTER_SECTOR
+COUNTER = struct.Struct("<8sII")
 
 
 def create_card(work):
@@ -32,13 +39,26 @@ def create_card(work):
 
     build("display", "mipsel-none-elf", "sx7a_boot_media.S", "-DDISPLAY")
     build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
-    build("boot", "armv7-none-eabi", "sx7a_boot.S")
+    address = f"-DDEMO_ADDRESS={ADDRESS}"
+    build("boot", "armv7-none-eabi", "sx7a_boot.S", address)
     code = (work / "boot.text").read_bytes()
-    if not 0 < len(code) <= 12 * 512:
-        raise ValueError("Demo program does not fit the reset handoff")
+    if not 0 < len(code) <= PAYLOAD - 4:
+        raise ValueError("Demo program does not fit the SDMA transfer")
+    # Make an omitted final DMA page distinguishable from zero-filled RAM.
+    code = code.ljust(PAYLOAD - 4, b"\0") + b"END!"
+    check = sum(word for word, in struct.iter_unpack("<I", code)) & 0xffffffff
+    build("loader", "armv7-none-eabi", "sx7a_loader.S", address,
+          f"-DDEMO_BYTES={PAYLOAD}", f"-DDEMO_SUM={check}", f"-DDEMO_COUNTER={COUNTER_SECTOR}")
+    loader = (work / "loader.text").read_bytes()
+    if not 0 < len(loader) <= HANDOFF:
+        raise ValueError("Demo loader does not fit the reset handoff")
     card = work / "synthetic.raw"
     with card.open("xb") as stream:
+        stream.write(loader)
+        stream.seek(HANDOFF)
         stream.write(code)
+        stream.seek(COUNTER_OFFSET)
+        stream.write(COUNTER.pack(b"LUMOBOOT", 0, 0xffffffff))
         stream.truncate(machine.CARD_BYTES)
     return card
 

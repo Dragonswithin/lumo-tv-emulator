@@ -1,14 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Lumo TV Emulator boot check. A complete self-contained test for the
- * virtual SX7A mask ROM handoff, independent of any manufacturer image.
- * The test only uses volatile memory. It never issues a storage command.
+ * Second stage of the Lumo TV Emulator boot check. Loaded by
+ * sx7a_loader.S from the synthetic card into the first DRAM bank.
  */
 .syntax unified
 .arm
 .cpu cortex-a9
 .text
 
-.equ BOOT,      0xfffe0100
+.equ BOOT,      DEMO_ADDRESS
 .equ RESULTS,   0x00010000
 /* Shared reports through byte 159 cover startup, capture and light. */
 .equ TIMING_REPORT, 160                  /* 17 bytes */

@@ -12,9 +12,76 @@ import tempfile
 import time
 import zipfile
 
-from sim import board_monitor, demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
+from sim import board_monitor, demo, light, machine, profile, qmp, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
 from sim import sx7a_signals as signals
+
+
+def counter(boots):
+    return demo.COUNTER.pack(b"LUMOBOOT", boots, boots ^ 0xffffffff)
+
+
+def transfers_complete(board):
+    io = board.card_io
+    return io and io.reads >= demo.PAYLOAD // 512 + 2 and io.writes
+
+
+def check_storage(board, boots):
+    stage, ocr, resumes, count, error, command = struct.unpack("<6I", os.pread(board.ram, 24, 0x10100))
+    assert stage == 6 and not error and command >> 24 == 17
+    assert ocr >> 30 == 3 and resumes == demo.PAYLOAD // 4096 - 1
+    assert os.pread(board.ram, demo.PAYLOAD, demo.ADDRESS) == os.pread(board.card, demo.PAYLOAD, demo.HANDOFF)
+    assert count == boots and os.pread(board.card, demo.COUNTER.size, demo.COUNTER_OFFSET) == counter(boots)
+    io = board.card_io
+    assert io and (io.reads, io.writes) == (demo.PAYLOAD // 512 + 2, 1), (
+        "Rebuild the engines for eMMC accounting", io)
+    assert io.read_bytes == demo.PAYLOAD + 1024 and io.written_bytes == 512
+    assert not (io.read_errors or io.write_errors)
+    print(f"PASS  eMMC boot0 SDMA, {resumes} boundary resumes, user block verified · boot {boots}", flush=True)
+
+
+def check_saved(path, programs):
+    """Start new processors on a fresh copy of the exported disk."""
+    with contextlib.ExitStack() as stack:
+        guest = machine.Machine(stack, path, programs=programs)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            guest.poll()
+            if guest.display and transfers_complete(guest):
+                break
+            time.sleep(.01)
+        assert guest.display
+        check_storage(guest, 2)
+    with path.open("rb") as saved:
+        saved.seek(demo.COUNTER_OFFSET)
+        assert saved.read(demo.COUNTER.size) == counter(1)
+    print("PASS  Cold boot from saved card retained the previous write and preserved the saved file", flush=True)
+
+
+def check_loader_rejection(path, programs):
+    """Damage the generated second stage or record. Neither may allow a write."""
+    for offset, step in ((demo.HANDOFF + demo.PAYLOAD - 1, 3),
+                         (demo.COUNTER_OFFSET, 4), (demo.COUNTER_OFFSET + 15, 4)):
+        with path.open("r+b", buffering=0) as source:
+            old = os.pread(source.fileno(), 1, offset)
+            os.pwrite(source.fileno(), bytes([old[0] ^ 1]), offset)
+            try:
+                with contextlib.ExitStack() as stack:
+                    guest = machine.Machine(stack, path, programs=programs)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not machine.read32(guest.ram, 0x10100) >> 31:
+                        guest.poll()
+                        time.sleep(.01)
+                    assert machine.read32(guest.ram, 0x10100) == 0x80000000 | step
+                    io = qmp.CardIO.sample(guest.clocks["arm"].request("query-blockstats"))
+                    assert io.reads == demo.PAYLOAD // 512 + (step == 4) and not io.writes, io
+                    assert not (io.write_errors or io.read_errors) and set(guest.tasks) == {"arm"}
+                    for start in (0, demo.COUNTER_OFFSET):
+                        size = demo.HANDOFF + demo.PAYLOAD if start == 0 else 512
+                        assert os.pread(guest.card, size, start) == os.pread(source.fileno(), size, start)
+            finally:
+                os.pwrite(source.fileno(), old, offset)
+    print("PASS  Rejected damaged payload, record label and count before writes", flush=True)
 
 
 def check_receivers(board, window, wait, pixel, check_volume):
@@ -201,6 +268,10 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             QTest.qWait(35)
             if board.error or not window.isVisible():
                 raise RuntimeError(board.error or "Window closed before the check completed")
+            if machine.read32(board.ram, 0x10100) >> 31:
+                info = struct.unpack("<6I", os.pread(board.ram, 24, 0x10100))
+                raise RuntimeError(f"eMMC loader stopped at step {info[0] & 0xff}, "
+                                   f"CMD{info[-1] >> 24}, SDHCI status {info[-2]:#x}")
             if condition():
                 return
             if time.monotonic() > deadline:
@@ -263,6 +334,9 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
         assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
         hint("Press OK")
+        wait(lambda: transfers_complete(board), "eMMC counters (run make engines to update)")
+        check_storage(board, board.power[1] + 1)
+        assert "First eMMC write" in window.inputs.history.toPlainText()
 
     def connections():
         return tuple(os.pread(board.video, size, offset) for offset, size in (
@@ -391,7 +465,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         window.show_ports.setChecked(True)
         window.inputs.sections.button(1).click()
         topic = window.inputs.topic
-        for key, label in (("display", "CPU accepted"), ("gpu", "Rect groups"),
+        for key, label in (("storage", "Bytes written  512"), ("display", "CPU accepted"), ("gpu", "Rect groups"),
                            ("i2c", "No unanswered starts" if initial else "i2c-1 · 0x44"),
                            ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
                            ("overview", "Watchdog")):
@@ -482,8 +556,11 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert window.timer.isActive() and board.standby
         with firmware.open_image(export, board.model) as (info, stream):
             assert info.format == "raw" and info.size == board.model.card_bytes
-            assert stream.read(6144) == os.pread(board.card, 6144, 0)
-        print("PASS  Save card in standby, full size and boot region", flush=True)
+            size = demo.HANDOFF + demo.PAYLOAD
+            assert stream.read(size) == os.pread(board.card, size, 0)
+            stream.seek(demo.COUNTER_OFFSET)
+            assert stream.read(demo.COUNTER.size) == counter(1)
+        print("PASS  Save card in standby, full size, boot region and guest write", flush=True)
 
     window.keys.buttons[keys.POWER].click()
     startup("wake and redraw")
@@ -618,15 +695,22 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as directory:
         work = Path(directory)
         card = None if example else demo.create_card(work)
+        if not (example or folder or picker or library or hdmi or update):
+            check_loader_rejection(card, programs)
         if folder:
-            # The synthetic guest only occupies the initial boot sectors.
+            # Preserve the SDMA payload and the counter in a separate user region.
             parts = work / "card regions"
             parts.mkdir()
             for name, size in reversed(profile.DEFAULT.regions):
                 with (parts / name).open("xb") as region:
-                    if name == "boot0":
+                    if name in ("boot0", "user"):
                         with card.open("rb") as source:
-                            region.write(source.read(12 * 512))
+                            if name == "boot0":
+                                region.write(source.read(demo.HANDOFF + demo.PAYLOAD))
+                            else:
+                                source.seek(demo.COUNTER_OFFSET)
+                                region.seek(demo.COUNTER_SECTOR * 512)
+                                region.write(source.read(demo.COUNTER.size))
                     region.truncate(size)
             card.unlink()
             card = parts
@@ -662,6 +746,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 with path.open("rb") as stream:
                     originals[path] = hashlib.file_digest(stream, "sha256").digest()
         os.environ.update(XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory, XDG_CACHE_HOME=directory)
+        from PySide6.QtCore import QEvent
         from sim.desktop import Window, application
         app = application()
         with contextlib.ExitStack() as stack:
@@ -689,9 +774,16 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                     assert light.light_status(session.window.board.video)["level"] == 1234
                     print("PASS  End session restored the bench and stopped all processors", flush=True)
             finally:
-                (session.window if session else window).close()
+                # QTest drives this check without app.exec(). Dispose of the
+                # current and replaced web views while Qt Quick is still live.
+                active = session.window if session else window
+                active.close()
+                active.deleteLater()
+                app.sendPostedEvents(None, QEvent.DeferredDelete)
                 app.processEvents()
         assert all(task.poll() is not None for task in board.tasks.values())
+        if picker or library:
+            check_saved(work / "new card.img", programs)
         if card:
             assert os.path.samestat(before, card.stat()) and before.st_mtime_ns == card.stat().st_mtime_ns
         for path, digest in originals.items():
