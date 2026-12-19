@@ -2,6 +2,23 @@
 """TAS5707 control port observation."""
 import os
 
+# TAS5707 table 12. The demo moves in 1 dB steps. The intervening
+# codes between the last gain and master mute are reserved.
+LOWEST_GAIN = 0xce
+MASTER_MUTE = 0xff
+
+
+def volume_step(master, up):
+    if up:
+        return LOWEST_GAIN if master > LOWEST_GAIN else max(0, master - 2)
+    return master + 2 if master + 2 <= LOWEST_GAIN else MASTER_MUTE
+
+
+def meter(master):
+    """Give the last valid gain one step on the meter. Zero is silent."""
+    end = LOWEST_GAIN + 2
+    return round((end - master) * 100 / end) if master <= LOWEST_GAIN else 0
+
 
 def amplifier_controls(video: int):
     """One committed TAS5707 snapshot. Channel gates do not prove sound is playing."""

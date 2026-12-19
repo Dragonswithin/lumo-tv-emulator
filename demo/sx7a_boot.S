@@ -662,14 +662,17 @@ ir_audio:
     .byte 0x80, (ir_level - . - 1) & 0xff
 ir_volume:
     .byte 0xa3,0xb4,0x02, (ir_down - . - 1) & 0xff
-    .byte 0xe0,0xc3,0x94,0x02  /* Subtract 2 with saturation */
+    .byte 0xe0,0xb4,0xff,4     /* One step up from master mute */
+    .byte 0x74,0xce,0x80, (ir_level - . - 1) & 0xff
+    .byte 0xc3,0x94,0x02       /* Subtract 2 with saturation */
     .byte 0x50, (ir_level - . - 1) & 0xff
     .byte 0xe4
     .byte 0x80, (ir_level - . - 1) & 0xff
 ir_down:
     .byte 0xb4,0x03, (ir_again - . - 1) & 0xff
-    .byte 0xe0,0x24,0x02       /* Volume Down, add 2 with saturation */
-    .byte 0x50, (ir_level - . - 1) & 0xff
+    .byte 0xe0,0xb4,0xcd,0     /* CJNE sets carry below 0xcd */
+    .byte 0x50,4               /* Skip reserved 0xcf..0xfe */
+    .byte 0x24,2,0x80, (ir_level - . - 1) & 0xff
     .byte 0x74,0xff
 ir_level:
     .byte 0xf0                 /* Publish the new byte */

@@ -7,6 +7,7 @@ import struct
 from typing import NamedTuple
 
 from . import sx7b_display as planes
+from .amp import LOWEST_GAIN, MASTER_MUTE
 from .sx7_controller import CLOCK_HZ, PANEL
 
 TOPICS = {"overview": "Overview", "storage": "Storage", "display": "Display timing", "media": "Media processors",
@@ -350,6 +351,11 @@ def describe(topic, data, usb):
             last = raw.get("measured")
             lines.append(f'Light read  {last if last is not None else "—"}')
     if amp := sockets["amplifier"]:
-        state = "shutdown" if amp["shutdown"] else "mute" if amp["soft_mute"] else "on"
+        if amp["shutdown"]:
+            state = "shutdown"
+        elif amp["soft_mute"] or amp["master"] == MASTER_MUTE:
+            state = "mute"
+        else:
+            state = "reserved" if amp["master"] > LOWEST_GAIN else "on"
         lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
     return lines

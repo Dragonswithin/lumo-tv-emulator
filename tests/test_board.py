@@ -113,6 +113,21 @@ class Devices(unittest.TestCase):
         self.step()
         self.assertFalse(b.standby)
 
+    def test_full_bench_volume_range(self):
+        b = self.board
+        self.step()
+        for button, expected in (("volumedown", [*range(50, 207, 2), 255, 255]),
+                                 ("volumeup", [*range(206, -1, -2), 0])):
+            for master in expected:
+                b.action(button)
+                self.step(40)
+                data = b.observe()
+                controls = data["sockets"]["amplifier"]
+                self.assertEqual(controls["master"], master)
+                self.assertEqual(controls["blocked"], 3 if master == 255 else 0)
+                self.assertEqual(data["audio"]["level"], max(0, round((208 - master) * 100 / 208)))
+                self.assertFalse(data["audio"]["muted"])
+
 
 class Clock(unittest.TestCase):
     def test_bad_divisor_before_media_access(self):

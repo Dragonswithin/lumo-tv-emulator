@@ -64,7 +64,7 @@ class Board:
             status = ("" if sockets["cables"].get("active") else "No Signal - ") + f"HDMI-{self.port + 1}"
         data = dict(sockets=sockets, status=status)
         if amplifier := sockets["amplifier"]:
-            data["audio"] = dict(level=round((255 - amplifier["master"]) * 100 / 255),
+            data["audio"] = dict(level=amp.meter(amplifier["master"]),
                                  muted=bool(amplifier["soft_mute"]))
         return data
 
@@ -130,7 +130,7 @@ class Bench(Board):
         elif name == "mute":
             self.mute = not self.mute
         elif name in ("volumeup", "volumedown"):
-            self.master = min(255, max(0, self.master + (-2 if name == "volumeup" else 2)))
+            self.master = amp.volume_step(self.master, name == "volumeup")
 
     def advance(self, ns):
         self.transmit(ns, not self.standby)

@@ -225,8 +225,9 @@ Rebuild older CPU engines to get the complete sensor readback.
 
 While the diamond is visible, `--demo` also checks volume and mute.
 The C52 decodes infrared frames and samples the rear volume contacts
-on ADC channel 3. Each press changes the requested master setting by
-two counts, with one step per contact. The ARM program waits for the
+on ADC channel 3. Each press changes the requested gain by 1 dB,
+with one step per contact. At the lowest gain another step down
+selects master mute. The ARM program waits for the
 TAS5707 oscillator trim, writes the controls over I²C and reads them
 back. The test compares this reply with the C52 mailbox, amplifier
 registers and remote meter. Changing the level while muted keeps both
@@ -239,7 +240,9 @@ contact once per press and keeps decoding IR in standby. Only **Power**
 wakes the demo. The boot counter reaches 4 at this point. The stereo
 test then connects the guest samples to a simulated output and checks
 live volume, mute, pause and one more standby cycle. The boot counter
-reads 5 before the cold boot check and 6 afterward.
+reads 5 before the cold boot check and 6 afterward. The test then steps
+through the volume range by IR, checks saturation at both ends and
+verifies that the C52 skips reserved amplifier codes.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the

@@ -206,7 +206,10 @@ desktop converts the test to 16-bit stereo, resampling the loop if
 needed. Volume and mute follow the channel and master settings in
 [TAS5707 tables 11–12](https://www.ti.com/lit/ds/symlink/tas5707.pdf#page=40).
 The test suppresses reserved settings and limits peaks to −18 dBFS.
-At the demo's initial volume they are about −30 dBFS.
+At the demo's initial volume they are about −30 dBFS. The remote's
+0–100 meter scales the valid master control range. The lowest gain
+reads 1. One press down selects master mute (0) and a press up returns
+to 1. The separate **Mute** button preserves the volume setting.
 
 ## Startup and scanout
 

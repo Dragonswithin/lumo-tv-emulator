@@ -338,7 +338,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         return (mailbox()[8:10] == desired and readback[0] & 0x40 and
                 readback[1:] == b"\0" + desired and amp and not amp["shutdown"] and
                 amp["trim"] == "complete" and amp["master"] == master and
-                amp["soft_mute"] == amp["blocked"] == mute)
+                amp["soft_mute"] == mute and amp["blocked"] == (3 if master == 255 else mute))
 
     def startup(stage):
         nonlocal boots
@@ -450,7 +450,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             press(key, bytes((4, 251, code, code ^ 255)))
             wait(lambda: amplifier(level, mask), f"amplifier control readback after {key}")
             meter = [False]
-            script = f"""document.getElementById('volume').textContent === '{round((255 - level) * 100 / 255)}'
+            script = f"""document.getElementById('volume').textContent === '{round((208 - level) * 100 / 208)}'
                 && document.getElementById('meter').classList.contains('muted') === {str(bool(mask)).lower()}"""
 
             def shown():
@@ -471,6 +471,21 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         counts = struct.unpack("<6I", os.pread(board.video, 24, 40))
         assert counts == (1, 7, 7, 0, 0, 0), counts
         print("PASS  IR and rear volume, mute, TAS5707 control readback and web remote meter", flush=True)
+
+    def check_volume_range():
+        # Exercise the whole controller range after the final cold boot.
+        # Send one IR command at a time and wait for ARM I²C readback.
+        assert amplifier(0x30, 0)
+        for button, expected in (("volumedown", [*range(50, 207, 2), 255, 255]),
+                                 ("volumeup", [*range(206, -1, -2), 0])):
+            for master in expected:
+                count = board.remote.transmitted
+                assert board.remote.submit(button)
+                wait(lambda: board.remote.transmitted == count + 1 and amplifier(master, 0),
+                     f"{button} to master {master:#04x}")
+                if master in (255, 206, 0):
+                    assert board.observe()["audio"]["level"] == {255: 0, 206: 1, 0: 100}[master]
+        print("PASS  Full IR volume range, master mute, single-step return and both endpoints", flush=True)
 
     def check_stereo():
         from unittest.mock import patch
@@ -808,6 +823,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         print("PASS  Held rear Power, IR Input ordering and IR Power from bars and startup", flush=True)
         check_stereo()
     check_cold_boot()
+    if board.demo:
+        check_volume_range()
     if has_update:
         assert board.usb.inserted() == {"sample0", "update"}
         connect(1, usb.EMPTY)
