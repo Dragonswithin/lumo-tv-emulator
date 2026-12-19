@@ -115,7 +115,7 @@ controller_running:
     draw_diamond
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
-    /* A virtual IR frame reaches the C52, which sets mailbox byte 1. */
+    /* The C52 sets mailbox byte 1 only after decoding an OK frame. */
     ldr     r0, =MCU
 1:  ldrb    r1, [r0, #0x31]
     cmp     r1, #0x49
@@ -163,12 +163,56 @@ finished:
     .byte 0xe5,0xb1            /* MOV A,ADC_HI */
 .endm
 
+/* The virtual receiver drives P3.2 low for each mark. Time each high
+ * space with Timer 0 in 16-bit mode. At 12 clocks per timer count
+ * one NEC unit is 6912 counts, or 27 in TH0. */
+.macro measure_space
+    .byte 0x75,0x8a,0x00       /* MOV TL0,#0 */
+    .byte 0x75,0x8c,0x00       /* MOV TH0,#0 */
+    .byte 0x30,0xb2,0xfd       /* JNB P3.2,$ */
+    .byte 0xd2,0x8c            /* SETB TR0 */
+    .byte 0x20,0xb2,0xfd       /* JB P3.2,$ */
+    .byte 0xc2,0x8c            /* CLR TR0 */
+    .byte 0xe5,0x8c            /* MOV A,TH0 */
+.endm
+
 controller:
     .byte 0xd2,0xb7            /* SETB P3.7 (main supply) */
     .byte 0x75,0xcf,0x40       /* Release reset */
     .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0x74,0x52,0xf0       /* MOV A,#'R' / MOVX @DPTR,A */
+    .byte 0x75,0x89,0x01       /* MOV TMOD,#1 */
+ir_wait:
     .byte 0x20,0xb2,0xfd       /* JB P3.2,$ */
+    measure_space
+    .byte 0x24,0x5e            /* ADD A,#-162 (leader space >= 6 units) */
+    .byte 0x50                 /* JNC ir_wait */
+    .byte (ir_wait - . - 1) & 0xff
+    .byte 0x90,0xf8,0x04       /* MOV DPTR,#0xf804 (frame readback) */
+    .byte 0x78,0x30,0x7e,0x04  /* MOV R0,#0x30 / MOV R6,#4 */
+ir_byte:
+    .byte 0x7f,0x08            /* MOV R7,#8 */
+ir_bit:
+    measure_space
+    .byte 0x24,0xca            /* Carry set for a long space (>= 2 units) */
+    .byte 0xe6,0x13,0xf6       /* MOV A,@R0 / RRC A / MOV @R0,A */
+    .byte 0xdf                 /* DJNZ R7,ir_bit */
+    .byte (ir_bit - . - 1) & 0xff
+    .byte 0xf0,0xa3,0x08       /* MOVX @DPTR,A / INC DPTR / INC R0 */
+    .byte 0xde                 /* DJNZ R6,ir_byte */
+    .byte (ir_byte - . - 1) & 0xff
+    .byte 0x30,0xb2,0xfd       /* JNB P3.2,$ (stop mark) */
+    /* Match the address, command and both complements. A different
+     * button remains visible in the mailbox but cannot advance the test. */
+    .byte 0xe5,0x30,0xb4,0x04
+    .byte (ir_wait - . - 1) & 0xff
+    .byte 0xe5,0x31,0xb4,0xfb
+    .byte (ir_wait - . - 1) & 0xff
+    .byte 0xe5,0x32,0xb4,0x44
+    .byte (ir_wait - . - 1) & 0xff
+    .byte 0xe5,0x33,0xb4,0xbb
+    .byte (ir_wait - . - 1) & 0xff
+    .byte 0x90,0xf8,0x00       /* MOV DPTR,#0xf800 */
     .byte 0xa3,0x74,0x49,0xf0  /* INC DPTR / MOV A,#'I' / MOVX @DPTR,A */
     sample_key
     .byte 0xb4,0x3e,0xf5       /* CJNE A,#62,repeat sample until Input */
@@ -182,8 +226,7 @@ controller:
     .byte 0x70,0xf6            /* JNZ, wait for a second press */
     .byte 0x90,0xf8,0x01       /* Clear the two events before wake */
     .byte 0xe4,0xf0,0xa3,0xf0  /* CLR A / MOVX @DPTR,A / INC DPTR / MOVX @DPTR,A */
-    .byte 0x80                 /* SJMP controller */
-    .byte (controller - . - 1) & 0xff
+    .byte 0x02,0x00,0x00       /* LJMP 0 (controller) */
 controller_end:
 .balign 4
 display:

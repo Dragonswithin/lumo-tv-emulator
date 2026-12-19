@@ -115,9 +115,11 @@ temporary card. It runs the same CPU launcher and display used by
    draws an orange diamond from two triangles across 64 tiles. The check
    verifies both GPU completion registers, every startup pixel and the
    composition in the window.
-2. A virtual OK transmission drives the C52 IR pin. The program reacts
-   to the first falling edge. It does not decode the whole key.
-   The ARM guest draws a blue background on the direct display path.
+2. The test clicks **Left** and **OK** on the web remote. The C52 uses
+   Timer 0 to measure the spaces on its IR pin. It reports all 32 bits
+   of each NEC frame through the mailbox. Left keeps the startup image.
+   OK makes the ARM guest draw a blue background on the direct display
+   path.
 3. The virtual rear Input contact changes the controller's ADC reading.
    Three bars appear through the converter. The test checks the composed
    pixels.

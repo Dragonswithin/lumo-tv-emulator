@@ -104,16 +104,45 @@ def exercise(board, window):
             (cables.CABLES, 4), (cables.SOURCES, cables.GENERATORS.size),
             (cables.AUDIO_MODES, cables.AUDIO_GENERATORS.size), (light.LIGHT_INPUT, 4)))
 
+    def press(name, expected):
+        page = window.remote.page()
+        count = board.remote.transmitted
+        clicked = [False]
+        script = f"""(() => {{
+            const key = document.querySelector('#wheel [data-key={name}]')
+            if (!key || key.disabled) return false
+            key.click()
+            return true
+        }})()"""
+        def try_click():
+            # Wait for WebChannel to enable the control. Only retry when
+            # the preceding callback confirmed that no click was sent.
+            if not clicked:
+                return False
+            result = clicked.pop()
+            if result is True:
+                return True
+            assert result is False, f"Uncertain web remote click: {name}"
+            page.runJavaScript(script, clicked.append)
+            return False
+
+        wait(try_click, f"web remote {name}")
+        wait(lambda: board.remote.transmitted == count + 1, f"IR transmission {name}")
+        frame = mailbox()[4:8]
+        assert frame == expected, f"C52 received {frame.hex()} for {name}"
+
     startup("startup plane")
     print("PASS  ARM × 4, display and AV MIPS, C52, Utgard shader draw and startup layer", flush=True)
     QTest.qWait(400)
 
-    assert window.remote.bridge.key("ok")
-    wait(lambda: board.remote.transmitted == 1 and window.panel.image.width() == 1920,
-         "IR edge and direct display")
+    press("left", b"\x04\xfb\x47\xb8")
+    assert mailbox()[:3] == b"R\0\0" and window.panel.image.isNull()
+    assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
+    press("ok", b"\x04\xfb\x44\xbb")
+    wait(lambda: window.panel.image.width() == 1920, "IR command and direct display")
     assert mailbox()[:2] == b"RI"
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#163159"
-    print("PASS  IR edge at C52, guest mailbox and direct 4K target with overlay", flush=True)
+    print("PASS  Web remote, C52 decoding of Left and OK, direct 4K target with overlay", flush=True)
     QTest.qWait(400)
 
     window.keys.buttons[keys.INPUT].click()
