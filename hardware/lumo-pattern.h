@@ -5,6 +5,8 @@
  * plane is independent of the two 1080p graphics planes. Nothing here
  * decides whether the receiver, firmware or panel accepts a signal.
  * It represents the decoded source before panel scaling and processing.
+ * An optional moving target is drawn over the static bars and removed
+ * by restoring the untouched bar line beneath it.
  */
 #ifndef LUMO_PATTERN_H
 #define LUMO_PATTERN_H
@@ -202,6 +204,46 @@ static bool sx7a_pattern(uint32_t *out, size_t capacity, unsigned port, uint32_t
         pairs[kind] = pair;
     }
     return true;
+}
+
+/* Optional motion target in the bars. One crossing takes 120 pictures.
+ * The number of black ticks identifies the socket, even when both
+ * receivers use identical signals. Align the target to chroma pairs.
+ * The monochrome endpoints are the same under every reference sampler.
+ * Restore only the previous square from an identical, untouched line. */
+static unsigned sx7a_target_x(unsigned width, unsigned size, uint64_t picture)
+{
+    unsigned step = (picture - 1) % 240;
+    if (step > 120) {
+        step = 240 - step;
+    }
+    return (width / 8 + step * (width - width / 4 - size) / 120) & ~1u;
+}
+
+static void sx7a_move_target(uint32_t *out, unsigned port, uint32_t word,
+                             uint64_t previous, uint64_t picture)
+{
+    const SX7Timing *m = SX7A_MODE(word);
+    unsigned w = sx7a_active_width(m), unit = (m->height / 128) & ~1u;
+    unsigned size = unit * 16, top = (m->height / 4) & ~1u;
+    unsigned old = previous ? sx7a_target_x(w, size, previous) : 0;
+    unsigned left = picture ? sx7a_target_x(w, size, picture) : 0;
+    const uint32_t *bars = out + (m->height / 8) * w;
+    for (unsigned y = 0; y < size; ++y) {
+        uint32_t *line = out + (top + y) * w;
+        if (previous) {
+            memcpy(line + old, bars + old, size * sizeof(*out));
+        }
+        if (picture) {
+            for (unsigned x = 0; x < size; ++x) {
+                unsigned i = x / unit, j = y / unit;
+                bool rim = !i || i == 15 || !j || j == 15;
+                bool tick = j >= 5 && j < 11 && i >= 7 - port && i <= 7 + port &&
+                            (i + port) % 2;
+                line[left + x] = rim || tick ? 0xff000000 : 0xffffffff;
+            }
+        }
+    }
 }
 
 #endif

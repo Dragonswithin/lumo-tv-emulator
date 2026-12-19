@@ -219,32 +219,48 @@ def pattern_sampling(pixels, mode):
 
 
 class Monitor:
-    """One native-resolution static input raster, separate from the OSD.
+    """One converter raster, separate from the OSD and guest memory.
 
-    The converter invalidates it before a change and publishes a new
-    generation only after completing the raster. No attachment to the
-    guest address space, TV, desktop display server or host filesystem.
+    A generation identifies a continuous lock. A publication identifies
+    a complete picture within it. Motion is opt-in for each generator.
     """
 
     NAME = "sx7pattern"
     MIB = 34
     OFFSET = 4096
     HEADER = struct.Struct("<II")
+    STATUS = struct.Struct("<IIIQ")  # generation, key, publication, receiver picture
 
     def __init__(self, fd):
         media.writable_path(fd, self.NAME, self.MIB * profile.MIB)
         self.fd = fd
+        self.moving = 0
 
-    def read(self, port, word):
+    def motion(self, port, enabled):
+        """Set only the generator mask. The converter owns all pixels."""
+        if type(port) is not int or not 0 <= port < len(SOURCES) or type(enabled) is not bool:
+            raise ValueError("Invalid motion control")
+        mask = self.moving | (1 << port) if enabled else self.moving & ~(1 << port)
+        if os.pwrite(self.fd, mask.to_bytes(4, "little"), self.STATUS.size) != 4:
+            raise OSError("Incomplete motion control")
+        self.moving = mask
+
+    def status(self):
+        """None means a transient write. A zero generation means a cover."""
+        values = self.STATUS.unpack(os.pread(self.fd, self.STATUS.size, 0))
+        return None if values[2] & 1 else values
+
+    def read(self, port, word, *, expected=None):
         if not 0 <= port < len(SOURCES) or word not in SOURCES[port]:
             return None
         mode = SOURCES[port][word].mode
         size = mode.image_width * mode.height * 4
-        header = os.pread(self.fd, self.HEADER.size, 0)
-        number, key = self.HEADER.unpack(header)
-        if not number or key != (((port + 1) << 16) | word):
+        status = self.status()
+        if status is None or (expected is not None and status != expected):
+            return None
+        if not status[0] or status[1] != (((port + 1) << 16) | word):
             return None
         data = os.pread(self.fd, size, self.OFFSET)
-        if len(data) == size and os.pread(self.fd, self.HEADER.size, 0) == header:
+        if len(data) == size and self.status() == status:
             return data
         return None

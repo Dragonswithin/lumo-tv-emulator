@@ -48,6 +48,65 @@ class Devices(unittest.TestCase):
         self.assertNotIn("active", board.observe()["sockets"]["cables"])
         self.assertTrue(self.step(80)["released"][4])
 
+    def test_motion_follows_receiver_edges_without_new_lock(self):
+        board = self.board
+        monitor = board.monitor
+        self.step()
+        original = monitor.read(0, signals.DEFAULT)
+        lock, key, _, picture = monitor.status()
+        self.assertEqual(picture, 0)
+        monitor.motion(4, True)
+        self.step(100)
+        self.assertEqual(monitor.read(0, signals.DEFAULT), original)
+        monitor.motion(0, True)
+        for delay in (20, 80, 20, 1200, 5000):
+            wire = self.step(delay)
+            status = monitor.status()
+            self.assertEqual(status[:2], (lock, key))
+            self.assertEqual(status[3], wire["cadence"]["edges"])
+            self.assertGreater(status[3], picture)
+            picture = status[3]
+            moving = monitor.read(0, signals.DEFAULT, expected=status)
+            self.assertNotEqual(moving, original)
+            self.assertEqual(signals.pattern_sampling(moving, signals.TIMINGS[16]), "4:4:4")
+            board.advance(self.ms * 1_000_000)
+            self.assertEqual(monitor.status(), status)
+        monitor.motion(0, False)
+        self.step(20)
+        self.assertIsNone(monitor.read(0, signals.DEFAULT, expected=status))
+        self.assertEqual(monitor.read(0, signals.DEFAULT), original)
+        self.assertEqual(monitor.status()[0], lock)
+        board.cables.connect(board.video, cables.packet(4, signals.DEFAULT))
+        self.assertTrue(board.remote.submit("hdmi5"))
+        wire = self.step(1000)
+        self.assertEqual(monitor.status()[3], wire["converter"]["cadence"]["edges"])
+        self.assertNotEqual(monitor.read(4, signals.DEFAULT), original)
+        board.cables.connect(board.video, cables.packet(4, 1))
+        self.step(20)
+        self.assertEqual(monitor.status()[0], 0)
+        self.assertEqual(monitor.status()[3], 0)
+        self.assertIsNone(monitor.read(4, signals.DEFAULT))
+
+    def test_motion_interlaced_and_torn_publications(self):
+        board = self.board
+        monitor = board.monitor
+        for invalid in (-1, 5, 0.1, False):
+            with self.assertRaises(ValueError):
+                monitor.motion(invalid, True)
+        word = signals.Signal(signals.TIMINGS[5], True).word
+        board.cables.connect(board.video, cables.packet(0, word))
+        monitor.motion(0, True)
+        self.step()
+        for _ in range(8):
+            wire = self.step(20)
+            self.assertEqual(monitor.status()[3], (wire["cadence"]["edges"] + 1) // 2)
+        old = monitor.status()
+        os.pwrite(monitor.fd, (old[2] + 1).to_bytes(4, "little"), 8)
+        self.assertIsNone(monitor.status())
+        self.assertIsNone(monitor.read(0, word))
+        with patch.object(monitor, "status", side_effect=[old, None]):
+            self.assertIsNone(monitor.read(0, word, expected=old))
+
     def test_receiver_observations_without_output_route(self):
         board = self.board
         self.step()

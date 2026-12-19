@@ -174,6 +174,24 @@ first. Only the selected picture appears behind the graphics. Use
 it again to see the composed picture. This demo uses a small synthetic
 EDID. Its advertised modes do not establish a physical TV's capabilities.
 
+The separate Lumo TV firmware lab offers **Motion** on each generated
+source. Its moving target shows one black mark per socket number.
+The converter follows the selected receiver's vertical sync count,
+advancing once per progressive frame or pair of interlaced fields.
+It can skip to the latest picture if a tick is late. The source returns
+to the original bars when motion is turned off. Static charts remain
+the default for the bench, demo and firmware lab.
+
+In the host-only `sx7pattern` memory file, the first two 32-bit words
+identify a continuous lock and the routed source. The next word is an
+odd/even write counter. Words 3 and 4 hold the 64-bit picture number,
+low word first, with zero for the static chart. Word 5 holds the host's
+per-socket motion mask. The reader checks the counter and source on both
+sides of a raster copy. A retune invalidates the lock. A moving picture
+keeps the same lock. Run `make check` for both receiver paths, stale
+reports and incomplete copies. Rebuild the engines before using this
+control in the firmware lab.
+
 **Recent events** records each new timing read separately from the
 picture becoming active. The guest can read both inputs, select one
 and still leave a solid color over it. In that case **HDMI capture**

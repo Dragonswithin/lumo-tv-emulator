@@ -100,7 +100,8 @@ typedef struct {
     uint32_t blank_argb, blank_requests;
     uint32_t route, ssr_size, accepted, cover_seen;
     uint32_t *monitor;
-    uint32_t presented, sequence;
+    uint32_t presented, sequence, publication;
+    uint64_t picture;
     bool cable_seen, cable_power, hdmi_on, screen_off;
     uint8_t tags[6], values[6], pending;
     uint32_t delivered, sampled;

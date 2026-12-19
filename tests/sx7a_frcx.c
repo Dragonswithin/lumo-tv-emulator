@@ -690,6 +690,31 @@ static void check_monitor(void)
     assert(monitor[0] == 1 && monitor[1] == main);
     assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == main);
     assert(monitor[SX7A_PATTERN_OFFSET / 4] == 0xffffffff);
+    /* Toggling motion must not synthesize edges, expose a different
+     * receiver or cause a new lock. Ignore an incomplete report. */
+    SX7Receiver test = {.stable = main & 65535, .port = 1, .edges = 1};
+    uint32_t *row = monitor + SX7A_PATTERN_OFFSET / 4 + 1920 * 300;
+    uint32_t bar = row[256], tag = monitor[2];
+    monitor[5] = 1;
+    sx7a_report_edges(board.video, SX7A_RX_EDGES, &test);
+    i2c_tick(&board, now);
+    assert(monitor[2] == tag && !monitor[3] && row[256] == bar);
+    test.port = 0;
+    sx7a_report_edges(board.video, SX7A_RX_EDGES, &test);
+    i2c_tick(&board, now);
+    assert(monitor[0] == 1 && monitor[2] == tag + 2 && monitor[3] == 1);
+    assert(row[256] == 0xffffffff);
+    sx7_put(board.video, SX7A_RX_EDGES + 36, 4, 0);
+    sx7_put(board.video, SX7A_RX_EDGES + 8, 4, 50);
+    i2c_tick(&board, now);
+    assert(monitor[2] == tag + 2 && row[256] == 0xffffffff);
+    test.edges = (UINT64_C(1) << 32) + 121;
+    sx7a_report_edges(board.video, SX7A_RX_EDGES, &test);
+    i2c_tick(&board, now);
+    assert(monitor[0] == 1 && monitor[3] == 121 && monitor[4] == 1 && row[256] == bar);
+    monitor[5] = 16;
+    i2c_tick(&board, now);
+    assert(monitor[0] == 1 && !monitor[3] && !monitor[4]);
     now += SX7A_PLUG_NS;
     i2c_tick(&board, now);
     now += 100000000;
@@ -706,10 +731,11 @@ static void check_monitor(void)
     assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
     assert(ask(FRCX_INPUT, clear, 1, reply) == 13);
     assert(monitor[0] == 2 && monitor[1] == hdmi5);
+    assert(monitor[3] && monitor[3] == board.frcx.hdmi.edges);
     assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == hdmi5);
     sx7_put(board.video, SX7A_CABLES, 4, 1);
     i2c_tick(&board, now);
-    assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    assert(!monitor[0] && !monitor[3] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
     assert(!ask(FRCX_MP_SOURCE, input, 1, reply));
     assert(!sx7_get(board.video, SX7A_FRC_SOURCE, 4));
     board.frcx.monitor = NULL;
@@ -765,6 +791,17 @@ static void check_picture(void)
         assert(pixels[size] == 0x12345678);
         assert(pixels[(m->height / 4) * width + width / 10] == 0xffbfbfbf);
         assert(pixels[(m->height / 4) * width + width * 9 / 10] == 0xff000000);
+        /* Check both extremes, the turn and exact static restoration.
+         * Sample a complete row from the original bars as reference. */
+        uint32_t *line = pixels + (m->height / 4 + 4) * width;
+        uint32_t *clean = pixels + (m->height / 8) * width;
+        sx7a_move_target(pixels, 0, w, 0, 1);
+        assert(memcmp(line, clean, width * 4));
+        sx7a_move_target(pixels, 0, w, 1, 121);
+        assert(!memcmp(line, clean, width / 2 * 4));
+        sx7a_move_target(pixels, 0, w, 121, 240);
+        sx7a_move_target(pixels, 0, w, 240, 0);
+        assert(!memcmp(line, clean, width * 4) && pixels[size] == 0x12345678);
     }
     free(pixels);
 }
