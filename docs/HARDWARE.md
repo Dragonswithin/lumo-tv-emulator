@@ -38,6 +38,15 @@ the receiver and other devices.
 Use the **Board monitor** selector to inspect one group at a time. Pausing
 a guest keeps the readings available.
 
+To check light reads, attach **JSA1130** in **Overview** on the bench
+before launching a guest. The slider supplies a raw value from 0 to
+4095. **Light read** shows the last complete pair of bytes consumed by
+the guest. A dash means no complete reading is available. The demo
+samples while waiting for a remote command. With the sensor disconnected
+it makes one request on bus 1 at address `0x44` and continues without
+it. No physical sensor calibration or automatic brightness curve is
+assumed.
+
 | View | What to check |
 | --- | --- |
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
@@ -82,6 +91,12 @@ receiver. HDMI 5 uses the separate converter. Both receivers can hold
 a signal at the same time. Only the selected picture appears behind
 the graphics. This demo uses a small synthetic EDID. Its advertised
 modes do not establish a physical TV's capabilities.
+
+On HDMI 5 the converter's input read counts only after the guest has
+consumed the complete timing reply. The header and payload may arrive
+in separate transfers. A skipped byte, an abandoned transfer or a new
+lock cannot establish a fresh reading. The status packet has its own
+read indicator.
 
 In **Hardware → Checks**, select an HDMI input. **Current signal** samples
 the test pattern connected under **Ports** without switching inputs. Allow

@@ -183,6 +183,9 @@ To test the bench dialog, build the bench and engines. Run
 prompts and recovery from a missing compiler. The `--picker` variant
 compresses the generated disk, checks cancellation and loads it as a
 local card. Both check the transfer of HDMI settings and the sensor value.
+They also exercise the JSA1130 on the I²C bus and compare the guest's
+two-byte measurements with zero, full scale and the original setting.
+Rebuild older CPU engines to get the complete sensor readback.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
 The guest C52 copies a synthetic EDID into four DDC banks and raises the

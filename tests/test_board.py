@@ -69,8 +69,20 @@ class Devices(unittest.TestCase):
                 self.assertEqual(data["test"]["sample"], count)
                 if count is not None:
                     self.assertEqual(data["sockets"]["light"]["rejected"], 0)
+                    self.assertEqual(data["sockets"]["light"]["measured"], count)
         with self.assertRaises(ValueError):
             light.set_light(self.board.video, 4096)
+
+    def test_slider_does_not_overwrite_the_last_read(self):
+        board = self.board
+        with media.trial_disk("sx7video", 1 << 20) as video:
+            light.set_light(video, 0)
+            self.assertIsNone(light.light_status(video)["measured"])
+        light.set_light(board.video, 0)
+        raw = light.light_status(board.video)
+        self.assertEqual((raw["level"], raw["measured"]), (0, 1200))
+        self.step(20)
+        self.assertEqual(light.light_status(board.video)["measured"], 0)
 
     def test_keypad(self):
         b = self.board

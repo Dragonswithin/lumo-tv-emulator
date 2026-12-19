@@ -43,7 +43,7 @@ static void qemu_set_irq(unsigned index, bool asserted)
 
 #include "../hardware/lumo-i2c.h"
 _Static_assert(SX7A_FRC_CAPS + sizeof(SX7DdcReport) == SX7A_RX_STEREO(0), "HDMI 5 EDID boundary");
-_Static_assert(LIGHT_ERRORS + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= I2C_MISSING, "TAS report boundary");
+_Static_assert(LIGHT_LAST + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= I2C_MISSING, "TAS report boundary");
 _Static_assert(SX7A_HARNESS_END <= I2C_MISSING && I2C_MISSING_END == sizeof(board.video),
                "I2C counter page overlaps the connector observations or exceeds video");
 
@@ -552,6 +552,14 @@ static void input_timing(void)
     assert(ask(FRCX_CALLBACKS, NULL, 0, reply) == 32);
     assert(reply[0] == FRCX_SIGNAL && reply[1] == FRCX_HOTPLUG && reply[12] == 1);
     assert(sx7_get(board.video, SX7A_HDMI5_NOTE, 4) == 8);
+    /* A request, even with a complete reply queued, is not a guest read.
+     * Split header/data reads should count only once all bytes arrive. */
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, &input, 1));
+    assert(!board.frcx.sampled && !sx7_get(board.video, SX7A_HDMI5_READ, 4));
+    read_sub(FRCX_SUB_REPLY, reply, 16);
+    assert(!board.frcx.sampled && !sx7_get(board.video, SX7A_HDMI5_READ, 4));
+    read_sub(FRCX_SUB_REPLY, reply + 16, 1);
+    assert(board.frcx.sampled == hd && sx7_get(board.video, SX7A_HDMI5_READ, 4) == hd);
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
     assert(!memcmp(reply, (uint8_t[13]){159, 0, 0, 128, 7, 56, 4, 1, 60}, 13));
     assert(sx7_get(board.video, SX7A_HDMI5_READ, 4) == hd);
@@ -587,6 +595,18 @@ static void input_timing(void)
     assert(!sx7_get(board.video, SX7A_HDMI5_READ, 4));
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !reply[0]);
     now += 34000000;
+    /* Discarding a byte in the FIFO cannot be repaired by reading
+     * the rest of the reply. A fresh request can still succeed. */
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, &input, 1));
+    post(4, WRITE);
+    post(8, FRCX_SUB_REPLY);
+    run(FRCX_START, I2C_DONE);
+    post(44, 1);
+    post(4, READ);
+    run(FRCX_START, I2C_DONE);
+    run(FRCX_STOP, I2C_ENDED);
+    read_sub(FRCX_SUB_REPLY, reply, 16);
+    assert(!board.frcx.sampled);
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
     assert(!memcmp(reply, (uint8_t[13]){97, 0, 0, 0, 15, 112, 8, 1, 60}, 13));
     assert(sx7_get(board.video, SX7A_HDMI5_READ, 4) == uhd);
@@ -600,6 +620,17 @@ static void input_timing(void)
     now += 34000000;
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
     assert(!memcmp(reply, (uint8_t[13]){133, 0, 0, 128, 7, 28, 2, 0, 60}, 13));
+    /* The final byte of an old response must not claim a measurement
+     * of a different source that has since acquired lock. */
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, &input, 1));
+    read_sub(FRCX_SUB_REPLY, reply, 16);
+    sx7_put(board.video, SX7A_SOURCE(4), 4, hd);
+    i2c_tick(&board, now);
+    now += 34000000;
+    i2c_tick(&board, now);
+    read_sub(FRCX_SUB_REPLY, reply + 16, 1);
+    assert(board.frcx.hdmi.stable == hd && !board.frcx.sampled);
+    assert(!sx7_get(board.video, SX7A_HDMI5_READ, 4));
     sx7_put(board.video, SX7A_CABLES, 4, 0);
     assert(ask(FRCX_PLL, NULL, 0, reply) == 1 && !reply[0]);
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, (uint8_t[13]){0}, 13));
@@ -650,6 +681,9 @@ static void check_monitor(void)
     assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
     assert(!sx7_get(board.video, SX7A_FRC_SIZE, 4));
     assert(!ask(FRCX_VIDEO_BLANK, clear, 4, reply));
+    assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, clear, 1));
+    read_sub(FRCX_SUB_REPLY, reply, 16);
     assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
     assert(ask(FRCX_INPUT, clear, 1, reply) == 13);
     assert(monitor[0] == 2 && monitor[1] == hdmi5);
@@ -772,16 +806,34 @@ static void test_light(void)
     assert(board.light.configured && sx7_get(board.video, LIGHT_INITS, 4) == 1);
     assert(sx7_get(board.video, LIGHT_WRITES, 4) == 5);
     assert(light_channel(7) == 0xa);
+    assert(!sx7_get(board.video, LIGHT_LAST, 4));
     sx7_put(board.video, LIGHT_INPUT, 4, LIGHT_PRESENT); /* Change during a pair. */
     status(); /* Another device on i2c-1. */
     assert(light_channel(6) == 0xbc);
+    assert(sx7_get(board.video, LIGHT_LAST, 4) == (LIGHT_PRESENT | 0xabc));
     light_register(2, 0, I2C_DONE);
     assert(light_channel(7) == 0 && light_channel(6) == 0);
+    assert(sx7_get(board.video, LIGHT_LAST, 4) == LIGHT_PRESENT);
     sx7_put(board.video, LIGHT_INPUT, 4, LIGHT_PRESENT | 4095);
     assert(light_channel(7) == 15 && light_channel(6) == 255);
     assert(sx7_get(board.video, LIGHT_WRITES, 4) == 6);
     assert(sx7_get(board.video, LIGHT_PAIRS, 4) == 3);
     assert(sx7_get(board.video, LIGHT_READS, 4) == 6);
+    assert(sx7_get(board.video, LIGHT_LAST, 4) == (LIGHT_PRESENT | 4095));
+    /* A second high-byte request abandoned before reading its FIFO
+     * must not combine with an earlier high byte. */
+    assert(light_channel(7) == 15);
+    sx7_put(board.video, LIGHT_INPUT, 4, LIGHT_PRESENT | 0x123);
+    post(4, 0x89);
+    post(44, 1);
+    run(LIGHT_START, I2C_DONE);
+    run(LIGHT_STOP, I2C_ENDED);
+    sx7_put(board.video, LIGHT_INPUT, 4, LIGHT_PRESENT | 0x456);
+    assert(light_channel(6) == 0x56);
+    assert(sx7_get(board.video, LIGHT_PAIRS, 4) == 3);
+    assert(sx7_get(board.video, LIGHT_LAST, 4) == (LIGHT_PRESENT | 4095));
+    light_register(1, 0x42, I2C_DONE);
+    assert(!sx7_get(board.video, LIGHT_LAST, 4));
     post(4, 0x89);
     post(44, 2);
     run(LIGHT_START, nack); /* Only single-byte reads have been established. */

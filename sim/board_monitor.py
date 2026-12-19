@@ -128,6 +128,8 @@ def _devices(data):
                       f'Register reads {light["reads"]}',
                       f'Full samples   {light["samples"]}',
                       f'Rejected       {light["rejected"]}'])
+        if light.get("measured") is not None:
+            lines.append(f'Last sample    {light["measured"]}')
     if amp := data["sockets"]["amplifier"]:
         left, right = amp["channels"]
         lines.extend([f'TAS5707 trim   {amp["trim"]}', f'Channel levels {left}/{right}',
@@ -169,6 +171,9 @@ def describe(topic, data, usb):
                 lines.append(f"USB {i+1}       {count} reads")
         if gpu["rejected"]:
             lines.append(f'Rejected    {sum(gpu["rejected"].values())} · Graphics')
+        if raw := sockets.get("light"):
+            last = raw.get("measured")
+            lines.append(f'Light read  {last if last is not None else "—"}')
     if amp := sockets["amplifier"]:
         state = "shutdown" if amp["shutdown"] else "mute" if amp["soft_mute"] else "on"
         lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')

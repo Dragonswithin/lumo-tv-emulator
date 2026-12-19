@@ -105,7 +105,7 @@ typedef struct {
     uint8_t tags[6], values[6], pending;
     uint32_t delivered, sampled;
     uint32_t hdmi_status;
-    unsigned status_left;
+    unsigned status_left, timing_left;
     SX7Receiver hdmi;
     int64_t drive_at;
     uint8_t edid[260];
@@ -145,6 +145,7 @@ static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
     }
     if (sx7a_sample(&f->hdmi, 4, source, now) != before) {
         f->sampled = 0;
+        f->timing_left = 0;
         frcx_event(f, FRCX_SIGNAL, 0);
     }
 }
@@ -302,7 +303,7 @@ static void frcx_ignore(SX7Frcx *f)
 static void frcx_execute(SX7Frcx *f, int64_t now)
 {
     const uint8_t *m = f->frame;
-    f->status_left = 0;
+    f->status_left = f->timing_left = 0;
     if (f->oversized || f->length < 6 || m[0] != FRCX_HEAD) {
         frcx_ignore(f);
         return;
@@ -406,7 +407,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->status_left = 4 + bytes;
     } else if (command == FRCX_INPUT && size == 1 && !parameters[0] && f->hdmi.stable) {
         frcx_timing(data, f->hdmi.stable);
-        f->sampled = f->hdmi.stable;
+        if (data[0]) {
+            f->timing_left = 4 + bytes;
+        }
     } else if (command == FRCX_SET_EDID) {
         if (memcmp(f->edid + 4, parameters + 4, 256)) {
             f->drive_at = 0;
@@ -529,11 +532,17 @@ static uint8_t frcx_pop(SX7Frcx *f)
     }
     /* Advance only on actual FIFO reads. A skipped byte or changed lock
      * invalidates the observation, even if the reply was already queued. */
-    if (f->sub == FRCX_SUB_REPLY && f->status_left) {
-        if (f->position != f->size - f->status_left + f->remaining) {
-            f->status_left = 0;
-        } else if (!--f->status_left) {
-            f->hdmi_status |= FRCX_STATUS_READ;
+    bool timing = f->timing_left != 0;
+    unsigned *left = timing ? &f->timing_left : &f->status_left;
+    if (f->sub == FRCX_SUB_REPLY && *left) {
+        if (f->position != f->size - *left + f->remaining) {
+            *left = 0;
+        } else if (!--*left) {
+            if (timing) {
+                f->sampled = f->hdmi.stable;
+            } else {
+                f->hdmi_status |= FRCX_STATUS_READ;
+            }
         }
     }
     --f->remaining;

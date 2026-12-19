@@ -84,7 +84,9 @@ static void i2c_tick(SX7 *s, int64_t now)
     frcx_input(&s->frcx, sx7_get(s->video, SX7A_SOURCE(4), 4), now);
     if (s->frcx.hdmi.stable != previous) {
         sx7_put(s->video, SX7A_HDMI5_CLOCK, 4, s->frcx.hdmi.stable);
-        sx7_put(s->video, SX7A_HDMI5_READ, 4, 0);
+    }
+    if (sx7_get(s->video, SX7A_HDMI5_READ, 4) != s->frcx.sampled) {
+        sx7_put(s->video, SX7A_HDMI5_READ, 4, s->frcx.sampled);
     }
     bool edge = sx7a_edge(&s->frcx.hdmi, now);
     if (edge || s->frcx.hdmi.stable != previous) {
@@ -141,7 +143,6 @@ static void i2c_tick(SX7 *s, int64_t now)
                 if (s->frcx.caps.flags) {
                     sx7a_report_edid((SX7DdcReport *)(s->video + SX7A_FRC_CAPS), &s->frcx.caps);
                 }
-                sx7_put(s->video, SX7A_HDMI5_READ, 4, s->frcx.sampled);
                 i2c_status(s, i, ok ? done : I2C_DONE | I2C_NACK);
                 continue;
             }

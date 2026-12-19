@@ -7,7 +7,7 @@ import struct
 LIGHT_INPUT = 0x6500  # lumo-light.h, host only
 LIGHT_PRESENT = 1 << 31
 LIGHT_MAX = 4095
-LIGHT_REPORT = struct.Struct("<6I")
+LIGHT_REPORT = struct.Struct("<7I")
 
 
 def check_light(level):
@@ -38,8 +38,9 @@ def light_status(video):
     data = os.pread(video, LIGHT_REPORT.size, LIGHT_INPUT)
     if len(data) != LIGHT_REPORT.size:
         raise ValueError("Short light sensor report")
-    word, writes, inits, reads, samples, rejected = LIGHT_REPORT.unpack(data)
+    word, writes, inits, reads, samples, rejected, last = LIGHT_REPORT.unpack(data)
     if word & ~LIGHT_MAX != LIGHT_PRESENT:
         return None
+    measured = last & LIGHT_MAX if last & ~LIGHT_MAX == LIGHT_PRESENT else None
     return dict(level=word & LIGHT_MAX, writes=writes, inits=inits, reads=reads,
-                samples=samples, rejected=rejected)
+                samples=samples, rejected=rejected, measured=measured)

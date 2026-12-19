@@ -23,7 +23,7 @@
 .equ MIX_CTRL,  0xf954180c
 .equ MIX_IRQ,   116
 .equ MIX_LINE,  (1 << (MIX_IRQ - 96))
-.equ CONVERTER, 0xf502d080
+.equ I2C1,      0xf502d080
 
 .macro set offset, value
     ldr     r1, =\value
@@ -89,6 +89,21 @@
     ldr     r6, =RESULTS + \offset
     adr     r12, 8f
     b       converter_read
+8:
+.endm
+
+/* The two light registers are separate, single-byte I²C reads.
+ * Read the high byte first so a slider change cannot tear the pair. */
+.macro light_read reg, offset
+    mov     r1, #0x88
+    strb    r1, [r9, #4]
+    mov     r1, #\reg
+    strb    r1, [r9, #8]
+    mov     r5, #1
+    ldr     r6, =RESULTS + \offset
+    mov     r7, #0x13
+    adr     r12, 8f
+    b       issue
 8:
 .endm
 
@@ -165,13 +180,52 @@ controller_running:
     set 0, 0xc00
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
+    /* Probe the optional sensor once. A NACK skips the rest of the
+     * sequence. Its absence cannot stall video or IR processing. */
+    ldr     r9, =I2C1
+    ldr     r10, =BOOT + (jsa_settings - boot)
+    mov     r11, #1
+init_light:
+    mov     r1, #0x88
+    strb    r1, [r9, #4]
+    strb    r11, [r9, #8]
+    ldrb    r1, [r10], #1
+    strb    r1, [r9, #8]
+    mov     r5, #0
+    mov     r7, #3
+    adr     r12, configured
+    b       issue
+configured:
+    cmp     r0, #0
+    beq     input_ready
+    add     r11, r11, #1
+    cmp     r11, #6
+    blo     init_light
+    ldr     r0, =RESULTS
+    mov     r1, #1
+    str     r1, [r0, #148]
+input_ready:
     /* A discrete HDMI button selects a socket while the diamond is
      * visible. Only clear the video cover after a fresh capture. */
-    ldr     r9, =CONVERTER
     mov     r10, #0
     mov     r11, #0
 startup_loop:
     wait_frame
+    ldr     r0, =RESULTS
+    ldr     r1, [r0, #148]
+    cmp     r1, #0
+    beq     input_key
+    ldr     r1, [r0, #32]
+    ldr     r2, [r0, #152]
+    sub     r2, r1, r2
+    cmp     r2, #15
+    blo     input_key
+    str     r1, [r0, #152]
+    light_read 7, 157
+    cmp     r0, #0
+    beq     input_key
+    light_read 6, 156
+input_key:
     ldr     r0, =MCU
     ldrb    r1, [r0, #0x33]
     sub     r1, r1, #0x81
@@ -298,7 +352,8 @@ frame_irq:
     str     r4, [r3, #48]
     bx      lr
 
-/* Master 2, 7-bit address 0x36. Sleep on the mixer between FIFO
+/* Master 2, addresses 0x36 (converter) and 0x44 (light sensor).
+ * Sleep on the mixer between FIFO
  * operations. r7 holds a local phase in its high nibble and the
  * controller's command bits in its low nibble. */
 converter_read:
@@ -309,7 +364,8 @@ converter_read:
     mov     r7, #0x13
     b       issue
 repeated_start:
-    mov     r1, #0x6d
+    ldrb    r1, [r9, #4]
+    orr     r1, r1, #1
     strb    r1, [r9, #4]
     strb    r5, [r9, #44]
     mov     r7, #0x23
@@ -344,17 +400,23 @@ transfer:
     subs    r8, r8, #1
     bne     transfer
 failed:
+    ldrb    r2, [r9, #4]
     mov     r1, #0
     strb    r1, [r9]             /* reset the port and record the failure */
     ldr     r0, =RESULTS
-    mov     r1, #1
-    str     r1, [r0, #144]
+    bic     r2, r2, #1
+    cmp     r2, #0x88
+    streq   r1, [r0, #148]       /* sensor absent, stop polling */
+    movne   r1, #1
+    strne   r1, [r0, #144]
+    mov     r0, #0
     bx      r12
 completed:
     strb    r1, [r9, #12]
     tst     r1, #4
     bne     failed
     cmp     r7, #5
+    moveq   r0, #1
     bxeq    r12
     cmp     r7, #0x13
     beq     repeated_start
@@ -367,6 +429,8 @@ stop:
     mov     r7, #5               /* STOP commits the message */
     b       issue
 
+jsa_settings:
+    .byte 0x42,0x00,0x0a,0xf0,0xff
 channels:
     .byte 0x82,0x80,0x81,0x83,0x84  /* main channels, then external input */
 /* Command subaddress, FE, sequence, opcode, length, parameters, sum. */

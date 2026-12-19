@@ -22,6 +22,7 @@
 #define LIGHT_READS (LIGHT_INPUT + 12)
 #define LIGHT_PAIRS (LIGHT_INPUT + 16)
 #define LIGHT_ERRORS (LIGHT_INPUT + 20)
+#define LIGHT_LAST (LIGHT_INPUT + 24) /* LIGHT_PRESENT marks a complete read, including zero. */
 
 typedef struct {
     uint8_t tx[2], count, command, wire, receive;
@@ -77,6 +78,7 @@ static bool light_write(SX7Light *l, uint8_t *video)
     if (reg == 1) {
         l->progress = 0;
         l->configured = l->latched = false;
+        sx7_put(video, LIGHT_LAST, 4, 0);
     }
     if (reg == l->progress + 1) {
         if (++l->progress == sizeof(settings)) {
@@ -114,7 +116,12 @@ static bool light_transfer(SX7Light *l, uint8_t *video)
     }
     /* Index 7 then 6. Hold the low byte stable if the virtual light
      * changes between requests. Count only bytes removed from the FIFO. */
-    if (l->pointer == 7 || !l->latched) {
+    if (l->pointer == 7) {
+        /* A repeated high-byte request replaces the conversion. It only
+         * forms a pair if the master consumes this new FIFO byte. */
+        l->latched = false;
+    }
+    if (!l->latched) {
         l->sample = input & LIGHT_MASK;
     }
     l->rx = l->pointer == 7 ? l->sample >> 8 : l->sample & 0xff;
@@ -145,6 +152,7 @@ static uint8_t light_pop(SX7Light *l, uint8_t *video)
     l->available = false;
     light_count(video, LIGHT_READS);
     if (l->pointer == 6 && l->latched) {
+        sx7_put(video, LIGHT_LAST, 4, LIGHT_PRESENT | l->sample);
         light_count(video, LIGHT_PAIRS);
     }
     l->latched = l->pointer == 7;

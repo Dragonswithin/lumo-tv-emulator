@@ -12,7 +12,7 @@ import tempfile
 import time
 import zipfile
 
-from sim import demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
+from sim import board_monitor, demo, light, machine, profile, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
 from sim import sx7a_signals as signals
 
@@ -109,6 +109,7 @@ def check_receivers(board, window, wait, pixel):
     source = controls.source(4)
     source.audio.setCurrentIndex(source.audio.findData(7))
     source.audio.activated.emit(source.audio.currentIndex())
+    samples = light.light_status(board.video)["samples"]
     for signal in (signals.Signal(signals.TIMINGS[63]), signals.Signal(signals.TIMINGS[97], color=3)):
         source.select(signal.word)
         if controls.plug.currentData() == 2:
@@ -131,6 +132,9 @@ def check_receivers(board, window, wait, pixel):
         assert status[4:7] == bytes([1, 1, 48]) and status[10] == (5 if signal.color == 3 else 1)
         print(f"PASS  HDMI 5  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  converter status", flush=True)
     wait(lambda: "PCM status   48 kHz" in controls.probes.text(), "converter indication")
+    raw = light.light_status(board.video)
+    assert raw["samples"] > samples and raw["measured"] == 0xabc and not raw["rejected"], raw
+    assert not board_monitor.missing_starts(board.video)
 
     # Connecting a second cable cannot replace the selected picture.
     controls.port.setCurrentIndex(0)
@@ -184,6 +188,11 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     def panel_report():
         return struct.unpack("<3I", os.pread(board.ram, 12, 0x10040))
 
+    def light_read(level):
+        sensor = light.light_status(board.video)
+        return (sensor and sensor["measured"] == level and sensor["samples"] and
+                int.from_bytes(os.pread(board.ram, 2, 0x1009c), "little") == level)
+
     def wait(condition, stage):
         deadline = time.monotonic() + 10
         while True:
@@ -230,6 +239,13 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert clock.irq.edge and clock.irq.enabled and not clock.irq.untargeted, clock
         assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
         assert frame_report()[4] & 0xc == 0xc
+        if raw := light.light_status(board.video):
+            wait(lambda: light_read(raw["level"]), "sensor initialization and high/low byte read")
+            current = light.light_status(board.video)
+            assert current["inits"] == 1 and not current["rejected"] and not board_monitor.missing_starts(board.video)
+        else:
+            wait(lambda: board_monitor.missing_starts(board.video), "probe of disconnected light sensor")
+            assert board_monitor.missing_starts(board.video) == ((1, 0x44, 1, 0),)
         check_diamond(window.last[1])
         assert pixel(.5, .5) == "#ff8000" and pixel(.475, .45) == "#10202e"
         assert pixel(.45, .5) == "#54e3ba" and pixel(.25, .5) == "#000000"
@@ -276,7 +292,17 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: window.panel.image.width() == 1920, "direct plane after HDMI")
         assert pixel(.25, .5) == "#163159" and pixel(.5, .5) == "#ff8000"
         return
-    QTest.qWait(400)
+    if initial := light.light_status(board.video):
+        controls = window.inputs
+        previous = controls.sections.checkedId()
+        controls.sections.button(1).click()
+        for level in (0, light.LIGHT_MAX, initial["level"]):
+            controls.slider.setValue(level)
+            wait(lambda: light_read(level) and f"Light read  {level}" in controls.probes.text(),
+                 f"sensor sample {level}")
+        assert "First light sample" in controls.history.toPlainText()
+        controls.sections.button(previous).click()
+        print("PASS  Guest light measurements at zero, full scale and the original level", flush=True)
 
     def connect(index, choice):
         control = window.inputs.usb_controls[index]
@@ -323,7 +349,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         window.inputs.sections.button(1).click()
         topic = window.inputs.topic
         for key, label in (("display", "CPU accepted"), ("gpu", "Rect groups"),
-                           ("i2c", "No unanswered starts"), ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
+                           ("i2c", "No unanswered starts" if initial else "i2c-1 · 0x44"),
+                           ("capture", "HDMI 1" if connected else "Waiting for HDMI"),
                            ("overview", "Watchdog")):
             topic.setCurrentIndex(topic.findData(key))
             assert label in window.inputs.probes.text(), window.inputs.probes.text()
@@ -586,7 +613,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window = session.window
                 board = window.board
             else:
-                board = machine.Machine(stack, card, programs=programs, update=package)
+                board = machine.Machine(stack, card, programs=programs, update=package, level=0xabc if hdmi else None)
                 window = Window(board)
                 window.mode.setText("CPU boot check  ·  Synthetic card")
                 window.show()
