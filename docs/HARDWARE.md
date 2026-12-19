@@ -79,8 +79,12 @@ or whether an update succeeded. Older engines can report zero transfers
 throughout a boot. Rebuild with `make engines` to enable the counters.
 
 **Media processors** counts rising interrupt levels separately from
-timer expirations. One interrupt can serve several sources. Timers
-can expire again while a flag is pending. Each processor has four
+timer expirations. One interrupt can serve several sources. **Coalesced**
+counts periods that elapsed while the timer flag was already pending.
+The display and AV timers keep their original phase when a host callback
+arrives late. A status read or clear includes any deadline that has
+already passed. Disabling the timer leaves an existing flag pending until
+the guest clears it. Each processor has four
 inbound mailboxes. Reads count full words with a pending command.
 Clears count writes by that processor that drop the pending bit.
 Polling by the hardware model is excluded.
@@ -193,7 +197,9 @@ format to AV mailbox 0. The AV core handles interrupt 4 and builds
 retain the selected 16, 20 or 24 bits in 32-bit words. **Board → HDMI
 capture** shows the loop size and AV mailbox count. The AV core also
 starts a 10 ms timer to count blocks at the chosen rate. Turning audio
-off or unplugging stops this timer and invalidates the old loop.
+off or unplugging stops this timer, clears any last interrupt and
+invalidates the old loop. The display processor's own 10 ms timer keeps
+running independently of HDMI and the panel frame clock.
 
 Qt Multimedia opens the default host output only on request. The
 desktop converts the test to 16-bit stereo, resampling the loop if

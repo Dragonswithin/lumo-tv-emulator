@@ -96,7 +96,7 @@ def _panel(panel, sockets):
 
 # lumo-media-stats.h. Each counter has one writer. Never read the live
 # register file, where a read can claim a semaphore or consume a reply.
-MEDIA = struct.Struct("<18I")
+MEDIA = struct.Struct("<19I")
 MEDIA_V1 = 0x3154414d
 
 
@@ -107,6 +107,7 @@ class MediaActivity(NamedTuple):
     reads: int
     clears: int
     ports: tuple
+    coalesced: int
 
 
 def media_activity(video):
@@ -118,7 +119,7 @@ def media_activity(video):
         version, *values = MEDIA.unpack_from(raw, offset)
         if version == MEDIA_V1:
             ports = tuple(tuple(values[i:i + 4]) for i in range(5, 17, 4)) if name == "av" else ()
-            active[name] = MediaActivity(*values[:5], ports)
+            active[name] = MediaActivity(*values[:5], ports, values[17])
     return active
 
 
@@ -131,8 +132,10 @@ def _media(active):
             continue
         lines.extend([f"IRQ raises    {stats.raises:,}",
                       f"Timer events  {stats.timers:,}",
-                      f"Timer clears  {stats.timer_clears:,}",
-                      f"Inbox reads   {stats.reads:,}",
+                      f"Timer clears  {stats.timer_clears:,}"])
+        if stats.coalesced:
+            lines.append(f"Coalesced     {stats.coalesced:,}")
+        lines.extend([f"Inbox reads   {stats.reads:,}",
                       f"Inbox clears  {stats.clears:,}"])
         if stats.ports:
             lines.extend(["", "AV registers", "Writes / queries / replies"])

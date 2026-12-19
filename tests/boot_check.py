@@ -127,9 +127,15 @@ def check_receivers(board, window, wait, pixel, check_volume):
         assert loop.samples == pcm.reference(port + 1, mode).samples
         wait(lambda: (again := pcm.read_av(board.ram, port + 1, mode)) and again.interrupts > loop.interrupts,
              "AV IRQ acknowledgment and next request")
-        wait(lambda: machine.read32(board.ram, pcm.REPORT + 16) >= 2, "AV sample timer")
-        blocks, frames = struct.unpack("<2I", os.pread(board.ram, 8, pcm.REPORT + 16))
-        assert frames == blocks * (loop.rate // 100)
+        # The handler updates the frame count before the block count.
+        # Retry when the sample straddles those two stores.
+        def paced():
+            nonlocal blocks
+            blocks, frames = struct.unpack("<2I", os.pread(board.ram, 8, pcm.REPORT + 16))
+            return blocks >= 2 and frames == blocks * (loop.rate // 100)
+
+        blocks = 0
+        wait(paced, "AV sample timer")
         stats = board_monitor.media_activity(board.video)["av"]
         assert stats.timers >= stats.timer_clears >= blocks and stats.raises
         assert stats.reads >= stats.clears >= loop.interrupts
@@ -357,8 +363,11 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: panel_report()[0] >= count + 2, "display MIPS panel interrupts")
         _, later, cause = panel_report()
         assert later > stamp and (cause >> 10) & 63 == 1 and not cause & 0x7c, panel_report()
+        wait(lambda: machine.read32(board.ram, 0x1022c) >= 2, "display timer interrupts")
+        services = machine.read32(board.ram, 0x1022c)
         activity = board_monitor.media_activity(board.video)
         assert set(activity) == {"display", "av"}, "Rebuild the engines to enable media counters"
+        assert activity["display"].timers >= activity["display"].timer_clears >= services
         assert activity["display"].raises >= 2 and activity["av"].ports == ((1, 1, 1, 0),) * 3, activity
         ports = struct.unpack("<5I", os.pread(board.ram, 20, pcm.REPORT + 24))
         assert ports == (0x124, 0x6001aa55, 0x60020f0f, 0x600055aa, 0), ports
@@ -556,8 +565,10 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         if expected != divisor:
             def clocks():
                 report = timing.read(board.video)
+                timers = board_monitor.media_activity(board.video)
                 return (controller.clock_ticks(board.link) / controller.CLOCK_HZ,
-                        report.ms / 1000, report.panel.ms / 1000, board.elapsed_ns / 1e9)
+                        report.ms / 1000, report.panel.ms / 1000, board.elapsed_ns / 1e9,
+                        timers["display"].timers / 100)
 
             start = clocks()
             host = time.monotonic()
@@ -624,6 +635,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         assert window.pause.text() == "Resume" and not window.keys.live
         assert not any(monitor.running() for monitor in board.clocks.values())
         ticks = controller.clock_ticks(board.link)
+        frozen_media = board_monitor.media_activity(board.video)
         start = board.started
         before = board.elapsed_ns
         checks = window.inputs.checks
@@ -649,6 +661,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         window.show_remote.setChecked(before_panel[1])
         QTest.qWait(330)
         assert controller.clock_ticks(board.link) == ticks and board.elapsed_ns == before
+        assert board_monitor.media_activity(board.video) == frozen_media
         assert not window.remote.bridge.key("ok") and not window.inputs.port.isEnabled()
         resumed_at = time.monotonic()
         window.pause.trigger()

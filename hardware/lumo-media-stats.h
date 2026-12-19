@@ -12,7 +12,8 @@
 
 enum {
     MEDIA_RAISES = 4, MEDIA_TIMERS = 8, MEDIA_TIMER_CLEARS = 12,
-    MEDIA_READS = 16, MEDIA_CLEARS = 20, MEDIA_PORTS = 24
+    MEDIA_READS = 16, MEDIA_CLEARS = 20, MEDIA_PORTS = 24,
+    MEDIA_COALESCED = MEDIA_PORTS + 3 * 16
 };
 
 static unsigned media_base(const SX7Media *s)
@@ -20,12 +21,17 @@ static unsigned media_base(const SX7Media *s)
     return s->display ? SX7_DISPLAY_STATS : SX7_AV_STATS;
 }
 
-static void media_count(SX7Media *s, unsigned field)
+static void media_add(SX7Media *s, unsigned field, uint32_t count)
 {
     if (s->video) {
         uint32_t offset = media_base(s) + field;
-        sx7_put(s->video, offset, 4, sx7_get(s->video, offset, 4) + 1);
+        sx7_put(s->video, offset, 4, sx7_get(s->video, offset, 4) + count);
     }
+}
+
+static void media_count(SX7Media *s, unsigned field)
+{
+    media_add(s, field, 1);
 }
 
 static uint32_t media_inbox(const SX7Media *s)

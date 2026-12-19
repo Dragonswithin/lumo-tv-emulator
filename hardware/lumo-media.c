@@ -33,7 +33,8 @@ typedef struct {
     bool display;
     uint32_t timer_base, intc, level;
     bool timer_pending;
-    int64_t next, frame;
+    uint64_t next;
+    int64_t frame;
     QEMUTimer *clock;
     MemoryRegion dram, upper, io;
     uint8_t *registers;
@@ -53,10 +54,13 @@ typedef struct {
 
 #include "hw/misc/lumo-panel.h"
 #include "hw/misc/lumo-media-stats.h"
+#include "hw/misc/lumo-media-timer.h"
 
 static void media_reset(void *opaque)
 {
     SX7Media *s = opaque;
+    s->next = s->level = 0;
+    s->timer_pending = false;
 #ifdef LUMO_SX7A_488
     memset(&s->capture, 0, sizeof(s->capture));
     s->wait_pc = s->probe_delay = 0;
@@ -132,16 +136,18 @@ static void media_lines(SX7Media *s)
 #ifdef LUMO_SX7A_488
 static void media_before_access(SX7Media *s, uint32_t reg)
 {
-    if (!s->display) {
-        return;
-    }
-    bool panel = sx7a_panel_register(reg, s->intc);
-    bool input = (s->capture.rx.stable || s->capture.rx.acquire) && sx7a_capture_register(reg, s->intc);
-    if (!input && !panel) {
+    bool timer = reg - s->timer_base < 0x1c || reg - (s->intc + 0x100) < 0x28;
+    bool panel = s->display && sx7a_panel_register(reg, s->intc);
+    bool input = s->display && (s->capture.rx.stable || s->capture.rx.acquire) &&
+                 sx7a_capture_register(reg, s->intc);
+    if (!timer && !input && !panel) {
         return;
     }
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    bool arrived = input && sx7a_capture_access(s, now);
+    bool arrived = timer && media_timer_tick(s, now);
+    if (input && sx7a_capture_access(s, now)) {
+        arrived = true;
+    }
     if (panel && sx7a_panel_access(s, now)) {
         arrived = true;
     }
@@ -203,14 +209,7 @@ static void media_tick(void *opaque)
 {
     SX7Media *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint32_t offset = s->display ? 0 : 12;
-    uint32_t duration = sx7_get(s->registers, s->timer_base + offset, 4);
-    uint32_t control = sx7_get(s->registers, s->timer_base + offset + 8, 4);
-    if (duration && (control & 1) && now >= s->next) {
-        media_count(s, MEDIA_TIMERS);
-        s->timer_pending = true;
-        s->next = now + (int64_t)duration * (s->display ? 10 : 5);
-    }
+    media_timer_tick(s, now);
     if (s->display) {
         panel_tick(s, now);
 #ifdef LUMO_SX7B_DRAW
@@ -314,16 +313,10 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
         dimmer_write(s->dim, s->registers, reg, size, data, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
 #endif
-    if (reg == s->timer_base + (s->display ? 8 : 20)) {
-        uint32_t period = sx7_get(s->registers, reg - 8, 4);
-        s->next = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)period * (s->display ? 10 : 5);
+    if ((reg & ~3u) == media_reload(s) || (reg & ~3u) == media_reload(s) + 8) {
+        media_timer_program(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
-    bool timer_clear = reg == s->timer_base + 0x18 && (value & (s->display ? 1 : 2));
-    if (s->timer_pending && (timer_clear ||
-        (reg == s->intc + 0x124 && (value & (1u << (s->display ? 18 : 1)))))) {
-        media_count(s, MEDIA_TIMER_CLEARS);
-        s->timer_pending = false;
-    }
+    bool timer_clear = media_timer_ack(s, reg, data);
     if (s->display && panel_write(s, reg, data)) {
         media_lines(s);
     } else if (timer_clear || reg - SX7_AV_INBOX < 48 || reg - (s->intc + 0x100u) < 8 ||

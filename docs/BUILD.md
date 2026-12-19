@@ -177,9 +177,10 @@ loader to stop before any write.
    draws an orange diamond from two triangles across 64 tiles. The check
    verifies both GPU completion registers, every startup pixel and the
    composition in the window. The display MIPS sets a 1080p timing,
-   enables interrupt 35 and sleeps. Its exception handler reads the
-   panel clock and clears each sampled flag. The test verifies that the
-   timestamp advances on startup and again after wake. The AV core
+   enables panel interrupt 35 and periodic timer interrupt 18, then
+   sleeps. Its exception handler reads the panel clock and clears each
+   sampled flag. The test verifies both the panel timestamp and the
+   separate 10 ms timer on startup and again after wake. The AV core
    writes through all three indirect ports and reads each value
    through a different port. The test compares the readbacks and
    ready flags with the separate hardware counters.

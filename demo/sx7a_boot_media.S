@@ -30,6 +30,7 @@
     lui     $17, 0xb9e8            /* interrupt controller */
     lui     $18, 0xb9c0            /* HDMI receiver */
     lui     $19, 0xb990            /* input capture */
+    lui     $20, 0xb948            /* display timer */
     addiu   $9, $zero, 2
     sb      $9, 0x376($18)         /* HDMI 1 at startup */
     ori     $9, $zero, 0x8300
@@ -37,9 +38,11 @@
     addiu   $9, $zero, 1
     sw      $9, 0x8c($17)          /* external input 35, priority 1 */
     sw      $9, 0x84($17)          /* external input 33, same priority */
+    sw      $9, 0x48($17)          /* timer input 18 */
     addiu   $9, $zero, -11
     sw      $9, 0x100($17)         /* unmask inputs 33 and 35 */
-    addiu   $9, $zero, -1
+    lui     $9, 0xfffb
+    ori     $9, $9, 0xffff
     sw      $9, 0x104($17)
 
     lui     $9, 0x0780
@@ -49,6 +52,10 @@
     sw      $9, 0x130($16)         /* enable panel boundary flag 0 */
     addiu   $9, $zero, 1
     sw      $9, 0x134($16)
+    lui     $10, 0x000f
+    ori     $10, $10, 0x4240
+    sw      $10, 0($20)            /* 1,000,000 ticks at 10 ns per tick */
+    sw      $9, 8($20)
     sync
     mtc0    $9, $12                /* exit reset, use EBase and enable interrupts */
     ehb
@@ -113,7 +120,19 @@
     .org 0x180
     /* Only the interrupt handler uses $10 through $15 and $26/$27. */
     mfc0    $26, $13
+    lw      $10, 0x18($20)
+    andi    $10, $10, 1
+    beqz    $10, panel
+    nop
+    sw      $10, 0x18($20)
+    lw      $11, 0x22c($8)
+    addiu   $11, $11, 1
+    sw      $11, 0x22c($8)
+panel:
     lw      $27, 0x120($17)
+    andi    $10, $27, 10
+    beqz    $10, finish            /* timer alone never sends a new packet */
+    nop
     andi    $10, $27, 8
     beqz    $10, capture
     nop
@@ -271,6 +290,8 @@ mailbox:
     sw      $zero, 0x200($8)       /* invalidate before changing samples */
     sync
     sw      $zero, 0x1014($17)     /* stop the timer when PCM stops */
+    addiu   $11, $zero, 2
+    sw      $11, 0x1018($17)       /* drain an edge that raced the stop */
     sw      $zero, 0x210($8)
     sw      $zero, 0x214($8)
     sw      $zero, 0x208($8)

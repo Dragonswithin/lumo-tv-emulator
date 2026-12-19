@@ -6,7 +6,9 @@
 #include <string.h>
 
 typedef struct {
-    bool display;
+    bool display, timer_pending;
+    uint32_t timer_base, intc;
+    uint64_t next;
     uint8_t *video, *registers;
     uint16_t avbank[65536];
 } SX7Media;
@@ -37,6 +39,7 @@ static void sx7_put(uint8_t *base, uint32_t reg, unsigned size, uint32_t word)
 }
 
 #include "../hardware/lumo-media-stats.h"
+#include "../hardware/lumo-media-timer.h"
 
 static void write_reg(SX7Media *s, unsigned offset, uint32_t word)
 {
@@ -74,12 +77,69 @@ static void check_inbox(SX7Media *s)
     assert(sx7_get(counters, base + MEDIA_CLEARS, 4) == 4);
 }
 
+static void check_timer(SX7Media *s)
+{
+    unsigned base = media_base(s);
+    s->timer_base = s->display ? 0x19480000 : 0x10011000;
+    s->intc = s->display ? 0x19e80000 : 0x10010000;
+    uint32_t reload = media_reload(s);
+    uint32_t status = s->timer_base + 0x18;
+    uint32_t flag = s->display ? 1 : 2;
+    uint32_t source = 1u << (s->display ? 18 : 1);
+    uint32_t ticks = s->display ? 1000000 : 2000000;
+    const uint64_t period = 10000000;
+    sx7_put(cells, reload, 4, ticks);
+    sx7_put(cells, reload + 8, 4, 0);
+    media_timer_program(s, 5);
+    assert(!s->next && !media_timer_tick(s, period));
+    sx7_put(cells, reload + 8, 4, 1);
+    media_timer_program(s, 5);
+    assert(s->next == 5 + period);
+    assert(!media_timer_tick(s, 4 + period));
+    assert(media_timer_tick(s, 5 + period + 186042));
+    assert(s->timer_pending && s->next == 5 + 2 * period);
+    assert(!media_timer_ack(s, status, 3 ^ flag));
+    assert(!media_timer_ack(s, s->intc + 0x124, ~source));
+    assert(!media_timer_tick(s, 5 + 6 * period + 7));
+    assert(s->next == 5 + 7 * period);
+    assert(media_timer_ack(s, s->intc + 0x124, source));
+    assert(!media_timer_ack(s, status, flag));
+    assert(media_timer_tick(s, 5 + 9 * period));
+    assert(!media_timer_tick(s, 5 + 9 * period));
+    assert(s->next == 5 + 10 * period);
+    assert(sx7_get(counters, base + MEDIA_TIMERS, 4) == 9);
+    assert(sx7_get(counters, base + MEDIA_COALESCED, 4) == 7);
+    assert(sx7_get(counters, base + MEDIA_TIMER_CLEARS, 4) == 1);
+    sx7_put(cells, reload + 8, 4, 0);
+    media_timer_program(s, 6 + 9 * period);
+    assert(!s->next && s->timer_pending);
+    assert(media_timer_ack(s, status, flag));
+    assert(!media_timer_tick(s, 11 * period));
+    assert(sx7_get(counters, base + MEDIA_TIMER_CLEARS, 4) == 2);
+
+    sx7_put(cells, reload, 4, 0);
+    sx7_put(cells, reload + 8, 4, 1);
+    media_timer_program(s, 0);
+    assert(!s->next && !media_timer_tick(s, period));
+    sx7_put(cells, reload, 4, 1);
+    assert(!media_timer_tick(s, period));
+    assert(s->next == period + (s->display ? 10 : 5));
+    assert(media_timer_tick(s, INT64_MAX));
+    assert(s->next > INT64_MAX && !media_timer_tick(s, INT64_MAX));
+    assert(media_timer_ack(s, status, flag));
+    sx7_put(cells, reload, 4, UINT32_MAX);
+    media_timer_program(s, 1);
+    assert(s->next == 1 + (uint64_t)UINT32_MAX * (s->display ? 10 : 5));
+}
+
 int main(void)
 {
     SX7Media s = { .registers = cells, .video = counters };
     check_inbox(&s);
+    check_timer(&s);
     s.display = true;
     check_inbox(&s);
+    check_timer(&s);
     write_reg(&s, 4, 0xffffffff);
     assert(!s.avbank[65535]);
     s.display = false;
