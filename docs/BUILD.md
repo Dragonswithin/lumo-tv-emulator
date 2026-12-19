@@ -231,7 +231,9 @@ a synthetic package, including rapid swaps and standby.
 ### Starting a card
 
 Open `make run` and choose **Firmware…**. The library works even before
-building the CPU engines. Drop a local file or a pair of files on the
+building the CPU engines. Until the engines are available, **CPU setup…**
+shows the build commands for this copy of the app. It runs nothing.
+Drop a local file or a pair of files on the
 bench or in the dialog. A full card and a USB update go in separate
 fields. Check the selected model and guest speed before booting.
 

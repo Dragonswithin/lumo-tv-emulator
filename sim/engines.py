@@ -11,10 +11,11 @@ ENGINE_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_5
 
 
 def setup_hint():
-    if (profile.PROJECT / "PREVIEW.sha256").is_file():
-        return ("In the extracted preview, run make fetch, make engines and "
-                "./install --with-engines. Then reopen the app.")
-    return "Run make fetch and make engines in the source checkout. Then reopen the app."
+    preview = (profile.PROJECT / "PREVIEW.sha256").is_file()
+    folder = "extracted preview folder" if preview else "source checkout"
+    commands = "make fetch\nmake engines" + ("\n./install --with-engines" if preview else "")
+    return (f"Check the build requirements in docs/BUILD.md. Open a terminal in the {folder} "
+            f"and run these commands.\n\n{commands}\n\nReopen the firmware library when the build finishes.")
 
 
 def checksums(programs):

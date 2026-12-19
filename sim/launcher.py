@@ -146,7 +146,7 @@ class CardDialog(QDialog):
         self.setObjectName("files")
         self.setAcceptDrops(True)
         self.setMinimumWidth(575)
-        self.resize(640, 465)
+        self.resize(640, 465 if self.available else 405)
         box = layout(self, margins=(20, 18, 20, 18), gap=11)
         row = layout(None, True)
         row.addWidget(label("Firmware", "brand"))
@@ -154,7 +154,7 @@ class CardDialog(QDialog):
         model = self.bench.model
         row.addWidget(label(f"{model.title}   ·   {model.board}", "state"))
         box.addLayout(row)
-        note = label("Drop a card, an update, or both. Remember saves a name and path on this PC.", "muted")
+        note = label("Drop files here or browse. The library stores only names and paths on this PC.", "muted")
         note.setWordWrap(True)
         box.addWidget(note)
         self.base = FileSlot(self, update=False)
@@ -164,7 +164,8 @@ class CardDialog(QDialog):
         self.browse = self.base.browse
         box.addWidget(self.base)
         box.addWidget(self.update_slot)
-        row = layout(None, True, gap=12)
+        options = QFrame()
+        row = layout(options, True, gap=12)
         row.addWidget(label("Guest speed", "socket"))
         self.speed = Choice("Guest clock speed", {n: "1×" if n == 1 else f"1/{n}×" for n in machine.CLOCK_DIVISORS})
         self.speed.setMinimumWidth(85)
@@ -174,18 +175,13 @@ class CardDialog(QDialog):
         self.keep = QCheckBox("Keep connected ports and light sensor")
         self.keep.setChecked(True)
         row.addWidget(self.keep)
-        box.addLayout(row)
+        options.setVisible(self.available)
+        box.addWidget(options)
         self.note = label("", "status")
         self.note.setTextFormat(Qt.PlainText)
         self.note.setWordWrap(True)
         self.note.setMinimumHeight(42)
         box.addWidget(self.note)
-        if not self.available:
-            missing = label("Booting requires CPU engines. " + engines.setup_hint(), "status")
-            missing.setWordWrap(True)
-            missing.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            restyle(missing, "warning", True)
-            box.addWidget(missing)
         self.meter = QProgressBar()
         self.meter.setAccessibleName("Card or USB preparation progress")
         self.meter.setTextVisible(False)
@@ -193,23 +189,38 @@ class CardDialog(QDialog):
         box.addWidget(self.meter)
         row = layout(None, True, gap=8)
         self.example = button("Run CPU demo")
-        self.example.setVisible(self.backend.example is not None)
+        self.example.setVisible(self.available and self.backend.example is not None)
         self.example.setToolTip("Assemble a local test card using Clang and LLVM. No TV firmware needed.")
         self.example.clicked.connect(lambda: self.load(example=True))
         row.addWidget(self.example)
+        if not self.available:
+            self.setup = button("CPU setup…", "help")
+            self.setup.clicked.connect(self.show_setup)
+            row.addWidget(self.setup)
+            row.addWidget(label("Required for booting", "muted"))
         row.addStretch(1)
-        self.cancel = button("Cancel")
+        self.cancel = button("Cancel" if self.available else "Close")
         self.cancel.clicked.connect(self.reject)
         row.addWidget(self.cancel)
         self.start = button("Boot card", role="boot")
         self.start.clicked.connect(self.load)
-        self.start.setDefault(True)
+        self.start.setVisible(self.available)
+        self.start.setDefault(self.available)
         row.addWidget(self.start)
         box.addLayout(row)
         self.changed()
         self.reload_library()
         if paths:
             self.choose_paths(paths)
+
+    def show_setup(self):
+        guide = QMessageBox(self)
+        guide.setWindowTitle("CPU setup")
+        guide.setTextFormat(Qt.PlainText)
+        guide.setText("Build CPU engines to boot a card or run the demo.")
+        guide.setInformativeText(engines.setup_hint())
+        guide.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        guide.exec()
 
     def reload_library(self):
         try:
@@ -231,6 +242,8 @@ class CardDialog(QDialog):
         self.example.setEnabled(self.available and self.backend.example is not None and not self.loading)
         if update and not base:
             self.message("This update needs a compatible bootable base card. Choose it above.", warning=True)
+        elif not self.available:
+            self.message("You can organize files now. Select Remember to save a location for later.")
         elif update:
             self.message("USB 1 will hold a read-only update. The guest decides whether to install it. "
                          "Use Save card in standby to keep the result.")

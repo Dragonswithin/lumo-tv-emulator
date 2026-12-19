@@ -5,6 +5,7 @@ import argparse
 import contextlib
 from dataclasses import replace
 import os
+from pathlib import Path
 import sys
 import tempfile
 import time
@@ -59,7 +60,7 @@ def main(*, profiles=False):
         from PySide6.QtCore import QTimer, Qt
         from PySide6.QtTest import QTest
         from sim.desktop import application
-        from sim.launcher import Session
+        from sim.launcher import CardDialog, Session
         app = application()
         if profiles:
             second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)
@@ -153,10 +154,16 @@ def main(*, profiles=False):
             window.inputs.port.setCurrentIndex(4)
             assert not window.restore.isEnabled()
             print("PASS  Display arrows and Enter transmit IR only with display focus")
-            window.keys.hold.pressed.emit()
+            hold = window.keys.hold
+            QTest.mousePress(hold, Qt.LeftButton)
+            assert hold.isDown() and window.keys.mask == window.keys.chord.currentData()
+            # Exercise the liveness check with a real pressed button.
+            window.keys.repeat()
             yield
-            assert board.keypad.mask == window.keys.chord.currentData()
-            window.keys.hold.released.emit()
+            assert board.keypad.mask == window.keys.chord.currentData(), (
+                board.keypad.mask, window.keys.mask, hold.isDown(), window.isActiveWindow())
+            QTest.mouseRelease(hold, Qt.LeftButton)
+            assert not hold.isDown() and not window.keys.mask
             while board.keypad.mask:
                 yield
             window.inputs.plug.setCurrentIndex(0)
@@ -181,6 +188,18 @@ def main(*, profiles=False):
                 assert frame.pixelColor(x - min(x, y) // 2, y).name() == color
             assert not errors, errors
             print("PASS  Display, web remote, input, light, key combination, unplug, blanking and cover")
+            update = Path(tmp) / "example.utv"
+            update.write_bytes(b"synthetic")
+            dialog = CardDialog(window, Path(tmp) / "no-engines", [update])
+            dialog.show()
+            yield
+            assert dialog.setup.isVisible() and "needs" in dialog.note.text()
+            assert not any(button.isVisible() for button in (dialog.speed, dialog.keep, dialog.example, dialog.start))
+            assert dialog.update_slot.save.isVisible() and dialog.base.save.isHidden()
+            assert dialog.update_slot.location() == update and not dialog.library.path.exists()
+            dialog.reject()
+            dialog.deleteLater()
+            print("PASS  Library-only view hides boot controls and explains the missing base")
 
         steps = model_switch(session) if profiles else scenario()
         deadline = time.monotonic() + 9
