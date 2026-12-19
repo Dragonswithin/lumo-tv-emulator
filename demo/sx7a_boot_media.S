@@ -242,6 +242,14 @@ done:
     lui     $12, 0xb502
     lw      $11, 0x4038($12)
     bltz    $11, finish
+    lw      $10, 200($8)          /* ARM publishes HDMI 5 as channel 4 */
+    beqz    $10, receiver_pcm
+    andi    $11, $10, 0xff
+    bnez    $11, notify_av
+    nop
+    b       no_pcm                /* selected, but no recognized rate */
+    move    $10, $zero
+receiver_pcm:
     lbu     $10, 84($8)
     andi    $10, $10, 8
     beqz    $10, no_pcm

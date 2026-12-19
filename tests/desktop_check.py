@@ -117,7 +117,27 @@ def stereo_checks(window):
         while not window.current:
             yield
         assert test.isHidden()
-    print("PASS  Stereo test, unavailable output, live format change and disconnect")
+        controls.port.setCurrentIndex(4)
+        controls.plug.setCurrentIndex(2)
+        choice = controls.source(4).audio
+        select(6)
+        assert test.isVisible() and not test.play.isEnabled()
+        controls.route.click()
+        while not test.play.isEnabled():
+            yield
+        assert (test.loop.port, test.loop.mode) == (5, 4)
+        assert "16-bit test at 44.1 kHz" in test.note.text()
+        test.play.click()
+        yield
+        assert test.output is player
+        select(0)
+        assert not test.output and test.isHidden() and player.close.call_count == 5
+        controls.plug.setCurrentIndex(0)
+        controls.port.setCurrentIndex(0)
+        controls.route.click()
+        while not window.current or window.current[0] != 1:
+            yield
+    print("PASS  Receiver and converter stereo tests, unavailable output, format change and disconnect")
 
 
 def hdmi_checks(window):

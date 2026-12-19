@@ -189,24 +189,31 @@ firmware acceptance, physical panel support, HDR or protected playback.
 ## Stereo test
 
 On the bench or while the CPU demo shows the diamond, open **Hardware →
-Ports**. Connect **Test pattern** on HDMI 1–4, choose **Audio** and
+Ports**. Connect **Test pattern** on any HDMI port, choose **Audio** and
 press **Select HDMI**. After the picture appears, **Play stereo test**
 plays 400 Hz on the left, 600 Hz on the right, then both. Each step
 lasts one host second, regardless of the guest clock divisor. **Stop
 stereo test**, mute, pause, standby or changing the source stops playback.
 Unmuting or resuming leaves playback off.
 
-The test needs a routed picture, valid PCM clock and packet reads, and
-an active amplifier. HDMI 5 reports only converter status. The HDMI
-generator itself carries silence. The tones come from the bench driver
-or the original AV test program. Local cards cannot use this output.
+The test needs a routed picture, a valid audio reading and an active
+amplifier. The HDMI generator itself carries silence. The tones come
+from the bench driver or the original AV test program. Local cards cannot use this output.
 The test does not emulate the stock audio decoder, DSP or speakers.
 
-In the CPU demo the display processor sends the receiver channel and
+In the CPU demo the display processor sends the selected channel and
 format to AV mailbox 0. The AV core handles interrupt 4 and builds
-10 ms of signed stereo samples at 32, 44.1 or 48 kHz. The samples
-retain the selected 16, 20 or 24 bits in 32-bit words. **Board → HDMI
-capture** shows the loop size and AV mailbox count. The AV core also
+10 ms of signed stereo samples at 32, 44.1 or 48 kHz.
+
+- On HDMI 1–4 the receiver supplies the PCM clock and audio packet.
+  The loop retains the selected 16, 20 or 24 bits in 32-bit words.
+- On HDMI 5 the ARM program reads the converter over I²C. Its reply
+  reports only whole kHz. Of the three generated rates, only 44.1 kHz
+  reports 44. The test always uses 16-bit samples here. Selecting
+  silence or unplugging HDMI 5 stops the test even when the main
+  receiver continues to read audio from another source.
+
+**Board → HDMI capture** shows the loop size and AV mailbox count. The AV core also
 starts a 10 ms timer to count blocks at the chosen rate. Turning audio
 off or unplugging stops this timer, clears any last interrupt and
 invalidates the old loop. The display processor's own 10 ms timer keeps

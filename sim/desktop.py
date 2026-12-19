@@ -259,7 +259,7 @@ class Inputs(QFrame):
 
     def refresh(self):
         i = self.port.currentIndex()
-        diagnostic = i < 4 and (self.board.demo or self.board.driver)
+        diagnostic = i < 5 and (self.board.demo or self.board.driver)
         show = diagnostic and self.plug.currentData() == 2 and bool(self.board.cables.audio[i])
         self.stereo.setVisible(show)
         self.info.setVisible(not show)

@@ -120,6 +120,8 @@ class StereoTest(QFrame):
             self.loop, self.levels = loop, levels
         self.play.setEnabled(not reason)
         message = reason or "3 seconds  ·  Left, right, then both"
+        if not reason and port == 5:
+            message = f"16-bit test at {loop.rate / 1000:g} kHz  ·  3 seconds"
         if self.output:
             try:
                 phase = self.output.poll(levels[1])

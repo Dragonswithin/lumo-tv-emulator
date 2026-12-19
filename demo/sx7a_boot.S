@@ -13,6 +13,7 @@
 .equ TIMING_REPORT, 160                  /* 17 bytes */
 .equ STATUS_REPORT, TIMING_REPORT + 20  /* 14 bytes */
 .equ AMP_REPORT,    STATUS_REPORT + 16  /* trim, shutdown, mute, master */
+.equ CONVERTER_PCM, AMP_REPORT + 4      /* HDMI 5 diagnostic, display CPU reads word 200 */
 .equ MCU,       0xf5000000
 .equ GE,        0xf6001000
 .equ STARTUP,   0xf9540800
@@ -293,6 +294,7 @@ input_key:
     ldr     r0, =RESULTS
     cmp     r10, #0x84
     beq     converter_input
+    str     r11, [r0, #CONVERTER_PCM]  /* main receiver supplies the AV format */
     strb    r10, [r0, #76]
     send    main_video
 check_lock:
@@ -313,6 +315,8 @@ check_lock:
      * Program its own EDID, then periodically request both timing
      * and status. Each reply includes a four-byte frame header. */
 converter_input:
+    mov     r1, #0x400           /* external channel, silent until a status read */
+    str     r1, [r0, #CONVERTER_PCM]
     strb    r11, [r0, #76]       /* release the main receiver selection */
     send    converter_video
     send    converter_sink
@@ -325,6 +329,30 @@ converter_poll:
     reply   17, TIMING_REPORT
     send    converter_status
     reply   14, STATUS_REPORT
+    /* The converter gives only whole kHz. Use 16-bit test samples
+     * for any of the three generator rates. An absent source, a
+     * failed transfer or an unknown reply must stop the old loop. */
+    cmp     r0, #0
+    ldr     r0, =RESULTS
+    mov     r2, #0x400
+    beq     converter_publish
+    ldr     r1, [r0, #STATUS_REPORT]
+    ldr     r3, =0x000a07fe
+    cmp     r1, r3
+    bne     converter_publish
+    ldrh    r1, [r0, #(STATUS_REPORT+4)]
+    movw    r3, #0x0101
+    cmp     r1, r3
+    bne     converter_publish
+    ldrb    r1, [r0, #(STATUS_REPORT+6)]
+    cmp     r1, #32
+    orreq   r2, r2, #5
+    cmp     r1, #44
+    orreq   r2, r2, #9
+    cmp     r1, #48
+    orreq   r2, r2, #13
+converter_publish:
+    str     r2, [r0, #CONVERTER_PCM]
     mov     r11, #8
 check_ok:
     /* The C52 sets mailbox byte 1 only after decoding an OK frame. */

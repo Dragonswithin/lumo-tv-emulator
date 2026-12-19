@@ -262,8 +262,37 @@ def check_receivers(board, window, wait, pixel, check_volume):
     reports = controls.probes.text()
     assert reports.startswith("HDMI 5 · Converter\nRouted to panel") and "Sampled · no panel route" in reports
     assert "PCM status   48 kHz" in reports and "PCM 48 kHz · 24 bit" in reports
+    # The ARM guest has a whole-kHz status byte, independent of the main
+    # receiver. A silent HDMI 5 must also silence the AV mailbox when HDMI
+    # 1 has audio. The diagnostic never claims to read a source bit depth.
+    controls.port.setCurrentIndex(4)
+    assert controls.stereo.isHidden()  # The local-card launcher cannot play guest samples.
+    for setting in (0, 1, 2, 3, 4, 5, 6, 8, 9, 7):
+        source.audio.setCurrentIndex(source.audio.findData(setting))
+        source.audio.activated.emit(source.audio.currentIndex())
+        wait(lambda: (status := wire().get("converter_status")) and status["valid"]
+             and status["mode"] == setting and status["status_read"], "HDMI 5 status retune")
+        if not setting:
+            wait(lambda: not machine.read32(board.ram, pcm.REPORT), "silent HDMI 5")
+            assert pcm.observe(wire(), board.ram) is None
+        else:
+            expected = 1 + 3 * ((setting - 1) // 3)
+            check_av(4, expected)
+            loop = pcm.observe(wire(), board.ram)
+            assert loop and (loop.port, loop.mode) == (5, expected)
+        assert window.current == (5, signal.word) and ready(0, 9)
+    controls.plug.setCurrentIndex(0)
+    wait(lambda: wire()["released"][4] and not machine.read32(board.ram, pcm.REPORT),
+         "HDMI 5 unplug stops AV while HDMI 1 stays connected")
+    assert window.current is None and ready(0, 9)
+    controls.plug.setCurrentIndex(2)
+    wait(lambda: window.current == (5, signal.word), "reconnected HDMI 5")
+    check_av(4, 7)
+    print("PASS  HDMI 5 rates, 16-bit test samples and silence with HDMI 1 still locked", flush=True)
+    controls.port.setCurrentIndex(0)
     select(0)
     wait(lambda: window.current == (1, signals.DEFAULT), "IR switch while both inputs are active")
+    check_av(0, 9)
     reports = controls.probes.text()
     assert reports.startswith("HDMI 1 · Receiver\nRouted to panel") and "HDMI 5 · Converter" in reports
     assert reports.count("Routed to panel") == 1
@@ -542,9 +571,26 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             window.pause.trigger()
             wait(test.play.isEnabled, "stereo ready after resume")
             assert not test.output
+            controls.port.setCurrentIndex(4)
+            controls.plug.setCurrentIndex(2)
+            choice = controls.source(4).audio
+            choice.setCurrentIndex(choice.findData(5))
+            choice.activated.emit(choice.currentIndex())
+            controls.route.click()
+            wait(test.play.isEnabled, "HDMI 5 stereo from converter status")
+            assert test.loop.interrupts and test.loop.samples == pcm.reference(5, 4).samples
+            assert "16-bit test at 44.1 kHz" in test.note.text()
+            controls.sections.button(1).click()
+            wait(lambda: "Test only    44.1 kHz · 16 bit" in controls.probes.text(), "converter test format")
+            controls.sections.button(0).click()
             test.play.click()
+            assert output.call_args.args[0].port == 5
             press("power", b"\x04\xfb\x08\xf7")
             assert not test.output and player.close.call_count == 3 and not test.play.isEnabled()
+            controls.plug.setCurrentIndex(0)
+            choice.setCurrentIndex(choice.findData(0))
+            choice.activated.emit(choice.currentIndex())
+            controls.port.setCurrentIndex(0)
             press("power", b"\x04\xfb\x08\xf7")
             controls.topic.setCurrentIndex(controls.topic.findData("overview"))
             startup("redraw after stereo check")

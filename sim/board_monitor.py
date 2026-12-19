@@ -215,6 +215,8 @@ def _capture(data):
         if tone and tone.port == port == routed:
             if tone.interrupts:
                 lines.append(f"AV messages  {tone.interrupts}")
+            if port == 5:
+                lines.append(f"Test only    {tone.rate / 1000:g} kHz · 16 bit")
             lines.append(f"Test loop    {tone.rate // 100} frames")
     return lines or ["Waiting for HDMI lock"]
 

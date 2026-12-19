@@ -41,7 +41,7 @@ class Loop:
         return cables.PCM[self.mode - 1][0]
 
 
-@lru_cache(maxsize=36)
+@lru_cache(maxsize=39)
 def reference(port, mode):
     """The bench uses a local generator in place of the AV processor."""
     rate, depth = cables.PCM[mode - 1]
@@ -54,8 +54,13 @@ def reference(port, mode):
 
 def read_av(ram, port, mode):
     """Copy a published loop for exactly this receiver and format."""
+    if not 1 <= port <= 5 or not 1 <= mode <= len(cables.PCM):
+        return None
     rate, depth = divmod(mode - 1, 3)
-    expected = (cables.SWITCH[port - 1] << 8) | ((rate + 1) << 2) | (depth + 1)
+    if port == 5 and depth:
+        return None
+    channel = 4 if port == 5 else cables.SWITCH[port - 1]
+    expected = (channel << 8) | ((rate + 1) << 2) | (depth + 1)
     raw = os.pread(ram, HEADER.size, REPORT)
     if len(raw) != HEADER.size:
         return None
@@ -72,7 +77,17 @@ def read_av(ram, port, mode):
 
 
 def observe(wire, ram=None):
-    """HDMI 5 is status only. A main receiver can be sampled off screen."""
+    """Choose the selected audio path even when both receivers hold a lock."""
+    if wire.get("route") == "converter":
+        status = wire.get("converter_status")
+        if (wire.get("active") != 5 or not status or not status["valid"] or not status["status_read"]):
+            return None
+        # Only the rate reaches the guest, rounded down to whole kHz.
+        # The generated loop is always 16-bit, independent of source depth.
+        mode = {32: 1, 44: 4, 48: 7}.get(status["khz"])
+        if not mode:
+            return None
+        return reference(5, mode) if ram is None else read_av(ram, 5, mode)
     audio = wire.get("audio")
     if not audio or not all(audio[k] for k in ("valid", "packet_read", "clock_read", "rate_read", "detector_read")):
         return None

@@ -67,6 +67,29 @@ class Signals(unittest.TestCase):
         self.assertAlmostEqual(balance[1], 10 ** (-6 / 20))
         self.assertAlmostEqual(volume, .25 * 10 ** (-1 / 20))
 
+    def test_converter_status_and_main_receiver_are_independent(self):
+        main = dict(port=1, mode=9, valid=True, clock_read=True, rate_read=True,
+                    detector_read=True, packet_read=True)
+        wire = dict(route="converter", active=5, audio=main)
+        self.assertIsNone(pcm.observe(wire))
+        status = dict(valid=True, status_read=True, khz=44)
+        wire["converter_status"] = status
+        for change in (dict(valid=False), dict(status_read=False), dict(khz=0), dict(khz=96)):
+            self.assertIsNone(pcm.observe(dict(wire, converter_status=dict(status, **change))))
+        self.assertIsNone(pcm.observe(dict(wire, active=None)))
+        self.assertEqual(pcm.observe(dict(wire, route="main", active=1)), pcm.reference(1, 9))
+        with media.trial_disk("test", pcm.BUFFER + 480 * pcm.FRAME.size) as ram:
+            for khz, mode, tag in ((32, 1, 0x405), (44, 4, 0x409), (48, 7, 0x40d)):
+                status["khz"] = khz
+                loop = pcm.reference(5, mode)
+                self.assertEqual(pcm.observe(wire), loop)
+                self.assertIsNone(pcm.observe(wire, ram))
+                os.pwrite(ram, loop.samples, pcm.BUFFER)
+                os.pwrite(ram, pcm.HEADER.pack(tag, 5, loop.rate // 100, 1024), pcm.REPORT)
+                self.assertEqual(pcm.observe(wire, ram), replace(loop, interrupts=5))
+                self.assertIsNone(pcm.read_av(ram, 1, mode))
+                self.assertIsNone(pcm.read_av(ram, 5, mode + 1))
+
     def test_playback(self):
         for mode in (1, 5, 9):
             loop = pcm.reference(1, mode)

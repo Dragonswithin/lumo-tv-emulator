@@ -51,10 +51,11 @@ no guest OS, setup wizard or TV apps.
    A pass applies to the [virtual signal path](docs/HARDWARE.md#hdmi-checks).
 
 For an optional [stereo test](docs/HARDWARE.md#stereo-test), select a
-test pattern on HDMI 1–4, choose an **Audio** format and select that
+test pattern on any HDMI port, choose an **Audio** format and select that
 input. **Play stereo test** plays three seconds on your computer's
 default output, first left, then right, then both. This uses PySide6
-Qt Multimedia. The emulator stays silent until you press Play.
+Qt Multimedia. HDMI 5 reports only the rate, so its test uses 16-bit
+samples. The emulator stays silent until you press Play.
 
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.

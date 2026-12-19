@@ -256,8 +256,11 @@ that amplifier settings and write counts stay stable across the retune,
 then checks the controls again while the sensor and converter share the
 bus. It selects HDMI 1 while both are connected, drops the clock with
 the cable still powered and checks recovery. It verifies the native
-chart and window pixels. HDMI 1 also cycles through all nine PCM
-settings. The test compares every AV sample with the bench generator,
+chart and window pixels. HDMI 1 and HDMI 5 each cycle through all nine
+PCM settings. HDMI 5 always uses a 16-bit diagnostic loop at the rate
+reported by the converter. The test silences and unplugs that source
+while HDMI 1 stays locked, then checks the switch back to HDMI 1.
+It compares every AV sample with the bench generator,
 checks the mailbox interrupt, verifies frame counts against timer
 acknowledgments and waits for format release after unplugging. For
 an audible check see [Stereo test](HARDWARE.md#stereo-test).
