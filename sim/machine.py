@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
-from . import firmware, light, media, process, profile, sx7_controller as controller, usb
+from . import firmware, light, media, process, profile, qmp, sx7_controller as controller, usb
 from .board import Board
 from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
@@ -121,6 +122,8 @@ class Machine(Board):
         self.lan = self.disk("sx7lan", 1)
         self.wifi = self.disk("sx7wifi", 1)
         self.tasks = {}
+        self.clocks = {"arm": self.usb.monitor, "display": qmp.Monitor(), "av": qmp.Monitor()}
+        self.held = None
         self.power = controller.power_events(self.link)
         self.cpu = stack.enter_context(contextlib.ExitStack())
         self.start_arm()
@@ -205,8 +208,49 @@ class Machine(Board):
             if name == "display":
                 args.extend(process.shared("sx7video", self.video, 1))
                 descriptors.append(self.video)
-            self.launch(name, "qemu-system-mipsel", args, descriptors)
+            with self.clocks[name].opening(self.cpu) as (extra, fds):
+                self.launch(name, "qemu-system-mipsel", args + extra, descriptors + fds)
         self.display = True
+
+    def can_pause(self):
+        return (not self.error and self.display and "mcu" in self.tasks and not self.keypad.mask
+                and not self.remote.queue and self.remote.ready and not self.held)
+
+    def pause(self):
+        if not self.can_pause() or controller.power_events(self.link) != self.power:
+            raise ValueError("Wait for startup and any button presses to finish.")
+        if not all(monitor.running() for monitor in self.clocks.values()):
+            raise ValueError("Wait for all processors to start.")
+        try:
+            with contextlib.ExitStack() as undo:
+                for monitor in self.clocks.values():
+                    undo.callback(monitor.request, "cont")
+                    monitor.request("stop")
+                undo.callback(controller.hold_clock, self.link, False)
+                controller.hold_clock(self.link, True)
+                if (controller.power_events(self.link) != self.power or
+                        any(monitor.running() for monitor in self.clocks.values())):
+                    raise ValueError("The board changed state while pausing.")
+                self.held = undo.pop_all()
+                self.paused_at = time.monotonic_ns()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Only a fully restored board may keep running after a refused pause.
+            try:
+                restored = (not read32(self.link, controller.CLOCK_HELD)
+                            and all(monitor.running() for monitor in self.clocks.values()))
+            except (OSError, RuntimeError, ValueError):
+                restored = False
+            if not restored:
+                raise RuntimeError("The board could not restore all clocks.") from exc
+            raise ValueError("The TV could not pause. All clocks are running.") from exc
+
+    def resume(self):
+        if self.held is not None:
+            self.held.close()
+            self.held = None
+            self.started += time.monotonic_ns() - self.paused_at
+            if not all(monitor.running() for monitor in self.clocks.values()):
+                raise RuntimeError("A processor failed to resume.")
 
     def cycle(self):
         events = controller.power_events(self.link)

@@ -46,6 +46,12 @@ the change in simulated seconds. A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file
 paths, remote input and guest console text. Closing the session clears it.
 
+**Session → Pause** waits for each QEMU instance to stop and for the
+C52 to acknowledge a clock hold between instruction batches. A failed
+pause releases the clocks in reverse order. If the emulator cannot
+confirm recovery it stops the session. Virtual standby is a separate
+hardware transition that leaves the C52 running.
+
 ## Startup and scanout
 
 The CPU viewer checks the converter and direct display paths at each

@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QIcon, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QPlainTextEdit, QScrollArea,
-                               QSlider, QStackedWidget, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
+                               QPlainTextEdit, QScrollArea, QSlider, QStackedWidget, QWidget)
 
 from . import events, light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7_controller import CLOCK_HZ
@@ -245,8 +245,11 @@ class Inputs(QFrame):
             lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
         self.probes.setText("\n".join(lines))
         if changes := self.changes.sample(self.board, data):
-            stamp = f"{self.board.elapsed_ns / 1e9:.1f}s"
-            self.history.appendPlainText("\n".join(f"{stamp}  {msg}" for msg in changes))
+            self.record(*changes)
+
+    def record(self, *changes):
+        stamp = f"{self.board.elapsed_ns / 1e9:.1f}s"
+        self.history.appendPlainText("\n".join(f"{stamp}  {msg}" for msg in changes))
 
 
 class Window(QMainWindow):
@@ -283,6 +286,7 @@ class Window(QMainWindow):
         self.mode = label(mode, "state")
         restyle(self.mode, "on", True)
         self.open_card = None
+        self.pause = None
         self.save_card = None
         self.end_session = None
         self.session_menu = None
@@ -293,10 +297,13 @@ class Window(QMainWindow):
             self.open_card.setToolTip("Choose a base card, add an optional USB update or run the CPU demo.")
             self.open_card.clicked.connect(lambda: load_card())
             header.addWidget(self.open_card)
-        if save_card or end_session:
+        if not board.driver:
             session = button("Session  ▾", "folder")
             session.setAccessibleName("Session")
             menu = self.session_menu = QMenu(session)
+            self.pause = menu.addAction("Pause")
+            self.pause.setEnabled(False)
+            self.pause.triggered.connect(self.toggle_pause)
             if save_card:
                 self.save_card = menu.addAction("Save card · Standby required")
                 self.save_card.setEnabled(False)
@@ -306,7 +313,7 @@ class Window(QMainWindow):
                 self.end_session = menu.addAction("End session")
                 self.end_session.triggered.connect(end_session)
             session.setMenu(menu)
-            session.setToolTip("Save a copy in standby or discard the working card by ending the session.")
+            session.setToolTip("Pause the TV, save a copy in standby or end this session.")
             header.addWidget(session)
         header.addStretch()
         header.addWidget(self.mode)
@@ -412,21 +419,62 @@ class Window(QMainWindow):
             self.show_ports.setChecked(was_ports)
             self.show_remote.setChecked(was_remote)
 
+    def toggle_pause(self):
+        board = self.board
+        if board.driver or board.error:
+            return
+        try:
+            if board.held is None:
+                if self.remote.bridge.text or not board.can_pause():
+                    return
+                board.pause()
+                self.timer.stop()
+                self.active_mode = self.mode.text()
+                self.mode.setText("Paused")
+                self.pause.setText("Resume")
+                self.keys.update_contacts({}, False)
+                self.remote.bridge.show_status(None, "Paused")
+                self.inputs.pages.widget(0).setEnabled(False)
+                self.inputs.slider.setEnabled(False)
+                self.inputs.record("Clocks paused")
+                self.activity.setText("Session → Resume")
+            else:
+                board.resume()
+                self.mode.setText(self.active_mode)
+                self.pause.setText("Pause")
+                self.inputs.pages.widget(0).setEnabled(True)
+                self.inputs.slider.setEnabled(True)
+                self.inputs.record("Clocks resumed")
+                self.timer.start()
+                self.tick()
+        except ValueError as exc:
+            if board.held is None and self.timer.isActive():
+                QMessageBox.warning(self, "Pause unavailable", str(exc))
+            else:
+                self.fail(exc)
+        except (OSError, RuntimeError) as exc:
+            self.fail(exc)
+
     def tick(self):
         try:
             self.render_board(self.board.poll())
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-            self.timer.stop()
-            self.keys.cancel()
-            self.keys.update_contacts({}, False)
-            self.remote.update_state(None)
-            self.panel.message("Emulation stopped", str(exc))
-            self.status.setText("Stopped")
-            self.inputs.setEnabled(False)
-            if self.save_card:
-                self.save_card.setEnabled(False)
-            self.board.error = str(exc)
-            self.board.stack.close()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.fail(exc)
+
+    def fail(self, exc):
+        self.timer.stop()
+        self.keys.cancel()
+        self.keys.update_contacts({}, False)
+        self.remote.update_state(None)
+        self.panel.message("Emulation stopped", str(exc))
+        self.status.setText("Stopped")
+        self.inputs.setEnabled(False)
+        if self.pause:
+            self.pause.setEnabled(False)
+        if self.save_card:
+            self.save_card.setEnabled(False)
+        self.board.error = str(exc)
+        self.board.stack.close()
 
     def render_board(self, data):
         board = self.board
@@ -436,6 +484,8 @@ class Window(QMainWindow):
         self.inputs.update_state(data)
         self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
         self.remote.update_state(board, standby=board.standby, data=data)
+        if self.pause:
+            self.pause.setEnabled(board.can_pause() and not self.remote.bridge.text)
         if self.save_card:
             can_save = board.standby and set(board.tasks) == {"mcu"}
             if self.save_card.isEnabled() != can_save:

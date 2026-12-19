@@ -30,7 +30,7 @@ def check_diamond(pixels):
         assert pixels[4 * width * y:4 * width * (y + 1)] == row, f"Unexpected GPU writeback on row {y}"
 
 
-def exercise(board, window, *, export=None):
+def exercise(board, window, *, export=None, pause=False):
     from PySide6.QtTest import QTest
 
     def mailbox():
@@ -135,6 +135,30 @@ def exercise(board, window, *, export=None):
         assert board.usb.inserted() == {"sample0", "update"}
         print("PASS  Read-only USB update and sample drive on both sockets", flush=True)
 
+    if pause:
+        wait(window.pause.isEnabled, "clock controls")
+        running = window.mode.text()
+        window.pause.trigger()
+        assert not board.error and board.held and not window.timer.isActive(), board.error
+        assert window.pause.text() == "Resume" and not window.keys.live
+        assert not any(monitor.running() for monitor in board.clocks.values())
+        ticks = controller.clock_ticks(board.link)
+        start = board.started
+        before = board.elapsed_ns
+        QTest.qWait(330)
+        assert controller.clock_ticks(board.link) == ticks and board.elapsed_ns == before
+        assert not window.remote.bridge.key("ok") and not window.inputs.port.isEnabled()
+        resumed_at = time.monotonic()
+        window.pause.trigger()
+        assert board.held is None and window.timer.isActive() and not board.error, board.error
+        assert window.mode.text() == running and window.inputs.port.isEnabled()
+        assert all(monitor.running() for monitor in board.clocks.values())
+        assert board.started - start >= 300_000_000
+        wait(lambda: controller.clock_ticks(board.link) > ticks, "C52 resume")
+        elapsed = (controller.clock_ticks(board.link) - ticks) * board.clock_divisor / controller.CLOCK_HZ
+        assert elapsed <= time.monotonic() - resumed_at + .12, "C52 replayed paused ticks"
+        print("PASS  Session pause, three QEMU clocks and C52 stopped, input held off and resume", flush=True)
+
     press("left", b"\x04\xfb\x47\xb8")
     assert mailbox()[:3] == b"R\0\0" and window.panel.image.isNull()
     assert pixel(.5, .5) == "#ff8000" and pixel(.25, .5) == "#000000"
@@ -167,6 +191,7 @@ def exercise(board, window, *, export=None):
     plugs = connections()
     window.keys.buttons[keys.POWER].click()
     wait(lambda: board.standby and not board.keypad.mask, "standby and Power release")
+    assert not window.pause.isEnabled()
     assert board.power == (1, 0) and board.tasks == {"mcu": original["mcu"]}
     assert all(original[name].poll() is not None for name in ("arm", "display", "av"))
     assert controller.clock_ticks(board.link) > ticks and original["mcu"].poll() is None
@@ -208,6 +233,11 @@ def exercise(board, window, *, export=None):
         assert board.usb.inserted() == set()
         print("PASS  Preserved USB media across wake and disconnected both drives", flush=True)
     print("PASS  Rear Power, C52 standby, fresh ARM and MIPS start, GPU redraw and retained inputs", flush=True)
+    if pause:
+        wait(window.pause.isEnabled, "pause after wake")
+        window.pause.trigger()
+        assert board.held and not any(monitor.running() for monitor in board.clocks.values())
+        print("PASS  Paused again after wake for shutdown", flush=True)
 
 
 def through_picker(lifetime, app, programs, card, package=None):
@@ -311,7 +341,7 @@ def through_picker(lifetime, app, programs, card, package=None):
     return session
 
 
-def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False):
+def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False, library=False, pause=False):
     if not __debug__:
         raise SystemExit("Run with Python assertions enabled")
     if not (programs / "SHA256SUMS").is_file():
@@ -355,7 +385,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window.raise_()
                 window.activateWindow()
             try:
-                exercise(board, window, export=work / "new card.img" if picker or library else None)
+                exercise(board, window, export=work / "new card.img" if picker or library else None, pause=pause)
                 if session:
                     window.end_session.trigger()
                     assert session.window is not window and session.window.board.driver
@@ -380,5 +410,6 @@ if __name__ == "__main__":
     variant.add_argument("--demo", action="store_true", help="Start the interactive demo through the bench")
     variant.add_argument("--usb", action="store_true", help="Hotplug a synthetic update and a sample drive")
     variant.add_argument("--library", action="store_true", help="Load a zipped full card and a USB update together")
+    parser.add_argument("--pause", action="store_true", help="Pause, resume and close with the CPUs stopped")
     args = parser.parse_args()
-    main(picker=args.picker, example=args.demo, update=args.usb, library=args.library)
+    main(picker=args.picker, example=args.demo, update=args.usb, library=args.library, pause=args.pause)

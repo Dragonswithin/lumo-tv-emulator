@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host bridge to the virtual C52."""
 import os
+import select
 import struct
+import time
 from .media import writable_path
 from . import profile as p
 
@@ -21,6 +23,21 @@ POWER_EVENTS = TRAILER + 16
 CLOCK_TICKS = (POWER_EVENTS + POWER.size + 7) & ~7
 CLOCK_HZ = 138_240_000  # SX7A controller rate in hardware/lumo-clock.h
 WATCHDOG_REQUESTS = CLOCK_TICKS + 8
+# Four 32-bit words (watchdog count, IR pair and HDMI), then four DDC reports.
+HOLD_CLOCK = WATCHDOG_REQUESTS + 16 + 4 * 64
+CLOCK_HELD = HOLD_CLOCK + 4
+
+
+def hold_clock(fd, pause):
+    """Wait for the C52 to stop or resume between instruction batches."""
+    word = struct.pack("=I", int(pause))
+    if os.pwrite(fd, word, HOLD_CLOCK) != len(word):
+        raise ValueError("Incomplete controller clock request")
+    deadline = time.monotonic() + 1
+    while os.pread(fd, len(word), CLOCK_HELD) != word:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The C52 did not acknowledge the clock change.")
+        select.select([], [], [], 0.001)
 
 
 def keypad(fd: int, contacts: int):

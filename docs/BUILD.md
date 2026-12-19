@@ -267,6 +267,17 @@ and remote share the setting. A six-second hold at divisor 4 takes about
 24 seconds on the host. The controller still decides when to cut power.
 The clock setting cannot fix a missing board configuration or service.
 
+After all processors start and button presses finish, choose **Session →
+Pause** to hold the current frame. The emulator stops the ARM cores,
+both MIPS processors and the C52 clock. The hardware monitor stays
+available. **Session → Resume** continues the current guest.
+The temporary card remains in use while paused. For a persistent
+copy use [standby and Save card](#keep-a-changed-card).
+
+Run `python3 -B -m tests.boot_check --usb --pause` for a short check
+of the processor states, clock timing, USB connections and shutdown
+while paused.
+
 Allow 4 GB free under `/var/tmp` for the disposable card plus sufficient RAM
 for a 2,560 MiB guest and the host processes. The original is opened
 read-only, copied to a private temporary file and closed before launching
