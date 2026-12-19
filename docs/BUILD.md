@@ -416,6 +416,13 @@ the main processors. The session keeps its private eMMC, speed, HDMI
 settings, sensor and USB connections. Disconnect an update drive first
 if the next boot should run without it.
 
+To change the speed, use **Session → Cold boot at another speed** in
+standby. Choosing a rate starts the new boot immediately. The change
+applies to all processors and the infrared transmitter. A later wake
+uses that rate too. **Hardware → Board → Last boot** still shows the
+earlier speed and the readings taken before the reset. Event times
+continue from the previous boot in simulated seconds.
+
 ### Keep a changed card
 
 Once the guest finishes writing and any updates or restarts have

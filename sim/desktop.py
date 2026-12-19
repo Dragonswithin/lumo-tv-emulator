@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, 
                                QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
 from . import board_monitor, events, hdmi, light, profile
+from .machine import CLOCK_DIVISORS
 from .stereo import StereoTest
 from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7a_devices import Checks, Source
@@ -17,6 +18,19 @@ from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyl
 
 TITLE = "Lumo TV Emulator"
 APP_ID = "org.lumotv.Emulator.Public"
+
+
+def speed_label(divisor):
+    return "1×" if divisor == 1 else f"1/{divisor}×"
+
+
+def mode_label(board):
+    mode = "Hardware bench" if board.driver else "Local card  ·  Offline"
+    if board.demo:
+        mode = "CPU demo"
+    if board.clock_divisor != 1:
+        mode += f"  ·  1/{board.clock_divisor} speed"
+    return mode
 
 
 def local_files(event):
@@ -277,7 +291,7 @@ class Inputs(QFrame):
             review = last is not None and self.previous.isChecked()
             self.ambient.setVisible(topic == "overview" and not review)
             if review:
-                rate = "1×" if last.divisor == 1 else f"1/{last.divisor}×"
+                rate = speed_label(last.divisor)
                 lines = [f"At {last.seconds:.1f} s  ·  {rate}", "", *last.topics[topic]]
             else:
                 usb = () if self.board.driver else self.board.usb.selected
@@ -315,12 +329,7 @@ class Window(QMainWindow):
         self.model.setEnabled(board.driver)
         self.model.setFixedWidth(170)
         header.addWidget(self.model)
-        mode = "Hardware bench" if board.driver else "Local card  ·  Offline"
-        if board.demo:
-            mode = "CPU demo"
-        if board.clock_divisor != 1:
-            mode += f"  ·  1/{board.clock_divisor} speed"
-        self.mode = label(mode, "state")
+        self.mode = label(mode_label(board), "state")
         restyle(self.mode, "on", True)
         self.open_card = None
         self.pause = None
@@ -345,7 +354,13 @@ class Window(QMainWindow):
             self.cold_boot = menu.addAction("Cold boot · Standby required")
             self.cold_boot.setEnabled(False)
             self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
-            self.cold_boot.triggered.connect(self.restart)
+            self.cold_boot.triggered.connect(lambda: self.restart())
+            self.speeds = menu.addMenu("Cold boot at another speed")
+            self.speeds.menuAction().setVisible(False)
+            for divisor in CLOCK_DIVISORS:
+                action = self.speeds.addAction(f"Cold boot at {speed_label(divisor)}")
+                action.setData(divisor)
+            self.speeds.triggered.connect(lambda action: self.restart(action.data()))
             if save_card:
                 self.save_card = menu.addAction("Save card · Standby required")
                 self.save_card.setEnabled(False)
@@ -465,15 +480,16 @@ class Window(QMainWindow):
             self.show_ports.setChecked(was_ports)
             self.show_remote.setChecked(was_remote)
 
-    def restart(self):
+    def restart(self, divisor=None):
         try:
-            self.board.cold_boot()
+            self.board.cold_boot(clock_divisor=divisor)
         except ValueError as exc:
             QMessageBox.warning(self, "Cold boot unavailable", str(exc))
         except (OSError, RuntimeError) as exc:
             self.fail(exc)
         else:
-            self.inputs.record("Cold boot")
+            self.mode.setText(mode_label(self.board))
+            self.inputs.record(f"Cold boot · {speed_label(self.board.clock_divisor)}")
             self.tick()
 
     def toggle_pause(self):
@@ -588,6 +604,7 @@ class Window(QMainWindow):
         if self.pause:
             self.pause.setEnabled(False)
             self.cold_boot.setEnabled(False)
+            self.speeds.setEnabled(False)
         if self.save_card:
             self.save_card.setEnabled(False)
         self.board.error = str(exc)
@@ -606,6 +623,11 @@ class Window(QMainWindow):
             self.pause.setEnabled(board.can_pause() and not self.remote.bridge.text)
             ready = board.can_cold_boot()
             self.cold_boot.setEnabled(ready)
+            self.speeds.menuAction().setVisible(board.standby)
+            self.speeds.setEnabled(ready)
+            if ready:
+                for action in self.speeds.actions():
+                    action.setVisible(action.data() != board.clock_divisor)
             self.cold_boot.setText("Cold boot" if ready else "Cold boot · Release buttons" if board.standby
                                    else "Cold boot · Standby required")
         if self.save_card:

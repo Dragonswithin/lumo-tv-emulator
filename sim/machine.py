@@ -22,6 +22,11 @@ COPY_CHUNK = 4 * profile.MIB
 CLOCK_DIVISORS = (1, 2, 4, 6, 8, 16)  # hardware/lumo-clock.h
 
 
+def check_divisor(divisor):
+    if type(divisor) is not int or divisor not in CLOCK_DIVISORS:
+        raise ValueError("Unsupported guest clock divisor")
+
+
 def _stream_card(reader, session, total, progress):
     """Bound even a compressed input to one card. Leave whole empty chunks sparse."""
     zeros = bytes(min(COPY_CHUNK, total))
@@ -110,8 +115,7 @@ class Machine(Board):
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
                  clock_divisor=1, copy_progress=None, model=profile.DEFAULT,
                  update=None, update_progress=None):
-        if type(clock_divisor) is not int or clock_divisor not in CLOCK_DIVISORS:
-            raise ValueError("Unsupported guest clock divisor")
+        check_divisor(clock_divisor)
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
@@ -259,8 +263,12 @@ class Machine(Board):
         return (self.standby and not self.error and set(self.tasks) == {"mcu"}
                 and self.remote.standby and not self.remote.queue and not self.keypad.mask)
 
-    def cold_boot(self):
+    def cold_boot(self, *, clock_divisor=None):
         """Restart from the working eMMC, replacing even the always-on C52."""
+        previous = self.clock_divisor
+        if clock_divisor is None:
+            clock_divisor = previous
+        check_divisor(clock_divisor)
         self._require_standby()
         if not self.can_cold_boot():
             raise ValueError("Release the TV and remote buttons before a cold boot.")
@@ -280,11 +288,13 @@ class Machine(Board):
             old_io, old_reads = self.card_io, self.usb.reads.copy()
             try:
                 media.erase(self.bus, "sx7io", process.BUS_MIB * profile.MIB)
+                self.clock_divisor = clock_divisor
                 self.start_arm(cold_link=fresh)
                 if self.clocks["arm"].running():
                     raise RuntimeError("The new processor started early.")
                 self.clocks["arm"].request("cont")
             except (ValueError, OSError, RuntimeError) as exc:
+                self.clock_divisor = previous
                 self.cpu.close()
                 self.tasks.pop("arm", None)
                 self.standby = True
@@ -298,6 +308,12 @@ class Machine(Board):
             self.controller_group.enter_context(pending.pop_all())
             self.link = self.keypad.link = fresh
             self.power = (0, 0)
+            if clock_divisor != previous:
+                # Rebase at the handoff. Applying the new rate to earlier
+                # boots would jump the event timeline and IR timeouts.
+                now = time.monotonic_ns()
+                elapsed = (now - self.started) // previous
+                self.started = now - elapsed * clock_divisor
 
     def _clear_main(self):
         sensor = light.light_status(self.video)

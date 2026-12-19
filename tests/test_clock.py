@@ -95,6 +95,17 @@ class Clocks(unittest.TestCase):
         self.assertFalse(b.can_cold_boot())
         self.assertEqual(self.commands, [])
 
+    def test_unsupported_cold_speed_leaves_standby_untouched(self):
+        b = self.board
+        b.standby = b.remote.standby = True
+        b.clock_divisor = 2
+        for divisor in (0, -1, True, 2.0, "4", 3, 32):
+            with self.subTest(divisor=divisor), self.assertRaisesRegex(ValueError, "clock"):
+                b.cold_boot(clock_divisor=divisor)
+        self.assertEqual(self.commands, [])
+        self.assertTrue(b.can_cold_boot())
+        self.assertEqual((b.started, b.clock_divisor), (0, 2))
+
     def test_wake_racing_cold_boot_keeps_controller(self):
         b = self.board
         b.standby = b.remote.standby = True

@@ -512,6 +512,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     def check_cold_boot():
         from unittest.mock import patch
         assert window.cold_boot in window.session_menu.actions()
+        assert not window.speeds.menuAction().isVisible()
         original = board.tasks.copy()
         card, link = board.card, board.link
         plugs = connections()
@@ -519,26 +520,53 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(window.cold_boot.isEnabled, "standby for a cold boot")
         assert board.standby and board.tasks == {"mcu": original["mcu"]}
         previous = board.card_io
+        last = board.last_boot
+        divisor, started = board.clock_divisor, board.started
+        assert window.speeds.menuAction().isVisible() and window.speeds.isEnabled()
+        options = {a.data(): a for a in window.speeds.actions() if a.isVisible()}
+        assert set(options) == set(machine.CLOCK_DIVISORS) - {divisor}
+        new = 1 if divisor > 1 else 2
         ticks = controller.clock_ticks(board.link)
         # Refuse a staged processor. The old controller must resume
         # unchanged, the disk must not have executed the boot program.
         with (patch.object(board.clocks["arm"], "running", return_value=True),
               patch("sim.desktop.QMessageBox.warning") as warning):
-            window.cold_boot.trigger()
+            options[new].trigger()
         warning.assert_called_once()
         wait(lambda: controller.clock_ticks(board.link) > ticks, "standby controller restored")
         assert board.standby and board.tasks == {"mcu": original["mcu"]} and board.link == link
         assert os.pread(card, demo.COUNTER.size, demo.COUNTER_OFFSET) == counter(boots)
         assert not board.clocks["arm"].channel and board.card_io == previous and connections() == plugs
+        assert (board.clock_divisor, board.started) == (divisor, started)
+        before, host = board.elapsed_ns, time.monotonic_ns()
         with patch("sim.desktop.QMessageBox.warning") as warning:
-            window.cold_boot.trigger()
+            (options[new] if pause or board.demo else window.cold_boot).trigger()
         warning.assert_not_called()
+        expected = new if pause or board.demo else divisor
+        assert board.clock_divisor == expected and not window.speeds.menuAction().isVisible()
+        assert (" speed" in window.mode.text()) == (expected != 1)
+        assert board.last_boot is last and last.divisor == divisor
+        assert 0 <= board.elapsed_ns - before <= time.monotonic_ns() - host + 100_000_000
         assert board.card == card and board.link != link and board.keypad.link == board.link
         assert original["mcu"].poll() is not None and not window.cold_boot.isEnabled()
         startup("cold boot from current card")
         assert all(board.tasks[name] is not task and task.poll() is not None for name, task in original.items())
         assert "Cold boot" in window.inputs.history.toPlainText()
         assert board.power == (0, 0) and connections() == plugs and ir.state(board.link) == (0, 0)
+        if expected != divisor:
+            def clocks():
+                report = timing.read(board.video)
+                return (controller.clock_ticks(board.link) / controller.CLOCK_HZ,
+                        report.ms / 1000, report.panel.ms / 1000, board.elapsed_ns / 1e9)
+
+            start = clocks()
+            host = time.monotonic()
+            QTest.qWait(520)
+            duration = (time.monotonic() - host) / expected
+            for first, now in zip(start, clocks(), strict=True):
+                assert abs(now - first - duration) < .1, (first, now, duration)
+            press("left", b"\x04\xfb\x47\xb8")
+            print(f"PASS  Retried with clock divisor {expected}, clocks and IR agree with the new rate", flush=True)
         print("PASS  Rejected launch restored standby, cold boot replaced C52 and kept the working card", flush=True)
 
     startup("startup plane")

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QF
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
 from . import backends, engines, firmware, library, light, machine, profile, sx7a_cables as cables
-from .desktop import Window, local_files
+from .desktop import Window, local_files, speed_label
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
 
@@ -247,7 +247,7 @@ class CardDialog(QDialog):
         options = QFrame()
         row = layout(options, True, gap=12)
         row.addWidget(label("Guest speed", "socket"))
-        self.speed = Choice("Guest clock speed", {n: "1×" if n == 1 else f"1/{n}×" for n in machine.CLOCK_DIVISORS})
+        self.speed = Choice("Guest clock speed", {n: speed_label(n) for n in machine.CLOCK_DIVISORS})
         self.speed.setMinimumWidth(85)
         self.speed.setCurrentIndex(self.speed.findData(2))
         row.addWidget(self.speed)

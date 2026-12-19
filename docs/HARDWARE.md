@@ -254,9 +254,10 @@ diagonals, fractional edges, clipping and color masks.
 
 ### Local boot observations
 
-These runs used the public engines and desktop, a disposable card,
-the M60-D1 panel converter and `--clock-divisor 2`. No TV, network or
-account was connected. Each run started all processors from reset.
+These runs used the public engines and desktop, a disposable card
+and the M60-D1 panel converter. Unless stated otherwise the clock ran
+at half speed (`--clock-divisor 2`). No TV, network or account was
+connected. Each run started all processors from reset.
 
 **Unprovisioned stock installation.** A card with an empty factory
 filesystem and the original services ran for 114 host seconds.
@@ -273,6 +274,16 @@ color fills and transparent graphics again. An IR Power press at about
 190 host seconds led to C52-only standby at 223 seconds. The last
 storage sample showed 392,791 read operations, 92,142 writes and no
 reported transfer errors. The original compressed card was unchanged.
+
+At normal speed with no HDMI source, the controller dropped main power
+after 67 host seconds, before the first application watchdog request.
+A cold boot on that same working card ran for 245 seconds and reached
+37 watchdog requests. The AV processor consumed over 111,000 replies on
+its second register port. The viewer still showed solid colors and
+transparent layers. There were no GPU passes or rejections. An IR Power
+press returned the board to standby. The original card was unchanged.
+The first boot had written to the working card before losing power, so
+this comparison does not isolate the effect of clock speed.
 
 **Prepared offline checkpoint.** A separate private fixture had already
 completed factory initialization and used only its internal listener.

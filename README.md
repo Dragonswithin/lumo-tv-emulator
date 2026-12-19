@@ -85,9 +85,10 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
    working copy and returns to the bench.
 
 To restart every processor using the current card, put the virtual TV
-in standby and choose **Session → Cold boot**. The working copy and
-connected devices stay in place. Use **Save card…** separately to keep
-changes after closing the app.
+in standby and choose **Session → Cold boot**. If startup ended early,
+try **Session → Cold boot at another speed** and choose a slower setting.
+Both options keep the working copy and connected devices in place. Use
+**Save card…** separately to keep changes after closing the app.
 
 After standby, use **Hardware → Board → Last boot** to compare the last
 readings with the running TV. **Panel output** shows the graphics pages,
