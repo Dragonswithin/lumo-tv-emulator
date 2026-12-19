@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run demo test check check-models check-ui check-boot check-preview fetch engines rebuild-engines install uninstall preview clean
+.PHONY: bench run demo test check check-models check-hdmi check-ui check-boot check-preview fetch engines rebuild-engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -28,6 +28,9 @@ check-models:
 	./tools/check-models.sh
 
 check: test check-models
+
+check-hdmi: bench
+	$(PYTHON) -B -m tests.hdmi_check
 
 check-ui: bench
 	$(PYTHON) -B -m tests.desktop_check

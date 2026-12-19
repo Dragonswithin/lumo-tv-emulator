@@ -34,6 +34,7 @@
 !/tests/__init__.py
 !/tests/test_*.py
 !/tests/desktop_check.py
+!/tests/hdmi_check.py
 !/tests/preview_check.py
 !/tests/boot_check.py
 !/demo/

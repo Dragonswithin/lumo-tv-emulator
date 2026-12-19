@@ -106,6 +106,11 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   Omit the filename to include all C and C++ fixtures. A C++11 compiler
   is required for the latter.
 - `make check` runs these Python and native checks.
+- `make check-hdmi` sweeps every generated timing and color format on
+  all five sockets with audio off and at each of the nine PCM settings.
+  It checks signal release, routing, measured rate, chart detail, audio
+  status, diagnostic sample precision and input restoration. This runs
+  on the bench without a desktop, CPU build, firmware or audio device.
 - `make check-ui` opens a short visible desktop test with temporary settings.
   It exercises the actual web button, input selector, sensor, key combination
   and disconnect. Leave the window in the foreground until it closes.
