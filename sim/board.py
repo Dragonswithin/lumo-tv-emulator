@@ -24,6 +24,7 @@ class Board:
     last_key = ""
     screen_off = False
     cover = None
+    elapsed_ns = 0
 
     def __init__(self, stack, connections=None, level=None, *, model=profile.DEFAULT):
         self.model = profile.require_sx7a(model)
@@ -67,7 +68,8 @@ class Board:
     def poll(self):
         # The IR transmitter uses board time. The UI heartbeat and the
         # keypad's lost-contact safety timeout continue to use host time.
-        self.advance((time.monotonic_ns() - self.started) // self.clock_divisor)
+        self.elapsed_ns = (time.monotonic_ns() - self.started) // self.clock_divisor
+        self.advance(self.elapsed_ns)
         return self.observe()
 
 

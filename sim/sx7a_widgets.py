@@ -124,6 +124,9 @@ class Panel(QWidget):
     """Display the selected source under the guest OSD or inspect native samples."""
 
     expand = Signal()
+    navigate = Signal(str)
+    DIRECTION = {Qt.Key_Up: "up", Qt.Key_Down: "down", Qt.Key_Left: "left", Qt.Key_Right: "right",
+                 Qt.Key_Return: "ok", Qt.Key_Enter: "ok"}
 
     def __init__(self, model=profile.DEFAULT):
         super().__init__()
@@ -131,7 +134,7 @@ class Panel(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("Emulated TV display")
-        self.setToolTip("Double-click for a larger display")
+        self.setToolTip("Click to use the arrow keys and Enter as a remote. Double-click to expand.")
         self.image = QImage()
         self.pattern = QImage()
         self.aspect = 16 / 9
@@ -196,6 +199,17 @@ class Panel(QWidget):
             self.setCursor(Qt.ClosedHandCursor)
             return
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        # Match the remote wheel without taking arrows from a combo, slider,
+        # text field or the web view. One physical press sends one IR request.
+        if (self.hasFocus() and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier)
+                and (command := self.DIRECTION.get(event.key()))):
+            if not event.isAutoRepeat():
+                self.navigate.emit(command)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseMoveEvent(self, event):
         if self.drag is not None:

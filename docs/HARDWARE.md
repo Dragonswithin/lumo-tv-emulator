@@ -35,6 +35,17 @@ count, light readback when attached and the amplifier register when available.
 Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.
 
+Click the TV display to send arrows and Enter as infrared buttons. Select
+a port, slider or text field to use those keys there instead. The remote
+and panel share the same transmitter queue.
+
+**Hardware → Board** also keeps the most recent 64 changes in this session.
+The timeline covers processor starts, power changes, graphics, USB reads,
+light samples and HDMI activity. Times record when the emulator observed
+the change in simulated seconds. A start records a processor launch, without
+assuming that a driver or guest service loaded. The timeline excludes file
+paths, remote input and guest console text. Closing the session clears it.
+
 ## Startup and scanout
 
 The CPU viewer checks the converter and direct display paths at each

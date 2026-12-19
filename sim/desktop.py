@@ -5,10 +5,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QIcon, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QScrollArea,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QPlainTextEdit, QScrollArea,
                                QSlider, QStackedWidget, QWidget)
 
-from . import light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from . import events, light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7_controller import CLOCK_HZ
 from .sx7a_devices import Source
 from .sx7a_web import WebRemote
@@ -114,7 +114,15 @@ class Inputs(QFrame):
         box.addWidget(label("BOARD MONITOR", "category"))
         self.probes = label("", "clock")
         box.addWidget(self.probes)
-        box.addStretch(1)
+        box.addWidget(label("RECENT EVENTS", "category"))
+        self.changes = events.Changes()
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setAccessibleName("Recent hardware events")
+        self.history.setToolTip("Last 64 hardware changes. Times are observed in simulated seconds.")
+        self.history.setMaximumBlockCount(64)
+        self.history.setMinimumHeight(124)
+        box.addWidget(self.history, 1)
         self.port.currentIndexChanged.connect(self.change_port)
         self.plug.currentIndexChanged.connect(self.change_plug)
         self.change_port()
@@ -209,7 +217,8 @@ class Inputs(QFrame):
         if raw is None:
             note = "No sensor attached" if self.board.driver else "Use --light at startup to attach"
         else:
-            note = f'{raw["level"]} / 4095   ·   {raw["samples"]} samples'
+            samples = raw["samples"]
+            note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
         self.readout.setText(note)
         lines = []
         if probe := data.get("test"):
@@ -235,6 +244,9 @@ class Inputs(QFrame):
             state = "mute" if amp["soft_mute"] else "shutdown" if amp["shutdown"] else "on"
             lines.append(f'TAS5707     {amp["master"]:#04x} · {state}')
         self.probes.setText("\n".join(lines))
+        if changes := self.changes.sample(self.board, data):
+            stamp = f"{self.board.elapsed_ns / 1e9:.1f}s"
+            self.history.appendPlainText("\n".join(f"{stamp}  {msg}" for msg in changes))
 
 
 class Window(QMainWindow):
@@ -338,12 +350,14 @@ class Window(QMainWindow):
         self.keys.send.connect(board.keypad.command)
         middle.addWidget(self.keys)
         self.remote = WebRemote(self)
+        self.panel.navigate.connect(self.remote.bridge.key)
         self.remote.setFixedWidth(332)
         area.addWidget(self.remote)
         self.show_remote.toggled.connect(lambda show: self.view(self.remote, self.show_ports, show))
         self.panel.expand.connect(self.expand)
         self.restore = QShortcut("Escape", self)
         self.restore.activated.connect(self.shrink)
+        self.restore.setEnabled(False)
         self.expanded = None
         available = self.screen().availableGeometry()
         if available.width() < 1320:
@@ -381,15 +395,18 @@ class Window(QMainWindow):
             self.shrink()
             return
         self.expanded = self.show_ports.isChecked(), self.show_remote.isChecked()
+        self.restore.setEnabled(True)
         for obj in (self.show_ports, self.show_remote):
             obj.setChecked(False)
         self.keys.hide()
         self.showFullScreen()
+        self.panel.setFocus()
 
     def shrink(self):
         if self.expanded is not None:
             was_ports, was_remote = self.expanded
             self.expanded = None
+            self.restore.setEnabled(False)
             self.showNormal()
             self.keys.show()
             self.show_ports.setChecked(was_ports)

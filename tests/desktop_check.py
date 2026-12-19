@@ -127,11 +127,32 @@ def main(*, profiles=False):
                 yield
             assert board.values[2] == 68
             assert board.values[3] & 4095 == 2244
+            assert "Bench started" in window.inputs.history.toPlainText()
+            assert window.inputs.history.maximumBlockCount() == 64
             window.inputs.route.click()
             while window.current != (5, signals.DEFAULT) or board.remote.transmitted != 2:
                 yield
             assert board.last_key == "hdmi5"
+            assert window.inputs.history.toPlainText().count("HDMI 5 active") == 1
             assert not window.panel.pattern.isNull()
+            QTest.mouseClick(window.panel, Qt.LeftButton)
+            assert window.panel.hasFocus()
+            QTest.keyClick(window.panel, Qt.Key_Right)
+            while board.remote.transmitted < 3:
+                yield
+            assert board.last_key == "right"
+            QTest.keyClick(window.panel, Qt.Key_Left, Qt.ControlModifier)
+            QTest.keyClick(window.panel, Qt.Key_Return)
+            while board.remote.transmitted < 4:
+                yield
+            assert board.last_key == "ok"
+            window.inputs.port.setFocus()
+            QTest.keyClick(window.inputs.port, Qt.Key_Up)
+            yield
+            assert window.inputs.port.currentIndex() == 3 and board.remote.transmitted == 4
+            window.inputs.port.setCurrentIndex(4)
+            assert not window.restore.isEnabled()
+            print("PASS  Display arrows and Enter transmit IR only with display focus")
             window.keys.hold.pressed.emit()
             yield
             assert board.keypad.mask == window.keys.chord.currentData()

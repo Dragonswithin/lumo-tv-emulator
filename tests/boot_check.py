@@ -67,6 +67,9 @@ def exercise(board, window, *, export=None):
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
         assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
         assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
+        log = window.inputs.history.toPlainText()
+        assert all(label in log for label in ("ARM started", "C52 clock active", "Display MIPS started",
+                                               "AV MIPS started", "First GPU draw")), log
         gp, pp = struct.unpack("<2I", os.pread(board.ram, 8, 0x10018))
         gpu = planes.graphics_activity(board.video)
         assert (gp, pp) == (3, 1), f"GPU completion bits GP={gp:#x} PP={pp:#x}, {gpu}"
@@ -194,6 +197,8 @@ def exercise(board, window, *, export=None):
     if export:
         assert not window.save_card.isEnabled()
     assert board.power == (1, 1) and board.tasks["mcu"] is original["mcu"]
+    log = window.inputs.history.toPlainText()
+    assert "Standby" in log and "Main power on" in log and log.count("ARM started") == 2, log
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))
     assert connections() == plugs and not board.standby and not window.panel.screen_off
     if has_update:
