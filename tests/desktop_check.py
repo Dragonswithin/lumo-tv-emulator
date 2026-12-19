@@ -53,7 +53,48 @@ def model_switch(session):
     print("PASS  Model switch, unavailable backend, per-model library and remote")
 
 
-def main(*, profiles=False):
+def hdmi_checks(window):
+    board = window.board
+    while window.current is None or not window.remote.bridge.remote:
+        yield
+    window.show_ports.setChecked(True)
+    window.inputs.sections.button(2).click()
+    checks = window.inputs.checks
+    initial = (board.port, board.cables.devices.copy(), board.cables.audio.copy(), window.current)
+    checks.port.setCurrentIndex(4)
+    checks.plan.setCurrentIndex(checks.plan.findData("chroma"))
+    checks.run.click()
+    assert window.sweep and not window.keys.live and not window.open_card.isEnabled()
+    assert not window.remote.bridge.key("ok") and not window.inputs.sections.button(0).isEnabled()
+    while window.sweep:
+        yield
+    assert checks.total == checks.passed == checks.rows.count() == 10
+    assert {r.sampling for r in checks.results} == {"4:4:4", "4:2:2", "4:2:0"}
+    assert all(r.port == 4 and r.released and r.packet for r in checks.results)
+    assert "Converter" in checks.detail.text()
+    assert (board.port, board.cables.devices, board.cables.audio, window.current) == initial
+    checks.port.setCurrentIndex(1)
+    checks.plan.setCurrentIndex(checks.plan.findData("formats"))
+    checks.run.click()
+    while not checks.results and window.sweep:
+        yield
+    assert window.sweep and board.port == 1
+    checks.run.click()
+    assert not window.sweep and checks.summary.text().startswith("Stopped")
+    assert (board.port, board.cables.devices, board.cables.audio, window.current) == initial
+    assert window.keys.live and window.open_card.isEnabled() and window.remote.bridge.remote == board.remote
+    before = board.remote.transmitted
+    checks.plan.setCurrentIndex(checks.plan.findData("current"))
+    checks.run.click()
+    assert not checks.results and "pattern" in checks.summary.text()
+    checks.port.setCurrentIndex(0)
+    checks.run.click()
+    assert checks.passed == len(checks.results) == 1 and checks.results[0].released is None
+    assert "AVI" in checks.detail.text() and board.remote.transmitted == before
+    print("PASS  HDMI 5 sampling, HDMI 2 cancellation, restored HDMI 1 and passive inspection")
+
+
+def main(*, profiles=False, hdmi=False):
     with contextlib.ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv."))
         os.environ.update(XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
@@ -201,7 +242,7 @@ def main(*, profiles=False):
             dialog.deleteLater()
             print("PASS  Library-only view hides boot controls and explains the missing base")
 
-        steps = model_switch(session) if profiles else scenario()
+        steps = model_switch(session) if profiles else hdmi_checks(window) if hdmi else scenario()
         deadline = time.monotonic() + 9
 
         def step():
@@ -222,5 +263,7 @@ def main(*, profiles=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profiles", action="store_true", help="Switch between synthetic board profiles")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--profiles", action="store_true", help="Switch between synthetic board profiles")
+    group.add_argument("--hdmi", action="store_true", help="Check HDMI routing, color and restoration")
     raise SystemExit(main(**vars(parser.parse_args())))

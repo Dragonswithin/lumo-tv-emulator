@@ -1,10 +1,109 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Per-port source controls."""
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QFrame, QSizePolicy
+"""Per-port source controls and receiver checks."""
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QFrame, QListWidget, QListWidgetItem, QSizePolicy
 
-from . import sx7a_cables as cables, sx7a_signals as signals
-from .sx7a_widgets import Choice, label, layout, restyle
+from . import hdmi, sx7a_cables as cables, sx7a_signals as signals
+from .sx7a_widgets import Choice, button, label, layout, restyle
+
+
+class Checks(QFrame):
+    """One result set per panel. Only a bench can drive an automatic sweep."""
+
+    def __init__(self, bench):
+        super().__init__()
+        box = layout(self, gap=7)
+        box.addWidget(label("HDMI SIGNAL", "category"))
+        self.port = Choice("HDMI input to check", {i: p.name for i, p in enumerate(cables.HDMI)})
+        self.plan = Choice("Signal set", hdmi.PLANS if bench else {})
+        self.plan.addItem("Current signal", "current")
+        self.plan.setVisible(bench)
+        box.addWidget(self.port)
+        box.addWidget(self.plan)
+        self.note = self.caption(box, "muted")
+        self.run = button("Run check")
+        box.addWidget(self.run)
+        self.summary = self.caption(box, "state")
+        self.rows = QListWidget()
+        self.rows.setObjectName("readings")
+        self.rows.setAccessibleName("HDMI signal results")
+        self.rows.setMinimumHeight(68)
+        self.rows.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        box.addWidget(self.rows, 1)
+        self.detail = self.caption(box, "muted")
+        self.offer = self.caption(box, "signalOffer")
+        self.space = QFrame()
+        box.addWidget(self.space, 1)
+        self.rows.currentRowChanged.connect(self.show_result)
+        self.port.currentIndexChanged.connect(self.reset)
+        self.plan.currentIndexChanged.connect(self.reset)
+        self.reset()
+
+    @staticmethod
+    def caption(box, style):
+        text = label("", style)
+        text.setWordWrap(True)
+        text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        box.addWidget(text)
+        return text
+
+    def reset(self):
+        self.space.show()
+        self.results = []
+        self.rows.clear()
+        self.rows.hide()
+        self.detail.clear()
+        self.offer.clear()
+        self.summary.clear()
+        self.passed = 0
+        self.total = 1
+        if self.plan.currentData() == "current":
+            self.note.setText("Read the test pattern selected under Ports. The input stays unchanged.")
+        else:
+            self.total = len(hdmi.cases(self.port.currentData(), self.plan.currentData()))
+            self.note.setText(f"{self.total} SDR patterns on the virtual bench. Restores your input afterward.")
+
+    def busy(self, running):
+        self.port.setEnabled(not running)
+        self.plan.setEnabled(not running)
+        self.run.setText("Stop check" if running else "Run check")
+
+    def report(self, message, warning=False):
+        self.summary.setText(message)
+        restyle(self.summary, "warning", warning)
+        restyle(self.summary, "on", not warning)
+
+    def add(self, result):
+        self.results.append(result)
+        sig = result.signal
+        size = sig.mode.resolution.replace(" ", "")
+        color = signals.COLORS[sig.color].removeprefix("YCbCr ")
+        valid = not result.failures
+        self.passed += int(valid)
+        item = QListWidgetItem(f"{'✓' if valid else '✗'}  {size}   {sig.rate}   {color}")
+        if not valid:
+            item.setForeground(QColor("#ffb08c"))
+        self.rows.addItem(item)
+        self.space.hide()
+        self.rows.show()
+        self.rows.setCurrentItem(item)
+        self.report(f"{self.passed} passed  ·  {len(self.results)} of {self.total} checked",
+                    self.passed < len(self.results))
+
+    def show_result(self, row):
+        if not 0 <= row < len(self.results):
+            return
+        r = self.results[row]
+        mode = r.signal.mode
+        packet = "AVI" if r.port < 4 else "Converter"
+        label = f"{mode.name}  ·  {mode.aspect}  ·  {signals.COLORS[r.signal.color]}"
+        measured = f"{r.rate:.3f} Hz" if r.rate is not None else "No timing"
+        stages = ("Failed " + ", ".join(r.failures)) if r.failures else f"Lock, route and {packet} verified"
+        self.detail.setText(f"{label}\n{measured}  ·  {r.sampling or 'No detail'}\n{stages}")
+        self.offer.setText("EDID advertises this format" if r.offer == "Advertised" else r.offer)
+        restyle(self.offer, "warning", r.offer != "Advertised")
 
 
 class Source(QFrame):

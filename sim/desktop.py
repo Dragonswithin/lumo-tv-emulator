@@ -8,9 +8,9 @@ from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QScrollArea, QSlider, QStackedWidget, QWidget)
 
-from . import events, light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from . import events, hdmi, light, profile, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7_controller import CLOCK_HZ
-from .sx7a_devices import Source
+from .sx7a_devices import Checks, Source
 from .sx7a_web import WebRemote
 from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyle
 
@@ -123,6 +123,8 @@ class Inputs(QFrame):
         self.history.setMaximumBlockCount(64)
         self.history.setMinimumHeight(124)
         box.addWidget(self.history, 1)
+        self.checks = Checks(board.driver)
+        self.section(tab_row, "Checks").addWidget(self.checks, 1)
         self.port.currentIndexChanged.connect(self.change_port)
         self.plug.currentIndexChanged.connect(self.change_plug)
         self.change_port()
@@ -159,6 +161,8 @@ class Inputs(QFrame):
 
     def change_port(self):
         i = self.port.currentIndex()
+        if i < len(cables.HDMI) and not self.checks.results:
+            self.checks.port.setCurrentIndex(i)
         self.plug.blockSignals(True)
         self.plug.clear()
         self.plug.addItem("Disconnected", 0)
@@ -332,6 +336,8 @@ class Window(QMainWindow):
         area = layout(None, True, margins=(12, 12, 12, 12), gap=12)
         root.addLayout(area, 1)
         self.inputs = Inputs(board)
+        self.sweep = None
+        self.inputs.checks.run.clicked.connect(self.toggle_check)
         area.addWidget(self.inputs)
         self.show_ports.toggled.connect(lambda show: self.view(self.inputs, self.show_remote, show))
         middle = layout(None, gap=10)
@@ -386,18 +392,20 @@ class Window(QMainWindow):
         width = event.size().width()
         self.brand.setVisible(width >= 940)
         if width < self.BOTH_PANELS and self.show_remote.isChecked():
-            self.show_ports.setChecked(False)
+            (self.show_remote if self.sweep else self.show_ports).setChecked(False)
 
     def dragEnterEvent(self, event):
-        if self.load_card and local_files(event):
+        if self.load_card and not self.sweep and local_files(event):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if self.load_card and (paths := local_files(event)):
+        if self.load_card and not self.sweep and (paths := local_files(event)):
             event.acceptProposedAction()
             QTimer.singleShot(0, lambda: self.load_card(paths))
 
     def expand(self):
+        if self.sweep:
+            return
         if self.expanded is not None:
             self.shrink()
             return
@@ -455,7 +463,63 @@ class Window(QMainWindow):
         except (OSError, RuntimeError) as exc:
             self.fail(exc)
 
+    def toggle_check(self):
+        checks = self.inputs.checks
+        if self.sweep:
+            self.finish_check(f"Stopped  ·  {len(checks.results)} of {checks.total} checked")
+            return
+        checks.reset()
+        port, plan = checks.port.currentData(), checks.plan.currentData()
+        try:
+            if plan == "current":
+                result = hdmi.read(self.board, port)
+                if result.routed and result.rate is None:
+                    checks.report("Timing unavailable. Allow the receiver to settle and check again.", True)
+                else:
+                    checks.add(result)
+                return
+            if self.remote.bridge.text:
+                raise ValueError("Wait for the remote to finish typing.")
+            self.sweep = hdmi.Sweep(self.board, port, plan)
+        except (ValueError, OSError, RuntimeError) as exc:
+            checks.report(str(exc), True)
+            return
+        self.check_controls(True)
+        self.remote.update_state(self.board, testing=True)
+        self.keys.update_contacts({}, False)
+        self.timer.setInterval(80)
+
+    def check_controls(self, running):
+        self.inputs.checks.busy(running)
+        for obj in (self.show_ports, self.show_remote, self.model, self.open_card,
+                    self.inputs.sections.button(0), self.inputs.sections.button(1)):
+            if obj:
+                obj.setEnabled(not running)
+
+    def finish_check(self, warning=None):
+        sweep, self.sweep = self.sweep, None
+        self.check_controls(False)
+        self.timer.setInterval(16)
+        if warning:
+            self.inputs.checks.report(warning, True)
+        try:
+            sweep.restore()
+            self.render_board(self.board.observe())
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.fail(exc)
+
     def tick(self):
+        if self.sweep:
+            if self.sweep.done == len(self.sweep.cases):
+                self.finish_check()
+                return
+            try:
+                result, state = self.sweep.next()
+                self.render_board(state)
+                self.inputs.checks.add(result)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.finish_check(str(exc))
+            return
         try:
             self.render_board(self.board.poll())
         except (OSError, ValueError, RuntimeError) as exc:
@@ -482,8 +546,9 @@ class Window(QMainWindow):
         ports = sockets["cables"]
         active = ports.get("active")
         self.inputs.update_state(data)
-        self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
-        self.remote.update_state(board, standby=board.standby, data=data)
+        if not self.sweep:
+            self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
+            self.remote.update_state(board, standby=board.standby, data=data)
         if self.pause:
             self.pause.setEnabled(board.can_pause() and not self.remote.bridge.text)
         if self.save_card:
@@ -517,6 +582,8 @@ class Window(QMainWindow):
                 if self.panel.slate != message:
                     self.panel.message(*message)
             text = "IR and contact test" if not board.last_key else f"Last key  ·  {board.last_key}"
+            if self.sweep:
+                text = f"Checking {self.sweep.done} of {len(self.sweep.cases)}"
         else:
             status = status or "Waiting for display"
             text = "  ·  ".join(s.upper() for s in board.tasks)

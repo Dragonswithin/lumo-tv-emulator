@@ -52,6 +52,39 @@ pause releases the clocks in reverse order. If the emulator cannot
 confirm recovery it stops the session. Virtual standby is a separate
 hardware transition that leaves the C52 running.
 
+## HDMI checks
+
+In **Hardware → Checks**, select an HDMI input. **Current signal** samples
+the test pattern connected under **Ports** without switching inputs. Allow
+the receiver to lock and collect at least 250 ms of virtual timing first.
+This is the only check available with CPU engines running or paused.
+
+The hardware bench also offers four automatic checks. Each uses generated
+8-bit SDR charts on one port at a time.
+
+| Check | Coverage |
+| --- | --- |
+| Quick check | Eight signals including interlaced, fractional, 120 Hz and UHD timings |
+| All timings | One encoding per timing and rate in the port's generator |
+| Color sampling | RGB and the available YCbCr formats at selected resolutions |
+| All formats | Every timing, rate and encoding combination in the port's generator |
+
+The bench sends the input key, unplugs each source, waits for the receiver
+to release it, then advances the virtual clock until it has a measurement
+or times out. **Stop check** and normal completion both restore the original
+connector and input. Audio settings are left in place. The result list
+retains measurements only for the current run.
+
+Each result compares clock lock, receiver readback, routing, vertical rate
+and the native chart's color detail before desktop scaling. HDMI 1–4 also
+check the AVI InfoFrame. HDMI 5 checks the converter status read instead.
+Rates describe fields per second for interlaced signals. RGB and YCbCr
+4:4:4 both preserve full color detail.
+
+The EDID line is independent. A forced signal can pass the virtual circuit
+even when its EDID omits that format. A passing result does not establish
+firmware acceptance, physical panel support, HDR or protected playback.
+
 ## Startup and scanout
 
 The CPU viewer checks the converter and direct display paths at each

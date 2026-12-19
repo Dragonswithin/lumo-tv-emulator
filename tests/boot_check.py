@@ -145,6 +145,11 @@ def exercise(board, window, *, export=None, pause=False):
         ticks = controller.clock_ticks(board.link)
         start = board.started
         before = board.elapsed_ns
+        checks = window.inputs.checks
+        assert checks.plan.isHidden() and checks.plan.count() == 1 and checks.plan.currentData() == "current"
+        cables_before = board.cables.devices.copy()
+        checks.run.click()
+        assert not window.sweep and board.cables.devices == cables_before and checks.summary.text()
         QTest.qWait(330)
         assert controller.clock_ticks(board.link) == ticks and board.elapsed_ns == before
         assert not window.remote.bridge.key("ok") and not window.inputs.port.isEnabled()

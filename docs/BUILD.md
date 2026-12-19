@@ -106,6 +106,8 @@ card through the installed engines and removes the test installation.
 - `make check-ui` opens a short visible desktop test with temporary settings.
   It exercises the actual web button, input selector, sensor, key combination
   and disconnect. Leave the window in the foreground until it closes.
+- After `make bench`, use `python3 -B -m tests.desktop_check --hdmi` for
+  a short visible check of color sampling, cancellation and input restoration.
 
 ## CPU engines
 

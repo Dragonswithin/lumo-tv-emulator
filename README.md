@@ -45,6 +45,10 @@ no guest OS, setup wizard or TV apps.
 3. Under **Hardware → Board**, attach the light sensor and compare the
    slider with the raw sample. Hold two rear buttons to inspect their
    voltages as ADC counts.
+4. Under **Hardware → Checks**, choose an HDMI input and run **Quick check**.
+   Select a result to see its measured rate, color detail and EDID status.
+   The bench restores your input when the check ends or you press **Stop check**.
+   A pass applies to the [virtual signal path](docs/HARDWARE.md#hdmi-checks).
 
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.
