@@ -649,6 +649,13 @@ static void sx7_common(MachineState *ms, bool installer)
 
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, tick, s);
     s->registers = sx7_registers();
+#ifdef LUMO_SX7A_488
+    /* Provision the loader's fuse word before any CPU runs. The stock
+     * loader reads 0xf104110c at every stage transition and derives the
+     * secure-boot verdict from it; bit 1 is the enforcement trigger.
+     * LUMO_OTP_FUSES selects the word (default 0 = unprovisioned board). */
+    sx7_put(s->registers, SX7_OTP_FUSE_WORD, 4, sx7_otp_fuse_word());
+#endif
 #ifdef LUMO_SX7B_DRAW
     s->video = sx7_backend("/objects/sx7video", MiB);
     sx7b_observation_page = s->video;
