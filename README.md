@@ -138,6 +138,11 @@ decoding, a GPU shader draw and a standby and wake cycle. **Hardware →
 Board → Storage** shows card transfers and USB reads. Run `make engines`
 again to update an older build.
 
+To keep the emulator off your desktop during testing, run
+`make check-offscreen` after building the engines. It exercises the
+desktop controls and generated guest, including HDMI, USB, memory-only
+Ethernet and standby.
+
 **Experimental.** The public engines reached the language wizard on a
 private offline checkpoint. Right and Left on the virtual remote changed
 the on-screen selection. A stock installation with its original service

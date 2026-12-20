@@ -39,14 +39,17 @@
 !/tests/__init__.py
 !/tests/test_*.py
 !/tests/desktop_check.py
+!/tests/ethernet_check.py
 !/tests/hdmi_check.py
 !/tests/preview_check.py
 !/tests/boot_check.py
 !/demo/
 !/demo/sx7a_boot.S
 !/demo/sx7a_loader.S
+!/demo/sx7a_boot_ethernet.S
 !/demo/sx7a_boot_gpu.S
 !/demo/sx7a_boot_media.S
+!/demo/sx7a_boot_usb.S
 !/tests/sx7*.c
 !/tests/sx7*.cpp
 !/tests/sx7*.h

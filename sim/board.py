@@ -148,6 +148,9 @@ class Bench(Board):
         data = super().observe()
         data["tone"] = pcm.observe(data["sockets"]["cables"])
         adc2, adc3, edges, sample = self.values
+        sensor = data["sockets"]["light"]
+        if not sensor or sensor["measured"] is None:
+            sample = 0
         data["test"] = dict(adc=(adc2, adc3), edges=edges,
                             sample=sample & light.LIGHT_MAX if sample & light.LIGHT_PRESENT else None)
         return data

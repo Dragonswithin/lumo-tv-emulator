@@ -33,20 +33,7 @@ static bool recovery_flip(SX7 *s)
 #endif
 
 #ifdef LUMO_SX7A_488
-/* Host-only observations, after the connector page. A pulse on the
- * shared IRQ pin can represent several enabled sources and can occur
- * while an earlier source is still latched. Neither is a count of
- * interrupts serviced by Linux. */
-#define BLEND_BOUNDARIES 0x6200u
-#define BLEND_PULSES     0x6204u
-#define BLEND_PENDING    0x6208u
-#define BLEND_TIME_MS    0x620cu
-#define BLEND_SOURCES    0x6210u
-#define BLEND_CLEARS     0x6230u
-#define BLEND_FIRST_MS   0x6250u
-#define BLEND_SKIPPED    0x6254u
-#define BLEND_MMIO       0x6258u
-#define BLEND_FIRST_MASK 0x625cu
+#include "lumo-frame-stats.h"
 
 static void blend_count(SX7 *s, unsigned at)
 {

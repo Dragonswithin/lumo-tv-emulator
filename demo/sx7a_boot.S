@@ -26,6 +26,7 @@
 .equ GIC_CPU,   0xf2100100
 .equ GIC_DIST,  0xf2101000
 .equ MIX_CTRL,  0xf954180c
+.equ OSD_SHOW,  0xf9541800
 .equ MIX_IRQ,   116
 .equ MIX_LINE,  (1 << (MIX_IRQ - 96))
 .equ I2C1,      0xf502d080
@@ -133,11 +134,32 @@ boot:
     /* Mask exception entry. WFI still wakes for an IRQ asserted by
      * the CPU interface. Acknowledge it here without a vector table. */
     cpsid   if
+#ifdef DEMO_ETHERNET
+    /* Standalone ARM test. The normal demo never enables the MAC. */
+#include "sx7a_boot_ethernet.S"
+#endif
     /* Each secondary independently identifies itself and parks. */
     ldr     r0, =0xf502415c
     set 0, (BOOT + (secondary - boot))
     ldr     r0, =RESULTS
     set 0, 1
+
+    /* Read both 488 EHCI controllers from the guest at power-on. Keep
+     * CAPLENGTH and PORTSC1 in the synthetic report before any hotplug. */
+    ldr     r1, =0xf502f000
+    ldr     r2, [r1, #0x100]
+    str     r2, [r0, #208]
+    ldr     r2, [r1, #0x184]
+    str     r2, [r0, #212]
+    ldr     r1, =0xfb008000
+    ldr     r2, [r1, #0x100]
+    str     r2, [r0, #216]
+    ldr     r2, [r1, #0x184]
+    str     r2, [r0, #220]
+#ifdef DEMO_USB_READ
+    b       usb_test
+usb_done:
+#endif
 
     /* The C52 outlives a main-board power cycle. Check the run bit
      * through the bridge before loading its input monitor on cold start. */
@@ -200,6 +222,11 @@ controller_running:
     set 0, 1
     ldr     r0, =MIX_CTRL
     set 0, 0xc00
+    /* Show plane 1 before the small startup surface is latched. */
+    ldr     r0, =STARTUP
+    set 0x40, 4
+    ldr     r0, =OSD_SHOW
+    set 0, (1 << 25)
     page STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
 
     /* Probe the optional sensor once. A NACK skips the rest of the
@@ -316,14 +343,19 @@ check_lock:
     cmp     r10, #0x84
     beq     converter_poll
     ldr     r0, =RESULTS
-    ldrb    r1, [r0, #77]
+    /* Read the ready channel and its capture generation together. A
+     * relock on the same channel needs a fresh reveal even if the ARM
+     * did not see the display processor clear the ready byte. */
+    ldr     r2, [r0, #76]
+    ubfx    r1, r2, #8, #8
     cmp     r1, r10
     movne   r11, #0
     bne     check_ok
-    cmp     r11, r10
+    ubfx    r2, r2, #8, #16
+    cmp     r11, r2
     beq     check_ok
+    mov     r11, r2
     send    reveal
-    mov     r11, r10
     b       check_ok
 
     /* HDMI 5 terminates here, outside the four-channel receiver.
@@ -374,7 +406,13 @@ check_ok:
     ldr     r0, =MCU
     ldrb    r1, [r0, #0x31]
     cmp     r1, #0x49
+#ifdef DEMO_MIXER
+    bne     overlay_keys
+    b       restore_logo
+direct_test:
+#else
     bne     startup_loop
+#endif
     ldr     r0, =GE
     set 0x68, (PAGE1 >> 4)
     set 0x6c, 1920
@@ -387,6 +425,19 @@ check_ok:
     set 0x28c, MIX_LINE
     dsb sy
     page DIRECT, PAGE1, 0x0f000000, 0x08700000, 0x01e001e0, 0x07800438
+#ifdef DEMO_MIXER
+    /* Keep IRQ 116 masked across five more mixer boundaries. Clear the
+     * source flags each time but leave the first GIC edge pending. */
+    ldr     r0, =MIX_CTRL
+    mov     r2, #5
+2:  set     0, 0xc0c00
+    set     0, 0xc00
+3:  ldr     r1, [r0, #0x14]
+    tst     r1, #0xc
+    beq     3b
+    subs    r2, r2, #1
+    bne     2b
+#endif
     ldr     r0, =GIC_DIST
     ldr     r2, [r0, #0x20c]
     and     r2, r2, #MIX_LINE
@@ -414,7 +465,10 @@ check_ok:
     paint 768, 216, 384, 648, 0xff65adff
     paint 1344, 216, 384, 648, 0xffffbc59
     page OSD, PAGE2, 0x07800000, 0x04380000, 0x01e001e0, 0x07800438
+    ldr     r0, =OSD_SHOW
+    set 0, 0
     ldr     r0, =STARTUP
+    set 0x40, 0
     set 0x20, 0
     ldr     r0, =GIC_DIST
     set 0x18c, MIX_LINE
@@ -565,6 +619,83 @@ finished:
 1:  wfi
     b       1b
 .ltorg
+
+#ifdef DEMO_MIXER
+/* Only the synthetic HDMI check uses these commands. A visible black
+ * surface, a cleared surface and an explicitly hidden black surface
+ * must give distinct observations without changing the latched address. */
+.equ TEST_OVERLAY, 0x2a000000
+overlay_keys:
+    cmp     r10, #0x84
+    bne     startup_loop
+    ldr     r1, [r0, #0x34]     /* complete four-byte IR frame at C52 */
+    ldr     r2, =RESULTS
+    ldr     r3, [r2, #240]
+    cmp     r1, r3
+    beq     startup_loop
+    str     r1, [r2, #240]
+    ldr     r0, =OSD
+    ldr     r3, [r0, #0x20]
+    ldr     r2, =0xb04ffb04     /* Menu */
+    cmp     r1, r2
+    beq     show_overlay
+    cmp     r3, #0
+    beq     startup_loop
+    ldr     r2, =0xb649fb04     /* Exit */
+    cmp     r1, r2
+    beq     hide_overlay
+    ldr     r2, =0xe41bfb04     /* Info */
+    cmp     r1, r2
+    bne     startup_loop
+    ldr     r0, =GE
+    paint   0, 0, 1920, 1080, 0
+    b       startup_loop
+
+show_overlay:
+    cmp     r3, #0
+    bne     paint_overlay
+    ldr     r0, =OSD_SHOW
+    set     0, 0
+    ldr     r0, =STARTUP
+    set     0x40, 0
+    ldr     r0, =GE
+    set     0x68, (PAGE1 >> 4)
+    set     0x6c, 1920
+    paint   0, 0, 1920, 1080, 0
+    page    OSD, PAGE1, 0x07800000, 0x04380000, 0x01e001e0, 0x07800438
+    set     0x40, 4
+    page    STARTUP, TEST_OVERLAY, 0x07800100, 0x0438000c, 0x01e001e0, 0x07800438
+paint_overlay:
+    ldr     r0, =GE
+    set     0x68, (TEST_OVERLAY >> 4)
+    paint   0, 0, 1920, 1080, 0xff000000
+    ldr     r0, =STARTUP
+    set     0x40, 4
+    ldr     r0, =OSD_SHOW
+    set     0, (6 << 24)
+    b       startup_loop
+
+hide_overlay:
+    ldr     r0, =OSD_SHOW
+    set     0, (4 << 24)
+    ldr     r0, =STARTUP
+    set     0x40, 0
+    b       startup_loop
+
+restore_logo:
+    ldr     r0, =OSD
+    ldr     r1, [r0, #0x20]
+    cmp     r1, #0
+    beq     direct_test
+    set     0x20, 0
+    set     0x40, 0
+    page    STARTUP, SMALL, 0x03c006a0, 0x021c0336, 0x00780078, 0x01e0010e
+    set     0x40, 4
+    ldr     r0, =OSD_SHOW
+    set     0, (1 << 25)
+    b       direct_test
+.ltorg
+#endif
 
 /* 8052 instructions. Channel 2 reads 1023 at rest, 250 for Input and
  * zero for Power. The high byte contains the reading shifted right by 2. */
@@ -769,3 +900,6 @@ audio_end:
 gpu_data:
     diamond_commands
 gpu_end:
+#ifdef DEMO_USB_READ
+#include "sx7a_boot_usb.S"
+#endif

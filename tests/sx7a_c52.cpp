@@ -7,13 +7,65 @@
 #define LUMO_SX7A_488 1
 #include "../hardware/lumo-c52.h"
 #include "../hardware/lumo-ddc.h"
+#include "../hardware/lumo-power.h"
 
 static_assert(offsetof(SX7Link, hdmi) == 65652, "standby HDMI outputs");
 static_assert(offsetof(SX7Link, ddc) == 65656 && sizeof(SX7DdcReport) == 64,
               "DDC observations in sim/sx7a_cables.py");
 static_assert(offsetof(SX7Link, hold_clock) == 65912 && offsetof(SX7Link, clock_held) == 65916,
               "Controller clock handshake in the shared link");
+static_assert(offsetof(SX7Link, power) == 65920 && sizeof(SX7Link::power) == 80,
+              "C52 event times in sim/sx7_controller.py");
 static_assert(sizeof(SX7Link) <= LINK_BYTES, "the link fits its shared file");
+
+static void power()
+{
+    SX7Link link = {};
+    SX7C52Power board;
+    const auto &trace = link.power;
+    /* Initial low levels do not count as a stop. */
+    assert(!board.sample(0, 0) && !board.sample(1, 1));
+    uint64_t now = UINT64_C(1) << 34;
+    board.record(&link, SX7C52Power::WATCHDOG, now);
+    assert(trace.sequence == 2 && link.watchdog_requests == 1 && trace.watchdog_at == now);
+    for (unsigned signal : {1u, 2u, 3u}) {
+        unsigned event = board.sample(!(signal & 1), !(signal & 2));
+        assert(event == signal);
+        board.record(&link, event, ++now);
+        assert(trace.stop_signal == signal && trace.stopped_at == now);
+        assert(trace.watchdog_before_stop == (signal == 1 ? now - 1 : 0));
+        assert(trace.stops == signal && link.power_offs == signal && link.releases == signal - 1);
+        /* A reset pulse during power-up restarts the settle interval,
+         * without another stop or premature release. */
+        for (unsigned i = 0; i < 199999; ++i) {
+            assert(!board.sample(1, 1));
+        }
+        assert(!board.sample(1, 0));
+        for (unsigned i = 0; i < 199999; ++i) {
+            assert(!board.sample(1, 1));
+        }
+        event = board.sample(1, 1);
+        assert(event == SX7C52Power::START);
+        board.record(&link, event, ++now);
+        assert(!board.sample(1, 1));
+        assert(trace.starts == signal && link.releases == signal && trace.started_at == now);
+        assert(!trace.watchdog_at && trace.sequence == 2 + signal * 4);
+        assert(link.watchdog_requests == 1);
+    }
+    board.record(&link, SX7C52Power::WATCHDOG, ++now);
+    board.record(&link, SX7C52Power::WATCHDOG, ++now);
+    assert(trace.request_layout == 1 && trace.requests == 2 && trace.first_request_at == now - 1);
+    board.record(&link, SX7C52Power::RESET_ASSERTED, ++now);
+    /* A late delivery increments the lifetime counter only. */
+    board.record(&link, SX7C52Power::WATCHDOG, ++now);
+    assert(link.watchdog_requests == 4 && trace.watchdog_before_stop == now - 2);
+    assert(trace.requests_before_stop == 2 && trace.first_before_stop == now - 3);
+    board.record(&link, SX7C52Power::START, ++now);
+    assert(!trace.requests && !trace.first_request_at && !trace.watchdog_at);
+    board.record(&link, SX7C52Power::WATCHDOG, ++now);
+    assert(trace.requests == 1 && trace.first_request_at == now && link.watchdog_requests == 5);
+    assert(trace.requests_before_stop == 2 && trace.first_before_stop == now - 5);
+}
 
 static void ddc()
 {
@@ -156,6 +208,7 @@ static void baud(unsigned initial, unsigned reload, int ticks)
 
 int main()
 {
+    power();
     ddc();
     registers();
     interrupts();

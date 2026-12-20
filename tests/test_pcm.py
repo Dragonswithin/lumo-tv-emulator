@@ -7,7 +7,9 @@ import os
 import unittest
 from unittest.mock import patch
 
-from sim import media, pcm, sx7a_cables as cables
+from types import SimpleNamespace
+
+from sim import board_monitor, media, pcm, sx7a_cables as cables
 
 
 class Signals(unittest.TestCase):
@@ -27,14 +29,27 @@ class Signals(unittest.TestCase):
                         expected = math.sin(math.tau * hz * i / rate) * (0x7fffff << 8)
                         self.assertLessEqual(abs(expected - sample), step + 128)
 
+    def test_av_replies_do_not_confirm_guest_audio(self):
+        wire = dict(active=5, route="converter", audio_modes=[0, 0, 0, 0, 1])
+        av = SimpleNamespace(ports=((1, 2, 3, 4), (5, 6, 7, 8)))
+        data = dict(sockets=dict(cables=wire), media=dict(av=av))
+        lines = board_monitor._capture(data)
+        self.assertIn("AV replies   10 · all ports", lines)
+        self.assertIn("Waiting for amplifier", lines)
+        self.assertIn("Guest PCM output unverified", lines)
+        wire["active"] = 1
+        self.assertNotIn("Guest PCM output unverified", board_monitor._capture(data))
+
     def test_frame_publication(self):
         report = dict(port=1, mode=9, valid=True, clock_read=True, rate_read=True,
                       detector_read=True, packet_read=True)
-        wire = dict(audio=report)
+        wire = dict(route="main", active=1, audio=report)
         self.assertIsNone(pcm.observe({}))
         for key in ("valid", "packet_read", "clock_read", "rate_read", "detector_read"):
-            self.assertIsNone(pcm.observe(dict(audio={**report, key: False})))
+            self.assertIsNone(pcm.observe(dict(wire, audio={**report, key: False})))
         self.assertIsNone(pcm.observe(dict(audio=dict(report, port=5))))
+        for route, active in (("main", 2), ("main", None), (None, 1), ("converter", 1)):
+            self.assertIsNone(pcm.observe(dict(wire, route=route, active=active)))
         expected = pcm.observe(wire)
         with media.trial_disk("test", pcm.BUFFER + len(expected.samples)) as ram:
             os.pwrite(ram, expected.samples, pcm.BUFFER)
@@ -50,8 +65,28 @@ class Signals(unittest.TestCase):
                 self.assertIsNone(pcm.observe(wire, ram))
         with patch("sim.pcm.os.pread", side_effect=[header, expected.samples, bytes(4)]):
             self.assertIsNone(pcm.read_av(-1, 1, 9))
-        with patch("sim.pcm.os.pread", side_effect=[header, expected.samples, header[:4], bytes(3840)]):
-            self.assertIsNone(pcm.read_av(-1, 1, 9))
+        for reread in (header[:4], pcm.HEADER.pack(0x20f, 8, 480, 1024),
+                       pcm.HEADER.pack(0x20f, 7, 441, 1024), pcm.HEADER.pack(0x20f, 7, 480, 0)):
+            with patch("sim.pcm.os.pread", side_effect=[header, expected.samples, expected.samples, reread]):
+                self.assertIsNone(pcm.read_av(-1, 1, 9))
+
+    def test_receiver_progress_before_picture(self):
+        wire = dict(route="main", receiver=dict(port=1, sampled=True), audio_modes=[9, 0, 0, 0, 0])
+        data = dict(sockets=dict(cables=wire))
+        self.assertIn("Awaiting PCM report", board_monitor._capture(data))
+        report = dict(port=1, mode=9, rate=48000, depth=24, frames=5510, valid=True,
+                      clock_read=False, rate_read=True, detector_read=True, packet_read=False)
+        wire["audio"] = report
+        lines = board_monitor._capture(data)
+        self.assertIn("Awaiting InfoFrame, N/CTS", lines)
+        self.assertIn("Input clock  5,510 frames", lines)
+        self.assertNotIn("Audio data read", lines)
+        self.assertNotIn("Waiting for amplifier", lines)
+        report.update(clock_read=True, packet_read=True, valid=False)
+        self.assertIn("Invalid PCM report", board_monitor._capture(data))
+        report["valid"] = True
+        self.assertIn("Audio data read", board_monitor._capture(data))
+        self.assertIsNone(pcm.observe(wire))
 
     def test_controls(self):
         amp = dict(master=48, channels=[48, 48], trim="complete", soft_mute=0, shutdown=False, blocked=0)

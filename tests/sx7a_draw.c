@@ -14,6 +14,35 @@
 #define ATLAS (IMAGE + PAGE)
 #define XY(x, y) (((uint32_t)(x) << 16) | (y))
 
+/* Compare the row walker with a byte map, including a narrow mask on
+ * one side and a four-byte pixel on the other. Every span fits 32 bytes. */
+static void row_intersections(void)
+{
+    uint8_t bytes[32] = {0};
+    struct span { unsigned pitch, width, height, start; uint32_t map; };
+    struct span spans[15 * 4 * 13];
+    unsigned count = 0;
+    for (unsigned pitch = 1; pitch <= 5; ++pitch) {
+        for (unsigned width = 1; width <= pitch; ++width) {
+            uint32_t mask = 0;
+            for (unsigned height = 1; height <= 4; ++height) {
+                mask |= ((1u << width) - 1) << ((height - 1) * pitch);
+                for (unsigned start = 0; start <= 12; ++start) {
+                    spans[count++] = (struct span){pitch, width, height, start, mask << start};
+                }
+            }
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < count; ++j) {
+            const struct span *a = &spans[i], *b = &spans[j];
+            assert(blit_overlap(bytes + a->start, a->pitch, a->width, a->height,
+                                bytes + b->start, b->pitch, b->width, b->height)
+                   == !!(a->map & b->map));
+        }
+    }
+}
+
 static void over_rows(void)
 {
     /* Every alpha and destination byte, with incomplete groups, unaligned
@@ -123,9 +152,40 @@ static void scale_test(uint8_t *pool, uint32_t *work, uint32_t *image)
     r[0xa0/4] = 0x40010001;
     assert(blit(pool, r) && d[0] == image[17]);
     r[0xa0/4] = 0x40000000;
+
+    /* A two-column crop in the middle of a 32-pixel stride. Both filter
+     * taps at each far edge must clamp to the crop, not the allocation. */
+    uint32_t crop[64];
+    memcpy(crop, r, sizeof(crop));
+    crop[0x3c/4] = XY(4, 3);
+    crop[0xa0/4] = 0x40040003;
+    crop[0xa4/4] = 0x70056004;
+    crop[0xac/4] = 32;
+    crop[0xc0/4] = 0x84004;
+    crop[0xcc/4] = 0;
+    for (unsigned y = 3; y < 5; ++y) {
+        image[y * 32 + 4] = image[(y - 3) * 16];
+        image[y * 32 + 5] = image[(y - 3) * 16 + 1];
+        image[y * 32 + 6] = 0xffffffff;
+    }
+    image[5 * 32 + 5] = 0xffffffff;
+    assert(blit(pool, crop));
+    assert(d[0] == image[0] && d[3] == image[1] && d[1921] == 0xff7f7f00);
+    assert(d[3 * 1920 + 3] == image[17]);
+    crop[0xac/4] = 31;
+    assert(!blit(pool, crop));
+    crop[0xac/4] = 32;
+    crop[0xa4/4] = 0x70206004; /* Inclusive end exceeds pitch. */
+    assert(!blit(pool, crop));
+    /* Destination in the padding of a pair of short source rows. */
+    r[0xcc/4] = 0;
+    r[0xa8/4] = WORK + 3 * 1920 / 4;
+    work[3 * 1920] = 0xff012345;
+    assert(blit(pool, r) && d[0] == 0xff012345);
+    r[0xa8/4] = IMAGE;
     d[0] = 0xfe331100;
     unsigned bad[][2] = {{0xa0, 0x40020000}, {0xa4, 0x70106001}, {0xa4, 0x70016002},
-                         {0xa8, WORK + 3 * 1920 / 4}, {0xa8, SURFACE_END / 16 - 1},
+                         {0xa8, WORK + 3 * 1920 / 4 + 1}, {0xa8, SURFACE_END / 16 - 1},
                          {0xc0, 0x81001}, {0xc4, 0x1000000}, {0xc8, 0}, {0xcc, 1},
                          {0x64, XY(7, 6)}, {0x24, 0xac000071}, {0x2c, 0x89192000}};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
@@ -176,6 +236,7 @@ static void scale_test(uint8_t *pool, uint32_t *work, uint32_t *image)
 
 int main(void)
 {
+    row_intersections();
     over_rows();
     straight_rows();
     filter_rows();
@@ -184,6 +245,19 @@ int main(void)
     uint32_t *work = rectangle(pool, WORK, 1920, 0, 1920, 1080);
     uint32_t *image = rectangle(pool, IMAGE, 1920, 0, 1920, 1080);
     assert(work && image);
+    /* Two columns of the same strided surface. The next row begins
+     * inside the bounding range, but no source pixel is overwritten. */
+    uint32_t copy[64] = {
+        [0x24/4] = 0xa0000051, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80800000,
+        [0x38/4] = XY(2, 0), [0x40/4] = XY(1, 1), [0x64/4] = XY(1919, 1079),
+        [0x68/4] = WORK, [0x6c/4] = 1920, [0x70/4] = 0x84e4e400,
+        [0xa8/4] = WORK, [0xac/4] = 1920, [0xb0/4] = 0x80e4e400,
+    };
+    work[0] = 1; work[1921] = 2;
+    assert(blit(pool, copy) && work[2] == 1 && work[1923] == 2);
+    copy[0x38/4] = XY(1, 1);
+    assert(!blit(pool, copy) && work[1921] == 2);
+    memset(work, 0, 1924 * sizeof(*work));
     uint32_t r[64] = {
         [0x24/4] = 0xa0000052, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80805000,
         [0x40/4] = XY(1919, 413), [0x64/4] = XY(1919, 1079),
@@ -240,6 +314,29 @@ int main(void)
     assert(!blit(pool, r));
     r[0xac/4] = 32;
     r[0x64/4] = XY(1226, 115);
+    image[17 * 32 + 28] = 0xff112233;
+    icon[17 * 1920 + 29] = 0xff000000;
+    assert(blit(pool, r) && icon[17 * 1920 + 28] == 0xff112233);
+    assert(icon[17 * 1920 + 29] == 0xff000000);
+    r[0x64/4] = XY(1197, 115);
+    assert(!blit(pool, r));
+    /* A negative origin and nonzero clip advance both source axes,
+     * without ever addressing a negative destination or changing opacity. */
+    r[0x34/4] = r[0x38/4] = XY(0x1fff, 0x1ffe);
+    r[0x60/4] = XY(2, 1);
+    r[0x64/4] = XY(3, 2);
+    r[0x2c/4] = 0x89890780;
+    r[0xb0/4] = 0x80e4e480;
+    image[3 * 32 + 3] = image[4 * 32 + 4] = 0xffff0000;
+    uint32_t *corner = work + 1920 + 2;
+    assert(blit(pool, r) && corner[0] == 0xc0aa0055 && corner[1921] == 0xc0aa0055);
+    assert(corner[-1] == 0x800000ff && corner[1922] == 0x800000ff);
+    r[0x34/4] = r[0x38/4] = XY(0x1f00, 0);
+    assert(blit(pool, r) && corner[0] == 0xc0aa0055);
+    r[0xa8/4] = SURFACE_END / 16u - 1;
+    assert(!blit(pool, r));
+    r[0xa8/4] = IMAGE;
+    r[0x34/4] = r[0x38/4] = XY(0x2000, 0);
     assert(!blit(pool, r));
     r[0x60/4] = 0;
     r[0x64/4] = XY(1919, 1079);
@@ -408,6 +505,11 @@ int main(void)
     r[0x3c/4] = XY(12, 0);
     assert(!blit(pool, r));
     assert(line[1] == 0xff010203);
+    /* A single overlapping byte must also reject the entire draw. */
+    r[0x3c/4] = XY(23, 0);
+    assert(!blit(pool, r) && line[1] == 0xff010203);
+    r[0x3c/4] = XY(24, 0);
+    assert(blit(pool, r));
     assert(!rectangle(pool, WORK, 1920, XY(1919, 1079), 2, 1));
     assert(!rectangle(pool, WORK, 1936, 0, 1920, 414));
     assert(!rectangle(pool, SURFACE_END / 16u - 1, 1920, 0, 5, 1));

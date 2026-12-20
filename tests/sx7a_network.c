@@ -235,6 +235,72 @@ static void ethernet(void)
 #undef IN
 }
 
+/* Exercise both halves of a descriptor ring over several queue wraps.
+ * One frame per descriptor, no sockets or external packet handling. */
+static void ethernet_rings(void)
+{
+    enum { COUNT = 64, TX = 256, RX = 4096, SOURCE = 8192, DEST = 16384 };
+    uint32_t memory[6144] = {0};
+    uint8_t *ram = (uint8_t *)memory;
+    SX7GMAC s = {0};
+    qemu_irq irqs[32] = {[61 - 32] = 61};
+    memset(&link_state, 0, sizeof(link_state));
+    sx7_lan_init(&s, ram, irqs);
+    s.link->active = 1;
+#define PUT(reg, val) sx7_lan_access(&s, LAN_BASE + reg, val, true)
+    PUT(DMA_TX_BASE, TX);
+    PUT(DMA_RX_BASE, RX);
+    PUT(MAC_CONFIG, 12);
+    PUT(DMA_CONTROL, 0x2002);
+    for (unsigned pass = 0; pass < 5; pass++) {
+        for (unsigned i = 0; i < COUNT; i++) {
+            uint32_t *tx = memory + TX / 4 + i * 8;
+            uint32_t *rx = memory + RX / 4 + i * 8;
+            assert(!(le32toh(tx[0]) >> 31) && !(le32toh(rx[0]) >> 31));
+            tx[0] = htole32(0xf0000000u | (i + 1 == COUNT ? 0x200000 : 0));
+            tx[1] = htole32(60);
+            tx[2] = htole32(SOURCE + i * 64);
+            memset(ram + SOURCE + i * 64, pass * COUNT + i, 60);
+            rx[0] = htole32(0x80000000u);
+            rx[1] = htole32(64 | (i + 1 == COUNT ? 0x8000 : 0));
+            rx[2] = htole32(DEST + i * 64);
+        }
+        PUT(DMA_MASK, 0x10040); /* summary and RX, but no TX */
+        PUT(DMA_TX_KICK, 1);
+        assert(!interrupt && LAN_REG(&s, DMA_TX_DESC) == TX + 32 * 32);
+        sx7_lan_tick(&s);
+        assert(!interrupt && LAN_REG(&s, DMA_TX_DESC) == TX);
+        PUT(DMA_MASK, 0x10041);
+        assert(interrupt && LAN_REG(&s, DMA_STATUS) == 0x10001);
+        PUT(DMA_STATUS, 0x10001);
+        assert(!interrupt);
+        for (unsigned i = 0; i < COUNT; i++) {
+            SX7Packet frame;
+            assert(sx7_dequeue(&s.link->to_host, &frame) && frame.size == 60);
+            assert(!memcmp(frame.bytes, ram + SOURCE + i * 64, 60));
+            assert(sx7_enqueue(&s.link->to_device, frame.bytes, frame.size));
+        }
+        PUT(DMA_MASK, 0x10001); /* summary and TX, but no RX */
+        PUT(DMA_RX_KICK, 1);
+        assert(!interrupt && LAN_REG(&s, DMA_RX_DESC) == RX + 32 * 32);
+        sx7_lan_tick(&s);
+        assert(!interrupt && LAN_REG(&s, DMA_RX_DESC) == RX);
+        PUT(DMA_MASK, 0x41);    /* individual sources without summary */
+        assert(!interrupt);
+        PUT(DMA_MASK, 0x10041);
+        assert(interrupt && LAN_REG(&s, DMA_STATUS) == 0x10040);
+        PUT(DMA_STATUS, 0x10040);
+        assert(!interrupt);
+        for (unsigned i = 0; i < COUNT; i++) {
+            assert(!memcmp(ram + SOURCE + i * 64, ram + DEST + i * 64, 60));
+            assert(le32toh(memory[RX / 4 + i * 8]) == 0x400320);
+        }
+    }
+    assert(s.link->tx == 320 && s.link->rx == 320 && !s.link->invalid && !s.link->missed);
+    assert(s.link->irq_count == 10);
+#undef PUT
+}
+
 static void radio(void)
 {
     memset(&link_state, 0, sizeof(link_state));
@@ -269,8 +335,24 @@ static void radio(void)
     assert(w.associated && link_state.associated);
     assert(!sx7_wifi_get(&w, 23, NULL, 0, reply));
     assert(!memcmp(reply, wifi_bssid, 6));
+    SX7Packet sent = sample(), received;
+    assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
+    assert(sx7_wifi_receive(&w, &received) && received.size == sent.size);
+    assert(!memcmp(received.bytes, sent.bytes, sent.size));
+    assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
+    assert(!sx7_wifi_set(&w, 52, NULL, 0));
+    assert(!w.associated && link_state.to_device.head == link_state.to_device.tail);
+    assert(!sx7_wifi_set(&w, 26, ssid, sizeof(ssid)) && w.joining);
+    assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
+    for (unsigned i = 0; i < 45; i++) {
+        sx7_wifi_tick(&w);
+    }
+    assert(w.associated && !sx7_wifi_receive(&w, &received));
+    assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
     link_state.active = 0;
+    assert(!sx7_wifi_receive(&w, &received)); /* carrier dropped before the tick */
     sx7_wifi_tick(&w);
+    assert(link_state.to_device.head == link_state.to_device.tail);
     assert(!w.associated && !link_state.associated);
     assert(sx7_wifi_get(&w, 23, NULL, 0, reply) < 0);
     assert(sx7_wifi_set(&w, 263, (uint8_t *)"bad", 3) < 0);
@@ -781,6 +863,7 @@ int main(void)
     queues();
     routing();
     ethernet();
+    ethernet_rings();
     radio();
     bluetooth();
     controller_setup();

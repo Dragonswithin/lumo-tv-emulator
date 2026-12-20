@@ -152,6 +152,23 @@ class Devices(unittest.TestCase):
         self.step(20)
         self.assertEqual(light.light_status(board.video)["measured"], 0)
 
+    def test_reconnected_sensor_waits_for_a_fresh_measurement(self):
+        board = self.board
+        self.step(1040)
+        self.assertGreater(light.light_status(board.video)["samples"], 1)
+        for gap in (0, 20):
+            light.set_light(board.video, None)
+            self.assertIsNone(board.observe()["test"]["sample"])
+            self.step(gap)
+            light.set_light(board.video, 1200)
+            raw = light.light_status(board.video)
+            self.assertEqual((raw["measured"], raw["samples"], raw["inits"]), (None, 0, 0))
+            self.assertIsNone(board.observe()["test"]["sample"])
+            self.step(20)
+            raw = light.light_status(board.video)
+            self.assertEqual((raw["measured"], raw["samples"], raw["inits"]), (1200, 1, 1))
+            self.assertEqual(board.observe()["test"]["sample"], 1200)
+
     def test_keypad(self):
         b = self.board
         b.keypad.command(keys.packet(keys.INPUT | keys.UP))
@@ -237,6 +254,25 @@ class Devices(unittest.TestCase):
         lines = board_monitor.describe("amp", b.observe(), ())
         for text in ("Slew        Reserved", "Serial      Reserved", "Word size   —", "Fine gain   0.375 dB"):
             self.assertIn(text, lines)
+
+    def test_passive_plugs_do_not_change_hdmi_route_or_audio(self):
+        board = self.board
+        changes = events.Changes()
+        self.step()
+        changes.sample(board, board.observe())
+        for port, plug in ((5, 1), (5, 2), (6, 1), (7, 1), (8, 1)):
+            socket = cables.SOCKETS[port]
+            name = socket.devices[plug - 1]
+            board.cables.connect(board.video, cables.packet(port, plug))
+            self.step(20)
+            data = board.observe()
+            self.assertEqual(data["sockets"]["cables"]["active"], 1)
+            self.assertIsNone(data["tone"])
+            self.assertIn("  " + name, board_monitor.describe("limits", data, ()))
+            self.assertIn(f"{socket.name} · {name} · cable state only", changes.sample(board, data))
+            self.assertEqual(changes.sample(board, data), [])
+        board.cables.connect(board.video, cables.packet(8, 0))
+        self.assertIn("Optical out · Disconnected · cable state only", changes.sample(board, board.observe()))
 
     def test_standby_keeps_the_screen_off_after_converter_reset(self):
         b = self.board

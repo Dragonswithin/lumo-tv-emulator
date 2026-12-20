@@ -56,6 +56,14 @@ static bool sx7_panel_flags(uint8_t *bank)
 #endif
 
 #ifdef LUMO_SX7A_488
+#include "../hardware/lumo-gates.h"
+
+static void gate_write(unsigned writer, uint32_t reg, unsigned size, uint32_t value)
+{
+    sx7a_overlay_write(chip.video, chip.registers, writer, reg, size, value);
+    sx7_put(chip.registers, reg | 0xf0000000u, size, value);
+}
+
 enum { QEMU_CLOCK_VIRTUAL };
 static int64_t qemu_clock_get_ns(unsigned clk)
 {
@@ -129,6 +137,35 @@ int main(void)
     assert(sx7_get(chip.video, BLEND_FIRST_MS, 4) == 16);
     assert(sx7_get(chip.video, BLEND_FIRST_MASK, 4) == 8);
     assert(sx7_get(chip.video, BLEND_MMIO, 4) == 1);
+    /* The registers are byte addressable. An unrelated lane in the
+     * global word cannot trigger a transition. Repeated writes count
+     * as accesses, never as multiple show requests. */
+    sx7a_overlay_write(chip.video, r, GATES_ARM, 0xf9541800, 2, 0xffff);
+    sx7a_overlay_write(NULL, r, GATES_AV, 0x19541803, 1, 2);
+    assert(!sx7_get(chip.video, GATES_ARM + 8, 4));
+    for (unsigned slot = 0; slot < 2; slot++) {
+        sx7_put(chip.video, 4, 4, slot);
+        gate_write(GATES_ARM, 0xf9540840, 4, 4);
+        gate_write(GATES_ARM, 0xf9541800, 4, 1u << 25);
+        gate_write(GATES_ARM, 0xf9541803, 1, 2);
+        gate_write(GATES_ARM, 0xf9541803, 1, 0);
+        gate_write(GATES_ARM, 0xf9540840, 1, 0);
+    }
+    const unsigned counts[] = {6, 4, 2, 2, 1, 1, 3, 2};
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        assert(sx7_get(chip.video, GATES_ARM + 8 + 4 * i, 4) == counts[i]);
+    }
+    /* Two masters complete different halves of the request. A repeated
+     * ARM write cannot claim the display CPU's transition. */
+    gate_write(GATES_ARM, 0xf9541803, 1, 2);
+    gate_write(GATES_DISPLAY, 0x19540840, 1, 4);
+    gate_write(GATES_ARM, 0xf9541800, 4, 1u << 25);
+    assert(sx7_get(chip.video, GATES_ARM + 16, 4) == 2);
+    assert(sx7_get(chip.video, GATES_DISPLAY + 24, 4) == 1);
+    gate_write(GATES_AV, 0x19540840, 1, 0);
+    gate_write(GATES_DISPLAY, 0x19541803, 1, 0);
+    assert(sx7_get(chip.video, GATES_AV + 36, 4) == 1);
+    assert(sx7_get(chip.video, GATES_DISPLAY + 28, 4) == 1);
 #endif
     return 0;
 }

@@ -18,7 +18,7 @@ COUNTER_OFFSET = sum(size for _, size in profile.M60_D1.regions[:-1]) + 512 * CO
 COUNTER = struct.Struct("<8sII")
 
 
-def create_card(work):
+def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False):
     """Keep only .text. The programs run at fixed addresses and need no linker."""
     env = dict(os.environ, LC_ALL="C", TMPDIR=str(work))
 
@@ -41,7 +41,12 @@ def create_card(work):
     build("display", "mipsel-none-elf", "sx7a_boot_media.S", "-DDISPLAY")
     build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
     address = f"-DDEMO_ADDRESS={ADDRESS}"
-    build("boot", "armv7-none-eabi", "sx7a_boot.S", address)
+    options = ["-DDEMO_USB_READ"] if usb_test else []
+    if mixer_test:
+        options.append("-DDEMO_MIXER")
+    if ethernet_test:
+        options.append("-DDEMO_ETHERNET")
+    build("boot", "armv7-none-eabi", "sx7a_boot.S", address, *options)
     code = (work / "boot.text").read_bytes()
     if not 0 < len(code) <= PAYLOAD - 4:
         raise ValueError("Demo program does not fit the SDMA transfer")

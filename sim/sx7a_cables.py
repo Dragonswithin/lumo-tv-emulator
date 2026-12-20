@@ -61,6 +61,14 @@ AUDIO_CHOICES = {b"S" + bytes([port, mode]): (port, mode)
                  for port in range(len(SILENT)) for mode in range(len(PCM) + 1)}
 
 
+def passive_plugs(wire):
+    """Presence observations only, in the same connector order as the desktop."""
+    for index, device in enumerate(wire.get("devices", ())):
+        if index >= len(HDMI):
+            socket = SOCKETS[index]
+            yield socket.name, socket.devices[device - 1] if device else None
+
+
 def capabilities(fd, offset):
     """Read matching video and audio capabilities without identity data."""
     raw = os.pread(fd, DDC_REPORT.size, offset)
@@ -73,6 +81,8 @@ def capabilities(fd, offset):
                  for group in (maps[:4], maps[4:]))
     return dict(clock=clock, pc=pc, vic=vic, y420=y420, scdc=bool(flags & 256),
                 y444=bool(flags & 64), y422=bool(flags & 128), pq=bool(flags & 16),
+                rgb10=bool(flags & 2048), y444_10=bool(flags & 4096),
+                y420_10=bool(flags & 8192), hdr_type1=bool(flags & 16384),
                 hlg=bool(flags & 512), basic_audio=bool(flags & 1024), stereo=stereo,
                 pcm=channels & 15, ac3=(channels >> 4) & 15, eac3=(channels >> 8) & 15, speakers=speakers)
 

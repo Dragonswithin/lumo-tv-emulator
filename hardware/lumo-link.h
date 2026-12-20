@@ -54,6 +54,14 @@ typedef struct {
     /* Debugger clock stop. Independent of standby power and of guest
      * GPIO. The host owns hold_clock and the C52 owns clock_held. */
     uint32_t hold_clock, clock_held;
+    /* Host-only event times in C52 ticks. Keep all earlier offsets fixed
+     * for existing processors and readers. See sim/sx7_controller.py. */
+    struct {
+        uint32_t sequence, stop_signal, stops, starts;
+        uint64_t stopped_at, started_at, watchdog_at, watchdog_before_stop;
+        uint32_t request_layout, requests, requests_before_stop, reserved;
+        uint64_t first_request_at, first_before_stop;
+    } power;
 #endif
 } SX7Link;
 

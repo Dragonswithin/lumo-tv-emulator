@@ -14,15 +14,7 @@
 #ifdef LUMO_SX7A_488
 #include "lumo-connectors.h"
 
-/* Only the display processor writes this part of the host page. Its
- * clock starts independently of the application processor's mixer. */
-#define PANEL_FRAMES   0x6260u
-#define PANEL_SKIPPED  0x6264u
-#define PANEL_MMIO     0x6268u
-#define PANEL_TIME_MS  0x626cu
-#define PANEL_LATCHED  0x6270u
-#define PANEL_CLEARED  0x6274u
-#define CAPTURE_MMIO   0x6278u
+#include "lumo-frame-stats.h"
 
 static void panel_add(SX7Media *s, uint32_t word, uint32_t n)
 {

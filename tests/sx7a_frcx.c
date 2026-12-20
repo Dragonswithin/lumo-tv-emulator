@@ -21,7 +21,9 @@ typedef struct {
     SX7Amp amp;
     SX7Frcx frcx;
     SX7Light light;
-    uint8_t registers[0x4000], video[0x8000];
+    uint8_t registers[0x4000];
+    /* The real shared page is aligned for structured EDID reports. */
+    _Alignas(SX7DdcReport) uint8_t video[0x8000];
     int64_t i2c_due[4];
     unsigned irq[160];
 } SX7;
@@ -43,7 +45,7 @@ static void qemu_set_irq(unsigned index, bool asserted)
 
 #include "../hardware/lumo-i2c.h"
 _Static_assert(SX7A_FRC_CAPS + sizeof(SX7DdcReport) == SX7A_RX_STEREO(0), "HDMI 5 EDID boundary");
-_Static_assert(LIGHT_LAST + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= TAS_CONFIG &&
+_Static_assert(LIGHT_DETACHED + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= TAS_CONFIG &&
                TAS_CONFIG + 4 <= 0x6600 && 0x6600 <= I2C_MISSING, "TAS report boundary");
 _Static_assert(SX7A_HARNESS_END <= I2C_MISSING && I2C_MISSING_END == sizeof(board.video),
                "I2C counter page overlaps the connector observations or exceeds video");
@@ -424,6 +426,13 @@ static void edid(void)
     memcpy(ext + 4, (uint8_t[]){0x42, 63, 97, 0xe2, 6, 4}, 6);
     checksum(ext);
     assert(ask(FRCX_SET_EDID, data, sizeof(data), reply) == 0);
+    /* A short HDR block lacks the static metadata descriptor byte. */
+    assert(board.frcx.caps.flags == (valid | SX7A_EDID_UHD60));
+    ext[2] = 11;
+    ext[7] = 0xe3;
+    ext[10] = 0;
+    checksum(ext);
+    assert(ask(FRCX_SET_EDID, data, sizeof(data), reply) == 0);
     assert(board.frcx.caps.flags == (valid | SX7A_EDID_UHD60 | SX7A_EDID_PQ));
     ext[127]++;
     assert(sx7a_edid(&(SX7Edid){0}, e) == SX7A_EDID_WRITTEN);
@@ -441,19 +450,24 @@ static void edid(void)
     e[41] = 0xfc;
     checksum(e);
     uint8_t blocks[] = {
-        0xe2, 15, 4, 0x43, 191, 200, 97, 0xe2, 6, 12,
-        0x66, 0xd8, 0x5d, 0xc4, 1, 120, 128,
-        0x67, 3, 12, 0, 16, 0, 0, 60,
+        0xe2, 15, 4, 0x43, 191, 200, 97, 0xe3, 6, 12, 1,
+        0x67, 0xd8, 0x5d, 0xc4, 1, 120, 128, 1,
+        0x67, 3, 12, 0, 16, 0, 24, 60,
     };
     memcpy(ext + 4, blocks, sizeof(blocks));
     ext[2] = 4 + sizeof(blocks);
     ext[3] = 48;
     checksum(ext);
     assert(sx7a_edid(&cap, e) == (valid | SX7A_EDID_UHD60 | SX7A_EDID_UHD60_420 |
+           SX7A_EDID_RGB10 | SX7A_EDID_Y444_10 | SX7A_EDID_Y420_10 | SX7A_EDID_HDR_TYPE1 |
            SX7A_EDID_PQ | SX7A_EDID_HLG | SX7A_EDID_SCDC | SX7A_EDID_Y422 | SX7A_EDID_Y444));
     assert(cap.clock_mhz == 600 && cap.pc == 0x3c005);
     assert(cap.vic[1] == (1u << 31) && cap.vic[3] == 2);
     assert(cap.y420[1] == 0 && cap.y420[3] == 2);
+    ext[ext[2] - 2] = 8; /* DC_Y444 without DC_30 */
+    checksum(ext);
+    assert(!(sx7a_edid(&cap, e) & (SX7A_EDID_RGB10 | SX7A_EDID_Y444_10)));
+    assert(cap.flags & SX7A_EDID_Y420_10);
     /* A map with no bitmap applies to all short descriptors. */
     ext[4] = 0xe1;
     ext[6] = 0;
@@ -573,11 +587,14 @@ static void input_timing(void)
     assert(sx7_get(board.video, SX7A_HDMI5_NOTE, 4) == 8);
     /* A request, even with a complete reply queued, is not a guest read.
      * Split header/data reads should count only once all bytes arrive. */
+    uint32_t timing_reads = board.frcx.timing_reads;
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, &input, 1));
     assert(!board.frcx.sampled && !sx7_get(board.video, SX7A_HDMI5_READ, 4));
     read_sub(FRCX_SUB_REPLY, reply, 16);
+    assert(board.frcx.timing_reads == timing_reads);
     assert(!board.frcx.sampled && !sx7_get(board.video, SX7A_HDMI5_READ, 4));
     read_sub(FRCX_SUB_REPLY, reply + 16, 1);
+    assert(board.frcx.timing_reads == timing_reads + 1);
     assert(board.frcx.sampled == hd && sx7_get(board.video, SX7A_HDMI5_READ, 4) == hd);
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
     assert(!memcmp(reply, (uint8_t[13]){159, 0, 0, 128, 7, 56, 4, 1, 60}, 13));
@@ -597,10 +614,13 @@ static void input_timing(void)
         i2c_tick(&board, now);
         uint32_t report = hd | mode << 16 | (uint32_t)khz << 20 | 1u << 28;
         assert(sx7_get(board.video, SX7A_HDMI5_STATUS, 4) == report);
+        uint32_t signal_reads = board.frcx.signal_reads;
         write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_HDMI_STATUS, NULL, 0));
         read_sub(FRCX_SUB_REPLY, reply, 13);
         assert(!(board.frcx.hdmi_status & FRCX_STATUS_READ));
+        assert(board.frcx.signal_reads == signal_reads);
         assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10);
+        assert(board.frcx.signal_reads == signal_reads + 1);
         assert(!memcmp(reply, (uint8_t[10]){1, 1, khz, 0, 0, 0, 1}, 10));
         assert(sx7_get(board.video, SX7A_HDMI5_STATUS, 4) == (report | FRCX_STATUS_READ));
     }
@@ -950,6 +970,8 @@ int main(void)
     /* Other requests are answered with zeros at the size the host reads. */
     memset(reply, 0x55, sizeof(reply));
     assert(ask(0x0107, NULL, 0, reply) == 8);
+    assert(sx7_get(board.video, FRCX_ACTIVITY, 4) == FRCX_ACTIVITY_V1);
+    assert(f->placeholders == 1 && sx7_get(board.video, FRCX_ACTIVITY + 16, 4) == 1);
     for (unsigned i = 0; i < 8; i++) {
         assert(!reply[i]);
     }
@@ -1027,6 +1049,10 @@ int main(void)
     assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && !reply[0]);
     now += 20 * FRCX_TICK_NS;
     assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 20);
+    assert(f->watchdog_queries == 5 && sx7_get(board.video, FRCX_ACTIVITY + 12, 4) == 5);
+    uint32_t accepted = f->frames;
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_ECHO, NULL, 0));
+    assert(f->frames == accepted && !status());
 
     /* Converter traffic on the shared port never reaches the amplifier. */
     assert(!board.amp.initialized && !board.amp.active && amp_pop(&board.amp) == 0xff);

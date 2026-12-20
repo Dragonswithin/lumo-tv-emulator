@@ -77,6 +77,8 @@
 #define FRCX_SLOTS 64u
 #define FRCX_RECORD 12u
 #define FRCX_SCREEN (FRCX_COUNT + 32u + FRCX_SLOTS * FRCX_RECORD)
+#define FRCX_ACTIVITY (FRCX_SCREEN + 4u)
+#define FRCX_ACTIVITY_V1 0x31435246u
 
 typedef struct {
     uint16_t command, argument, size;
@@ -97,6 +99,8 @@ typedef struct {
     uint8_t frame[FRCX_FRAME], reply[4 + FRCX_REPLY];
     SX7FrcxSlot slots[FRCX_SLOTS];
     uint32_t frames, echoes, malformed, status_reads, reply_bytes, rejected, untracked;
+    uint32_t main_requests, hdmi5_requests, watchdog_queries, placeholders;
+    uint32_t timing_reads, signal_reads;
     uint32_t blank_argb, blank_requests;
     uint32_t route, ssr_size, accepted, cover_seen;
     uint32_t *monitor;
@@ -338,12 +342,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         frcx_ignore(f);
         return;
     }
+    if (command == FRCX_ECHO && size != 1) {
+        frcx_ignore(f);
+        return;
+    }
     f->frames++;
     if (command == FRCX_ECHO) {
-        if (size != 1) {
-            frcx_ignore(f);
-            return;
-        }
         f->echoes++;
         f->status = parameters[0];
         return;
@@ -361,6 +365,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     if (command == FRCX_MP_SOURCE) {
         f->route = size == 5 && !memcmp(parameters + 1, "\0\0\0\0", 4) &&
                    (parameters[0] == 5 || parameters[0] == 6) ? parameters[0] : 0;
+        f->main_requests += f->route == 5;
+        f->hdmi5_requests += f->route == 6;
         f->accepted = f->ssr_size = 0;
     }
     /* Last two uint16 arguments of FrcSetPictureSSRMode. The guest
@@ -432,6 +438,7 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
          * so a slow multi-part read returns a single sample. Repeated
          * commands while the clock is stopped cannot advance the count. */
         data[0] = (uint8_t)(now / FRCX_TICK_NS);
+        f->watchdog_queries++;
     } else if (lookup) {
         /* The named command's number, then the parameters it last carried.
          * Nothing follows the number for a command not yet received. */
@@ -444,6 +451,11 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
             memcpy(data + 2, last->kept, kept);
             bytes += kept;
         }
+    } else if (bytes && !(command == FRCX_HDMI_STATUS && !size) &&
+               !(command == FRCX_INPUT && size == 1 && !parameters[0])) {
+        /* A disconnected receiver has a modeled no-signal reply. Keep it
+         * separate from a reply with a known size and no data model. */
+        f->placeholders++;
     }
     f->reply[0] = FRCX_HEAD;
     f->reply[1] = m[1];
@@ -480,6 +492,12 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
         sx7_put(page, FRCX_COUNT + 4 * i, 4, totals[i]);
     }
     sx7_put(page, FRCX_SCREEN, 4, f->screen_off);
+    const uint32_t activity[] = {FRCX_ACTIVITY_V1, f->main_requests, f->hdmi5_requests,
+                                 f->watchdog_queries, f->placeholders, f->timing_reads,
+                                 f->signal_reads};
+    for (unsigned i = 0; i < sizeof(activity) / sizeof(activity[0]); i++) {
+        sx7_put(page, FRCX_ACTIVITY + 4 * i, 4, activity[i]);
+    }
     for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
         uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;
         sx7_put(page, record, 2, f->slots[i].command);
@@ -541,8 +559,10 @@ static uint8_t frcx_pop(SX7Frcx *f)
         } else if (!--*left) {
             if (timing) {
                 f->sampled = f->hdmi.stable;
+                f->timing_reads++;
             } else {
                 f->hdmi_status |= FRCX_STATUS_READ;
+                f->signal_reads++;
             }
         }
     }

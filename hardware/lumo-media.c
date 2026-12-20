@@ -4,6 +4,7 @@
  * The builder adds LUMO_SX7A_488 above for the M60-D1 board only. */
 #include "qemu/osdep.h"
 #include "hw/misc/lumo-bus.h"
+#include "hw/misc/lumo-gates.h"
 #include "hw/misc/lumo-otp.h"
 #include "qemu/units.h"
 #include "qemu/host-utils.h"
@@ -301,6 +302,8 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
     if (s->display && size == 1) {
         data = sx7a_receiver_write(s, reg, data);
     }
+    sx7a_overlay_write(s->video, s->registers, s->display ? GATES_DISPLAY : GATES_AV,
+                       reg, size, data);
 #endif
     sx7_put(s->registers, reg, size, data);
 #ifdef LUMO_SX7A_488
@@ -356,6 +359,9 @@ static void media_init(MachineState *ms, uint32_t entry)
     if (s->display || object_resolve_path("/objects/sx7video", NULL)) {
         s->video = sx7_backend("/objects/sx7video", MiB);
         sx7_put(s->video, media_base(s), 4, SX7_MEDIA_V1);
+#ifdef LUMO_SX7A_488
+        sx7_put(s->video, s->display ? GATES_DISPLAY : GATES_AV, 4, GATES_V1);
+#endif
     }
     if (s->display) {
         s->led_page = (uint8_t *)memory_region_get_ram_ptr(ms->ram) + DIMMER_PAGE;

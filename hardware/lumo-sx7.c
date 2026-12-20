@@ -46,8 +46,10 @@ unsigned sx7b_marker_count;
 unsigned sx7a_turing_offset[4];
 #include "hw/misc/lumo-amp.h"
 #include "hw/misc/lumo-frcx.h"
+#include "hw/misc/lumo-gates.h"
 #include "hw/misc/lumo-gmac.h"
 #include "hw/misc/lumo-light.h"
+#include "hw/misc/lumo-usb.h"
 #endif
 
 #define PRIVATE_BASE 0xf2100000u
@@ -334,13 +336,21 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
      * bytes in the register file. */
     blend_write(s, reg, value);
     trace_access(s, reg, true, value);
+#ifdef LUMO_SX7A_488
+    sx7a_overlay_write(s->video, s->registers, GATES_ARM, reg, size, value);
+#endif
     sx7_put(s->registers, reg, size, value);
     if (reg == BLIT_BASE + 0x24 && size == 4 && (value & 0x80000000u)) {
         uint32_t words[0xe4 / 4 + 1] = {0};
         for (unsigned i = 0x24 / 4; i < ARRAY_SIZE(words); i++) {
             words[i] = sx7_get(s->registers, BLIT_BASE + 4 * i, 4);
         }
-        if (!blit(s->pool, words) && !s->unhandled_2d) {
+        bool completed = blit(s->pool, words);
+#ifdef LUMO_SX7A_488
+        /* Append separate 2D counts after the existing Mali stage counters. */
+        sx7a_gpu_add(6 + SX7_STAGES + !completed, 1);
+#endif
+        if (!completed && !s->unhandled_2d) {
             s->unhandled_2d = true;
             warn_report("Unsupported SX7 2D command");
         }
@@ -467,6 +477,9 @@ DEFINE_TYPES(sx7a_usb_types)
 static void sx7_usb(SX7 *s)
 {
     DeviceState *usb3 = qdev_new(TYPE_XHCI_SYSBUS);
+#ifdef LUMO_SX7A_488
+    sx7a_usb_observe(s->video);
+#endif
     sysbus_create_simple(SX7_EHCI, SX7_EHCI0, s->irq[50 - 32]);
     sysbus_create_simple(SX7_EHCI, SX7_EHCI1, s->irq[51 - 32]);
 #ifdef LUMO_SX7A_488
@@ -658,6 +671,9 @@ static void sx7_common(MachineState *ms, bool installer)
 #endif
 #ifdef LUMO_SX7B_DRAW
     s->video = sx7_backend("/objects/sx7video", MiB);
+#ifdef LUMO_SX7A_488
+    sx7_put(s->video, GATES_ARM, 4, GATES_V1);
+#endif
     sx7b_observation_page = s->video;
     sx7a_tls_page = s->video[SX7A_TLS_ACTIVE] == 1 ? s->video : NULL;
     sx7_markers_load();

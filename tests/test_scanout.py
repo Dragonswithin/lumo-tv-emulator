@@ -9,16 +9,39 @@ from unittest.mock import patch
 from sim import board_monitor, media, sx7_controller as controller, sx7_display as display, sx7b_display as planes
 
 
-class Scanout(unittest.TestCase):
+class ScanoutMemory(unittest.TestCase):
     def setUp(self):
         self.bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
         self.ram = self.enterContext(media.trial_disk("sx7ram", 1024 << 20))
         self.video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
 
+    def table(self, register, address, *, startup=False, direct_4k=False):
+        w = [0] * 23
+        w[0], w[1] = (3840 << 16, 2160 << 16) if direct_4k else (1920 << 16, 1080 << 16)
+        if startup:
+            w[0], w[1] = 960 << 16 | 1696, 540 << 16 | 822
+        elif register == display.PLANE + 0x800:
+            w[0] |= 256
+            w[1] |= 12
+        w[2] = 0xc0000000 | address >> 4
+        w[4] = w[18] = 0x00780078 if startup else 0x01e001e0
+        w[8] = 0x800017
+        w[12] = 480 << 16 | 270 if startup else 1920 << 16 | 1080
+        w[20], w[21] = w[:2]
+        w[22] = address >> 4
+        os.pwrite(self.bus, struct.pack("<23I", *w), register)
+
+    def switches(self, primary, secondary):
+        os.pwrite(self.video, struct.pack("<II", primary, secondary), 0)
+
+
+class Scanout(ScanoutMemory):
     def test_monitor_counts_passes_and_rejections_separately(self):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
+        os.pwrite(self.video, struct.pack("<2I", 44, 2), 0x6300 + 17 * 4)
         self.assertEqual(planes.graphics_activity(self.video), {
+            "blits": 44, "blit_rejections": 2,
             "flips": (7, 3), "clears": 1, "passes": 2, "rectangles": 3, "triangles": 4,
             "combined": 5, "programs": 6, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
         })
@@ -39,6 +62,15 @@ class Scanout(unittest.TestCase):
                      "Input path    Receiver", "HDMI routed   —"):
             self.assertIn(text, lines)
         self.assertNotIn("private", "\n".join(lines))
+        self.assertIsNone(data["panel"].activity)
+        os.pwrite(self.video, struct.pack("<4s6I", b"FRC1", 6, 7, 8, 9, 10, 11), planes.FRCX_SCREEN + 4)
+        data["panel"] = board_monitor.panel_activity(self.video, link)
+        self.assertEqual(data["panel"].activity, (6, 7, 8, 9, 10, 11))
+        lines = board_monitor.describe("panel", data, ())
+        self.assertIn("Placeholders  9", lines)
+        self.assertIn("HDMI 5 requests 7", lines)
+        self.assertIn("Timing reads  10", lines)
+        self.assertIn("Signal reads  11", lines)
         sockets["cables"].update(receiver=dict(port=1, sampled=True), converter=dict(port=5, sampled=True))
         for route, heading in (("main", "HDMI 1 · Receiver"), ("converter", "HDMI 5 · Converter")):
             sockets["cables"]["route"] = route
@@ -96,25 +128,6 @@ class Scanout(unittest.TestCase):
         with patch.object(os, "pread", return_value=b""):
             with self.assertRaises(ValueError):
                 output()
-
-    def table(self, register, address, *, startup=False, direct_4k=False):
-        w = [0] * 23
-        w[0], w[1] = (3840 << 16, 2160 << 16) if direct_4k else (1920 << 16, 1080 << 16)
-        if startup:
-            w[0], w[1] = 960 << 16 | 1696, 540 << 16 | 822
-        elif register == display.PLANE + 0x800:
-            w[0] |= 256
-            w[1] |= 12
-        w[2] = 0xc0000000 | address >> 4
-        w[4] = w[18] = 0x00780078 if startup else 0x01e001e0
-        w[8] = 0x800017
-        w[12] = 480 << 16 | 270 if startup else 1920 << 16 | 1080
-        w[20], w[21] = w[:2]
-        w[22] = address >> 4
-        os.pwrite(self.bus, struct.pack("<23I", *w), register)
-
-    def switches(self, primary, secondary):
-        os.pwrite(self.video, struct.pack("<II", primary, secondary), 0)
 
     def startup(self):
         self.table(display.PLANE + 0x800, planes.STARTUP_OFFSET, startup=True)

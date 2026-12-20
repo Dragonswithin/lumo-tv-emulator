@@ -16,6 +16,51 @@ from sim.board import Bench
 from sim import profile, sx7a_signals as signals, sx7b_display as planes
 
 
+def overlay_visibility():
+    from types import SimpleNamespace
+    from PySide6.QtGui import QImage
+    from sim import sx7_display as display
+    from sim.desktop import Panel, Window
+    from tests.test_mixer import MixerHistory
+
+    board = MixerHistory()
+    try:
+        board.setUp()
+        board.cover = None
+        panel = Panel()
+        panel.resize(640, 360)
+        panel.pattern = QImage(640, 360, QImage.Format_RGB32)
+        panel.pattern.fill(0xff00ff00)
+        view = SimpleNamespace(board=board, panel=panel, mixer=board.history, last=None,
+                               current=board.picture, inputs=SimpleNamespace(record=[].append),
+                               layers="", overlay_hidden=False)
+        os.pwrite(board.ram, bytes((0, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
+        def gates(global_on, local_on, expected):
+            os.pwrite(board.bus, bytes([global_on << 1]), display.PLANE + 0x1803)
+            os.pwrite(board.bus, bytes([local_on << 2]), display.PLANE + 0x840)
+            Window.render_planes(view)
+            image = panel.grab().toImage()
+            assert image.pixelColor(image.width() // 2, image.height() // 2).name() == expected
+
+        gates(0, 0, "#000000")  # no previous enable
+        gates(1, 1, "#000000")
+        gates(0, 1, "#000000")
+        gates(0, 0, "#00ff00")
+        # Change the primary in place behind a black page. A pending
+        # descriptor must keep the previous frame until both layers settle.
+        os.pwrite(board.bus, bytes([1]), display.PLANE + 0x821)
+        os.pwrite(board.ram, bytes((0, 0, 255, 255)) * (display.SIZE // 4), board.primary)
+        gates(0, 0, "#00ff00")
+        assert view.mixer.visibility.waiting == "overlay"
+        os.pwrite(board.bus, bytes(1), display.PLANE + 0x821)
+        gates(0, 0, "#ff0000")
+        gates(1, 1, "#000000")
+        gates(0, 0, "#ff0000")
+        print("PASS  Black overlay, hidden and visible primary, stable frame during pending switch")
+    finally:
+        board.doCleanups()
+
+
 def model_switch(session):
     from sim.launcher import CardDialog
     first = session.window
@@ -282,6 +327,7 @@ def main(*, profiles=False, hdmi=False, library=False):
         from sim.desktop import application
         from sim.launcher import CardDialog, Session
         app = application()
+        overlay_visibility()
         if profiles:
             second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)
             missing = replace(profile.DEFAULT, code="LAB-3", brand="Test", backend="unavailable")

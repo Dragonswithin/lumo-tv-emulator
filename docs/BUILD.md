@@ -114,6 +114,17 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   It checks signal release, routing, measured rate, chart detail, audio
   status, diagnostic sample precision and input restoration. This runs
   on the bench without a desktop, CPU build, firmware or audio device.
+- `make check-uhd` tests the optional open firmware lab decoder. It needs
+  FFmpeg with libx265, the libavcodec and libavutil development files,
+  pkg-config and a C compiler. It generates a 3840 × 2160 HDR10 frame,
+  checks metadata and 10-bit samples, rejects SDR and exercises surface
+  reuse. The test does not measure the HDMI or physical panel path.
+- `make check-offscreen` runs desktop, HDMI, CPU, USB, Ethernet and pause
+  checks without opening windows on the work desktop. Build the CPU engines first.
+  It uses Qt's offscreen platform, software rendering, temporary settings
+  and only generated guest media. It does not test the desktop compositor
+  or hardware acceleration. Individual Qt checks below open windows by
+  default.
 - `make check-ui` opens a short visible desktop test with temporary settings.
   It exercises the actual web button, input selector, sensor, key combination
   and disconnect. Leave the window in the foreground until it closes.
@@ -296,6 +307,15 @@ chart and window pixels. HDMI 1 and HDMI 5 each cycle through all nine
 PCM settings. HDMI 5 always uses a 16-bit diagnostic loop at the rate
 reported by the converter. The test silences and unplugs that source
 while HDMI 1 stays locked, then checks the switch back to HDMI 1.
+The synthetic HDMI card also uses Menu to draw a black overlay over
+HDMI 5, Info to clear the same pixels and Exit to hide the overlay without
+erasing it. The test checks a return through HDMI 1 with an unchanged
+address and flip count. These key actions are specific to the test.
+On the main receiver the display processor marks each fresh capture
+after signal loss so the ARM can reveal a relocked input even when it
+missed the loss. The test cycles clock loss and recovery three times.
+During the direct display switch it checks HDMI 1 timing at both
+ends of the first IRQ 116 mask and on every intervening pulse.
 It compares every AV sample with the bench generator,
 checks the mailbox interrupt, verifies frame counts against timer
 acknowledgments and waits for format release after unplugging. For
@@ -370,8 +390,12 @@ is 1 GiB. Use a trusted package intended for your exact TV.
 Under **Hardware → Ports**, disconnect the drive and select **Firmware update**
 again if the guest expects insertion after startup. Only one socket
 can hold that drive at a time. Each socket also offers an independent
-**Sample drive** with a generated color chart and text. The board
-monitor under **Hardware → Board** counts USB reads. The socket numbering is provisional.
+**Sample drive** with a generated color chart and text. **Hardware →
+Board → Storage** distinguishes backend totals from completed reads of
+the MBR, root directory and file ranges for the current insertion.
+The [counter definitions](HARDWARE.md#reading-the-bench) explain rereads
+and partial coverage. USB 1 is the modeled EHCI0 socket and USB 2 uses
+xHCI. The physical socket order is provisional.
 
 The guest sees a read-only FAT32 disk. The TV software decides whether
 to recognize and install an update. The emulator cannot confirm a
@@ -379,7 +403,24 @@ successful installation from insertion or read counters. The temporary
 card and USB selection survive virtual standby. Closing the guest
 discards unsaved changes. No physical drive or TV is involved.
 Use `python3 -B -m tests.boot_check --usb` to exercise both ports with
-a synthetic package, including rapid swaps and standby.
+a synthetic package, including rapid swaps and standby. Only this test
+build includes the [USB reader](../demo/sx7a_boot_usb.S). It checks
+the bytes returned to the guest against the synthetic file markers,
+then independently checks the per-port counters. The initial boot reads
+the update drive on EHCI0. After a swap, wake and cold boot read the
+sample drive on EHCI0 and the update drive on the USB 2 root of xHCI.
+With `--usb --pause` the cold boot checks xHCI with EHCI0 disconnected.
+Each check uses seven READ commands totaling 10,240 bytes per drive.
+The guest repeats one sector and then fills a seven-sector gap. This
+checks that the distinct byte counts ignore both rereads and padding.
+This tests the two modeled controllers at high speed. It does not
+establish SuperSpeed operation or physical connector order.
+
+On each boot the same guest configures the internal radio on EHCI1 and
+reads its device descriptor and full configuration through the controller.
+The check compares Bluetooth, voice alternate settings and Wi-Fi
+endpoints with the modeled device. It never enables an uplink or sends
+radio traffic.
 
 ### Starting a card
 
@@ -443,6 +484,12 @@ guest unless you choose a [network uplink](#network-uplink). Guest consoles
 are discarded. Use a dedicated test machine for untrusted software.
 
 ### Network uplink
+
+For an offline test of the Ethernet controller, build the engines and run
+`python3 -B -m tests.ethernet_check`. A generated ARM program uses the
+MAC and PHY registers, DMA descriptors and IRQ 61. The test exchanges
+two fixed non-IP frames through private memory queues. It opens no
+window and starts no router. This check also runs in `make check-offscreen`.
 
 Every session starts **Offline**. The guest's Ethernet and Wi-Fi adapters
 are present but have no upstream. To give a booted card internet access

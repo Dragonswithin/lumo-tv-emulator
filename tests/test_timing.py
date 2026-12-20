@@ -3,9 +3,11 @@
 
 from dataclasses import replace
 import os
+import struct
 import unittest
+from unittest.mock import patch
 
-from sim import board_monitor, media, sx7a_timing as timing
+from sim import board_monitor, events, media, sx7a_timing as timing
 
 
 class TimingTest(unittest.TestCase):
@@ -13,7 +15,7 @@ class TimingTest(unittest.TestCase):
         self.video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
         values = [40, 31, 2, 700, 0, 0, 23, 31, 0, 0, 0, 0, 0, 0, 18, 25, 0, 0, 0, 0,
                   250, 4, 2, 12, 23, 3, 4, 441, 6, 17, 8, 0, 2, 1, 1, 31, 6, 2, 31, 0,
-                  11, 3, 4, 5, 200, 290, 6, 100]
+                  11, 3, 4, 5, 200, 290, 6, 100, 294, 0, 0, 0, 0]
         os.pwrite(self.video, timing.REPORT.pack(*values), timing.OFFSET)
 
     def test_private_media_counters(self):
@@ -65,6 +67,98 @@ class TimingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             timing.read(short)
 
+    def test_submillisecond_ack_with_and_without_new_edges(self):
+        report = timing.read(self.video)
+        self.assertIsNone(report.irq.unmask_to_ack_ns)
+        for before, after, edges in ((290, 291, 2), (0xffffffff, 0, 0)):
+            stamps = struct.pack("<8I", before, 6, 100, after, 999999, 111111, edges, 1)
+            os.pwrite(self.video, stamps, timing.OFFSET + 45 * 4)
+            frame = timing.read(self.video)
+            self.assertEqual(frame.irq.unmask_to_ack_ns, 111112)
+            lines = board_monitor.describe("display", dict(timing=frame), ())
+            self.assertIn("Unmask to ack  111.112 µs", lines)
+            self.assertIn(f"New IRQ rises  {edges} before ack", lines)
+
+    def test_ack_during_read_never_combines_two_clock_samples(self):
+        # A single read can see the old timestamp and the new ready flag.
+        # Interpreting this as a clock wrap would add nearly 50 days.
+        stamps = struct.pack("<5I", 294, 100, 200, 1, 1)
+        os.pwrite(self.video, stamps, timing.OFFSET + 48 * 4)
+        size = timing.REPORT.size + timing.INTERVAL.size
+        stable = os.pread(self.video, size, timing.OFFSET)
+        partial = bytearray(stable)
+        struct.pack_into("<I", partial, 48 * 4, 0)
+        with patch.object(os, "pread", side_effect=(partial, stable[timing.STAMP_OFFSET:])):
+            frame = timing.read(self.video)
+        self.assertIsNone(frame.irq.unmask_to_ack_ns)
+        self.assertFalse(any("Unmask to ack" in line for line in
+                             board_monitor.describe("display", dict(timing=frame), ())))
+        self.assertEqual(timing.read(self.video).irq.unmask_to_ack_ns, 4_000_100)
+
+    def test_unpublished_ack_does_not_fall_back_to_old_milliseconds(self):
+        # A prior engine has only a millisecond stamp. A current engine
+        # identifies itself at unmask, before the first acknowledgment.
+        def lines():
+            return board_monitor.describe("display", dict(timing=timing.read(self.video)), ())
+
+        self.assertIn("Unmask to ack  4 ms", lines())
+        os.pwrite(self.video, b"MSK1", timing.OFFSET + timing.REPORT.size + timing.INTERVAL.size - 4)
+        self.assertFalse(any("Unmask to ack" in line for line in lines()))
+
+    def test_mask_interval_uses_counter_deltas_and_separate_locks(self):
+        self.assertIsNone(timing.read(self.video).interval)
+        fields = (6, 2, 5, 4, 1, 2, 3, 1, 4 | 16 | 32 | 64, 175000)
+        pos = timing.OFFSET + timing.REPORT.size
+        os.pwrite(self.video, timing.INTERVAL.pack(*fields, b"\0" * 4), pos)
+        self.assertIsNone(timing.read(self.video).interval)
+        os.pwrite(self.video, timing.INTERVAL.pack(*fields, b"MSK1"), pos)
+        frame = timing.read(self.video)
+        self.assertEqual(frame.interval, timing.MaskInterval(*fields[:-1], 89_825_000))
+        lines = board_monitor.describe("display", dict(timing=frame), ())
+        for line in ("ARM duration   89.825 ms", "Panel edges    4", "HDMI at mask   1 locked",
+                     "At unmask      4 read, 5 read", "Mixer edges    6", "Panel clears   3"):
+            self.assertIn(line, lines)
+        # Wrap the whole-millisecond count without borrowing a display timestamp.
+        os.pwrite(self.video, struct.pack("<2I", 0xffffffff, 0), timing.OFFSET + 44 * 4)
+        self.assertEqual(timing.read(self.video).interval.duration_ns, 825_000)
+        short = self.enterContext(media.trial_disk("sx7video", pos))
+        self.assertIsNone(timing.read(short).interval)
+
+    def test_masked_pulses_can_see_a_lock_between_unlocked_endpoints(self):
+        base = timing.OFFSET + timing.REPORT.size
+        os.pwrite(self.video, timing.INTERVAL.pack(6, *([0] * 9), b"MSK1"), base)
+        self.assertIsNone(timing.read(self.video).interval.receivers)
+
+        def observe(total, locks, matches):
+            raw = timing.RECEIVERS.pack(b"RXI1", total, *locks, *matches)
+            os.pwrite(self.video, raw, timing.RECEIVERS_AT)
+            frame = timing.read(self.video)
+            lines = board_monitor.describe("display", dict(timing=frame), ())
+            return frame.interval, lines
+
+        locks = (3, 0, 0, 2, 6)
+        matches = (2, 0, 0, 0, 4)
+        interval, lines = observe(6, locks, matches)
+        self.assertEqual((interval.before, interval.after), (0, 0))
+        self.assertEqual(interval.receivers, tuple(zip(locks, matches)))
+        self.assertIn("HDMI 4      2 / 0", lines)
+        self.assertIn("HDMI 5      6 / 4", lines)
+        empty = (0,) * 5
+        self.assertIn("No lock at sampled pulses", observe(6, empty, empty)[1])
+        for total, counts, reads in ((5, locks, matches), (6, empty, matches),
+                                     (6, (3, 2, 0, 2, 1), empty), (6, (0, 0, 0, 0, 7), empty)):
+            interval, lines = observe(total, counts, reads)
+            self.assertIsNone(interval.receivers)
+            self.assertNotIn("Masked IRQ samples", lines)
+
+    def test_new_unanswered_directions_only(self):
+        changes = events.Changes()
+        self.assertIn("i2c-1 0x44 W", changes.unanswered([(1, 68, 1, 0)])[0])
+        self.assertEqual(changes.unanswered([(1, 68, 9, 0)]), [])
+        self.assertEqual(changes.unanswered([(1, 68, 9, 1)]), ["Unanswered I²C request · i2c-1 0x44 R"])
+        self.assertEqual(changes.unanswered([]), [])
+        self.assertIn("+2 more", changes.unanswered([(i, 68, 1, 1) for i in range(3)])[0])
+
     def test_unanswered_i2c_by_bus_and_direction(self):
         self.assertEqual(board_monitor.missing_starts(self.video), ())
         os.pwrite(self.video, bytes(range(16)), 0x6ff0)
@@ -82,6 +176,12 @@ class TimingTest(unittest.TestCase):
         self.assertIn("Source 2 up/ack 23/18", lines)
         self.assertIn("CPU accepted   23", lines)
         self.assertIn("IRQ rises      31", lines)
+        self.assertIn("First CPU ack  0.100 s", lines)
+        self.assertIn("Post-mask ack  0.294 s", lines)
+        self.assertIn("Unmask to ack  4 ms", lines)
+        os.pwrite(self.video, bytes(4), timing.OFFSET + 48 * 4)
+        legacy = board_monitor.describe("display", {"timing": timing.read(self.video)}, ())
+        self.assertFalse(any("Unmask to ack" in line for line in legacy))
         self.assertIn("Panel edges    23", lines)
         self.assertIn("Panel clears   17", lines)
         self.assertIn("Panel skipped  3", lines)

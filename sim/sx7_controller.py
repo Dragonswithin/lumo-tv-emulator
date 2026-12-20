@@ -29,6 +29,47 @@ WATCHDOG_REQUESTS = CLOCK_TICKS + 8
 # Four 32-bit words (watchdog count, IR pair and HDMI), then four DDC reports.
 HOLD_CLOCK = WATCHDOG_REQUESTS + 16 + 4 * 64
 CLOCK_HELD = HOLD_CLOCK + 4
+POWER_TRACE_AT = CLOCK_HELD + 4
+POWER_TRACE = struct.Struct("=4I4Q")
+REQUEST_TRACE = struct.Struct("=3I4x2Q")
+
+
+class RequestTrace(NamedTuple):
+    current: int
+    stopped: int
+    first_at: int
+    first_before_stop: int
+
+
+class PowerTrace(NamedTuple):
+    signal: int
+    stopped_at: int
+    started_at: int
+    watchdog_at: int
+    watchdog_before_stop: int
+    requests: RequestTrace | None = None
+
+    @property
+    def edge(self):
+        return ("—", "Supply fell", "Reset asserted", "Supply + reset")[self.signal]
+
+
+def power_trace(fd, power):
+    """C52 ticks, never host or ARM time. Reject in-progress or mismatched samples."""
+    size = POWER_TRACE.size + REQUEST_TRACE.size
+    raw = os.pread(fd, size, POWER_TRACE_AT)
+    if len(raw) < POWER_TRACE.size:
+        raise ValueError("Incomplete controller event times")
+    seq, signal, stops, starts, *ticks = POWER_TRACE.unpack_from(raw)
+    if (not seq or seq & 1 or signal > 3 or (stops, starts) != power
+            or os.pread(fd, 4, POWER_TRACE_AT) != raw[:4]):
+        return None
+    requests = None
+    if len(raw) == size:
+        layout, *periods = REQUEST_TRACE.unpack_from(raw, POWER_TRACE.size)
+        if layout == 1:
+            requests = RequestTrace(*periods)
+    return PowerTrace(signal, *ticks, requests)
 
 
 class Activity(NamedTuple):

@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run demo test check check-models check-hdmi check-ui check-boot check-preview gpu-bench fetch engines rebuild-engines install uninstall preview clean
+.PHONY: bench run demo test check check-models check-hdmi check-uhd check-ui check-boot check-offscreen check-preview gpu-bench fetch engines rebuild-engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -38,11 +38,32 @@ gpu-bench:
 check-hdmi: bench
 	$(PYTHON) -B -m tests.hdmi_check
 
+check-uhd:
+	LUMO_CHECK_UHD=1 $(PYTHON) -B -m unittest tests.test_uhd
+
 check-ui: bench
 	$(PYTHON) -B -m tests.desktop_check
 
 check-boot:
 	$(PYTHON) -B -m tests.boot_check
+
+# Keep automated desktop and guest checks away from the user's display.
+# Only these tests inherit the offscreen settings. Run one guest at a time.
+check-offscreen: bench
+	@set -eu; tmp=$$(mktemp -d /var/tmp/lumo-tv.XXXXXXXX); trap 'rm -rf -- "$$tmp"' EXIT; \
+		unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SESSION_MANAGER \
+			XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID; \
+		export TMPDIR="$$tmp" XDG_RUNTIME_DIR="$$tmp" XDG_CACHE_HOME="$$tmp/cache" \
+			XDG_CONFIG_HOME="$$tmp/config" XDG_DATA_HOME="$$tmp/data" \
+			DBUS_SESSION_BUS_ADDRESS="unix:path=$$tmp/bus" PULSE_SERVER="unix:$$tmp/audio" \
+			QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1 \
+			QTWEBENGINE_CHROMIUM_FLAGS='--disable-gpu --mute-audio'; \
+		$(PYTHON) -B -m tests.desktop_check; \
+		$(PYTHON) -B -m tests.desktop_check --hdmi; \
+		$(PYTHON) -B -m tests.boot_check; \
+		$(PYTHON) -B -m tests.boot_check --usb --pause; \
+		$(PYTHON) -B -m tests.ethernet_check; \
+		$(PYTHON) -B -m tests.boot_check --hdmi
 
 fetch:
 	./tools/fetch-engines.sh

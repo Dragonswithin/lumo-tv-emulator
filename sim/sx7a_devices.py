@@ -177,8 +177,9 @@ class Source(QFrame):
         if self.offer.text() != text:
             self.offer.setText(text)
             restyle(self.offer, "warning", text.startswith("Forced"))
-        details = ["A forced test signal can exceed the TV’s current EDID.",
-                   "Check receiver lock and readback separately."]
+        details = self.modes[self.word].link_report(caps)
+        details.extend(["A forced test signal can exceed the TV’s current EDID.",
+                        "Check receiver lock and readback separately."])
         if caps:
             for field, title in (("pcm", "PCM"), ("ac3", "Dolby Digital"), ("eac3", "Dolby Digital Plus")):
                 if count := caps.get(field):

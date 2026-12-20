@@ -121,11 +121,20 @@ static void sx7_wifi_tick(SX7Wifi *w)
         return;
     }
     if (w->joining && !--w->joining) {
+        /* A frame queued while disconnected belongs to no association. */
+        sx7_drain(&w->link->to_device);
         w->associated = true;
         w->link->associated = 1;
         sx7_wifi_event(w, 0, 0, 0);
         sx7_wifi_event(w, 16, 0, 0);
     }
+}
+
+static bool sx7_wifi_receive(SX7Wifi *w, SX7Packet *frame)
+{
+    /* USB can poll before the next radio tick observes a carrier loss.
+     * Control events still use their separate FIFO. */
+    return w->associated && sx7_connected(w->link) && sx7_dequeue(&w->link->to_device, frame);
 }
 
 static int sx7_wifi_set(SX7Wifi *w, unsigned cmd, const uint8_t *arg, unsigned size)
@@ -140,6 +149,7 @@ static int sx7_wifi_set(SX7Wifi *w, unsigned cmd, const uint8_t *arg, unsigned s
             w->up = false;
         }
         w->joining = 0;
+        sx7_drain(&w->link->to_device);
         if (w->associated) {
             w->associated = false;
             sx7_wifi_event(w, 16, 0, 0);

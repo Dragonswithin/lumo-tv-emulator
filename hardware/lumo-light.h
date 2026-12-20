@@ -23,6 +23,7 @@
 #define LIGHT_PAIRS (LIGHT_INPUT + 16)
 #define LIGHT_ERRORS (LIGHT_INPUT + 20)
 #define LIGHT_LAST (LIGHT_INPUT + 24) /* LIGHT_PRESENT marks a complete read, including zero. */
+#define LIGHT_DETACHED (LIGHT_INPUT + 28) /* Bench-only pending disconnect. */
 
 typedef struct {
     uint8_t tx[2], count, command, wire, receive;

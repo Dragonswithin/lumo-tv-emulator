@@ -18,6 +18,7 @@
 #include "lumo-c52.h"
 #include "lumo-ddc.h"
 #include "lumo-clock.h"
+#include "lumo-power.h"
 #include "lumo-ir.h"
 #endif
 #ifdef LUMO_SX7B_DRAW
@@ -207,24 +208,11 @@ static void controller_cycle(cl_51core *cpu)
      * has stayed released with the supply on. The program pulses the reset
      * for 20 ms during its own power-on sequence. The lab stops and
      * restarts the other processors. The controller runs throughout. */
-    static bool running = true;
-    static int rail = -1, line = -1;
-    static uint32_t settled;
+    static SX7C52Power power;
     int supply = *io.p3 >> 7, released = (*io.reset >> 6) & 1;
-    if (running) {
-        if ((rail == 1 && !supply) || (line == 1 && !released)) {
-            running = false;
-            settled = 0;
-            __atomic_add_fetch(&link->power_offs, 1, __ATOMIC_RELEASE);
-        }
-    } else if (!supply || !released) {
-        settled = 0;
-    } else if (++settled == 200000) {
-        running = true;
-        __atomic_add_fetch(&link->releases, 1, __ATOMIC_RELEASE);
+    if (unsigned event = power.sample(supply, released)) {
+        power.record(link, event, cpu->ticks->get_ticks());
     }
-    rail = supply;
-    line = released;
 #elif defined(LUMO_SX7B_DRAW)
     lamp_cycle(cpu->xram, link);
 #endif
@@ -242,7 +230,7 @@ static void controller_cycle(cl_51core *cpu)
         }
 #ifdef LUMO_SX7A_488
         if (sx7a_watchdog_request(control ^ pins, packet)) {
-            __atomic_add_fetch(&link->watchdog_requests, 1, __ATOMIC_RELEASE);
+            power.record(link, SX7C52Power::WATCHDOG, cpu->ticks->get_ticks());
         }
 #endif
         pins = control;

@@ -85,6 +85,8 @@ class Engine:
         pos = (serial - 1) % SLOTS * SURFACE
         info = Scanout(*HEADER.unpack(os.pread(self.fd, HEADER.size, pos)))
         if info.serial != serial:
+            if os.pread(self.ram, 4, location) != token:
+                return None
             raise RuntimeError("Missing UHD surface for this page")
         image = os.pread(self.fd, PREVIEW_BYTES, pos + 64 + PLANE_BYTES)
         if os.pread(self.fd, 4, pos) != token or os.pread(self.ram, 4, location) != token:

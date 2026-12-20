@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Summarize observable board changes without recording the guest console or IR keys."""
 
-from . import sx7b_display as planes
+from . import sx7a_cables as cables, sx7b_display as planes
 
 
 class Changes:
@@ -9,6 +9,39 @@ class Changes:
 
     def __init__(self):
         self.previous = {}
+        self.missing = set()
+        self.controller = None
+        self.counts = (0, 0, 0)
+
+    def controller_events(self, link, data):
+        """Count transitions even when a stop and release fit between UI polls."""
+        if self.controller != link:
+            self.controller = link
+            self.counts = (0, 0, 0)
+        now = (*data["power"], data["watchdog_requests"])
+        delta = [(n - old) & 0xffffffff for n, old in zip(now, self.counts, strict=True)]
+        self.counts = now
+        messages = []
+        if delta[0] or delta[1]:
+            message = f"Main board · stops +{delta[0]} · releases +{delta[1]}"
+            if delta[0] and (trace := data.get("power_trace")) and trace.signal:
+                message += f" · last stop · {trace.edge}"
+            messages.append(message)
+        if delta[2]:
+            messages.append(f"Watchdog request · +{delta[2]} · total {now[2]}")
+        return messages
+
+    def unanswered(self, rows):
+        targets = {(bus, addr, direction) for bus, addr, writes, reads in rows
+                   for direction, count in (("W", writes), ("R", reads)) if count}
+        new = sorted(targets - self.missing)
+        self.missing = targets
+        if not new:
+            return []
+        details = [f"i2c-{bus} {addr:#04x} {direction}" for bus, addr, direction in new[:4]]
+        if len(new) > 4:
+            details.append(f"+{len(new) - 4} more")
+        return ["Unanswered I²C request · " + ", ".join(details)]
 
     def sample(self, board, data):
         messages = []
@@ -30,7 +63,9 @@ class Changes:
             observe("mcu", bool(sockets["controller_ticks"]), "C52 clock active")
             for name, title in (("display", "Display"), ("av", "AV")):
                 observe(name, name in board.tasks, f"{title} MIPS started")
-            observe("watchdog", bool(data["watchdog_requests"]), "Watchdog request")
+            if self.controller != board.link or self.counts[:2] != data["power"]:
+                self.missing.clear()
+            messages.extend(self.controller_events(board.link, data))
             timing = data["timing"]
             observe("mixer", bool(timing.boundaries), "Mixer clock active")
             observe("panel", bool(timing.panel.boundaries), "Panel clock active")
@@ -38,11 +73,12 @@ class Changes:
             observe("cover", panel.cover & 255, f"Video cover · {panel.cover_name}")
             observe("irq", bool(timing.irq.accepted), "CPU accepted IRQ 116")
             observe("masked", timing.first_flip_while_masked, "First primary flip during IRQ mask")
-            observe("i2c", bool(data["missing_i2c"]), "Unanswered I²C request")
+            messages.extend(self.unanswered(data["missing_i2c"]))
             gpu = data["graphics"]
             observe("gpu", bool(gpu["passes"]), "First GPU draw")
             for layer, count in zip(("Primary", "Overlay"), gpu["flips"], strict=True):
                 observe(layer, bool(count), f"{layer} flip")
+            observe("blit_rejected", bool(gpu.get("blit_rejections")), "2D command rejected")
             for stage in planes.GPU_STAGES:
                 if gpu["rejected"].get(stage):
                     observe(stage, True, f"GPU rejected · {stage}")
@@ -62,6 +98,9 @@ class Changes:
             if counts := amp.get("transfers"):
                 observe("amp_error", bool(counts.rejected), "Amplifier transfer rejected")
         wire = sockets["cables"]
+        for name, plug in cables.passive_plugs(wire):
+            message = f'{name} · {plug or "Disconnected"} · cable state only'
+            observe(("socket", name), plug, message, message)
         for path in ("receiver", "converter"):
             if (report := wire.get(path)) and report.get("sampled"):
                 port = report["port"]

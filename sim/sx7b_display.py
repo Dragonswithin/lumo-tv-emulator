@@ -28,7 +28,7 @@ FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blu
 # Keep these in enum order from SX7Stage in lumo-raster.h.
 GPU_STAGES = ("MMU", "batch", "command", "state", "shader", "uniforms", "texture",
               "vertex", "topology", "render", "writeback")
-GPU_TOTALS = struct.Struct(f"<{6 + len(GPU_STAGES)}I")
+GPU_TOTALS = struct.Struct(f"<{8 + len(GPU_STAGES)}I")
 # Eight complete rows. Compare in chunks to avoid allocating a second
 # 1080p page or scanning each pixel in Python.
 BLACK_ROWS = b"\0\0\0\xff" * (display.WIDTH * 8)
@@ -40,10 +40,11 @@ def graphics_activity(video: int) -> dict:
     if len(data) != GPU_TOTALS.size:
         raise ValueError("Incomplete GPU counters")
     totals = GPU_TOTALS.unpack(data)
-    rejected = {stage: n for stage, n in zip(GPU_STAGES, totals[6:], strict=True) if n}
+    rejected = {stage: n for stage, n in zip(GPU_STAGES, totals[6:-2], strict=True) if n}
     return dict(flips=tuple(word >> 2 for word in switches(video)),
                 passes=totals[1], clears=totals[0], rectangles=totals[2],
-                triangles=totals[3], combined=totals[4], programs=totals[5], rejected=rejected)
+                triangles=totals[3], combined=totals[4], programs=totals[5], rejected=rejected,
+                blits=totals[-2], blit_rejections=totals[-1])
 
 
 def layer_status(primary: bytes | None, overlay: bytes | None) -> str:
@@ -191,7 +192,7 @@ def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False,
     return frame
 
 
-def _direct(bus):
+def direct_path(bus):
     # Mirror sx7b_latch. A pending request alone doesn't enable the converter.
     value, = struct.unpack("<I", os.pread(bus, 4, SX7A_OSD + 0x20))
     return value & ~0x100 == 0
@@ -219,22 +220,27 @@ def _startup(guest, pages=None, previous=None):
     return None
 
 
-def stable_layers(guest, previous=None):
-    """Capture the pair together. None means retry, (None, None) means blank."""
+def capture_layers(guest, previous=None):
+    """Return a complete pair or the reason a viewer must retain the previous one."""
     before = switches(guest.video)
-    direct = _direct(guest.bus)
+    direct = direct_path(guest.bus)
     pages = getattr(guest, "scanout_pages", None)
     old_primary, old_overlay = previous or (None, None)
     primary = overlay = None
     if before[0] & 3:
         primary = stable_plane(guest, 0xff if direct else 39, pages=pages, previous=old_primary)
         if primary is None:
-            return None
+            return None, "primary"
     if before[1] & 3:
         overlay = (_startup(guest, pages, old_overlay) if before[1] & 3 == 3
                    else stable_plane(guest, 39, secondary=True, pages=pages, previous=old_overlay))
         if overlay is None:
-            return None
-    if direct != _direct(guest.bus) or switches(guest.video) != before:
-        return None
-    return primary, overlay
+            return None, "overlay"
+    if direct != direct_path(guest.bus) or switches(guest.video) != before:
+        return None, "plane switch"
+    return (primary, overlay), None
+
+
+def stable_layers(guest, previous=None):
+    """Capture the pair together. None means retry, (None, None) means blank."""
+    return capture_layers(guest, previous)[0]

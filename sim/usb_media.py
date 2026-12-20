@@ -22,6 +22,8 @@ class Drive:
     fd: int
     label: str
     size: int
+    root: int
+    files: tuple  # two (offset, length) pairs in bytes, excluding cluster padding
 
 
 def _put(fd, data, offset):
@@ -83,6 +85,7 @@ def _write(fd, size, members, progress):
     fat, clusters, offset = _volume(fd, size)
     directory = offset + 2 * len(fat)
     root = bytearray(b"LUMO TV    \x08" + bytes(20))
+    files = []
     next_cluster = 3
     total = sum(length for _, _, length, _ in members)
     done = 0
@@ -98,6 +101,7 @@ def _write(fd, size, members, progress):
             entry = cluster + 1 if cluster < last else 0x0fffffff
             struct.pack_into("<I", fat, cluster * 4, entry)
         start = directory + (next_cluster - 2) * CLUSTER
+        files.append((start, length))
         for position in range(0, length, CHUNK):
             expected = min(CHUNK, length - position)
             data = reader.read(expected)
@@ -121,6 +125,7 @@ def _write(fd, size, members, progress):
     info[-2:] = b"\x55\xaa"
     for copy in (1, 7):
         _put(fd, info, (PARTITION + copy) * SECTOR)
+    return directory, tuple(files)
 
 
 def _drive(stack, label, members, progress=None):
@@ -132,12 +137,12 @@ def _drive(stack, label, members, progress=None):
             raise OSError("Allow more room in /var/tmp for the virtual USB drive.")
         with tempfile.TemporaryFile(dir=work, buffering=0) as temp:
             temp.truncate(size)
-            _write(temp.fileno(), size, members, progress)
+            root, files = _write(temp.fileno(), size, members, progress)
             # The input stream and the writable descriptor close before the
             # guest starts. Only a read-only fd to this unlinked file survives.
             fd = os.open(f"/proc/self/fd/{temp.fileno()}", os.O_RDONLY | os.O_CLOEXEC)
             stack.callback(os.close, fd)
-    return Drive(fd, label, size)
+    return Drive(fd, label, size, root, files)
 
 
 def update_drive(stack, path, model=profile.DEFAULT, progress=None):

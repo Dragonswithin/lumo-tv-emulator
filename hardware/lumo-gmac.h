@@ -47,7 +47,9 @@ static uint8_t *sx7_lan_ram(SX7GMAC *s, uint32_t address, uint32_t size)
 static void sx7_lan_irq(SX7GMAC *s)
 {
     uint32_t enabled = LAN_REG(s, DMA_STATUS) & LAN_REG(s, DMA_MASK);
-    bool level = !!(enabled & (1u << 16));
+    /* Require the normal summary enable and at least one enabled
+     * completion source. Masking the line leaves the status latched. */
+    bool level = (enabled & (1u << 16)) && (enabled & (1u | (1u << 6)));
     if (level != s->raised) {
         s->raised = level;
         s->link->irq_count += level;

@@ -16,6 +16,8 @@ BUFFER = 0x12000
 FRAME = struct.Struct("<ii")  # stereo, signed and left-aligned
 OUTPUT = struct.Struct("<hh")
 PEAK = 4096  # even at full host gain the preview peaks at -18 dBFS
+RECEIVER_READS = (("packet_read", "InfoFrame"), ("clock_read", "N/CTS"),
+                  ("rate_read", "rate"), ("detector_read", "detector"))
 
 
 def cycle(rate):
@@ -70,8 +72,10 @@ def read_av(ram, port, mode):
         return None
     size = frames * FRAME.size
     samples = os.pread(ram, size, BUFFER)
-    if (len(samples) != size or os.pread(ram, 4, REPORT) != raw[:4]
-            or samples != os.pread(ram, size, BUFFER)):
+    # A channel can return to the same format during a copy. Check the
+    # message count and Cause too, after both reads of the sample buffer.
+    if (len(samples) != size or samples != os.pread(ram, size, BUFFER)
+            or os.pread(ram, HEADER.size, REPORT) != raw):
         return None
     return Loop(port, mode, samples, count)
 
@@ -89,10 +93,11 @@ def observe(wire, ram=None):
             return None
         return reference(5, mode) if ram is None else read_av(ram, 5, mode)
     audio = wire.get("audio")
-    if not audio or not all(audio[k] for k in ("valid", "packet_read", "clock_read", "rate_read", "detector_read")):
+    if not audio or not audio["valid"] or not all(audio[key] for key, _ in RECEIVER_READS):
         return None
     port, mode = audio["port"], audio["mode"]
-    if not 1 <= port <= 4 or not 1 <= mode <= len(cables.PCM):
+    if (wire.get("route") != "main" or wire.get("active") != port
+            or not 1 <= port <= 4 or not 1 <= mode <= len(cables.PCM)):
         return None
     return reference(port, mode) if ram is None else read_av(ram, port, mode)
 

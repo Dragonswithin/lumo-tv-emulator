@@ -20,6 +20,10 @@ enum {
     SX7A_EDID_SCDC = 256,
     SX7A_EDID_HLG = 512,
     SX7A_EDID_BASIC_AUDIO = 1024,
+    SX7A_EDID_RGB10 = 2048,
+    SX7A_EDID_Y444_10 = 4096,
+    SX7A_EDID_Y420_10 = 8192,
+    SX7A_EDID_HDR_TYPE1 = 16384,
 };
 
 typedef struct {
@@ -167,12 +171,25 @@ static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
                 order[count++] = vic;
                 sx7a_add_vic(out->vic, vic);
             }
-        } else if (tag == 3 && len >= 7 && !memcmp(p, "\x03\x0c\0", 3)) {
-            legacy = 5u * p[6];
+        } else if (tag == 3 && len >= 6 && !memcmp(p, "\x03\x0c\0", 3)) {
+            /* DC_30 and DC_Y444 are in the HDMI VSDB. The latter only
+             * extends a depth already offered for RGB. */
+            if (p[5] & 16) {
+                out->flags |= SX7A_EDID_RGB10;
+                if (p[5] & 8) {
+                    out->flags |= SX7A_EDID_Y444_10;
+                }
+            }
+            if (len >= 7) {
+                legacy = 5u * p[6];
+            }
         } else if (tag == 3 && len >= 5 && !memcmp(p, "\xd8\x5d\xc4", 3)) {
             forum = 5u * p[4];
             if (len >= 6 && (p[5] & 128)) {
                 out->flags |= SX7A_EDID_SCDC;
+            }
+            if (len >= 7 && (p[6] & 1)) {
+                out->flags |= SX7A_EDID_Y420_10;
             }
         } else if (tag == 7 && len) {
             if (p[0] == 14) {
@@ -182,12 +199,15 @@ static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
             } else if (p[0] == 15) {
                 map = p + 1;
                 bytes = len - 1;
-            } else if (p[0] == 6 && len >= 2) {
+            } else if (p[0] == 6 && len >= 3) {
                 if (p[1] & 4) {
                     out->flags |= SX7A_EDID_PQ;
                 }
                 if (p[1] & 8) {
                     out->flags |= SX7A_EDID_HLG;
+                }
+                if (p[2] & 1) {
+                    out->flags |= SX7A_EDID_HDR_TYPE1;
                 }
             }
         }

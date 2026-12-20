@@ -14,7 +14,7 @@ import zipfile
 
 from sim import board_monitor, demo, light, machine, profile, qmp, sx7_controller as controller, sx7a_cables as cables, usb
 from sim import sx7a_keypad as keys, sx7a_timing as timing, sx7b_display as planes
-from sim import pcm, sx7a_remote as ir, sx7a_signals as signals
+from sim import network, pcm, sx7a_remote as ir, sx7a_signals as signals
 
 
 def counter(boots):
@@ -84,7 +84,47 @@ def check_loader_rejection(path, programs):
     print("PASS  Rejected damaged payload, record label and count before writes", flush=True)
 
 
-def check_receivers(board, window, wait, pixel, check_volume):
+def check_radio(board):
+    """Decode the EHCI1 data returned to the ARM, independently of PORTSC."""
+    address = 0x12000
+    stage = machine.read32(board.ram, address)
+    assert stage == 0x600d, f"EHCI1 radio stopped at transfer {stage}"
+    device = os.pread(board.ram, 18, address + 64)
+    assert device[:2] == b"\x12\x01" and device[7] == 64 and device[17] == 1, device
+    assert struct.unpack_from("<HH", device, 8) == (0x0a5c, 0x0bdc), device
+    header = os.pread(board.ram, 9, address + 96)
+    size = int.from_bytes(header[2:4], "little")
+    assert 9 <= size <= 512 and header[4:6] == bytes([3, 1]), header
+    tree = os.pread(board.ram, size, address + 128)
+    assert tree[:9] == header
+    interfaces = {}
+    endpoints = None
+    offset = 0
+    while offset < size:
+        length, kind = tree[offset:offset+2]
+        assert length >= 2 and length <= size - offset
+        item = tree[offset:offset+length]
+        if kind == 4:  # Interface and alternate setting
+            key = tuple(item[2:4])
+            assert length == 9 and key not in interfaces
+            endpoints = {}
+            interfaces[key] = (item[5], item[4], endpoints)
+        elif kind == 5:  # Endpoint address, transfer type and packet size
+            assert length >= 7 and endpoints is not None and item[2] not in endpoints
+            endpoints[item[2]] = (item[3] & 3, int.from_bytes(item[4:6], "little"))
+        offset += length
+    assert interfaces[0, 0] == (0xe0, 3, {0x81: (3, 16), 0x82: (2, 512), 2: (2, 512)}), interfaces
+    for alt, packet in enumerate((0, 9, 17, 25, 33, 49)):
+        assert interfaces[1, alt] == (0xe0, 2, {0x83: (1, packet), 3: (1, packet)}), interfaces
+    assert interfaces[2, 0] == (0xff, 2, {0x84: (2, 512), 4: (2, 512)}), interfaces
+    assert len(interfaces) == 8
+    # The radio model independently records the guest's SET_CONFIGURATION.
+    assert machine.read32(board.wifi, network.RADIO_OFFSET + network.RADIO.size) == 1
+    assert not board.uplinks.routers and not machine.read32(board.wifi, 0)
+    print("PASS  EHCI1 internal radio configuration, Bluetooth and WLAN endpoints", flush=True)
+
+
+def check_receivers(board, window, wait, pixel, check_volume, press):
     """Use the port controls and IR. Check both guest RAM and independent hardware counters."""
     from PySide6.QtTest import QTest
 
@@ -289,6 +329,37 @@ def check_receivers(board, window, wait, pixel, check_volume):
     wait(lambda: window.current == (5, signal.word), "reconnected HDMI 5")
     check_av(4, 7)
     print("PASS  HDMI 5 rates, 16-bit test samples and silence with HDMI 1 still locked", flush=True)
+
+    # Only this generated card gives Menu, Info and Exit these meanings.
+    # The ARM draws into one latched surface. Verify pixels, control words
+    # and the desktop's stable two-capture reports independently.
+    def overlay(port, kind, hidden):
+        gate = "off" if hidden else "on"
+        def ready():
+            entries = [s for s in controls.history.toPlainText().splitlines() if " · overlay flips " in s]
+            return (entries and f"HDMI {port} · Primary clear · {kind} ·" in entries[-1]
+                    and f" · gate {gate} ·" in entries[-1] and window.overlay_hidden == hidden)
+
+        wait(ready, f"HDMI {port} · {kind} · gate {gate}")
+        state = board.observe()
+        assert state["sockets"]["cables"]["active"] == port
+        planes_on = state["plane_controls"]
+        assert not planes_on.direct and planes_on.overlay[:2] == (not hidden, not hidden)
+        assert pixel(.1, .25) == ("#000000" if kind == "Black overlay" and not hidden else "#bfbfbf")
+        return planes.switches(board.video), os.pread(board.video, 4, planes.SX7A_LATCHED_OVERLAY)
+
+    press("menu", b"\x04\xfb\x4f\xb0")
+    latched = overlay(5, "Black overlay", False)
+    assert latched[0][1] & 3 == 1 and any(latched[1])
+    opaque = window.last[1]
+    press("info", b"\x04\xfb\x1b\xe4")
+    assert latched == overlay(5, "Overlay clear", False)
+    assert window.last[1] != opaque
+    press("menu", b"\x04\xfb\x4f\xb0")
+    assert latched == overlay(5, "Black overlay", False)
+    press("exit", b"\x04\xfb\x49\xb6")
+    assert latched == overlay(5, "Black overlay", True)
+    assert window.last[1] == opaque
     controls.port.setCurrentIndex(0)
     select(0)
     wait(lambda: window.current == (1, signals.DEFAULT), "IR switch while both inputs are active")
@@ -296,17 +367,35 @@ def check_receivers(board, window, wait, pixel, check_volume):
     reports = controls.probes.text()
     assert reports.startswith("HDMI 1 · Receiver\nRouted to panel") and "HDMI 5 · Converter" in reports
     assert reports.count("Routed to panel") == 1
+    assert latched == overlay(1, "Black overlay", True)
+    controls.port.setCurrentIndex(4)
+    select(4)
+    assert latched == overlay(5, "Black overlay", True)
+    press("menu", b"\x04\xfb\x4f\xb0")
+    assert latched == overlay(5, "Black overlay", False)
+    press("exit", b"\x04\xfb\x49\xb6")
+    assert latched == overlay(5, "Black overlay", True)
+    gates = board.observe()["gate_activity"]["ARM"]
+    assert gates.full_on == gates.full_off == 2 and window.last[1] == opaque, gates
+    print("PASS  HDMI 5 visible black, in-place clear, hidden black and return via HDMI 1", flush=True)
+    controls.port.setCurrentIndex(0)
+    select(0)
+    wait(lambda: window.current == (1, signals.DEFAULT), "return to main receiver")
     controls.port.setCurrentIndex(4)
     controls.plug.setCurrentIndex(0)
     wait(lambda: wire()["released"][4], "converter unplug")
     assert window.current == (1, signals.DEFAULT)
     wait(lambda: "HDMI 5" not in controls.probes.text(), "unplugged converter report removed")
     controls.port.setCurrentIndex(0)
-    controls.plug.setCurrentIndex(1)
-    wait(lambda: window.current is None and not packet()[4], "loss of clock with cable powered")
-    assert wire()["sense"][0]
-    controls.plug.setCurrentIndex(2)
-    wait(lambda: window.current == (1, signals.DEFAULT), "reacquisition without a second IR command")
+    for _ in range(3):
+        generation = os.pread(board.ram, 1, 0x1004e)
+        controls.plug.setCurrentIndex(1)
+        wait(lambda: window.current is None and not wire()["clock"][0] and not packet()[4]
+             and not machine.read32(board.ram, 0x1004c) & 0xff00, "loss of clock with cable powered")
+        assert wire()["sense"][0]
+        controls.plug.setCurrentIndex(2)
+        wait(lambda: window.current == (1, signals.DEFAULT), "reacquisition without a second IR command")
+        assert os.pread(board.ram, 1, 0x1004e) != generation
     _, _, malformed, _, received, rejected, untracked = struct.unpack("<7I", os.pread(board.video, 28, 0x3000))
     assert received >= 62 and not (malformed or rejected or untracked)
     print("PASS  Simultaneous locks, IR switch, 5 V without clock and recovery", flush=True)
@@ -327,7 +416,7 @@ def check_diamond(pixels):
         assert pixels[4 * width * y:4 * width * (y + 1)] == row, f"Unexpected GPU writeback on row {y}"
 
 
-def exercise(board, window, *, export=None, pause=False, hdmi=False):
+def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=False):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
@@ -363,6 +452,18 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             if condition():
                 return
             if time.monotonic() > deadline:
+                if hdmi:
+                    capture = board.observe()["sockets"]["cables"]
+                    print("HDMI timeout", window.current, list(os.pread(board.ram, 4, 0x1004c)),
+                          {key: capture.get(key) for key in
+                           ("devices", "sense", "route", "active", "clock", "sampled", "switch")},
+                          window.inputs.history.toPlainText().splitlines()[-6:], flush=True)
+                if usb_test:
+                    print(f"EHCI1 stage {machine.read32(board.ram, 0x12000):#x}, "
+                          f"EHCI0 stage {machine.read32(board.ram, 0x100e0):#x}, "
+                          f"descriptor {machine.read32(board.ram, 0x30048):#x}, "
+                          f"xHCI stage {machine.read32(board.ram, 0x11000):#x}, "
+                          f"event pointer {machine.read32(board.ram, 0x11024):#x}", flush=True)
                 raise RuntimeError(f"Timeout during {stage}, processors {sorted(board.tasks)}, "
                                    f"sign-ins {cores()}, switches {planes.switches(board.video)}")
 
@@ -393,9 +494,41 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         wait(lambda: window.panel.overlay.width() == 480 and window.remote.bridge.remote is not None
              and mailbox()[:3] == b"R\0\0" and cores() == (1, 1, 1, 1, 0x44, 0x41), stage)
         assert controller.clock_ticks(board.link) > 0 and window.status.text() == "Startup layer"
+        cap0, port0, cap1, port1 = struct.unpack("<4I", os.pread(board.ram, 16, 0x100d0))
+        assert cap0 & 255 == cap1 & 255 == 0x40, (cap0, cap1)
+        assert bool(port0 & 1) == (board.usb.selected[0] != usb.EMPTY), (port0, board.usb.selected)
+        assert port1 & 1, "Internal radio missing from EHCI1"
+        if usb_test:
+            check_radio(board)
+            reports = board.observe()["usb_transfers"]
+            assert reports
+            xport = machine.read32(board.ram, 0x11020)
+            assert bool(xport & 1) == (board.usb.selected[1] != usb.EMPTY), xport
+            for i, (host, address) in enumerate((("EHCI0", 0x100e0), ("xHCI", 0x11000))):
+                if board.usb.selected[i] == usb.EMPTY:
+                    assert reports[i] is None
+                    continue
+                result = os.pread(board.ram, 20, address)
+                state, signature, root, first, second = struct.unpack("<II4s4s4s", result)
+                assert (state, signature, root) == (0x600d, 0xaa55, b"LUMO"), (
+                    host, state, signature, root, xport, machine.read32(board.ram, 0x11024), reports)
+                if board.usb.selected[i] == usb.UPDATE:
+                    assert (first, second) == (b"USB ", b"demo"), result
+                    files = (32, 8, 16, 8, (16, 8))
+                else:
+                    assert first[:2] == b"BM", result
+                    # One reread, then a gap closed out of order.
+                    files = (5120, 0, 4608, 0, (4608, 0))
+                assert reports[i] == usb.Transfers(7, 10240, 512, 4096, *files), reports
+                print(f"PASS  {host} FAT32 sectors, file rereads and distinct byte counts", flush=True)
         mcu = controller.activity(board.link)
         assert mcu.released and mcu.loaded and mcu.instructions >= 500000 and mcu.adc_samples, mcu
-        assert board.observe()["power"] == board.power
+        data = board.observe()
+        assert data["power"] == board.power
+        writes = data["gate_activity"]
+        assert writes["ARM"] == (1, 1, 1, 0, 0, 0, 0, 0), writes
+        assert writes["Display"] == writes["AV"] == (0,) * 8, writes
+        assert data["plane_controls"].overlay.global_on and data["plane_controls"].overlay.local_on
         assert "Plane flips" in window.inputs.probes.text() and "Watchdog" in window.inputs.probes.text()
         log = window.inputs.history.toPlainText().rsplit("Main power on", 1)[-1]
         assert all(label in log for label in ("ARM started", "Display MIPS started", "AV MIPS started",
@@ -462,6 +595,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         standby = board.standby
         clicked = [False]
         selector = "" if name in ("power", "input") else ".pad "
+        if name in ("menu", "info", "exit"):
+            selector = ".trio "
         script = f"""(() => {{
             if ('{name}' === 'input') document.getElementById('input').click()
             const key = document.querySelector('{selector}[data-key={name}]')
@@ -679,9 +814,21 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     print("PASS  AV shared register writes and cross-port replies with independent counters", flush=True)
     if hdmi:
         assert window.inputs.stereo.isHidden() and not board.demo
-        check_receivers(board, window, wait, pixel, check_volume)
+        check_receivers(board, window, wait, pixel, check_volume, press)
         press("ok", b"\x04\xfb\x44\xbb")
-        wait(lambda: window.panel.image.width() == 1920, "direct plane after HDMI")
+        wait(lambda: planes.direct_path(board.bus) and window.panel.image.width() == 1920
+             and window.panel.overlay.width() == planes.STARTUP_SIZE[0], "direct plane after HDMI")
+        wait(lambda: timing.read(board.video).irq.unmask_to_ack_ns is not None,
+             "post-mask acknowledgment with a sampled HDMI source")
+        clock = timing.read(board.video)
+        # A matching main timing read on HDMI 1 at both endpoints.
+        # The independent HDMI 5 receiver has already released its lock.
+        assert clock.interval and clock.interval.before == clock.interval.after == 0x11, clock
+        assert clock.interval.boundaries >= clock.irq.disabled_pulses >= 6, clock
+        pulses = clock.irq.disabled_pulses
+        assert clock.interval.receivers == ((pulses, pulses),) + ((0, 0),) * 4, clock
+        print(f"PASS  HDMI 1 timing matched at both endpoints and all {pulses} masked IRQ 116 rises",
+              flush=True)
         assert pixel(.25, .5) == "#163159" and pixel(.5, .5) == "#ff8000"
         return
     if initial := light.light_status(board.video):
@@ -714,6 +861,8 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
         connect(1, usb.UPDATE)
         connect(0, usb.SAMPLE)
         assert board.usb.inserted() == {"sample0", "update"}
+        if usb_test:
+            assert all(s and not s.commands for s in board.usb.transfers())
         print("PASS  Read-only USB update and sample drive on both sockets", flush=True)
 
     if pause:
@@ -784,6 +933,13 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert frame_report()[1:4] == (1 << 20, 1023, 116), (frame_report(), clock)
     assert clock.first_mask == 0x0c and clock.irq.disabled_pulses, clock
     assert clock.irq.disable_ms <= clock.first_ms <= clock.irq.resume_ms, clock
+    assert clock.irq.resume_ack_ms >= clock.irq.resume_ms > 0, clock
+    assert clock.irq.unmask_to_ack_ns is not None and clock.irq.unmask_to_ack_ns >= 0, clock
+    assert clock.interval and clock.interval.duration_ns > 0, clock
+    assert clock.interval.boundaries >= clock.irq.disabled_pulses >= clock.interval.pending, clock
+    assert clock.interval.receivers is not None, clock
+    assert clock.interval.panel_edges <= clock.panel.boundaries, clock
+    assert board.observe()["graphics"]["blits"] > 0
     assert clock.irq.enabled and clock.irq.enables == 2 and clock.irq.disables == 1
     print("PASS  Primary switch while masked, pending IRQ 116 and CPU acknowledgment after unmask", flush=True)
     hint("Press Input")
@@ -827,7 +983,9 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert all(original[name].poll() is not None for name in ("arm", "display", "av"))
     assert controller.clock_ticks(board.link) > ticks and original["mcu"].poll() is None
     assert cores() == (0,) * 6 and planes.switches(board.video) == (0, 0)
-    assert panel_report() == (0, 0, 0) and timing.read(board.video).panel.cleared == 0
+    cleared = timing.read(board.video)
+    assert panel_report() == (0, 0, 0) and cleared.panel.cleared == 0
+    assert cleared.interval is None and not machine.read32(board.video, timing.RECEIVERS_AT)
     assert not board_monitor.media_activity(board.video)
     assert planes.graphics_activity(board.video)["passes"] == 0
     assert window.status.text() == "Standby" and window.last is None and window.panel.screen_off
@@ -836,10 +994,18 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert "Screen off" in events and "Screen on" not in events.rsplit("Standby", 1)[-1], events
     report = board.last_boot
     assert report is not None and set(report.topics) == set(board_monitor.TOPICS)
+    assert "Masked IRQ samples" in report.topics["display"]
+    assert "DRM and secure-world behavior" in report.topics["limits"]
     assert 0 < report.seconds <= board.elapsed_ns / 1e9 and report.divisor == board.clock_divisor
     assert not controls.period.isHidden() and controls.live.isChecked()
     controls.topic.setCurrentIndex(controls.topic.findData("controller"))
     assert "Stops         1" in controls.probes.text() and "Restarts      0" in controls.probes.text()
+    trace = controller.power_trace(board.link, board.power)
+    assert trace and trace.edge == "Supply fell" and trace.stopped_at > 0, trace
+    assert "Stop signal   Supply fell" in report.topics["controller"]
+    assert "Stopped boot  0 watchdog requests" in report.topics["controller"]
+    assert "ARM       2 / 2 · 1 / 1" in report.topics["panel"]
+    assert "ARM       0 / 0 · 0 / 0" in report.topics["panel"]
     asleep = controller.activity(board.link)
     wait(lambda: controller.activity(board.link).adc_samples > asleep.adc_samples,
          "C52 still sampling contacts in standby")
@@ -886,6 +1052,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
     assert board.last_boot is report
     assert "Restarts      0" in report.topics["controller"]
     assert "Restarts      1" in board_monitor.describe("controller", board.observe(), ())
+    assert "Running boot  0 watchdog requests" in board_monitor.describe("controller", board.observe(), ())
     log = window.inputs.history.toPlainText()
     assert "Standby" in log and "Main power on" in log and log.count("ARM started") == 2, log
     assert all(board.tasks[name] is not original[name] for name in ("arm", "display", "av"))
@@ -910,15 +1077,23 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False):
             assert board.power == (cycle, cycle) and connections() == plugs
         print("PASS  Held rear Power, IR Input ordering and IR Power from bars and startup", flush=True)
         check_stereo()
+    second_only = usb_test and pause
+    if second_only:
+        connect(0, usb.EMPTY)
+        assert board.usb.inserted() == {"update"}
     check_cold_boot()
     if board.demo:
         check_volume_range()
     if has_update:
-        assert board.usb.inserted() == {"sample0", "update"}
+        assert board.usb.inserted() == ({"update"} if second_only else {"sample0", "update"})
         connect(1, usb.EMPTY)
-        connect(0, usb.EMPTY)
+        if not second_only:
+            connect(0, usb.EMPTY)
         assert board.usb.inserted() == set()
-        print("PASS  Preserved USB media across wake and cold boot, disconnected both drives", flush=True)
+        if second_only:
+            print("PASS  Cold boot read xHCI with EHCI0 empty", flush=True)
+        else:
+            print("PASS  Preserved USB media across wake and cold boot, disconnected both drives", flush=True)
     if pause:
         wait(window.pause.isEnabled, "pause after wake")
         window.pause.trigger()
@@ -1035,7 +1210,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
         raise SystemExit("Build the emulator first with make fetch and make engines")
     with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="lumo-tv.") as directory:
         work = Path(directory)
-        card = None if example else demo.create_card(work)
+        card = None if example else demo.create_card(work, usb_test=update, mixer_test=hdmi)
         if not (example or folder or picker or library or hdmi or update):
             check_loader_rejection(card, programs)
         if folder:
@@ -1105,7 +1280,7 @@ def main(programs=machine.PROGRAMS, *, picker=False, example=False, update=False
                 window.activateWindow()
             try:
                 exercise(board, window, export=work / "new card.img" if picker or library else None,
-                         pause=pause, hdmi=hdmi)
+                         pause=pause, hdmi=hdmi, usb_test=update)
                 if session:
                     window.end_session.trigger()
                     assert session.window is not window and session.window.board.driver

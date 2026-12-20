@@ -4,9 +4,9 @@
 import os
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from sim import machine, media, profile, sx7_controller as controller
+from sim import board_monitor, events, machine, media, profile, sx7_controller as controller
 
 
 class Processor:
@@ -41,6 +41,89 @@ class Clocks(unittest.TestCase):
             self.commands.append(pause)
             os.pwrite(fd, int(pause).to_bytes(4, "little"), controller.CLOCK_HELD)
         self.enterContext(patch.object(controller, "hold_clock", side_effect=acknowledge))
+
+    def test_controller_changes_during_main_cleanup(self):
+        b = self.board
+        b.tasks["arm"] = object()
+        b.cpu = Mock()
+        b.usb = SimpleNamespace(selected=())
+        b.clock_divisor = 1
+        os.pwrite(b.link, controller.POWER.pack(1, 1), controller.POWER_EVENTS)
+
+        def clear():
+            os.pwrite(b.link, controller.POWER.pack(2, 1), controller.POWER_EVENTS)
+
+        with patch.object(b, "start_arm") as start, patch.object(b, "_clear_main", clear), \
+                patch.object(b, "observe", return_value={}), patch.object(machine.board_monitor, "snapshot"):
+            b.cycle()
+            b.cpu.close.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(b.power, (2, 1))
+            self.assertTrue(b.standby)
+
+    def test_power_trace_requires_same_transition_and_stable_sequence(self):
+        b = self.board
+        hz = controller.CLOCK_HZ
+        power = (1, 1)
+        self.assertIsNone(controller.power_trace(b.link, power))
+
+        def publish(sequence, signal):
+            data = controller.POWER_TRACE.pack(sequence, signal, 1, 1, 77 * hz, 79 * hz, 0, 52 * hz)
+            os.pwrite(b.link, data, controller.POWER_TRACE_AT)
+
+        publish(3, 2)
+        self.assertIsNone(controller.power_trace(b.link, power))
+        publish(4, 2)
+        self.assertIsNone(controller.power_trace(b.link, (1, 0)))
+        raw = os.pread(b.link, controller.POWER_TRACE.size, controller.POWER_TRACE_AT)
+        with patch("sim.sx7_controller.os.pread", side_effect=[raw, bytes(4)]):
+            self.assertIsNone(controller.power_trace(b.link, power))
+        trace = controller.power_trace(b.link, power)
+        data = dict(controller=controller.activity(b.link), power=power, watchdog_requests=1,
+                    sockets=dict(controller_ticks=80 * hz), power_trace=trace)
+        self.assertEqual(trace.edge, "Reset asserted")
+        lines = board_monitor.describe("controller", data, ())
+        self.assertIn("Request to stop 25.000 s", lines)
+        self.assertIn("Stopped at    77.000 s", lines)
+        self.assertIn("Restarted at  79.000 s", lines)
+        self.assertNotIn("Last request", " ".join(lines))
+        self.assertIn("last stop · Reset asserted", events.Changes().controller_events(b.link, data)[0])
+        self.assertIsNone(trace.requests)
+        offset = controller.POWER_TRACE_AT + controller.POWER_TRACE.size
+        for version in (2, 1):
+            os.pwrite(b.link, controller.REQUEST_TRACE.pack(version, 0, 3, 0, 42 * hz), offset)
+            data["power_trace"] = controller.power_trace(b.link, power)
+            lines = board_monitor.describe("controller", data, ())
+            if version == 2:
+                self.assertIsNone(data["power_trace"].requests)
+                self.assertNotIn("Stopped boot", " ".join(lines))
+        self.assertIn("Stopped boot  3 watchdog requests", lines)
+        self.assertIn("First request 42.000 s", lines)
+        self.assertIn("Running boot  0 watchdog requests", lines)
+        self.assertEqual(sum(line.startswith("First request") for line in lines), 1)
+
+    def test_latest_stop_wins_over_intermediate_release(self):
+        b = self.board
+        b.power = (1, 0)
+        b.standby = True
+        with patch.object(b, "start_arm") as start:
+            os.pwrite(b.link, controller.POWER.pack(2, 1), controller.POWER_EVENTS)
+            b.cycle()
+            start.assert_not_called()
+            os.pwrite(b.link, controller.POWER.pack(2, 2), controller.POWER_EVENTS)
+            b.cycle()
+            b.cycle()
+            start.assert_called_once()
+
+    def test_counter_events_repeat_and_rebase(self):
+        sample = events.Changes().controller_events
+        data = dict(power=(1, 1), watchdog_requests=2)
+        self.assertEqual(sample(1, data), ["Main board · stops +1 · releases +1",
+                                           "Watchdog request · +2 · total 2"])
+        self.assertEqual(sample(1, data), [])
+        data["watchdog_requests"] = 3
+        self.assertIn("+1", sample(1, data)[0])
+        self.assertEqual(sample(2, dict(power=(0, 0), watchdog_requests=0)), [])
 
     def test_input_and_power_change_block_pause(self):
         b = self.board

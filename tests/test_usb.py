@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zipfile
 
-from sim import usb_media as media, usb, profile
+from sim import board_monitor, usb_media as media, usb, profile
 
 
 class Volumes(unittest.TestCase):
@@ -48,6 +48,7 @@ class Volumes(unittest.TestCase):
         fat = os.pread(fd, fat_size * sector, offset)
         self.assertEqual(fat, os.pread(fd, len(fat), offset + len(fat)))
         offset += copies * len(fat)
+        self.assertEqual(drive.root, offset + (root - 2) * unit * sector)
         taken = set()
 
         def chain(cluster):
@@ -113,6 +114,61 @@ class Volumes(unittest.TestCase):
 
         with self.assertRaises(InterruptedError):
             media.update_drive(self.stack, self.package, progress=cancel)
+
+    def test_read_samples_follow_the_attached_node(self):
+        self.make_zip(self.name.encode())
+        ports = usb.Ports(self.stack, profile.DEFAULT, self.package)
+        self.assertEqual(ports._device(0, usb.UPDATE)["bus"], "usb-bus.0")
+        self.assertEqual(ports._device(1, usb.UPDATE)["bus"], "usb-bus.2")
+        rows = [{"node-name": "update", "stats": {"rd_operations": 9, "rd_bytes": 4608,
+                                                  "failed_rd_operations": 1}}]
+        self.assertEqual(ports.observe(rows), (9, 0))
+        self.assertEqual(ports.observe(None), (9, 0))
+        data = dict(card_io=None, usb_reads=ports.observe(None), usb_stats=tuple(ports.stats))
+        self.assertIn("  4,608 bytes · read errors 1", board_monitor.describe("storage", data, ports.selected))
+        ports.set_port(0, usb.EMPTY)
+        ports.set_port(1, usb.UPDATE)
+        self.assertEqual(ports.stats, [None, None])
+        self.assertEqual(ports.observe(rows), (0, 9))
+        self.assertEqual(ports.observe([]), (0, 0))
+        self.assertEqual(ports.stats, [None, None])
+
+    def test_completed_usb_reads_are_per_insertion(self):
+        self.make_zip(self.name.encode())
+        ports = usb.Ports(self.stack, profile.DEFAULT, self.package)
+        drive = ports.drives[usb.UPDATE]
+        for (start, length), expected in zip(drive.files, (self.payload, self.name.encode()), strict=True):
+            self.assertEqual(os.pread(drive.fd, length, start), expected)
+        with tempfile.TemporaryFile() as video:
+            fd = video.fileno()
+            ports.prepare(fd)
+            self.assertIsNone(ports.transfers())  # engine has not advertised the feature
+            os.pwrite(fd, usb.VERSION, usb.REPORT + 4)
+            self.assertEqual(ports.transfers(), (usb.Transfers(*([0] * 8)), None))
+            offset = usb._slot(0) + usb.LAYOUT.size
+            counts = usb.Transfers(3, 5120, 512, 4096, 0, 8, 0, 8)
+            os.pwrite(fd, usb.READS.pack(5, 0, *counts[:8], 0, 0), offset)
+            self.assertEqual(ports.transfers(), (None, None))
+            os.pwrite(fd, usb.READS.pack(6, 0, *counts[:8], 0, 0), offset)
+            self.assertEqual(ports.transfers(), (counts, None))
+            data = dict(card_io=None, usb_reads=(4, 0), usb_transfers=ports.transfers())
+            lines = board_monitor.describe("storage", data, ports.selected)
+            self.assertIn("  Payload 0 B · prefix 0 B", lines)
+            self.assertIn("  Selector 8 B · prefix 8 B", lines)
+            self.assertFalse(any("Distinct" in line for line in lines))
+            os.pwrite(fd, usb.READS.pack(8, usb.EXACT, 4, 5632, 512, 4096, 0, 16, 0, 8, 0, 8), offset)
+            data["usb_transfers"] = ports.transfers()
+            self.assertEqual(data["usb_transfers"][0].unique, (0, 8))
+            lines = board_monitor.describe("storage", data, ports.selected)
+            self.assertIn("  Selector 16 B · prefix 8 B", lines)
+            self.assertIn("  Distinct selector bytes 8", lines)
+            ports.set_port(0, usb.EMPTY)
+            self.assertEqual(ports.transfers(), (None, None))
+            ports.set_port(1, usb.UPDATE)
+            ports.prepare(fd)
+            self.assertIsNone(ports.transfers())
+            os.pwrite(fd, usb.VERSION, usb.REPORT + 4)
+            self.assertEqual(ports.transfers(), (None, usb.Transfers(*([0] * 8))))
 
     def test_socket_selection(self):
         self.make_zip(self.name.encode())

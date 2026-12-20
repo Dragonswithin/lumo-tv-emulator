@@ -2,10 +2,65 @@
 """Connect fixed, read-only media to the emulated USB sockets."""
 
 from contextlib import contextmanager
+import os
+import struct
+from typing import NamedTuple
 
 from . import qmp, usb_media
 
 EMPTY, SAMPLE, UPDATE = "empty", "sample", "update"
+
+# Host-only USB observation page in lumo-usb.h. The ARM process advertises
+# support in the second word. Old engines leave the acknowledgment blank.
+REPORT = 0x6800
+VERSION = struct.pack("=I", 0x31425355)
+SLOT = 128
+LAYOUT = struct.Struct("=5Q")
+READS = struct.Struct("=II10Q")
+EXACT = 1
+
+
+class ReadStats(NamedTuple):
+    operations: int
+    bytes_read: int
+    errors: int
+
+
+class Transfers(NamedTuple):
+    commands: int
+    total: int
+    mbr: int
+    directory: int
+    first: int
+    second: int
+    first_prefix: int
+    second_prefix: int
+    unique: tuple[int, int] | None = None
+
+
+def _slot(index):
+    return REPORT + 16 + index * SLOT
+
+
+def _publish(video, index, drive):
+    """Reset counters only with no device in the socket or before launch."""
+    region = bytearray(SLOT)
+    if drive:
+        first, second = drive.files
+        LAYOUT.pack_into(region, 0, drive.root, *first, *second)
+    if os.pwrite(video, region, _slot(index)) != SLOT:
+        raise OSError("Could not initialize USB read counters")
+
+
+def _transfers(video, index):
+    offset = _slot(index) + LAYOUT.size
+    raw = os.pread(video, READS.size, offset)
+    if len(raw) != READS.size:
+        return None
+    sequence, flags, *counts, first, second = READS.unpack(raw)
+    if sequence & 1 or os.pread(video, 4, offset) != raw[:4]:
+        return None
+    return Transfers(*counts, (first, second) if flags & EXACT else None)
 
 
 class Ports:
@@ -19,7 +74,21 @@ class Ports:
             self.drives[UPDATE] = usb_media.update_drive(stack, update, model, progress)
             self.selected[0] = UPDATE
         self.monitor = qmp.Monitor()
-        self.reads = [0] * len(self.buses)
+        self.stats = [None] * len(self.buses)
+        self.video = None
+
+    def prepare(self, video):
+        self.video = video
+        if os.pwrite(video, VERSION + bytes(4), REPORT) != 8:
+            raise OSError("Could not initialize USB observation page")
+        for index, choice in enumerate(self.selected):
+            _publish(video, index, self.drives.get(self._node(index, choice)))
+
+    def transfers(self):
+        if self.video is None or os.pread(self.video, 4, REPORT + 4) != VERSION:
+            return None
+        return tuple(_transfers(self.video, i) if choice != EMPTY else None
+                     for i, choice in enumerate(self.selected))
 
     @staticmethod
     def _node(port, choice):
@@ -43,7 +112,7 @@ class Ports:
                     driver = device.pop("driver")
                     args += ["-device", ",".join([driver, *(f"{k}={v}" for k, v in device.items())])]
             yield args, fds
-        self.reads[:] = [0] * len(self.buses)
+        self.stats[:] = [None] * len(self.buses)
 
     def options(self, index):
         choices = {EMPTY: "Disconnected", SAMPLE: "Sample drive"}
@@ -63,9 +132,11 @@ class Ports:
                 name = f"external{index}"
                 self.monitor.request("device_del", id=name, wait_deleted=name)
             self.selected[index] = EMPTY
-            self.reads[index] = 0
+            self.stats[index] = None
         if choice != EMPTY:
             if self.monitor.channel:
+                if self.video is not None:
+                    _publish(self.video, index, self.drives[self._node(index, choice)])
                 self.monitor.request("device_add", **self._device(index, choice))
             self.selected[index] = choice
 
@@ -77,7 +148,9 @@ class Ports:
 
     def observe(self, rows):
         if rows is not None:
-            counts = {row.get("node-name"): row["stats"]["rd_operations"] for row in rows}
+            counts = {row.get("node-name"): row["stats"] for row in rows}
             for index, choice in enumerate(self.selected):
-                self.reads[index] = counts.get(self._node(index, choice), 0)
-        return tuple(self.reads)
+                stat = counts.get(self._node(index, choice)) if choice != EMPTY else None
+                self.stats[index] = (ReadStats(stat["rd_operations"], stat["rd_bytes"],
+                                               stat["failed_rd_operations"]) if stat else None)
+        return tuple(s.operations if s else 0 for s in self.stats)

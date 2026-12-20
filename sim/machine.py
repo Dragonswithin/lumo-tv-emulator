@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from . import board_monitor, firmware, light, media, network, process, profile, qmp, sx7_controller as controller, usb
-from . import sx7a_timing as timing
+from . import sx7a_mixer, sx7a_timing as timing
 from .board import Board
 from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
@@ -210,6 +210,7 @@ class Machine(Board):
         ]
         if cold_link is not None:
             args.append("-S")  # prepare the replacement before executing any guest instruction
+        self.usb.prepare(self.video)
         with self.usb.opening(self.cpu) as (extra, fds):
             self.launch("arm", "qemu-system-arm", args + extra,
                         [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi, self.ram, link, *fds])
@@ -293,7 +294,7 @@ class Machine(Board):
             except (ValueError, OSError, RuntimeError) as exc:
                 controller.hold_clock(self.link, False)
                 raise ValueError("Could not confirm standby. Wait for the controller to settle.") from exc
-            old_io, old_reads = self.card_io, self.usb.reads.copy()
+            old_io, old_reads = self.card_io, self.usb.stats.copy()
             try:
                 media.erase(self.bus, "sx7io", process.BUS_MIB * profile.MIB)
                 self.clock_divisor = clock_divisor
@@ -307,7 +308,7 @@ class Machine(Board):
                 self.tasks.pop("arm", None)
                 self.standby = True
                 self.card_io = old_io
-                self.usb.reads[:] = old_reads
+                self.usb.stats[:] = old_reads
                 self._clear_main()
                 controller.hold_clock(self.link, False)
                 raise ValueError(f"Cold boot failed. The previous controller resumed. {exc}") from exc
@@ -350,7 +351,10 @@ class Machine(Board):
             self.display = False
             self.standby = True
             self._clear_main()
-        if events[1] != self.power[1]:
+            # The C52 keeps running during processor cleanup. A release
+            # followed by another stop must leave the board in standby.
+            events = controller.power_events(self.link)
+        if events[0] == events[1] and events[1] != self.power[1]:
             self.start_arm()
         self.power = events
 
@@ -362,16 +366,21 @@ class Machine(Board):
         data["timing"] = timing.read(self.video)
         data["media"] = board_monitor.media_activity(self.video)
         data["panel"] = board_monitor.panel_activity(self.video, self.link)
+        data["plane_controls"] = sx7a_mixer.controls(self.bus)
+        data["gate_activity"] = sx7a_mixer.gate_activity(self.video)
         data["missing_i2c"] = board_monitor.missing_starts(self.video)
         rows = self.clocks["arm"].poll_blocks()
         if rows is not None:
             self.card_io = qmp.CardIO.sample(rows)
         data["card_io"] = self.card_io
         data["usb_reads"] = self.usb.observe(rows)
+        data["usb_stats"] = tuple(self.usb.stats)
+        data["usb_transfers"] = self.usb.transfers()
         data["controller"] = controller.activity(self.link)
         # During cycle() the cached power tuple still describes the
         # previous poll. Capture the actual stop in the last boot report.
         data["power"] = controller.power_events(self.link)
+        data["power_trace"] = controller.power_trace(self.link, data["power"])
         data["watchdog_requests"] = controller.watchdog_requests(self.link)
         data["network"] = dict(mode=self.uplinks.mode, links=self.uplinks.status())
         return data

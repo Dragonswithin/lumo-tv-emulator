@@ -49,8 +49,10 @@ before launching a guest. The slider supplies a raw value from 0 to
 the guest. A dash means no complete reading is available. The demo
 samples while waiting for a remote command. With the sensor disconnected
 it makes one request on bus 1 at address `0x44` and continues without
-it. No physical sensor calibration or automatic brightness curve is
-assumed.
+it. On the bench, disconnecting retires the previous sample and counts
+even if the sensor is reattached before the next tick. Adjusting the
+slider leaves the previous sample visible until a new pair is read.
+No physical calibration or automatic brightness curve is assumed.
 
 | View | What to check |
 | --- | --- |
@@ -64,18 +66,44 @@ assumed.
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
 | I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
+| Network | Virtual adapter state and frame counters when an uplink is configured. |
+| Model limits | Analog and optical plug states and the limits of the signal and boot checks. |
 
 The display and application processors have independent clock origins.
-The mask, flip and unmask times all use the ARM clock. Times in the same
-millisecond cannot establish ordering. Several source raises can share
-one interrupt. The I²C list records counts only and cannot confirm which
+The mask, flip and unmask times all use the ARM clock. The flip time has
+millisecond resolution. **Unmask to ack** uses nanosecond samples from the
+ARM clock, displayed in microseconds. **New IRQ rises** counts rising edges
+between the first unmask and its first CPU acknowledgment. A zero means
+the CPU acknowledged the line before another rise. It does not identify
+the original source. If the timestamps change during a read, the monitor
+waits for a consistent sample before showing the delay. Older engines
+only give whole milliseconds. Several
+source raises can share one interrupt. The I²C list cannot confirm which
 devices exist on a physical set.
+
+**First masked interval** compares the counters at the first disable and
+re-enable of IRQ 116. The duration uses the ARM clock. **Still pending**
+counts mixer pulses with at least one enabled source already pending.
+**Still latched** counts panel boundaries with a flag still set. Panel
+counts come from the display processor and can change during a sample.
+The two HDMI readings describe clock lock or a matching timing read at
+each endpoint. **Masked IRQ samples** counts rising edges of IRQ 116
+during the interval. For each HDMI input it counts the edges where
+the receiver reported lock and the subset where its last timing read
+matched the current signal. HDMI 1–4 share a receiver. HDMI 5 can
+contribute to the same pulse independently. A single timing read can
+match many pulses. Activity between pulses can go unobserved. The report
+appears after unmask and stays fixed until the ARM restarts. Older
+engines can lack the pulse samples.
 
 **Standby controller** remains live when the main processors stop.
 **Stops** counts supply drops or reset assertions. **Restarts** counts
 subsequent resets released with the supply on. A new cold boot replaces
 the C52 and resets its counters. **Last boot** retains the previous stop.
 The instruction count shows the low 32 bits and can wrap on a long run.
+Recent events shows changes in the stop, release and watchdog counters.
+The main processors restart only when the latest release balances the
+stop count, including changes during processor teardown.
 The clock and ADC counts can help distinguish a running controller from
 a stalled one.
 
@@ -85,6 +113,20 @@ C52 reply and interrupt pulses. They exclude the message contents.
 the C52. A request alone cannot establish that the C52 accepted it or
 explain a later power loss.
 
+**Stop signal** gives the first falling edge of supply or reset release
+while the main processors were running. Both can fall in the same
+controller instruction. The controller must see both high for 200,000
+consecutive instructions to report a restart. The timestamps are in C52
+seconds at 138,240,000 ticks per second. **Request to stop** uses only a
+request from that power interval. The request counter is cumulative over
+standby. **Stopped boot** retains the count and first request time from
+the most recent stop. **Running boot** starts over on release. A late
+mailbox delivery during standby only adds to the lifetime total. Times
+refer to the same C52 clock across a warm restart. Older engines can omit
+the per-boot breakdown. A warm restart retains the C52 and working card.
+Cold boot also replaces the controller, with the same working card.
+Neither simulates a measured AC discharge curve.
+
 **Storage** samples the ARM engine over its private monitor about once
 per host second. Counts start over on each main processor launch. Standby
 keeps the last sample, which can miss the final transfers before shutdown.
@@ -93,6 +135,33 @@ operation can transfer one sector or a whole buffered page. The totals
 exclude RPMB transactions and say nothing about the contents of the card
 or whether an update succeeded. Older engines can report zero transfers
 throughout a boot. Rebuild with `make engines` to enable the counters.
+
+USB read operations, bytes and errors belong to the drive backend.
+Moving a drive between ports can carry those counts with it. **This
+insertion** starts over on attachment or main processor launch. It counts
+successful USB mass-storage READ commands with no residual data, using
+the layout recorded when the emulator created the FAT32 medium. It
+excludes inquiries, capacity checks and short or failed transfers.
+
+**MBR** and **root** count bytes overlapping the partition sector and
+root cluster. **Payload** and **Selector** count overlaps with the UTV
+and selector. The sample drive labels these **Chart** and **Text**.
+Cluster padding is excluded. Rereads count again. **Distinct** counts
+each byte once, including reads beyond a gap. **Prefix** counts contiguous
+bytes from the start of a file. It catches up with earlier reads when a
+gap closes. Without a distinct count the prefix is a lower bound. One read
+can span multiple regions. A read can reflect prefetch and cannot prove a
+file was parsed, accepted or installed. The observer exports no names
+or contents. Older engines omit the insertion report.
+
+**Network** reports optional uplinks. The [offline Ethernet check](BUILD.md#network-uplink)
+puts a generated ARM program on one side of the virtual adapter and a
+test fixture on the other. With just the normal summary enabled,
+transmit completion appears in the DMA status while IRQ 61 stays masked.
+After enabling the individual sources, the ARM acknowledges that pending
+transmit and then a separate receive interrupt. The check compares frame
+bytes, the wrap of both one-entry rings and the loss of carrier. It does
+not exercise DHCP, external delivery or the stock driver.
 
 **Amplifier** shows the requested master and channel gains separately
 from the fine adjustment. Check soft mute and shutdown even if the gain
@@ -134,9 +203,17 @@ places behind the graphics. A selected graphics page can be transparent.
 events** records changes in the observed color and graphics layer.
 The converter tracks up to 64 distinct command and argument combinations.
 **Untracked** counts commands beyond that table.
+**Placeholders** counts known-size replies filled with zeros because
+their data model is missing. An intentional no-signal reply is separate.
+**Watchdog polls** refers to the converter's free-running byte counter.
+The C52 watchdog has its own report. **Main requests** and **HDMI 5
+requests** count recognized source selections. **Timing reads** and
+**Signal reads** count complete HDMI 5 timing and status replies consumed
+from the FIFO with a stable signal. A request alone leaves both unchanged.
 The C52 panel bus counters continue through
 standby and reset on a cold boot. The dimming SPI model counts transfers
-without simulating the brightness of individual LEDs.
+without simulating the brightness of individual LEDs. It cannot program
+the converter over the missing secondary SPI interface.
 
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
@@ -150,13 +227,80 @@ the change in simulated seconds. A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file
 paths, remote input and guest console text. Scroll up to read earlier events
 across tab changes. Scroll to the bottom to follow new events again.
-Closing the session clears the list.
+Closing the session clears the list. New unanswered I²C requests are grouped
+by bus, address and direction (W or R). Repeated requests to the same
+target stay in the counters. Each event lists up to four new combinations.
 
 **Session → Pause** waits for each QEMU instance to stop and for the
 C52 to acknowledge a clock hold between instruction batches. A failed
 pause releases the clocks in reverse order. If the emulator cannot
 confirm recovery it stops the session. Virtual standby is a separate
 hardware transition that leaves the C52 running.
+
+### Comparing HDMI 5 layers
+
+In CPU mode, **Hardware → Board → Recent events** reports the primary and overlay
+separately when HDMI 1 or 5 is routed under a clear video cover. For example,
+**Primary graphics · Black overlay** means the primary contains nontransparent
+pixels while the full overlay is opaque black. This describes buffer contents
+even when the overlay is hidden. **Overlay clear** means every alpha byte is zero. **Overlay
+off** means no secondary slot is latched. The 1∶1 source view skips graphics.
+
+The desktop draws the source, primary and then overlay. The saved profile
+488 driver sets local OSD1 bit 2 at `0xf9540840` and global bit 25 at
+`0xf9541800` to show plane 1. It clears them in reverse order to hide it.
+The emulator reads their mirrors at `0x09540840` and `0x09541800`.
+For the full-size converter overlay, **gate on** means both bits are set.
+After observing that state, **gate off** hides the layer when both clear,
+even without a buffer switch. Initial zeros (**unknown**) and inconsistent
+bits (**mixed**) leave the overlay visible. This rule leaves the startup
+logo and direct path unchanged. Black pixels keep their original alpha.
+
+**Overlay writes** counts writes by the ARM, display and AV processors
+that touch the byte containing either gate, including repeated values.
+**Both on/off** counts writes that complete the matching pair, using the
+other bit sampled just before the write. Concurrent processor writes can
+race. **With full overlay latched** restricts both counts to times when
+the full-size secondary surface is selected. The counts start over with the
+main processors and include transitions too brief for the desktop to sample.
+They describe register activity only and never control the preview. Older
+engines without this report omit the section.
+
+The matching group 215 installation's graphics driver maps planes 0, 1
+and 2 to the direct primary, secondary and converter primary respectively.
+**Panel output** reports the global request at bit 24 plus the plane ID
+and local bit 2 at offset `+0x40`. Source select comes from bits 2–1 at
+`+0x2c`. The inside alpha enable is bit 10 at `+0x28`. The shared outside
+alpha enable at `0xf9560034` uses bit 12 plus the source selector. Plane 2
+can use another blender, so its reading omits the outside enable.
+
+An opacity byte at `+0x64` can survive disabling the override. The report
+uses it only while bit 25 at `+0x34` is set. These are driver requests
+observed in the register mirror. The stock library's request to put an
+OSD on top has no matching handler in the inspected driver dispatch.
+There is no verified priority or global blend equation for the viewer.
+It retains the existing draw order and pixel alpha.
+
+The saved HDMI 5 comparison showed transparent and opaque black pixels
+at the same secondary address, descriptor and switch count. It lacked
+the global word. The control sequence is a driver-based inference.
+That comparison cannot establish whether the overlay should have been
+hidden or whether the stock mixer changed priority or opacity.
+
+To compare input history, keep the same source format and compare a first
+visit to HDMI 5 with a return via HDMI 1. The observer requires two agreeing
+captures. It reports changes in layer classification and sampled mixer words,
+including a new reading after leaving and returning. For the same source
+format it compares against the preceding report on that port in this boot.
+The flip count, buffer address and descriptor refer to the secondary plane.
+Pixels can change in place while all three stay fixed.
+
+Mixer offsets are hexadecimal, relative to the emulator's VBlender block
+at `0xf9541800`. The observer compares the first 256 bytes of the host
+register mirror except the interrupt control and status words at `+0c`
+and `+20`. The timeline shows up to six changed offsets and omits raw
+values and addresses. A difference alone cannot identify a layer enable,
+priority or global alpha control. Short transitions can escape sampling.
 
 ## HDMI checks
 
@@ -173,6 +317,16 @@ first. Only the selected picture appears behind the graphics. Use
 **1∶1** to inspect source pixels without the graphics, then click
 it again to see the composed picture. This demo uses a small synthetic
 EDID. Its advertised modes do not establish a physical TV's capabilities.
+
+The format tooltip and **HDMI capture** show the generated 8-bit SDR
+character rate and a separate 10-bit bandwidth calculation. RGB and
+4:4:4 require five quarters of the 8-bit rate at 10 bits. 4:2:0 halves
+the corresponding RGB rate. 4:2:2 uses fixed packing. The check combines
+the timing list, encoding, applicable deep-color bits, EDID clock limit
+and SCDC availability above 340 MHz. It retains fractional clocks until
+display. PQ and HLG transfer declarations and static metadata type 1 are
+independent sink flags. None of these checks generates a deep-color
+waveform or measures HDR output.
 
 The separate Lumo TV firmware lab offers **Motion** on each generated
 source. Its moving target shows one black mark per socket number.
@@ -287,6 +441,9 @@ distributor and CPU interface. Its first primary flip completes while the
 line is masked. The distributor reports a pending edge, the CPU interface
 reports no eligible interrupt, and unmasking makes the interrupt available
 for acknowledgment. The emulator leaves the mask under guest control.
+**Post-mask ack** is the first CPU acknowledgment after the first
+unmask and before another mask. The delay uses the ARM virtual clock.
+A prior acknowledgment can appear separately under **First CPU ack**.
 This test establishes the order of events in the synthetic program.
 Other firmware can use a different order.
 
@@ -307,6 +464,8 @@ A change during a read keeps the preceding frame until a stable pair is
 available. The CPU viewer maps the graphics pool read-only and compares
 the bytes at each selected address twice. It can reuse an unchanged
 image while still picking up edits made without a flip.
+When either plane or its controls change mid-copy the status line says
+which sample is pending and the viewer keeps the preceding stable frame.
 Turning both planes off clears the graphics. Run
 `python3 -m unittest tests.test_scanout` to exercise these cases in
 anonymous memory.
@@ -318,9 +477,18 @@ of the indicated 1080p page is opaque black. For example, **Black overlay
 covers green fill** explains why the converter reports green while the
 screen looks black. Screen power blanks the entire panel. The **Board monitor**
 shows C52 time, watchdog requests seen by the controller, primary and
-overlay flip counts, GPU passes and clears. A rejected GPU submission is
+overlay flip counts, GPU passes and clears. The separate 2D totals count
+completed and rejected blits, including fills. A rejected GPU submission is
 counted under the stage that declined it. These are device observations.
 They cannot confirm that an OS service started.
+
+The 488 2D model clips signed, unscaled straight-ARGB menu images and A8
+glyphs together with their source coordinates. It validates the complete
+source even for a fully hidden draw. The scaler accepts an interior
+crop of a padded image and clamps filter taps at the crop edges.
+Overlap checks use the sampled rows
+of copies, glyphs and scaled images. Disjoint row padding is safe to share.
+True overlaps, unsupported formats and out-of-range images still fail.
 
 ### Antialiased solid fills
 
@@ -392,6 +560,194 @@ The initial disk state and service configuration differed. These runs
 cannot isolate the cause of the stock startup delay. Neither image is
 distributed. Use `make check-boot` for the reproducible CPU and scanout
 check with generated graphics.
+
+### Fresh installation comparisons
+
+The following series used separate disposable copies of the public group
+215 installation of 11.0.120.1-1, before factory filesystem setup. The
+direct profile uses converter ID 255. The M60-D1 profile uses ID 39 and
+its speaker setting. Both kept the original services. Each boot started
+in the offline desktop with no USB drive, HDMI source or ambient sensor.
+These are emulator observations. The two profiles differ in more than
+one board setting.
+
+| Profile | Divisor | First mask | First primary flip | First unmask | Masked pulses | Unmask to CPU ack | New rises | C52 outcome |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Direct A | 2 | 8.133 s | 36.133 s | 36.118 s | 1,571 | same ms | — | Stopped, 0 requests |
+| Direct B | 2 | 9.500 s | 27.950 s | 27.947 s | 1,031 | 15.950 µs | 0 | Reset asserted at 54.270 s, 0 requests |
+| Direct C | 2 | 11.151 s | 26.350 s | 26.342 s | 857 | 13.040 µs | 0 | Running at 108.427 s, 12 requests |
+| Direct A | 4 | 4.200 s | 15.166 s | 15.157 s | 633 | same ms | — | Running at 79.788 s, 9 requests |
+| Converter | 2 | 9.750 s | 23.700 s | 23.846 s | 814 | 13,032.729 µs | 1 | Running at 79.424 s, 6 requests |
+| Converter | 4 | 4.283 s | 15.150 s | 15.233 s | 638 | 7.585 µs | 0 | Running at 79.844 s, 9 requests |
+
+Mask, flip and unmask are absolute ARM clock readings. **Same ms** marks
+the earlier counter format. Direct B is the first run here with a C52
+stop signal report. Direct C used Qt offscreen at lower host priority.
+It sent its first request at 51.000 controller seconds. The first flip
+came after unmask on all four direct boots and during the mask on both
+converter boots. These small samples
+span successive emulator builds. They show ordering and timing variation
+without identifying a timeout, the reason for a reset or the correct
+hardware refresh rate. None reached the language wizard.
+
+**Controller across a restart.** A separate offscreen converter run at
+divisor 1 used no sources, sensor or remote input. At 76.144 C52 seconds
+the controller asserted reset. Only the controller remained running until
+it reported a settled release at 78.740 s. The ARM and both media
+processors started again. The controller asserted reset a second time at
+138.221 s. The same controller counted two stops, one restart and zero
+application watchdog requests in either boot. These signals establish
+the virtual reset sequence. They do not identify the cause of either
+stop or show what would happen after removing AC power.
+
+**Two connected inputs.** Two further fresh converter boots used 1080p60
+RGB charts, silent 48 kHz 24-bit PCM on HDMI 1 and 5 and the optional
+sensor set to 2,748. The virtual remote sent HDMI 1, HDMI 5, Menu, Exit,
+HDMI 1 and HDMI 5 at ten-second controller intervals after three application
+watchdog requests. Both receivers were sampled. The main receiver read
+the InfoFrame, N/CTS, channel rate and rate detector. Both runs showed
+red, green, blue, black and white video covers and transparent graphics.
+Neither produced a stable chart under a clear cover. These observations
+cannot resolve the separate report of a black overlay over live HDMI 5.
+
+At divisor 2 the controller reached 129.862 s with 17 requests. The sensor
+completed 85 samples. At divisor 4 the guest supplied a 300 MHz EDID limit
+on all five ports. For VIC 97 the only 8-bit offer in the generator was
+4:2:0. HDMI 1–4 declared PQ, HLG and static metadata type 1. HDMI 5
+declared none of those three. No port declared 10-bit 4:2:0. This is
+one startup configuration, with no change to the TV's UHD color setting.
+
+The divisor 4 run reached 119.912 C52 seconds with 16 requests and 81
+complete sensor samples. Its converter report counted two selections
+of each path, 18 complete HDMI 5 timing reads, zero complete HDMI 5
+signal status reads and 20 placeholder replies. The available status
+contained 48 kHz. There is no confirmation of a guest read of that rate.
+Both runs ended with the amplifier shut down and both channels muted.
+The sensor returned the selected value on both runs. Both also logged
+[unanswered starts at i2c-1 address `0x4c`](#unanswered-address-0x4c).
+No physical sensor, port or panel behavior was measured.
+
+**UHD comparison.** With the same shortcuts and sensor at divisor 2, both
+inputs sent VIC 97 (3840 × 2160 at 60 Hz, 8-bit 4:2:0). The main receiver
+and HDMI 5 were sampled. After 129.729 C52 seconds there were 16 watchdog
+requests, 77 sensor samples, 16 complete converter timing reads, no
+complete signal status reads and no routed picture. The primary flipped
+eight times and the overlay twice. The ARM wrote the global and local
+gate bytes 21 and seven times respectively, without an observed transition
+into both-on. The HDMI 5 signal rate was available to read. This test
+cannot establish stock UHD display or HDR playback.
+
+**1080p without the sensor.** At divisor 2, the display MIPS completed
+one enable and one disable before a full overlay was latched. With the
+full overlay selected, the ARM touched the global byte three times and
+the local byte five times. Neither processor completed a transition into
+both-on during that period. The AV processor touched neither byte.
+
+At 82.047 C52 seconds the overlay was transparent. At 82.199 s it was
+opaque black with the same flip count. Both gate bits were low in both
+samples. The inside alpha request was on and opacity override was off.
+At 84.850 s the overlay was transparent again after a flip. The converter
+requested a white fill throughout those three samples. There was no
+routed HDMI picture. The first HDMI 1 shortcut was queued at the first
+sample. The viewer had not counted its transmission by the second. This does
+not establish what caused the change or which layer was visible on a TV.
+
+The run ended after 129.747 C52 seconds and five shortcuts, before the
+final return to HDMI 5. Both receiver counters indicated 60 Hz. Unanswered
+write-direction STARTs included 136 at i2c-1 address `0x44` and 12 at
+`0x4c`. The second address appeared with and without the optional sensor.
+
+**Ambient light, no sources.** A fresh divisor 2 converter run started
+at 2,748 raw counts. After the 10th, 25th and 40th complete sensor sample
+the slider moved to 0, 4,095 and 2,748. The guest read back each value.
+At 131.851 C52 seconds the sensor had completed 72 samples and rejected
+none. There were no unanswered I²C starts. The C52 panel bus stayed at
+seven writes across all changes, and the dimming SPI count stayed at zero.
+The stock auto-brightness setting was unknown. This run establishes no
+relationship between raw counts and brightness.
+
+During the first 20.707 s IRQ mask the mixer counted 1,165 boundaries
+and 77 skipped boundaries. All 1,165 pulses had a pending source.
+The display processor reported 1,242 panel boundaries and 1,242 clears.
+Neither receiver reported lock at mask or unmask. The first primary
+flip preceded unmask by about 91 ms. The CPU accepted IRQ 116 after
+15.374 µs, before another rise.
+
+**Two sources, offscreen.** At divisor 2 with both 1080p charts and
+the sensor attached, the first mask lasted 15.250 s. The mixer counted
+872 processed and 43 skipped boundaries. The panel counted 915 edges
+and 915 clears. Both endpoint samples showed no receiver lock. The first
+post-mask CPU acknowledgment took 7.915 µs with zero intervening rises.
+The C52 asserted reset at 64.699 s before any watchdog request, sensor
+sample or remote input. The Qt run used software rendering and a lower
+host scheduling priority. This single observation cannot isolate the
+effect of either host setting.
+
+**Per-pulse comparison.** A later offscreen build also sampled both
+receivers at every IRQ 116 rise during the first explicit mask. A fresh
+converter boot at divisor 2 had an HDMI 1 chart connected from launch
+and no remote input during this interval. The ARM masked the line for
+21.335 s. The mixer recorded 1,154 boundaries and 126 skips. The display
+processor counted 1,281 panel boundaries and clears. Neither receiver
+showed lock at either endpoint or on any of the 1,154 masked rises. The
+CPU acknowledged the line 11.983 µs after unmask, before another rise.
+This observation cannot establish a continuous absence of lock or
+explain why the guest masked the line.
+
+### Unanswered address 0x4c
+
+The public group 215 build of 11.0.120.1-1 includes a possible match.
+The `PS8409_Initialize` function in `/system/bin/plfApp` accepts address bytes
+`0x98` and `0x99`. Its read and write helpers shift the selected byte
+right by one, giving the same seven-bit address `0x4c`. The bus table
+includes `i2c-0` and `i2c-1`. The same driver has a function for
+checking HDMI clock stability.
+
+For a closer comparison, each offscreen run started with a fresh
+converter card, divisor 2 and the JSA1130 fixed at 2,748. The same
+HDMI 1, HDMI 5, Menu, Exit, HDMI 1 and HDMI 5 sequence began after
+three application watchdog requests. The transmitter count measures
+commands sent, without implying the stock app processed them.
+The charts supplied 1080p60 RGB and silent 48 kHz, 24-bit PCM.
+
+| Connected source | C52 end | Watchdog requests | Commands sent | Receiver timing sampled | i2c-1 `0x4c` W/R starts |
+| --- | ---: | ---: | ---: | --- | ---: |
+| None | 151.873 s | 22 | 6 | Neither | 0/0 |
+| HDMI 1 chart | 151.867 s | 21 | 6 | Main only | 15/0 |
+| HDMI 5 chart, first attempt | Reset at 72.629 s | 0 | 0 | Neither | 0/0 |
+| HDMI 5 chart, repeat | 151.838 s | 16 | 6 | Converter only | 0/0 |
+| HDMI 1, 5 V only | 151.710 s | 14 | 6 | Neither | 44/0 |
+
+With only HDMI 1 connected, six attempts appeared at 51.637–56.320 C52
+seconds and nine more at 91.776–95.782 s. The transmitter counted HDMI 1
+at 51.184 and 91.398 s. Several attempts appeared while the main receiver
+reported no clock. Those are host samples of the controller clock and
+counter changes. The early reset on the first HDMI 5 run prevented the
+comparison sequence from starting. On the repeat, the guest consumed
+six complete HDMI 5 timing replies and no complete signal status reply.
+
+The HDMI 1 test plug supplied cable power without a video clock or
+audio. The counter increased by 23 between 87.712 and 98.858 s, then
+by 21 between 130.575 and 140.651 s. The two HDMI 1 transmissions were
+at 86.955 and 127.015 s. No active HDMI picture was observed in any
+of these runs. In this sample, attempts occurred with HDMI 1 powered
+even without a timing read. HDMI 5 alone did not reproduce them.
+
+In the later per-pulse build, the HDMI 1 chart was present from launch.
+At 109.533 C52 seconds the guest had made nine application watchdog
+requests. There had been no remote transmission, matching receiver
+timing read or unanswered I²C START. The transmitter counted HDMI 1
+at 110.366 s. The first unanswered START appeared at 111.273 s and
+the first matching main timing read at 114.228 s. These observations
+associate the requests with selection in this run. They do not establish
+which component initiated them.
+
+The [I²C model](../hardware/lumo-i2c.h) records a START with no responder
+and returns a negative acknowledgment. A write-direction START could
+also begin a register read that never reaches its read phase. These
+counters cannot identify the calling driver. The address match alone
+does not establish that the M60-D1 uses this part. There is no emulated
+responder at this address.
 
 ## Adding a TV model
 

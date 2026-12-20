@@ -262,6 +262,13 @@ static void sensor(Bench *b, int64_t now)
 {
     uint8_t *video = b->display.video;
     uint32_t level = sx7_get(video, LIGHT_INPUT, 4);
+    if (sx7_get(video, LIGHT_DETACHED, 4)) {
+        /* Two clicks can detach and reattach at the same level between
+         * ticks. The new sensor must still run its own initialization. */
+        b->light = (SX7Light){0};
+        b->light_input = 0;
+        memset(video + LIGHT_WRITES, 0, LIGHT_DETACHED + 4 - LIGHT_WRITES);
+    }
     if (!light_present(level)) {
         b->light = (SX7Light){0};
         b->light_input = 0;

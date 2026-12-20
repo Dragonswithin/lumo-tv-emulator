@@ -104,9 +104,16 @@ class Signal:
 
     @property
     def tmds(self):
-        # Character rate at 8 bits per component. 4:2:2 transmits at
-        # the RGB rate, whereas 4:2:0 packs two samples per character.
-        return self.pixels / (2 if self.color == 3 else 1)
+        return self.character_rate(8)
+
+    def character_rate(self, depth):
+        """TMDS characters per second. Only the 8-bit source is generated."""
+        if depth not in (8, 10):
+            raise ValueError("Choose an 8-bit source or a 10-bit bandwidth check")
+        # 4:2:2 uses fixed 12-bit packing. 4:2:0 halves the pixel rate.
+        if self.color == 1:
+            return self.pixels
+        return self.pixels * depth / (16 if self.color == 3 else 8)
 
     @property
     def hz(self):
@@ -132,8 +139,9 @@ class Signal:
         """RGB and YCbCr 4:4:4 both retain full horizontal and vertical detail."""
         return ("4:4:4", "4:2:2", "4:4:4", "4:2:0")[self.color]
 
-    def offer(self, caps):
+    def offer(self, caps, *, depth=8):
         """Compare a manual injection with the profile currently on the wire."""
+        clock = self.character_rate(depth)
         if not caps:
             return "EDID unavailable"
         code = self.mode.code
@@ -145,13 +153,34 @@ class Signal:
             return "Forced · Mode absent from EDID"
         if (self.color == 1 and not caps["y422"]) or (self.color == 2 and not caps["y444"]):
             return "Forced · Encoding absent from EDID"
+        if depth == 10:
+            if code == 1:
+                return "VIC 1 is 8-bit only"
+            flag = ("rgb10", None, "y444_10", "y420_10")[self.color]
+            if flag and not caps.get(flag):
+                return "10-bit depth unconfirmed"
         if not caps["clock"]:
             return "EDID clock limit unknown"
-        if self.tmds > caps["clock"] * 1_000_000:
+        if clock > caps["clock"] * 1_000_000:
             return f'Forced · {caps["clock"]} MHz EDID limit'
-        if self.tmds > 340_000_000 and not caps["scdc"]:
+        if clock > 340_000_000 and not caps["scdc"]:
             return "Forced · No SCDC in EDID"
+        if depth == 10 and self.color == 1:
+            return "4:2:2 packing fits"
         return "Advertised"
+
+    def link_report(self, caps):
+        """Independent source, link budget and static sink declarations."""
+        lines = [f"{COLORS[self.color]} · 8-bit SDR",
+                 f"TMDS {float(self.tmds / 1_000_000):.3f} MHz · {self.offer(caps)}"]
+        if caps:
+            budget = self.offer(caps, depth=10).removeprefix("Forced · ")
+            rate = float(self.character_rate(10) / 1_000_000)
+            lines.append(f"10-bit check {rate:.3f} MHz · {budget}")
+            hdr = [label for key, label in (("pq", "PQ"), ("hlg", "HLG"), ("hdr_type1", "type 1"))
+                   if caps.get(key)]
+            lines.append("HDR in EDID  " + (", ".join(hdr) or "None reported"))
+        return lines
 
 
 def _signals(port):

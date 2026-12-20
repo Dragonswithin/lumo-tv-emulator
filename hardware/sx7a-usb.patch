@@ -24,3 +24,33 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
 +                               dev->port->path);
      }
  }
+--- a/hw/usb/dev-storage.c
++++ b/hw/usb/dev-storage.c
+@@ -23,4 +23,8 @@
+ #include "qom/object.h"
+ #include "trace.h"
++#include "scsi/constants.h"
++#include "hw/misc/lumo-usb.h"
++
++uint8_t *sx7a_usb_page;
+ 
+ /* USB requests.  */
+@@ -269,4 +273,18 @@
+     trace_usb_msd_cmd_complete(req->status, req->tag);
+ 
++    /* Observe only complete, successful block reads on the two virtual
++     * sticks. Exclude inquiry, capacity, errors and short transfers. */
++    if (!req->status && !resid && !s->data_len && !s->scsi_len &&
++        req->cmd.mode == SCSI_XFER_FROM_DEV && req->dev->blocksize == 512) {
++        switch (req->cmd.buf[0]) {
++        case READ_6:
++        case READ_10:
++        case READ_12:
++        case READ_16:
++            sx7a_usb_read(s->dev.qdev.id, req->cmd.lba, req->cmd.xfer);
++            break;
++        }
++    }
++
+     s->csw.sig = cpu_to_le32(0x53425355);
+     s->csw.tag = cpu_to_le32(req->tag);

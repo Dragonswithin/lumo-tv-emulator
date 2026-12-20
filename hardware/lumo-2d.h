@@ -73,6 +73,28 @@ static uint32_t *rectangle(uint8_t *pool, uint32_t address, uint32_t pitch, uint
     return (uint32_t *)(pool + pos);
 }
 
+/* Compare two validated rectangles in bytes. Only walk the sorted row
+ * spans when the bounding ranges intersect. Padding is never sampled. */
+static bool blit_overlap(const void *a, unsigned ap, unsigned aw, unsigned ah,
+                         const void *b, unsigned bp, unsigned bw, unsigned bh)
+{
+    const uint8_t *src = a, *dst = b;
+    if (src >= dst + (bh - 1) * bp + bw || dst >= src + (ah - 1) * ap + aw) {
+        return false;
+    }
+    unsigned i = 0, j = 0;
+    while (i < ah && j < bh) {
+        if (src + i * ap + aw <= dst + j * bp) {
+            ++i;
+        } else if (dst + j * bp + bw <= src + i * ap) {
+            ++j;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t over(uint32_t src, uint32_t dst, bool premultiplied)
 {
     uint32_t alpha = src >> 24;
@@ -349,6 +371,24 @@ static void sx7a_filter_row(uint32_t *dst, const uint32_t *top, const uint32_t *
 #endif
 }
 
+/* A padded image can supply an interior crop. Check its full stride through
+ * the last sampled row. A scaled draw indexes from the allocation origin,
+ * while an unscaled draw needs a pointer to the crop's first pixel. */
+static const uint32_t *sx7a_image(uint8_t *pool, const uint32_t *r, unsigned origin,
+                                  unsigned w, unsigned h)
+{
+    unsigned sp = r[0xac / 4], address = r[0xa8 / 4];
+    if (sp == 1920) {
+        return rectangle(pool, address, sp, origin, w, h);
+    }
+    unsigned sx = origin >> 16, sy = origin & 0xffff;
+    if (sx + w > sp || sp > 2048 || (sp & 15) || sy + h > 1080) {
+        return NULL;
+    }
+    const uint32_t *src = rectangle(pool, address, sp, 0, sp, sy + h);
+    return src ? src + sy * sp + sx : NULL;
+}
+
 static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigned w, unsigned h,
                        unsigned opacity)
 {
@@ -364,8 +404,9 @@ static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigne
         (r[0xb0 / 4] & 0xffffff00u) != 0x80e4e400u) {
         return false;
     }
-    const uint32_t *src = rectangle(pool, r[0xa8 / 4], sp, 0, x1 + 1, y1 + 1);
-    if (!src || (dest < src + y1 * sp + x1 + 1 && src < dest + (h - 1) * dp + w)) {
+    const uint32_t *src = sx7a_image(pool, r, 0, x1 + 1, y1 + 1);
+    if (!src || blit_overlap(src + y0 * sp + x0, sp * 4, (x1 - x0 + 1) * 4, y1 - y0 + 1,
+                             dest, dp * 4, w * 4, h)) {
         return false;
     }
     uint64_t sy = (origin << 16) | (phase & 65535u);
@@ -405,23 +446,24 @@ static const uint8_t *sx7a_mask(uint8_t *pool, uint32_t address, uint32_t pitch,
     return pool + (start - SURFACE_BASE);
 }
 
-/* Text sliding in from the left uses signed 13-bit coordinates. Validate
- * the whole atlas read and the inclusive on-screen clip before computing
- * pointers, including for glyphs that are still entirely off screen. */
-static bool sx7a_glyph(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h, unsigned opacity)
+/* The sliding menu uses signed 13-bit destinations and inclusive clips.
+ * Keep the A8 mask and unscaled straight ARGB source aligned with the
+ * visible part of the destination. Validate both surfaces even if hidden. */
+static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h,
+                        unsigned opacity, bool glyph)
 {
     unsigned dp = r[0x6c / 4], sp = r[0xac / 4];
     uint32_t pos = r[0x38 / 4], lo = r[0x60 / 4], hi = r[0x64 / 4];
     unsigned left = lo >> 16, top = lo & 65535u, right = hi >> 16, bottom = hi & 65535u;
-    if ((pos & 0xe000e000u) || (r[0xb0 / 4] & 0xffffff00) != 0x18e4e400 ||
+    uint32_t format = glyph ? 0x18e4e400 : 0x80e4e400;
+    if ((pos & 0xe000e000u) || (r[0xb0 / 4] & 0xffffff00) != format ||
         left > right || top > bottom || right >= 1920 || bottom >= 1080 || dp != 1920) {
         return false;
     }
     uint32_t *dest = rectangle(pool, r[0x68 / 4], dp, lo, right - left + 1, bottom - top + 1);
-    const uint8_t *mask = sx7a_mask(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h);
-    if (!dest || !mask ||
-        (mask < (const uint8_t *)(dest + (bottom - top) * dp + (right - left + 1)) &&
-         (const uint8_t *)dest < mask + (h - 1) * sp + w)) {
+    const uint8_t *mask = glyph ? sx7a_mask(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h) : NULL;
+    const uint32_t *image = glyph ? NULL : sx7a_image(pool, r, r[0x3c / 4], w, h);
+    if (!dest || (!mask && !image)) {
         return false;
     }
     int x = (int)((pos >> 16) ^ 4096u) - 4096;
@@ -430,12 +472,32 @@ static bool sx7a_glyph(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h,
     int y0 = y < (int)top ? (int)top : y;
     int x1 = x + (int)w > (int)right ? (int)right + 1 : x + (int)w;
     int y1 = y + (int)h > (int)bottom ? (int)bottom + 1 : y + (int)h;
+    if (x0 >= x1 || y0 >= y1) {
+        return true;
+    }
+    w = x1 - x0;
+    h = y1 - y0;
+    dest += (y0 - top) * dp + (x0 - left);
+    unsigned offset = (y0 - y) * sp + (x0 - x);
+    if (image) {
+        image += offset;
+        if (blit_overlap(image, sp * 4, w * 4, h, dest, dp * 4, w * 4, h)) {
+            return false;
+        }
+        for (unsigned row = 0; row < h; row++) {
+            sx7a_straight_row(dest + row * dp, image + row * sp, w, opacity);
+        }
+        return true;
+    }
+    mask += offset;
+    if (blit_overlap(mask, sp, w, h, dest, dp * 4, w * 4, h)) {
+        return false;
+    }
     uint32_t rgb = r[0xb4 / 4] & 0xffffff;
-    for (int row = y0; row < y1; row++) {
-        for (int col = x0; col < x1; col++) {
-            unsigned i = (row - top) * dp + (col - left);
-            unsigned coverage = mask[(row - y) * sp + (col - x)];
-            unsigned alpha = (coverage * opacity + 127u) / 255u;
+    for (unsigned row = 0; row < h; row++) {
+        for (unsigned col = 0; col < w; col++) {
+            unsigned i = row * dp + col;
+            unsigned alpha = (mask[row * sp + col] * opacity + 127u) / 255u;
             dest[i] = over(rgb | (uint32_t)alpha << 24, dest[i], false);
         }
     }
@@ -480,14 +542,15 @@ static bool blit(uint8_t *pool, const uint32_t *r)
         return false;
     }
 
+    bool clipped = x < (lo >> 16) || y < (lo & 0xffff) ||
+                   x + w > (hi >> 16) + 1 || y + h > (hi & 0xffff) + 1;
 #ifdef LUMO_SX7A_488
-    if (mode == 0x89192000) {
-        return sx7a_glyph(pool, r, w, h, opacity);
+    if (mode == 0x89192000 || (clipped && !scale && mode == 0x89890700)) {
+        return sx7a_banner(pool, r, w, h, opacity, mode == 0x89192000);
     }
 #endif
     uint32_t *dest = rectangle(pool, r[0x68 / 4], dp, pos, w, h);
-    if (!dest || x < (lo >> 16) || y < (lo & 0xffff) ||
-        x + w > (hi >> 16) + 1 || y + h > (hi & 0xffff) + 1) {
+    if (!dest || clipped) {
         return false;
     }
     if (fill) {
@@ -505,30 +568,18 @@ static bool blit(uint8_t *pool, const uint32_t *r)
     }
 #endif
     uint32_t sp = r[0xac / 4];
-    uint32_t *source = NULL;
+    const uint32_t *source = NULL;
     if (!constant) {
-        uint32_t origin = r[0x3c / 4], offset = 0, sw = w, sh = h;
 #ifdef LUMO_SX7A_488
-        /* The Full UHD Color notice takes an interior crop of a padded
-         * image. Check the whole stride up through the last row before
-         * offsetting into the image. Primary pages use normal XY bounds. */
-        if (mode == 0x89890700 && sp != 1920) {
-            unsigned sx = origin >> 16, sy = origin & 0xffff;
-            if (sx + w > sp || sp > 2048 || (sp & 15) || sy + h > 1080) {
-                return false;
-            }
-            sw = sp;
-            sh = sy + h;
-            offset = sy * sp + sx;
-            origin = 0;
-        }
+        if (mode == 0x89890700) {
+            source = sx7a_image(pool, r, r[0x3c / 4], w, h);
+        } else
 #endif
-        source = rectangle(pool, r[0xa8 / 4], sp, origin, sw, sh);
-        if (source) {
-            source += offset;
+        {
+            source = rectangle(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h);
         }
         if (!source || (r[0xb0 / 4] & 0xffffff00) != 0x80e4e400 ||
-            (dest < source + (h - 1) * sp + w && source < dest + (h - 1) * dp + w)) {
+            blit_overlap(source, sp * 4, w * 4, h, dest, dp * 4, w * 4, h)) {
             return false;
         }
     }

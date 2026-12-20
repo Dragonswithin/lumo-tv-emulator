@@ -8,7 +8,7 @@ from PySide6.QtGui import QIcon, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
 
-from . import board_monitor, events, hdmi, light, network, profile
+from . import board_monitor, events, hdmi, light, network, profile, sx7a_mixer
 from .machine import CLOCK_DIVISORS
 from .stereo import StereoTest
 from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
@@ -158,7 +158,7 @@ class Inputs(QFrame):
         box.addWidget(label("BOARD MONITOR", "category"))
         topics = board_monitor.TOPICS
         if board.driver:
-            topics = {key: topics[key] for key in ("overview", "capture", "amp")}
+            topics = {key: topics[key] for key in ("overview", "capture", "amp", "limits")}
         self.topic = Choice("Board monitor", topics)
         box.addWidget(self.topic)
         self.period = frame("tabs")
@@ -346,6 +346,9 @@ class Window(QMainWindow):
         super().__init__()
         self.board = board
         self.current = None
+        self.mixer = sx7a_mixer.History()
+        self.mixer_boot = None
+        self.overlay_hidden = False
         self.last = None
         self.layers = "Waiting for scanout"
         self.setWindowTitle(TITLE)
@@ -651,6 +654,12 @@ class Window(QMainWindow):
         sockets = data["sockets"]
         ports = sockets["cables"]
         active = ports.get("active")
+        if not board.driver:
+            if self.mixer_boot is not board.last_boot:
+                self.mixer_boot = board.last_boot
+                self.mixer = sx7a_mixer.History()
+            if board.screen_off or board.standby:
+                self.mixer.disconnect()
         self.inputs.update_state(data)
         if not self.sweep:
             self.keys.update_contacts(sockets, board.driver or "mcu" in board.tasks)
@@ -715,6 +724,8 @@ class Window(QMainWindow):
                     status = f"HDMI {active}  ·  Source pixels 1∶1"
                 elif self.current:
                     status += f"{behind}HDMI {active}"
+                if not self.panel.native and (pending := self.mixer.visibility.waiting):
+                    status = f"Waiting for {pending}" + (" · holding graphics" if self.last is not None else "")
         if board.standby and (self.panel.slate or self.last is not None):
             self.panel.present(None, None)
             self.last = None
@@ -734,11 +745,17 @@ class Window(QMainWindow):
         restyle(self.status, "on", bool(self.current))
 
     def render_planes(self):
-        layers = planes.stable_layers(self.board, self.last)
-        if layers is not None and (self.panel.slate or layers != self.last):
-            self.panel.present(layers[0], self.board.cover, layers[1])
+        before = sx7a_mixer.sample(self.board, self.current)
+        capture = self.mixer.visibility.capture(self.board, self.last)
+        layers, hidden = capture if capture is not None else (None, False)
+        if message := self.mixer.observe(self.board, before, layers, self.last):
+            self.inputs.record(message)
+        if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden):
+            visible = (layers[0], None) if hidden else layers
+            self.panel.present(visible[0], self.board.cover, visible[1])
+            self.overlay_hidden = hidden
             self.last = layers
-            status = planes.layer_status(*layers)
+            status = planes.layer_status(*visible)
             if status != self.layers:
                 self.layers = status
                 self.inputs.record(status)

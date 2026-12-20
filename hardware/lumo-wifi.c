@@ -209,7 +209,7 @@ static void wifi_data(USBDevice *dev, USBPacket *p)
                 w->head = (w->head + 1) % SX7_WIFI_EVENTS;
                 w->count--;
             }
-            if (pending || (w->associated && sx7_dequeue(&w->link->to_device, &pkt))) {
+            if (pending || sx7_wifi_receive(w, &pkt)) {
                 if (pkt.size + 4u > p->iov.size) {
                     w->link->missed++;
                     p->status = USB_RET_BABBLE;
@@ -269,6 +269,7 @@ static void wifi_reset(USBDevice *dev)
     SX7Net *link = w->link;
     memset(w, 0, sizeof(*w));
     w->link = link;
+    sx7_drain(&link->to_device);
     link->bluetooth.configured = 0;
     sx7_bt_reset(&SX7_WIFI(dev)->bt, &link->bluetooth);
     link->associated = 0;

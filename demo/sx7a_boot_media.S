@@ -227,6 +227,16 @@ capture:
     lbu     $11, 0x15f($18)
     sb      $11, 141($8)
 publish:
+    /* Count the first complete packet after a loss or channel change.
+     * The ARM can be busy on I²C for the whole loss interval. Publish
+     * the generation before the ready byte, even on a same-mode relock. */
+    lbu     $11, 77($8)
+    bnez    $11, captured
+    nop
+    lbu     $11, 78($8)
+    addiu   $11, $11, 1
+    sb      $11, 78($8)
+captured:
     lw      $11, 80($8)
     addiu   $11, $11, 1
     sw      $11, 80($8)
@@ -348,8 +358,6 @@ next:
     bnez    $21, next
     addiu   $20, $20, 8
     sw      $15, 0x208($8)
-    sync
-    sw      $10, 0x200($8)        /* publish only a complete loop */
     addiu   $11, $zero, 1
     sw      $11, 0x1014($17)       /* pace the diagnostic at the new rate */
 acknowledge:
@@ -357,6 +365,10 @@ acknowledge:
     lw      $11, 0x204($8)
     addiu   $11, $11, 1
     sw      $11, 0x204($8)
+    lw      $12, 0x208($8)
+    movz    $10, $zero, $12       /* no loop for an unrecognized format */
+    sync
+    sw      $10, 0x200($8)        /* publish after samples, Cause and count */
     sync
     sw      $zero, 0x4038($16)
 finish:

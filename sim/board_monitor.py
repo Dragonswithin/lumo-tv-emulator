@@ -6,14 +6,15 @@ import os
 import struct
 from typing import NamedTuple
 
-from . import sx7b_display as planes
+from . import pcm, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ, PANEL
 
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
           "display": "Display timing", "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
-          "amp": "Amplifier", "i2c": "I²C devices", "network": "Network"}
+          "amp": "Amplifier", "i2c": "I²C devices", "network": "Network",
+          "limits": "Model limits"}
 
 
 class BootReport(NamedTuple):
@@ -26,6 +27,15 @@ def snapshot(data, usb, elapsed_ns, divisor):
     """Keep only formatted counter readings, never guest buffers, files or input events."""
     return BootReport(elapsed_ns / 1e9, divisor,
                       {topic: tuple(describe(topic, data, usb)) for topic in TOPICS})
+
+
+class ConverterActivity(NamedTuple):
+    main_requests: int
+    hdmi5_requests: int
+    watchdog_queries: int
+    placeholders: int
+    timing_reads: int
+    signal_reads: int
 
 
 class PanelActivity(NamedTuple):
@@ -44,6 +54,7 @@ class PanelActivity(NamedTuple):
     cover: int
     reads: int
     writes: int
+    activity: ConverterActivity | None = None
 
     @property
     def cover_name(self):
@@ -60,63 +71,115 @@ def panel_activity(video, link):
     # frcx_report() and the C52 panel bus. Omit the converter command table.
     layers = os.pread(video, 20, 0)
     converter = os.pread(video, 32, planes.FRCX_COUNT)
+    summary = os.pread(video, 28, planes.FRCX_SCREEN + 4)
+    activity = None
+    if len(summary) == 28 and summary[:4] == b"FRC1":
+        activity = ConverterActivity(*struct.unpack_from("<6I", summary, 4))
     bus = os.pread(link, 8, PANEL)
     if len(layers) != 20 or len(converter) != 32 or len(bus) != 8:
         raise ValueError("Incomplete panel observations")
     first, second, *spi = struct.unpack("<5I", layers)
     return PanelActivity(first & 3, second & 3, *spi, *struct.unpack("<8I", converter),
-                         *struct.unpack("=2I", bus))
+                         *struct.unpack("=2I", bus), activity)
+
+
+def _watchdog_period(label, count, first):
+    noun = "request" if count == 1 else "requests"
+    lines = [f"{label:<14}{count:,} watchdog {noun}"]
+    if count:
+        lines.append(f"First request {first / CLOCK_HZ:,.3f} s")
+    return lines
 
 
 def _controller(data):
     stats = data["controller"]
     stops, restarts = data["power"]
     ticks = data["sockets"]["controller_ticks"]
-    return ["C52 controller",
-            f"Uploaded      {stats.loaded:,} B",
-            f'Released      {"Yes" if stats.released else "No"}',
-            f"Clock         {ticks / CLOCK_HZ:,.2f} s",
-            f"Instructions  {stats.instructions:,}",
-            f"ADC samples   {stats.adc_samples:,}",
-            "", "Main board",
-            f"Stops         {stops:,}",
-            f"Restarts      {restarts:,}",
-            f'Watchdog req. {data["watchdog_requests"]:,}',
-            "", "Mailbox signals",
-            f"ARM requests  {stats.requests:,}",
-            f"ARM acks      {stats.acknowledgements:,}",
-            f"C52 replies   {stats.responses:,}",
-            f"C52 IRQs      {stats.interrupts:,}"]
+    lines = ["C52 controller",
+             f"Uploaded      {stats.loaded:,} B",
+             f'Released      {"Yes" if stats.released else "No"}',
+             f"Clock         {ticks / CLOCK_HZ:,.2f} s",
+             f"Instructions  {stats.instructions:,}",
+             f"ADC samples   {stats.adc_samples:,}",
+             "", "Main board",
+             f"Stops         {stops:,}",
+             f"Restarts      {restarts:,}",
+             f'Watchdog req. {data["watchdog_requests"]:,}']
+    if trace := data.get("power_trace"):
+        if trace.signal:
+            lines.extend([f"Stop signal   {trace.edge}", f"Stopped at    {trace.stopped_at / CLOCK_HZ:,.3f} s"])
+            if trace.requests:
+                lines += _watchdog_period("Stopped boot", trace.requests.stopped, trace.requests.first_before_stop)
+            if 0 < trace.watchdog_before_stop <= trace.stopped_at:
+                gap = (trace.stopped_at - trace.watchdog_before_stop) / CLOCK_HZ
+                lines.append(f"Request to stop {gap:,.3f} s")
+        if trace.started_at:
+            lines.append(f"Restarted at  {trace.started_at / CLOCK_HZ:,.3f} s")
+        if trace.requests and stops == restarts:
+            lines += _watchdog_period("Running boot", trace.requests.current, trace.requests.first_at)
+        if trace.watchdog_at:
+            lines.append(f"Last request  {trace.watchdog_at / CLOCK_HZ:,.3f} s")
+    lines += ["", "Mailbox signals",
+              f"ARM requests  {stats.requests:,}",
+              f"ARM acks      {stats.acknowledgements:,}",
+              f"C52 replies   {stats.responses:,}",
+              f"C52 IRQs      {stats.interrupts:,}"]
+    return lines
 
 
-def _panel(panel, sockets):
+def _panel(panel, sockets, controls=None, gates=None):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
     overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
     wire = sockets["cables"]
     route = {"main": "Receiver", "converter": "HDMI 5"}.get(wire.get("route"), "—")
     active = wire.get("active")
-    return [f'Blanked       {"Yes" if sockets["screen_off"] else "No"}',
-            f"Primary       {primary}",
-            f"Overlay       {overlay}",
-            f"Input path    {route}",
-            f'HDMI routed   {active or "—"}',
-            f"Video cover   {panel.cover_name}",
-            f"Cover count   {panel.cover >> 8:,}",
-            "", "Panel converter",
-            f"Commands      {panel.commands:,}",
-            f"Echoes        {panel.echoes:,}",
-            f"Status reads  {panel.status_reads:,}",
-            f"Reply bytes   {panel.reply_bytes:,}",
-            f"Malformed     {panel.malformed:,}",
-            f"Rejected      {panel.rejected:,}",
-            f"Untracked     {panel.untracked:,}",
-            "", "C52 panel bus",
-            f"Reads         {panel.reads:,}",
-            f"Writes        {panel.writes:,}",
-            "", "Dimming SPI",
-            f"Transfers     {panel.transfers:,}",
-            f"Bytes         {panel.spi_bytes:,}",
-            f"Ignored       {panel.ignored:,}"]
+    lines = [f'Blanked       {"Yes" if sockets["screen_off"] else "No"}',
+             f"Primary       {primary}",
+             f"Overlay       {overlay}",
+             f"Input path    {route}",
+             f'HDMI routed   {active or "—"}',
+             f"Video cover   {panel.cover_name}",
+             f"Cover count   {panel.cover >> 8:,}"]
+    if controls is not None:
+        for name, index, state in (("Primary", 0 if controls.direct else 2, controls.primary),
+                                   ("Overlay", 1, controls.overlay)):
+            lines.extend(["", f"{name} · plane {index}",
+                          f"Global/local  {int(state.global_on)} / {int(state.local_on)}",
+                          f"Source select {state.source}",
+                          f"Alpha blend   {state.alpha}",
+                          f"Opacity override {state.override}"])
+    if gates:
+        lines.extend(["", "Overlay writes", "CPU       Global/local · Both on/off"])
+        for cpu, row in gates.items():
+            lines.append(f"{cpu:<10}{row.global_writes:,} / {row.local_writes:,} · "
+                         f"{row.both_on:,} / {row.both_off:,}")
+        lines.append("With full overlay latched")
+        for cpu, row in gates.items():
+            lines.append(f"{cpu:<10}{row.full_global:,} / {row.full_local:,} · "
+                         f"{row.full_on:,} / {row.full_off:,}")
+    lines += ["", "Panel converter",
+              f"Commands      {panel.commands:,}",
+              f"Echoes        {panel.echoes:,}",
+              f"Status reads  {panel.status_reads:,}",
+              f"Reply bytes   {panel.reply_bytes:,}",
+              f"Malformed     {panel.malformed:,}",
+              f"Rejected      {panel.rejected:,}",
+              f"Untracked     {panel.untracked:,}"]
+    if activity := panel.activity:
+        lines.extend([f"Placeholders  {activity.placeholders:,}",
+                      f"Watchdog polls {activity.watchdog_queries:,}",
+                      f"Main requests {activity.main_requests:,}",
+                      f"HDMI 5 requests {activity.hdmi5_requests:,}",
+                      f"Timing reads  {activity.timing_reads:,}",
+                      f"Signal reads  {activity.signal_reads:,}"])
+    lines += ["", "C52 panel bus",
+              f"Reads         {panel.reads:,}",
+              f"Writes        {panel.writes:,}",
+              "", "Dimming SPI",
+              f"Transfers     {panel.transfers:,}",
+              f"Bytes         {panel.spi_bytes:,}",
+              f"Ignored       {panel.ignored:,}"]
+    return lines
 
 # lumo-media-stats.h. Each counter has one writer. Never read the live
 # register file, where a read can claim a semaphore or consume a reply.
@@ -193,6 +256,16 @@ def _time(ms):
     return f"{ms / 1000:.3f} s" if ms else "—"
 
 
+def _locks(bits):
+    main = bits & 15
+    ports = []
+    if 1 <= main <= 4:
+        ports.append(f"{main} " + ("read" if bits & 16 else "locked"))
+    if bits & 32:
+        ports.append("5 " + ("read" if bits & 64 else "locked"))
+    return ", ".join(ports) or "None"
+
+
 def _display(frame):
     irq = frame.irq
     if not frame.boundaries and not irq.enables and not frame.panel.boundaries:
@@ -214,7 +287,35 @@ def _display(frame):
     if irq.disables or frame.first_ms:
         lines.extend([f"First mask     {_time(irq.disable_ms)}",
                       f"Primary flip   {_time(frame.first_ms)}",
-                      f"First unmask   {_time(irq.resume_ms)}"])
+                      f"First unmask   {_time(irq.resume_ms)}",
+                      f"Masked pulses  {irq.disabled_pulses}",
+                      f"First CPU ack  {_time(irq.first_ack_ms)}",
+                      f"Post-mask ack  {_time(irq.resume_ack_ms)}"])
+        if (delay := irq.unmask_to_ack_ns) is not None:
+            lines.extend([f"Unmask to ack  {delay / 1000:,.3f} µs",
+                          f"New IRQ rises  {irq.rises_to_ack} before ack"])
+        elif irq.resume_ms and irq.resume_ack_ms >= irq.resume_ms:
+            lines.append(f"Unmask to ack  {irq.resume_ack_ms - irq.resume_ms} ms")
+    if start := frame.interval:
+        lines.extend(["", "First masked interval",
+                      f"ARM duration   {start.duration_ns / 1e6:,.3f} ms",
+                      f"Mixer edges    {start.boundaries:,}",
+                      f"Mixer skipped  {start.skipped:,}",
+                      f"Still pending  {start.pending:,}",
+                      f"Panel edges    {start.panel_edges:,}",
+                      f"Panel skipped  {start.panel_skipped:,}",
+                      f"Still latched  {start.panel_latched:,}",
+                      f"Panel clears   {start.panel_cleared:,}",
+                      f"HDMI at mask   {_locks(start.before)}",
+                      f"At unmask      {_locks(start.after)}"])
+        if start.receivers is not None and irq.disabled_pulses:
+            lines.extend(["", "Masked IRQ samples", f"Pulses         {irq.disabled_pulses:,}"])
+            if any(locked for locked, _ in start.receivers):
+                lines.append("Input       Lock / matching read")
+                lines.extend(f"HDMI {port}      {locked:,} / {matched:,}"
+                             for port, (locked, matched) in enumerate(start.receivers, 1) if locked)
+            else:
+                lines.append("No lock at sampled pulses")
     return lines
 
 
@@ -235,6 +336,19 @@ def _capture(data):
         if lines:
             lines.append("")
         lines.extend(_input(data, port, report))
+        if port == routed and wire.get("audio_modes", [0] * 5)[port - 1]:
+            amp = data["sockets"].get("amplifier")
+            levels = pcm.levels(amp)
+            if levels:
+                left, right = levels[0]
+                channels = "L + R" if left and right else "L" if left else "R"
+                lines.append(f"Amp enabled  {channels}")
+            else:
+                lines.append("Amp inactive · See Amplifier" if amp else "Waiting for amplifier")
+            if av := data.get("media", {}).get("av"):
+                lines.append(f"AV replies   {sum(row[2] for row in av.ports):,} · all ports")
+            if "tone" not in data:
+                lines.append("Guest PCM output unverified")
         if tone and tone.port == port == routed:
             if tone.interrupts:
                 lines.append(f"AV messages  {tone.interrupts}")
@@ -263,6 +377,10 @@ def _input(data, port, report):
         lines.append("Clock locked · awaiting read")
     if selected and sockets.get("screen_off"):
         lines.append("Screen off")
+    if devices := wire.get("devices"):
+        if signal := signals.SOURCES[port - 1].get(devices[port - 1]):
+            profiles = wire.get("profiles")
+            lines.extend(signal.link_report(profiles[port - 1] if profiles else None))
     if timing := report.get("cadence"):
         lines.extend([f'Input rate   {timing["hz"]:.3f} Hz',
                       f'Edges        {timing["edges"]}',
@@ -272,6 +390,10 @@ def _input(data, port, report):
                           f'IRQ cleared  {timing["ack"]}'])
     else:
         lines.append("Waiting for input timing")
+    mode = wire.get("audio_modes", [0] * 5)[port - 1]
+    if mode:
+        rate, depth = cables.PCM[mode - 1]
+        lines.append(f"PCM source   {rate / 1000:g} kHz · {depth} bit")
     if port == 5:
         status = wire.get("converter_status") or {}
         if status.get("status_read"):
@@ -286,8 +408,17 @@ def _input(data, port, report):
         audio = wire.get("audio")
         if audio and audio["port"] == port:
             lines.append(f'PCM {audio["rate"] / 1000:g} kHz · {audio["depth"]} bit')
-            complete = all(audio[k] for k in ("valid", "packet_read", "clock_read", "rate_read", "detector_read"))
-            lines.append("Audio data read" if complete else "Audio read incomplete")
+            missing = [label for key, label in pcm.RECEIVER_READS if not audio[key]]
+            if not audio["valid"]:
+                lines.append("Invalid PCM report")
+            if missing:
+                lines.append("Awaiting " + ", ".join(missing))
+            elif audio["valid"]:
+                lines.append("Audio data read")
+            if "frames" in audio:
+                lines.append(f'Input clock  {audio["frames"]:,} frames')
+        elif mode:
+            lines.append("Awaiting PCM report")
     return lines
 
 
@@ -348,6 +479,8 @@ def _graphics(gpu):
              f'General shader {gpu["programs"]}',
              f'Rejected       {sum(gpu["rejected"].values())}']
     lines.extend(f"  {key:<13}{n}" for key, n in gpu["rejected"].items())
+    if gpu.get("blits") or gpu.get("blit_rejections"):
+        lines.extend([f'2D completed   {gpu["blits"]}', f'2D rejected    {gpu["blit_rejections"]}'])
     return lines
 
 
@@ -388,9 +521,25 @@ def _storage(data, usb):
                       f"Bytes written  {io.written_bytes:,}",
                       f"Read errors    {io.read_errors:,}",
                       f"Write errors   {io.write_errors:,}"])
-    lines.append("USB · read only")
+    lines.append("USB · read only · last sample")
     for i, (kind, reads) in enumerate(zip(usb, data["usb_reads"], strict=True), 1):
         lines.append(f"USB {i}  " + ("Disconnected" if kind == "empty" else f"{kind} · {reads:,} reads"))
+        if kind != "empty" and "usb_stats" in data:
+            stats = data["usb_stats"][i - 1]
+            if stats is None:
+                lines[-1] = f"USB {i}  {kind} · awaiting counters"
+            else:
+                lines.append(f"  {stats.bytes_read:,} bytes · read errors {stats.errors:,}")
+        if (reports := data.get("usb_transfers")) and (received := reports[i - 1]):
+            labels = ("Payload", "Selector") if kind == "update" else ("Chart", "Text")
+            lines.extend([f"  This insertion · {received.commands:,} read commands",
+                          f"  MBR {received.mbr:,} B · root {received.directory:,} B",
+                          f"  {labels[0]} {received.first:,} B · prefix {received.first_prefix:,} B",
+                          f"  {labels[1]} {received.second:,} B · prefix {received.second_prefix:,} B"])
+            if received.unique is not None:
+                first, second = received.unique
+                lines.extend([f"  Distinct {labels[0].lower()} bytes {first:,}",
+                              f"  Distinct {labels[1].lower()} bytes {second:,}"])
     return lines
 
 
@@ -411,7 +560,23 @@ def _network(net):
     return lines
 
 
+def _limits(data):
+    """Record the virtual plugs separately from unsupported signal paths."""
+    lines = ["Cable state only"]
+    for name, label in cables.passive_plugs(data["sockets"]["cables"]):
+        lines.extend([name, f'  {label or "Disconnected"}'])
+    lines.extend(["", "Signal limits", "No analog or optical stream", "HDMI charts use 8-bit SDR",
+                  "No stock speaker output"])
+    if "test" not in data:
+        lines.extend(["", "Outside boot verification", "Transport demultiplexing",
+                      "Converter flash programming", "DRM and secure-world behavior",
+                      "Recovery on a physical TV"])
+    return lines
+
+
 def describe(topic, data, usb):
+    if topic == "limits":
+        return _limits(data)
     if topic == "controller":
         return _controller(data)
     if topic == "storage":
@@ -423,7 +588,8 @@ def describe(topic, data, usb):
     if topic == "panel":
         if data.get("standby"):
             return ["Standby · panel off"]
-        return _panel(data["panel"], data["sockets"])
+        return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
+                      data.get("gate_activity"))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":
