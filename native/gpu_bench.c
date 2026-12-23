@@ -10,6 +10,7 @@
 #define LUMO_SX7B_DRAW 1
 #define LUMO_SX7A_488 1
 #include "../hardware/lumo-raster.h"
+#include "../hardware/lumo-writeback.h"
 #include "../hardware/lumo-2d.h"
 
 enum { WIDTH = 1920, HEIGHT = 1080, ROOT = 4096, TABLE = 8192, STREAM = 65536, PP_STREAM = 0x40000,
@@ -131,11 +132,11 @@ enum MenuCase { OPAQUE, TRANSLUCENT, STRIP };
 
 /* Rebuild the source and destination outside the measurement so every
  * pass blends the same pixels. The strip uses the stock command geometry
- * and a synthetic 192 x 108 tile just beyond the two scanout pages. */
+ * and a synthetic 192 x 108 tile just beyond the two full pages. */
 static void menu(const char *name, uint32_t mode, enum MenuCase scene, uint32_t expected)
 {
     const unsigned count = WIDTH * HEIGHT;
-    uint32_t base = SURFACE_BASE / 16, second = base + count / 4;
+    uint32_t base = SURFACE_ORIGIN / 16, second = base + count / 4;
     unsigned bounds = ((WIDTH - 1) << 16) | (HEIGHT - 1);
     uint32_t regs[64] = {
         [0x24/4] = 0xa8000071, [0x28/4] = 0xcc000000, [0x2c/4] = mode,

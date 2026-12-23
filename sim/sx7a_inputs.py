@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The side panel with virtual ports, board readings and bench checks.
+
+`Inputs` changes cables, test sources, USB drives and the light level of
+one running board, and shows what sim/board_monitor.py makes of its
+readings. sim/desktop.py owns the panel and calls `update_state` with a
+fresh `Machine.observe()`, so nothing here reads the board on its own.
+`EventHistory` keeps the last 64 changes that sim/events.py reports. All
+of it belongs to the Qt thread.
+"""
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QPlainTextEdit, QScrollArea, QSizePolicy, QSlider,
+                               QStackedWidget, QWidget)
+
+from . import board_monitor, events, light, sx7a_cables as cables
+from .stereo import StereoTest
+from .sx7a_devices import Checks, Source
+from .sx7a_widgets import Choice, button, frame, label, layout, restyle, speed_label
+
+
+class EventHistory(QPlainTextEdit):
+    """Follow new events unless the reader has scrolled up."""
+
+    def __init__(self):
+        super().__init__()
+        self.saved_top = None
+        self.setReadOnly(True)
+        self.setAccessibleName("Recent hardware events")
+        self.setToolTip("Last 64 changes. CPU sessions use the C52 clock at observation. "
+                        "Start precedes its first tick. A cold boot restarts this clock. "
+                        "The hardware bench uses bench seconds.")
+        self.setMaximumBlockCount(64)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        self.setMinimumHeight(98)
+
+    def resizeEvent(self, event):
+        bar = self.verticalScrollBar()
+        follow = bar.value() == bar.maximum()
+        super().resizeEvent(event)
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def hideEvent(self, event):
+        # Qt scrolls to the last appended line on show, even when the
+        # reader had scrolled back before switching tabs. A cursor tracks
+        # the same event as older blocks roll off the front of the log.
+        bar = self.verticalScrollBar()
+        self.saved_top = None
+        if bar.value() < bar.maximum():
+            block = self.firstVisibleBlock()
+            self.saved_top = QTextCursor(block), bar.value() - block.firstLineNumber()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        bar = self.verticalScrollBar()
+        if self.saved_top is None:
+            bar.setValue(bar.maximum())
+        else:
+            cursor, offset = self.saved_top
+            bar.setValue(cursor.block().firstLineNumber() + offset)
+            self.saved_top = None
+
+
+class Inputs(QFrame):
+    def __init__(self, board):
+        super().__init__()
+        self.board = board
+        self.setObjectName("side")
+        self.setFixedWidth(269)
+        root = layout(self, margins=(9, 10, 9, 8), gap=6)
+        tabs = frame("tabs")
+        tab_row = layout(tabs, True, margins=(3, 3, 3, 3), gap=3)
+        self.sections = QButtonGroup(self)
+        self.pages = QStackedWidget()
+        root.addWidget(tabs)
+        root.addWidget(self.pages, 1)
+        self.sections.idClicked.connect(self.pages.setCurrentIndex)
+        box = self.section(tab_row, "Ports")
+        self.sections.button(0).setChecked(True)
+        box.addWidget(label("VIDEO & AUDIO", "category"))
+        self.port = Choice("Connector", {i: p.name for i, p in enumerate(cables.SOCKETS)})
+        self.plug = Choice("Attached device", {})
+        box.addWidget(self.port)
+        box.addWidget(self.plug)
+        self.sources = QStackedWidget()
+        for i in range(5):
+            source = Source(i)
+            if board.cables.devices[i] > 1:
+                source.select(board.cables.devices[i])
+            source.audio.setCurrentIndex(source.audio.findData(board.cables.audio[i]))
+            source.changed.connect(lambda i=i: self.set_device(i, self.source(i).word))
+            source.audio_changed.connect(lambda i=i: self.audio(i))
+            self.sources.addWidget(source)
+        box.addWidget(self.sources)
+        self.route = button("Select HDMI 1", "input")
+        self.route.setToolTip("Send a discrete infrared input key")
+        self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
+        box.addWidget(self.route)
+        self.stereo = StereoTest()
+        box.addWidget(self.stereo)
+        self.info = label("", "muted")
+        self.info.setWordWrap(True)
+        box.addWidget(self.info)
+        self.usb_controls = []
+        if not board.driver:
+            box.addWidget(label("USB  ·  READ ONLY", "category"))
+            for i in range(len(board.usb.buses)):
+                row = layout(None, True, gap=7)
+                row.addWidget(label(f"USB {i+1}", "socket"))
+                control = Choice(f"USB {i+1}", {})
+                control.activated.connect(lambda _, i=i: self.set_usb(i))
+                self.usb_controls.append(control)
+                row.addWidget(control, 1)
+                box.addLayout(row)
+            self.usb_note = label("", "status")
+            self.usb_note.setWordWrap(True)
+            box.addWidget(self.usb_note)
+            self.refresh_usb()
+        box.addStretch(1)
+        box = self.section(tab_row, "Board")
+        box.addWidget(label("BOARD MONITOR", "category"))
+        topics = board_monitor.TOPICS
+        if board.driver:
+            topics = {key: topics[key] for key in ("overview", "capture", "amp", "limits")}
+        self.topic = Choice("Board monitor", topics)
+        box.addWidget(self.topic)
+        self.period = frame("tabs")
+        periods = layout(self.period, True, margins=(3, 3, 3, 3), gap=3)
+        self.live = button("Live", role="tab")
+        self.previous = button("Last boot", role="tab")
+        for choice in (self.live, self.previous):
+            choice.setCheckable(True)
+            choice.setAutoExclusive(True)
+            periods.addWidget(choice, 1)
+        self.live.setChecked(True)
+        self.previous.setToolTip("Readings at the last main board power loss in this session.")
+        self.period.hide()
+        box.addWidget(self.period)
+        self.observations = None
+        self.ambient = QFrame()
+        controls = layout(self.ambient, gap=6)
+        controls.addWidget(label("AMBIENT LIGHT", "category"))
+        box.addWidget(self.ambient)
+        self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
+        self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
+        self.sensor.setEnabled(board.driver)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, light.LIGHT_MAX)
+        self.slider.setValue((light.light_status(board.video) or {"level": 512})["level"])
+        self.slider.setAccessibleName("Ambient light level")
+        self.readout = label("", "muted")
+        controls.addWidget(self.sensor)
+        controls.addWidget(self.slider)
+        controls.addWidget(self.readout)
+        self.sensor.setVisible(board.driver)
+        self.slider.valueChanged.connect(self.light_changed)
+        self.sensor.currentIndexChanged.connect(self.light_changed)
+        self.light_changed()
+        self.probes = label("", "clock")
+        self.probes.setWordWrap(True)
+        box.addWidget(self.probes)
+        self.topic.currentIndexChanged.connect(self.show_probes)
+        self.previous.toggled.connect(self.show_probes)
+        box.addWidget(label("RECENT EVENTS", "category"))
+        self.changes = events.Changes()
+        self.history = EventHistory()
+        box.addWidget(self.history, 1)
+        self.checks = Checks(board.driver)
+        self.section(tab_row, "Checks").addWidget(self.checks, 1)
+        self.port.currentIndexChanged.connect(self.change_port)
+        self.plug.currentIndexChanged.connect(self.change_plug)
+        self.change_port()
+
+    def section(self, row, name):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        scroll.setWidget(content)
+        tab = button(name, role="tab")
+        tab.setCheckable(True)
+        self.sections.addButton(tab, self.pages.addWidget(scroll))
+        row.addWidget(tab, 1)
+        return layout(content, margins=(3, 0, 5, 6), gap=8)
+
+    def source(self, index):
+        return self.sources.widget(index)
+
+    def refresh_usb(self):
+        for i, control in enumerate(self.usb_controls):
+            control.clear()
+            for kind, name in self.board.usb.options(i).items():
+                control.addItem(name, kind)
+            control.setCurrentIndex(control.findData(self.board.usb.selected[i]))
+
+    def set_usb(self, index):
+        try:
+            self.board.usb.set_port(index, self.usb_controls[index].currentData())
+            self.usb_note.clear()
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.usb_note.setText(str(exc))
+        self.refresh_usb()
+
+    def change_port(self):
+        self.stereo.stop()
+        i = self.port.currentIndex()
+        if i < len(cables.HDMI) and not self.checks.results:
+            self.checks.port.setCurrentIndex(i)
+        self.plug.blockSignals(True)
+        self.plug.clear()
+        self.plug.addItem("Disconnected", 0)
+        for j, title in enumerate(cables.SOCKETS[i].devices, 1):
+            self.plug.addItem(title, j)
+        if i < 5:
+            self.plug.addItem("Test pattern", 2)
+            self.plug.addItem("Moving pattern", 3)
+            self.sources.setCurrentIndex(i)
+            self.route.setText(f"Select HDMI {i + 1}")
+        current = self.board.cables.devices[i]
+        if i < 5 and current > 1:
+            current = 3 if self.board.monitor.moving & (1 << i) else 2
+        self.plug.setCurrentIndex(self.plug.findData(current))
+        self.plug.blockSignals(False)
+        self.refresh()
+
+    def refresh(self):
+        i = self.port.currentIndex()
+        diagnostic = i < 5 and (self.board.demo or self.board.driver)
+        pattern = i < 5 and self.plug.currentData() in (2, 3)
+        show = diagnostic and pattern and bool(self.board.cables.audio[i])
+        self.stereo.setVisible(show)
+        self.info.setVisible(not show)
+        self.sources.setVisible(pattern)
+        self.route.setVisible(i < 5)
+        restyle(self.plug, "connected", bool(self.plug.currentData()))
+        if i >= 5:
+            self.info.setText("Cable state only. Analog and optical waveforms are still unimplemented.")
+        elif self.plug.currentData() == 1:
+            self.info.setText("5 V presence only. Select Test pattern for a video signal.")
+        elif pattern:
+            self.info.setText("Choose an audio format to enable the stereo test." if diagnostic else
+                              "SDR chart with an optional test tone. Select the input to view it.")
+        else:
+            self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
+
+    def change_plug(self):
+        i = self.port.currentIndex()
+        kind = self.plug.currentData()
+        if i < 5:
+            self.board.monitor.motion(i, kind == 3)
+        device = self.source(i).word if i < 5 and kind in (2, 3) else kind
+        if self.board.cables.devices[i] != device:
+            self.set_device(i, device)
+        self.refresh()
+
+    def set_device(self, i, device):
+        self.stereo.stop()
+        self.board.cables.connect(self.board.video, cables.packet(i, device))
+
+    def audio(self, i):
+        self.stereo.stop()
+        mode = self.source(i).audio.currentData()
+        self.board.cables.connect(self.board.video, cables.audio_packet(i, mode))
+        self.refresh()
+
+    def light_changed(self):
+        attached = bool(self.sensor.currentData())
+        self.slider.setVisible(attached)
+        light.set_light(self.board.video, self.slider.value() if attached else None)
+
+    def update_state(self, data):
+        sockets = data["sockets"]
+        ports = sockets["cables"]
+        i = self.port.currentIndex()
+        self.route.setEnabled(self.board.remote.ready)
+        if not self.stereo.isHidden():
+            self.stereo.update_state(self.board, data, i + 1)
+        if i < 5 and self.sources.isVisible():
+            self.source(i).report(ports.get("profiles", [None] * 5)[i],
+                                  ports.get("converter_status" if i == 4 else "audio"))
+        raw = sockets["light"]
+        if raw is None:
+            note = "No sensor attached" if self.board.driver else "Attach on the bench before boot."
+        else:
+            samples = raw["samples"]
+            note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
+        self.readout.setText(note)
+        self.observations = data
+        self.show_probes()
+        if changes := self.changes.sample(self.board, data):
+            self.record(*changes)
+
+    def show_probes(self):
+        if self.observations is not None:
+            topic = self.topic.currentData()
+            last = None if self.board.driver else self.board.last_boot
+            self.period.setVisible(last is not None)
+            review = last is not None and self.previous.isChecked()
+            self.ambient.setVisible(topic == "overview" and not review)
+            if review:
+                rate = speed_label(last.divisor)
+                stop = (f"C52 stop      {last.stop_seconds:,.3f} s"
+                        if last.stop_seconds is not None else "C52 stop time unavailable")
+                lines = [stop, f"Scaled host   {last.seconds:,.1f} s  ·  {rate}", "", *last.topics[topic]]
+            else:
+                usb = () if self.board.driver else self.board.usb.selected
+                lines = board_monitor.describe(topic, self.observations, usb)
+            self.probes.setText("\n".join(lines))
+
+    def record(self, *changes):
+        stamp = events.timestamp(self.board)
+        self.history.appendPlainText("\n".join(f"{stamp}  {msg}" for msg in changes))

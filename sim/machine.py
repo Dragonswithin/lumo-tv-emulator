@@ -14,7 +14,8 @@ import shutil
 import tempfile
 import time
 
-from . import board_monitor, firmware, light, media, network, process, profile, qmp, sx7_controller as controller, usb
+from . import board_counters, board_monitor, decoder, firmware, light, media, network, process, profile, qmp
+from . import sx7_controller as controller, usb
 from . import sx7a_mixer, sx7a_timing as timing
 from .board import Board
 from .engines import PROGRAMS, load as engines
@@ -124,9 +125,12 @@ class Machine(Board):
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
+        if (video := decoder.build()):  # optional, see sim/decoder.py
+            self.programs["avd-engine"] = video
         self.card = copy_card(stack, path, model=model, progress=copy_progress)
         self.usb = usb.Ports(stack, model, update, update_progress)
         super().__init__(stack, connections, level, model=model)
+        self.picture = decoder.Picture(self.disk(decoder.Picture.NAME, decoder.Picture.MIB))
         self.ram = self.disk("sx7ram", process.RAM_MIB)
         self.scanout_pages = stack.enter_context(scanout_map(self.ram))
         self.lan = self.disk("sx7lan", 1)
@@ -218,6 +222,9 @@ class Machine(Board):
         self.standby = False
 
     def start_media(self):
+        if "avd-engine" in self.programs:
+            shared = [self.ram, self.video, self.picture.fd, self.bus]
+            self.launch("decoder", "avd-engine", [str(fd) for fd in shared], shared)
         for name in ("display", "av"):
             args = [*process.common(single_thread=True), *process.shared("sx7io", self.bus, process.BUS_MIB),
                     *process.shared("sx7ram", self.ram, process.RAM_MIB),
@@ -319,7 +326,7 @@ class Machine(Board):
             self.power = (0, 0)
             if clock_divisor != previous:
                 # Rebase at the handoff. Applying the new rate to earlier
-                # boots would jump the event timeline and IR timeouts.
+                # boots would jump the session counter and IR timeouts.
                 now = time.monotonic_ns()
                 elapsed = (now - self.started) // previous
                 self.started = now - elapsed * clock_divisor
@@ -331,9 +338,11 @@ class Machine(Board):
                                 ("sx7ram", self.ram, process.RAM_MIB),
                                 ("sx7video", self.video, 1), ("sx7lan", self.lan, 1),
                                 ("sx7wifi", self.wifi, 1),
-                                (self.monitor.NAME, self.monitor.fd, self.monitor.MIB)):
+                                (self.monitor.NAME, self.monitor.fd, self.monitor.MIB),
+                                (self.picture.NAME, self.picture.fd, self.picture.MIB)):
             media.erase(fd, label, size * profile.MIB)
         self.cables.publish(self.video)
+        self.monitor.restore_motion()
         light.set_light(self.video, sensor["level"] if sensor else None)
 
     def cycle(self):
@@ -345,8 +354,9 @@ class Machine(Board):
             # The CPU-owned pages are now stable. Read them before the
             # reset, even if a wake also arrived during this poll interval.
             self.last_boot = board_monitor.snapshot(self.observe(), self.usb.selected,
-                                                    self.elapsed_ns, self.clock_divisor)
-            for name in ("arm", "display", "av"):
+                                                    self.elapsed_ns, self.clock_divisor,
+                                                    previous_stops=self.power[0])
+            for name in ("arm", "display", "av", "decoder"):
                 self.tasks.pop(name, None)
             self.display = False
             self.standby = True
@@ -363,12 +373,12 @@ class Machine(Board):
         data = super().observe()
         data["standby"] = self.standby
         data["graphics"] = graphics_activity(self.video)
-        data["timing"] = timing.read(self.video)
-        data["media"] = board_monitor.media_activity(self.video)
-        data["panel"] = board_monitor.panel_activity(self.video, self.link)
+        data["timing"] = timing.read(self.video, self.bus)
+        data["media"] = board_counters.media_activity(self.video)
+        data["panel"] = board_counters.panel_activity(self.video, self.link)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)
         data["gate_activity"] = sx7a_mixer.gate_activity(self.video)
-        data["missing_i2c"] = board_monitor.missing_starts(self.video)
+        data["missing_i2c"] = board_counters.missing_starts(self.video)
         rows = self.clocks["arm"].poll_blocks()
         if rows is not None:
             self.card_io = qmp.CardIO.sample(rows)

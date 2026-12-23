@@ -1,17 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Mali-400 MP4 register model for the SX7 bring-up.
+ *
  * The resource offsets/IRQs follow the packaged driver's platform table.
- * Command definitions follow the Linux Lima driver's lima_regs.h. */
+ * Command definitions follow the Linux Lima driver's lima_regs.h.
+ * A start command copies the core's registers into an SX7GpuJob. gpu_job()
+ * draws or writes back from that copy, and gpu_finish() reports the result
+ * in the registers and raises the interrupt. On the M60-D1 the job runs on
+ * the worker thread of lumo-gpu-jobs.h while the ARM goes on. On the SX7B
+ * board, whose passes are small, all of it happens in the register write.
+ * lumo-sx7.c includes the QEMU headers that this file needs. */
 #ifndef LUMO_UTGARD_H
 #define LUMO_UTGARD_H
 
-#include "hw/core/irq.h"
-#include "qemu/log.h"
-#include "system/address-spaces.h"
-
-#include "hw/misc/lumo-tiles.h"
+#include "lumo-writeback.h"
 #ifdef LUMO_SX7A_488
-#include "hw/misc/lumo-raster.h"
+#include "lumo-commands.h"
+#include "lumo-gpu-jobs.h"
+#else
+typedef struct {
+    uint32_t command, root;
+    uint32_t registers[256];
+    bool paging, completed;
+} SX7GpuJob;
 #endif
 
 #define UTGARD_BASE 0xf6020000u
@@ -64,7 +74,9 @@ typedef struct {
     qemu_irq *irq;
     unsigned rejected;
 #ifdef LUMO_SX7A_488
-    SX7Batch queue[SX7_PENDING];
+    SX7GpuJobs jobs;
+    SX7Batch queue[SX7_PENDING];      /* the worker's, like `passes` */
+    uint64_t passes;
 #else
     SX7Pass pass;
 #endif
@@ -162,7 +174,8 @@ static bool gpu_span(void *opaque, uint32_t addr, const uint32_t *src, unsigned 
 }
 #endif
 
-static bool gpu_job(SX7GPU *g, unsigned page, uint32_t cmd)
+/* Run a job. True if the core completes it. Registers stay untouched. */
+static bool gpu_job(SX7GPU *g, unsigned page, const SX7GpuJob *job)
 {
     SX7Memory mem = { .word = gpu_word, .store = gpu_store, .opaque = g,
 #ifdef LUMO_SX7A_488
@@ -173,9 +186,9 @@ static bool gpu_job(SX7GPU *g, unsigned page, uint32_t cmd)
 #endif
     };
     bool pixel = page >= 9;
-    unsigned mmu = pixel ? 4 + (page - 9) / 2 : 3;
-    uint32_t root = g->words[mmu][0];
-    if (!(g->words[mmu][1] & 1)) {
+    uint32_t cmd = job->command, root = job->root;
+    const uint32_t *regs = job->registers;
+    if (!job->paging) {
 #ifdef LUMO_SX7A_488
         return sx7a_gpu_reject(SX7_STAGE_MMU);
 #else
@@ -184,33 +197,40 @@ static bool gpu_job(SX7GPU *g, unsigned page, uint32_t cmd)
 #endif
     }
 #ifdef LUMO_SX7A_488
-    SX7Batch *batch = sx7_batch(&mem, g->queue, root, g->words[pixel ? page - 1 : 0], pixel);
+    SX7Batch *batch = sx7_batch(&mem, g->queue, root, regs, pixel);
+    if (!batch && !pixel && !sx7_batch_room(g->queue)) {
+        sx7_batch_forget(g->queue);
+        batch = sx7_batch(&mem, g->queue, root, regs, false);
+    }
     if (!batch) {
         return sx7a_gpu_reject(SX7_STAGE_BATCH);
     }
     SX7Pass *pass = &batch->pass;
     if (!pixel) {
+        batch->order = ++g->passes;
         batch->raster.count = 0;
         batch->raster.stage = SX7_STAGE_COMMAND;
-        if (cmd == 3 && sx7_primitives(&mem, pass, &batch->raster, root, g->words[0])) {
-            g->words[0][0x80 / 4] = g->words[0][1];
-            g->words[0][0x84 / 4] = g->words[0][3];
+        if (cmd == 3 && sx7_primitives(&mem, pass, &batch->raster, root, regs)) {
             return true;
         }
     } else if (cmd == 64 && batch->raster.count && !pass->pixels &&
-               !sx7_render(&mem, pass, &batch->raster, g->words[page - 1])) {
+               !sx7_render(&mem, pass, &batch->raster, regs)) {
         pass->remaining = 0;
         return sx7a_gpu_reject(SX7_STAGE_RENDER);
     }
 #else
     SX7Pass *pass = &g->pass;
 #endif
-    if (!pixel && cmd == 2 && prepare_tiles(&mem, pass, root, g->words[0])) {
-        g->words[0][0x84 / 4] = g->words[0][3];
+    if (!pixel && cmd == 2 && prepare_tiles(&mem, pass, root, regs)) {
         qemu_log_mask(LOG_UNIMP, "SX7 clear pass %u x %u\n", pass->width, pass->height);
         return true;
     }
-    if (pixel && cmd == 64 && clear_tiles(&mem, pass, root, g->words[page - 1])) {
+#ifdef LUMO_SX7A_488
+    if (!pixel && cmd == 2 && sx7_primitives(&mem, pass, &batch->raster, root, regs)) {
+        return true;
+    }
+#endif
+    if (pixel && cmd == 64 && clear_tiles(&mem, pass, root, regs)) {
 #ifdef LUMO_SX7A_488
         sx7a_gpu_complete(batch);
 #endif
@@ -224,12 +244,12 @@ static bool gpu_job(SX7GPU *g, unsigned page, uint32_t cmd)
             ) {
             if (pass->width == 1 && pass->height == 1) {
                 qatomic_set(&sx7b_observation_page[36], 1);
-            } else if (pass->width == 1920 && pass->height == 1080 && g->words[page - 1][128] == 1) {
+            } else if (pass->width == 1920 && pass->height == 1080 && regs[128] == 1) {
                 qatomic_set(&sx7b_observation_page[37], 1);
             }
         }
 #endif
-        qemu_log_mask(LOG_UNIMP, "SX7 clear PP%u, %u tiles remaining\n", mmu - 4, pass->remaining);
+        qemu_log_mask(LOG_UNIMP, "SX7 clear PP%u, %u tiles remaining\n", (page - 9) / 2, pass->remaining);
         return true;
     }
     pass->remaining = 0;
@@ -240,9 +260,95 @@ static bool gpu_job(SX7GPU *g, unsigned page, uint32_t cmd)
 #endif
 }
 
+static unsigned gpu_raw(unsigned page)
+{
+    return page == 0 ? 0x24 : page >= 3 && page <= 7 ? 0x14 : 0x20;
+}
+
+static void gpu_interrupt(SX7GPU *g, unsigned page)
+{
+    uint32_t *raw = g->words[page] + gpu_raw(page) / 4;
+    raw[3] = raw[0] & raw[2];
+    qemu_set_irq(g->irq[gpu_irq[page] - 32], raw[3] != 0);
+}
+
+/* The status bits of the units that a start command sets in motion. The
+ * driver takes a single finished half of a geometry job for the whole only
+ * once both are clear. */
+static uint32_t gpu_active(unsigned page, uint32_t command)
+{
+    return page >= 9 ? 1 : (command & 1 ? 2 : 0) | (command & 2 ? 8 : 0);
+}
+
+static void gpu_finish(SX7GPU *g, unsigned page, const SX7GpuJob *job)
+{
+    uint32_t *r = g->words[page];
+    bool pp = page >= 9;
+    r[(pp ? 8 : 0x68) / 4] &= ~gpu_active(page, job->command);
+    if (job->completed) {
+        if (!pp) {
+            if (job->command & 1) {
+                r[0x80 / 4] = job->registers[1];
+            }
+            r[0x84 / 4] = job->registers[3];
+        }
+        r[gpu_raw(page) / 4] |= pp ? 1 : job->command & 3;
+    } else {
+        /* Unsupported draws must not report a completed frame. */
+        if (!g->rejected++) {
+            warn_report("Unsupported SX7 Utgard command");
+        }
+        r[gpu_raw(page) / 4] |= pp ? 16 : 2048;
+    }
+    gpu_interrupt(g, page);
+}
+
+#ifdef LUMO_SX7A_488
+static bool gpu_room(void *opaque, const SX7GpuJob *job)
+{
+    SX7GPU *g = opaque;
+    SX7Memory mem = { .word = gpu_word, .opaque = g };
+    return sx7_batch_room(g->queue) || sx7_batch(&mem, g->queue, job->root, job->registers, false);
+}
+
+static unsigned gpu_core_page(unsigned core)
+{
+    return core == SX7_GEOMETRY ? 0 : 9 + 2 * (core - SX7_PIXEL);
+}
+
+static bool gpu_run(void *opaque, unsigned core, const SX7GpuJob *job)
+{
+    return gpu_job(opaque, gpu_core_page(core), job);
+}
+
+static void gpu_done(void *opaque, unsigned core, const SX7GpuJob *job)
+{
+    gpu_finish(opaque, gpu_core_page(core), job);
+}
+#endif
+
+static void gpu_start(SX7GPU *g, unsigned page, uint32_t command)
+{
+    bool pp = page >= 9;
+    const uint32_t *mmu = g->words[pp ? 4 + (page - 9) / 2 : 3];
+    SX7GpuJob job = { .command = command, .root = mmu[0], .paging = mmu[1] & 1 };
+    memcpy(job.registers, g->words[pp ? page - 1 : 0], sizeof(job.registers));
+#ifdef LUMO_SX7A_488
+    if (!gpu_jobs_start(&g->jobs, pp ? SX7_PIXEL + (page - 9) / 2 : SX7_GEOMETRY, &job)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "Utgard start on a busy core\n");
+        return;
+    }
+    g->words[page][(pp ? 8 : 0x68) / 4] |= gpu_active(page, command);
+#else
+    job.completed = gpu_job(g, page, &job);
+    gpu_finish(g, page, &job);
+#endif
+}
+
 static uint64_t gpu_read(void *opaque, hwaddr off, unsigned size)
 {
     SX7GPU *g = opaque;
+    assert(size == 4);
     return g->words[off >> 12][(off & 0xfff) / 4];
 }
 
@@ -254,8 +360,9 @@ static void gpu_write(void *opaque, hwaddr off, uint64_t data, unsigned size)
     uint32_t *r = g->words[page];
     bool mmu = page >= 3 && page <= 7;
     bool pp = page >= 9;
-    unsigned raw = page == 0 ? 0x24 : (mmu ? 0x14 : 0x20);
+    unsigned raw = gpu_raw(page);
 
+    assert(size == 4);
     qemu_log_mask(LOG_UNIMP, "Utgard write %04x %08x\n", (unsigned)off, (uint32_t)data);
     if (!gpu_irq[page]) {
         r[reg / 4] = data;
@@ -287,30 +394,20 @@ static void gpu_write(void *opaque, hwaddr off, uint64_t data, unsigned size)
         }
     } else if (!mmu && reg == (pp ? 0xc : 0x20)) {
         if (data & (pp ? 0xa0 : 0x420)) {
+#ifdef LUMO_SX7A_488
+            gpu_jobs_settle(&g->jobs, pp ? SX7_PIXEL + (page - 9) / 2 : SX7_GEOMETRY);
+#endif
             gpu_reset_page(g, page);
         } else if (data & (pp ? 1 : 512)) {
             r[(pp ? 8 : 0x68) / 4] |= pp ? 16 : 4;
             r[raw / 4] |= pp ? 32 : 4096;
         } else if (data & (pp ? 64 : 3)) {
-            if (gpu_job(g, page, data)) {
-#ifdef LUMO_SX7A_488
-                r[raw / 4] |= pp ? 1 : (data & 3);
-#else
-                r[raw / 4] |= pp ? 1 : 2;
-#endif
-            } else {
-                /* Unsupported draws must not report a completed frame. */
-                if (!g->rejected++) {
-                    warn_report("Unsupported SX7 Utgard command");
-                }
-                r[raw / 4] |= pp ? 16 : 2048;
-            }
+            gpu_start(g, page, data);
         }
     } else {
         r[reg / 4] = data;
     }
-    r[raw / 4 + 3] = r[raw / 4] & r[raw / 4 + 2];
-    qemu_set_irq(g->irq[gpu_irq[page] - 32], r[raw / 4 + 3] != 0);
+    gpu_interrupt(g, page);
 }
 
 static const MemoryRegionOps gpu_ops = {
@@ -328,6 +425,13 @@ static void gpu_init(Object *owner, qemu_irq *irq)
     for (unsigned i = 0; i < GPU_PAGES; ++i) {
         gpu_reset_page(g, i);
     }
+#ifdef LUMO_SX7A_488
+    g->jobs.room = gpu_room;
+    g->jobs.run = gpu_run;
+    g->jobs.finish = gpu_done;
+    g->jobs.opaque = g;
+    gpu_jobs_init(&g->jobs);
+#endif
     memory_region_init_io(&g->io, owner, &gpu_ops, g, "sx7.gpu", 0x10000);
     memory_region_add_subregion(get_system_memory(), UTGARD_BASE, &g->io);
 }

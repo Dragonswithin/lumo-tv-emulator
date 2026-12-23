@@ -18,7 +18,7 @@ from sim import profile, sx7a_signals as signals, sx7b_display as planes
 
 def overlay_visibility():
     from types import SimpleNamespace
-    from PySide6.QtGui import QImage
+    from PySide6.QtGui import QColor, QImage
     from sim import sx7_display as display
     from sim.desktop import Panel, Window
     from tests.test_mixer import MixerHistory
@@ -35,14 +35,27 @@ def overlay_visibility():
                                current=board.picture, inputs=SimpleNamespace(record=[].append),
                                layers="", overlay_hidden=False)
         os.pwrite(board.ram, bytes((0, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
-        def gates(global_on, local_on, expected):
-            os.pwrite(board.bus, bytes([global_on << 1]), display.PLANE + 0x1803)
+        def gates(global_on, local_on, expected, primary=0):
+            os.pwrite(board.bus, bytes([global_on << 1 | primary << 2]), display.PLANE + 0x1803)
+            os.pwrite(board.bus, bytes([primary << 2]), planes.SX7A_OSD + 0x40)
             os.pwrite(board.bus, bytes([local_on << 2]), display.PLANE + 0x840)
             Window.render_planes(view)
-            image = panel.grab().toImage()
-            assert image.pixelColor(image.width() // 2, image.height() // 2).name() == expected
+            image = panel.grab().toImage().convertToFormat(QImage.Format_RGB32)
+            reference = QImage(image.size(), QImage.Format_RGB32)
+            reference.fill(QColor(expected))
+            assert image == reference, (global_on, local_on, primary, expected)
 
         gates(0, 0, "#000000")  # no previous enable
+        gates(0, 0, "#00ff00", primary=1)  # only the converter primary is open
+        # With the identical hidden page, a retune can still cover the
+        # input in black. Panel off must also mask an opaque graphics page.
+        board.cover = "#000000"
+        gates(0, 0, "#000000", primary=1)
+        assert view.overlay_hidden and panel.overlay.isNull()
+        board.cover = None
+        gates(0, 0, "#00ff00", primary=1)
+        gates(1, 0, "#000000", primary=1)
+        gates(0, 0, "#000000")  # no stale decision from the primary
         gates(1, 1, "#000000")
         gates(0, 1, "#000000")
         gates(0, 0, "#00ff00")
@@ -54,11 +67,70 @@ def overlay_visibility():
         assert view.mixer.visibility.waiting == "overlay"
         os.pwrite(board.bus, bytes(1), display.PLANE + 0x821)
         gates(0, 0, "#ff0000")
-        gates(1, 1, "#000000")
-        gates(0, 0, "#ff0000")
-        print("PASS  Black overlay, hidden and visible primary, stable frame during pending switch")
+        # The converter adds the primary above the main picture, so an
+        # open overlay shows only where the primary is transparent.
+        os.pwrite(board.ram, bytes((255, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
+        gates(0, 0, "#ff0000", primary=1)
+        for alpha, shown, hidden in ((255, "#ff0000", "#ff0000"), (128, "#80007f", "#807f00"),
+                                     (0, "#0000ff", "#00ff00")):
+            os.pwrite(board.ram, bytes((0, 0, 255, alpha)) * (display.SIZE // 4), board.primary)
+            gates(1, 1, shown, primary=1)
+            gates(0, 0, hidden, primary=1)
+        gates(1, 1, "#0000ff", primary=1)
+        panel.blank(True)
+        gates(1, 1, "#000000", primary=1)
+        assert not view.overlay_hidden and not panel.overlay.isNull()
+        panel.blank(False)
+        # Keep both planes open at the same addresses. Only the alpha of
+        # the black overlay changes in these three snapshots.
+        for alpha, expected in ((255, "#000000"), (128, "#007f00"), (0, "#00ff00")):
+            os.pwrite(board.ram, bytes((0, 0, 0, alpha)) * (display.SIZE // 4), board.overlay)
+            gates(1, 1, expected, primary=1)
+        gates(0, 0, "#00ff00", primary=1)
+        # Without the converter path both planes share the main mixer,
+        # where the overlay is the upper one.
+        red, blue = (bytes(p) * (display.SIZE // 4) for p in ((0, 0, 255, 255), (255, 0, 0, 255)))
+        for direct, expected in ((False, "#ff0000"), (True, "#0000ff")):
+            panel.present(red, None, blue, direct=direct)
+            assert panel.grab().toImage().pixelColor(320, 180).name() == expected
+        # No intermediate standby frame. Simulate a new processor with
+        # an incomplete overlay and the same cable.
+        panel.inspect(True)
+        view.native = SimpleNamespace(setChecked=panel.inspect)
+        board.last_boot = object()
+        os.pwrite(board.bus, bytes([1]), display.PLANE + 0x821)
+        Window.reset_scanout(view)
+        Window.render_planes(view)
+        assert view.mixer_boot is board.last_boot and view.mixer.visibility.waiting == "overlay"
+        assert not view.overlay_hidden and not panel.native and view.current is view.last is None
+        assert panel.image.isNull() and panel.overlay.isNull() and panel.pattern.isNull()
+        print("PASS  Overlay gates, black video fill, panel off, stable frame and restart")
     finally:
         board.doCleanups()
+
+
+def video_window():
+    """Draw half of a two-color source into the guest's scaler window."""
+    from PySide6.QtGui import QColor, QImage
+    from sim.desktop import Panel
+    from sim.sx7a_window import Window as Placement
+
+    panel = Panel()
+    panel.resize(640, 360)
+    panel.present(None, None)
+    row = b"\0\0\xff\xff" * 32 + b"\xff\0\0\xff" * 32
+    panel.set_frame(row * 36, 64, 36)
+    def colors(*points):
+        image = panel.grab().toImage()
+        return [image.pixelColor(x * image.width() // 640, y * image.height() // 360).name() for x, y in points]
+    corners = (20, 20), (600, 20), (20, 340), (600, 340)
+    assert colors(*corners) == ["#ff0000", "#0000ff"] * 2
+    panel.place(Placement((0, 0, .5, 1), (.5, 0, .5, .5)))
+    assert colors(*corners, (330, 170), (310, 170), (330, 190)) == [
+        "#000000", "#ff0000", "#000000", "#000000", "#ff0000", "#000000", "#000000"]
+    panel.place(None)
+    assert colors(*corners) == ["#ff0000", "#0000ff"] * 2
+    print("PASS  Video window, source crop and aspect fit without a window")
 
 
 def model_switch(session):
@@ -185,11 +257,52 @@ def stereo_checks(window):
     print("PASS  Receiver and converter stereo tests, unavailable output, format change and disconnect")
 
 
+def motion_checks(window):
+    from PySide6.QtCore import QPointF
+
+    controls, panel = window.inputs, window.panel
+    monitor = window.board.monitor
+    first = window.publication
+    original = panel.pattern.copy()
+    assert first and first[3] == 0 and window.current == (1, signals.DEFAULT)
+    window.native.setChecked(True)
+    pan = panel.pan = QPointF(-45, 12)
+    controls.plug.setCurrentIndex(controls.plug.findText("Moving pattern"))
+    assert monitor.moving == 1 and not controls.sources.isHidden()
+    controls.port.setCurrentIndex(4)
+    assert controls.plug.currentData() == 0
+    controls.port.setCurrentIndex(0)
+    assert controls.plug.currentText() == "Moving pattern"
+    last = first
+    for _ in range(4):
+        while window.publication == last:
+            yield
+        status = window.publication
+        assert status[:2] == first[:2] and status[3] > last[3]
+        assert panel.native and panel.pan == pan and panel.pattern != original
+        assert bytes(panel.pattern.constBits()) == monitor.read(0, signals.DEFAULT, expected=status)
+        last = status
+    # A writer updating a picture must not interrupt the drag, clear the
+    # chart or publish half a new picture.
+    frame = panel.pattern
+    with patch.object(monitor, "status", return_value=None):
+        window.render_source(window.current)
+    assert window.publication == last and panel.pattern is frame
+    controls.plug.setCurrentIndex(controls.plug.findText("Test pattern"))
+    while window.publication[3]:
+        yield
+    assert window.publication[:2] == first[:2] and panel.pattern == original
+    assert panel.native and panel.pan == pan and monitor.moving == 0
+    window.native.setChecked(False)
+    print("PASS  Moving HDMI frames, stable lock, native pan and restoration of static pixels")
+
+
 def hdmi_checks(window):
     board = window.board
     while window.current is None or not window.remote.bridge.remote:
         yield
     window.show_ports.setChecked(True)
+    yield from motion_checks(window)
     yield from stereo_checks(window)
     window.inputs.sections.button(2).click()
     checks = window.inputs.checks
@@ -328,6 +441,7 @@ def main(*, profiles=False, hdmi=False, library=False):
         from sim.launcher import CardDialog, Session
         app = application()
         overlay_visibility()
+        video_window()
         if profiles:
             second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)
             missing = replace(profile.DEFAULT, code="LAB-3", brand="Test", backend="unavailable")

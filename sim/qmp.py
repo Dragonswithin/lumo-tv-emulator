@@ -17,6 +17,10 @@ class CardIO:
     written_bytes: int
     read_errors: int
     write_errors: int
+    # QEMU counts elapsed host time around each sector or reliable write.
+    # These totals include scheduling delays and use no guest clock scale.
+    read_ns: int | None = None
+    write_ns: int | None = None
 
     @classmethod
     def sample(cls, rows):
@@ -25,7 +29,8 @@ class CardIO:
                 stats = row["stats"]
                 return cls(stats["rd_operations"], stats["wr_operations"],
                            stats["rd_bytes"], stats["wr_bytes"],
-                           stats["failed_rd_operations"], stats["failed_wr_operations"])
+                           stats["failed_rd_operations"], stats["failed_wr_operations"],
+                           stats.get("rd_total_time_ns"), stats.get("wr_total_time_ns"))
         return None
 
 

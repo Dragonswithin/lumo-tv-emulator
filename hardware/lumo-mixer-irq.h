@@ -7,35 +7,22 @@
 
 #include "lumo-connectors.h"
 #include "lumo-frame-stats.h"
+#include "lumo-timers.h"
 
 #define SX7A_MIXER_IRQ 116
-#define SX7A_GIC_MIXER 0x6280u
 #define SX7A_MASK_V1   0x314b534du
-#define SX7A_MASK_RX   0x6b00u
 #define SX7A_RXI_V1    0x31495852u
 
 /* Per-port observations on IRQ rises during the first explicit mask.
  * Keep the original endpoint and GPU pages at their existing offsets. */
-enum { RXI_VERSION, RXI_PULSES, RXI_LOCKS, RXI_READS = RXI_LOCKS + 5, RXI_WORDS = RXI_READS + 5 };
-_Static_assert(SX7A_MASK_RX + 4u * RXI_WORDS <= 0x7000u, "IRQ report overlaps I2C counters");
+enum {
+    RXI_VERSION, RXI_PULSES, RXI_LOCKS, RXI_READS = RXI_LOCKS + 5,
+    RXI_TIMERS = RXI_READS + 5, RXI_WORDS = RXI_TIMERS + 4
+};
+_Static_assert(SX7A_MASK_RX + 4u * RXI_WORDS <= SX7A_STARTUP_BASE, "IRQ report overlaps startup times");
 
 /* Low nibble is the currently locked main port (1–4) or zero. */
 enum { MIX_MAIN_READ = 16, MIX_HDMI5_LOCK = 32, MIX_HDMI5_READ = 64 };
-
-enum {
-    MIX_ENABLES, MIX_DISABLES, MIX_ENABLED, MIX_RISES,
-    MIX_MASKED, MIX_PENDING, MIX_EDGE, MIX_NO_TARGET,
-    MIX_CPU0, MIX_CPU1, MIX_CPU2, MIX_CPU3,
-    MIX_DISABLE_MS, MIX_RESUME_MS, MIX_WHILE_OFF, MIX_FIRST_ACK_MS,
-    MIX_RESUME_ACK_MS, MIX_RESUME_SUBMS_NS, MIX_ACK_SUBMS_NS,
-    MIX_RISES_TO_ACK, MIX_ACK_READY,
-    MIX_OFF_BOUNDARIES, MIX_OFF_SKIPPED, MIX_OFF_PENDING,
-    MIX_OFF_PANEL, MIX_OFF_PANEL_SKIPPED, MIX_OFF_PANEL_LATCHED,
-    MIX_OFF_PANEL_CLEARED, MIX_LOCKS_BEFORE, MIX_LOCKS_AFTER,
-    MIX_DISABLE_SUBMS_NS, MIX_INTERVAL_READY, MIX_WORDS
-};
-_Static_assert(SX7A_GIC_MIXER + 4u * MIX_WORDS <= 0x6300u,
-               "IRQ report overlaps the Utgard counters");
 
 static uint32_t *mix_irq_words(void)
 {
@@ -129,12 +116,23 @@ static void mix_irq_interval(uint32_t *p, bool end)
     uint32_t *rx = mix_irq_receivers();
     unsigned locks = mix_irq_locks();
     qatomic_set(&p[end ? MIX_LOCKS_AFTER : MIX_LOCKS_BEFORE], cpu_to_le32(locks));
+    /* IRQ 29 has an independent 31-bit count per core. Exclude the live
+     * pin level on both reads. A high bit in the saved delta marks a
+     * completed sample, even if the core accepted no private interrupts. */
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t *dst = &rx[RXI_TIMERS + i];
+        uint32_t n = mix_irq_sample(SX7B_TIMER_BASE + 4 * i) & ~SX7B_TIMER_HIGH;
+        if (end) {
+            n = (n - le32_to_cpu(qatomic_read(dst))) | SX7B_TIMER_HIGH;
+        }
+        qatomic_set(dst, cpu_to_le32(n));
+    }
     if (end) {
         qatomic_set(&rx[RXI_VERSION], cpu_to_le32(SX7A_RXI_V1));
         __atomic_thread_fence(__ATOMIC_RELEASE);
         qatomic_set(&p[MIX_INTERVAL_READY], cpu_to_le32(SX7A_MASK_V1));
     } else {
-        for (unsigned i = 0; i < RXI_WORDS; ++i) {
+        for (unsigned i = 0; i < RXI_TIMERS; ++i) {
             qatomic_set(&rx[i], 0);
         }
     }

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Exercise the virtual Ethernet, radio and router without opening any sockets. */
+/* Exercise the virtual Ethernet, Wi-Fi and Bluetooth adapters without opening any
+ * sockets. tests/sx7a_router.c covers the filter of the router behind them. */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include "../native/router-policy.h"
@@ -123,52 +124,6 @@ static SX7Packet sample(void)
     stw_be_p(ip + 24, 11);
     memcpy(ip + 28, "lab", 3);
     return p;
-}
-
-static void routing(void)
-{
-    uint32_t blocked[] = {0, 1, 0x0a000001, 0x64400000, 0x647fffff, 0x7f000001, 0xa9fe0001,
-                          0xac100001, 0xac1fffff, 0xc0000001, 0xc0000201, 0xc0586301, 0xc0a80101,
-                          0xc6130000, 0xc6336401, 0xcb007101, 0xe0000001, 0xffffffff};
-    SX7Packet p = sample();
-    uint8_t *ip = p.bytes + 14;
-    assert(outbound(&p));
-    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); i++) {
-        stl_be_p(ip + 16, blocked[i]);
-        assert(!outbound(&p));
-    }
-    stl_be_p(ip + 16, 0x01010101);
-    assert(outbound(&p));
-    stw_be_p(ip + 6, 0x2000);
-    assert(!outbound(&p));
-    stw_be_p(ip + 6, 0);
-    stw_be_p(ip + 24, 12);
-    assert(!outbound(&p));
-    stw_be_p(ip + 24, 11);
-    stl_be_p(ip + 12, 0);
-    assert(!outbound(&p));
-    stl_be_p(ip + 16, 0xffffffff);
-    stw_be_p(ip + 20, 68);
-    stw_be_p(ip + 22, 67);
-    assert(outbound(&p));
-    stw_be_p(ip + 22, 66);
-    assert(!outbound(&p));
-    stl_be_p(ip + 12, GUEST);
-    stl_be_p(ip + 16, ROUTER);
-    ip[9] = 6;
-    assert(!outbound(&p));
-    p.size = 54;
-    stw_be_p(ip + 2, 40);
-    stw_be_p(ip + 22, 443);
-    ip[32] = 0x50;
-    assert(!outbound(&p));
-    stl_be_p(ip + 16, 0x08080808);
-    assert(outbound(&p));
-    subnet = 0x0a000300;
-    assert(!outbound(&p));
-    subnet = 0x0a000200;
-    stw_be_p(p.bytes + 12, 0x86dd);
-    assert(!outbound(&p));
 }
 
 static void ethernet(void)
@@ -861,7 +816,6 @@ static void mobile_scan_policy(void)
 int main(void)
 {
     queues();
-    routing();
     ethernet();
     ethernet_rings();
     radio();

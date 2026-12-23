@@ -7,9 +7,10 @@
 #include "lumo-tiles.h"
 #include "lumo-vertex.h"
 
-#define SX7_TEXTURE_SIDE 2048u
+#define SX7_TEXTURE_SIDE 4096u
 #define SX7_TEXTURE_PAGES (SX7_TEXTURE_SIDE * SX7_TEXTURE_SIDE / 1024 + 1)
-#define SX7_LEVELS 11u
+#define SX7_LEVELS 13u
+#define SX7_LEVEL_ADDRESSES 11u         /* in one descriptor */
 /* A square pyramid uses at most 4/3 of the first level. Allow an extra
  * partial page at each end of every level, including sub-tile images. */
 #define SX7_MIP_PAGES (SX7_TEXTURE_PAGES * 4 / 3 + 2 * SX7_LEVELS)
@@ -27,6 +28,7 @@ enum {
     SX7_TEX_I16 = 0x14,
     SX7_TEX_RGBA8888 = 0x16,
     SX7_TEX_RGBX8888 = 0x17,
+    SX7_TEX_Z24S8 = 0x32,             /* unchanged words, for a reload only */
 };
 
 typedef struct {
@@ -88,6 +90,7 @@ static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Textur
         break;
     case SX7_TEX_RGBA8888:
     case SX7_TEX_RGBX8888:
+    case SX7_TEX_Z24S8:
         tex->texel_bytes = 4;
         break;
     default:
@@ -114,15 +117,21 @@ static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Textur
     if (last) {
         /* The first eight bits of mip 1 share the last word of mip 0.
          * A single-level descriptor need not map the extra words. */
-        unsigned words = (248 + last * 26 + 31) / 32;
+        unsigned stored = last < SX7_LEVEL_ADDRESSES ? last : SX7_LEVEL_ADDRESSES - 1;
+        unsigned words = (248 + stored * 26 + 31) / 32;
         if (!gpu_words(mem, root, (uint64_t)address + 32, d + 8, words - 8)) {
             return false;
         }
-        for (unsigned i = 0; i < last; ++i) {
+        for (unsigned i = 0; i < stored; ++i) {
             tex->mip[i] = sx7_field(d, 248 + i * 26, 26) << 6;
             if (!tex->mip[i]) {
                 return false;
             }
+        }
+        /* The stock driver puts mips 11 and 12 right behind mip 10. Each
+         * takes 1 KiB in every format. */
+        for (unsigned i = stored; i < last; ++i) {
+            tex->mip[i] = tex->mip[i - 1] + 1024;
         }
     }
     tex->nearest = d[2] & 4096;
@@ -246,6 +255,14 @@ static bool sx7_select_level(const SX7Texture *t, double level, const unsigned *
         out->page[i] = offsets[index + i];
     }
     return true;
+}
+
+/* Shaders can compute a coordinate or a level of detail that is infinite or
+ * not a number. The sampler needs a number that can still be scaled by the
+ * size of an image. Zero for the latter is an assumption, not measured. */
+static inline double sx7_finite(double value)
+{
+    return value > -1e30 ? value < 1e30 ? value : 1e30 : value <= -1e30 ? -1e30 : 0;
 }
 
 static inline double sx7_implicit_lod(double footprint2)

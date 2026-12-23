@@ -4,10 +4,17 @@
 
 The reference environment is x86-64 CachyOS (Arch Linux family). The desktop uses Python
 3.11 or newer with PySide6 including WebEngine, WebChannel and SVG.
-Qt Multimedia is optional. Only **Play stereo test** opens an audio
-output. The automated desktop and CPU checks run without one.
+Qt Multimedia is optional. Only **Play stereo test** and the guest's
+**Session > TV sound** open an audio output. The automated desktop and CPU checks run without one.
 The bench needs GNU Make, a C17 compiler and Linux memory files. Run as
 a regular user in a desktop session. The bench has no runtime downloads.
+
+Video playback in a stock guest also needs FFmpeg's `libavcodec` and
+`libavutil` with their headers and `pkg-config`. The desktop compiles the
+[video decoders](HARDWARE.md#video-decoding-and-scan-out) the first time
+a guest starts and runs them without network or file access. Without them
+the board starts normally, but the guest cannot open a video stream and
+can hang when it tries.
 
 ```sh
 make bench
@@ -101,7 +108,10 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
 ## Tests
 
 - `make test` checks signal routing, the sensor, remote, amplifier, contacts,
-  card handling and controller uploads. No guest image is used.
+  card handling and controller uploads. No guest image is used. With FFmpeg
+  installed it also plays synthetic streams through the video decoders. These
+  tests need libx264, libx265 and libvpx, and skip the formats whose encoder
+  is missing.
 - `tools/check-models.sh tests/sx7a_panel.c` builds and runs one C fixture.
   Omit the filename to include all C and C++ fixtures. A C++11 compiler
   is required for the latter. Models shared by both boards run once as the
@@ -214,7 +224,17 @@ resumes SDMA at three 4 KiB boundaries. After checking the complete
 payload it switches to user storage, increments a demo boot counter in
 sector 16 and reads it back. The first boot counts as 1 and the wake
 as 2. The automated check also tries damaged copies and requires the
-loader to stop before any write.
+loader to stop before any write. A separate 1,920 KiB transfer checks
+479 SDMA resumes, every loaded byte, the single user block write and
+the source counter. Its host read time is informational.
+
+The generated storage test also reads 17 distinct sectors from the user
+area, copies them twice with CMD25 and reads both copies with CMD18.
+The SD controller first supplies 512-byte blocks, then two 256-byte
+chunks per sector. The test compares the three RAM buffers and both
+copies, the untouched sectors between them, the ten additional SDMA
+resumes, the backend counts and the unchanged source. Only this test
+build of the demo loader uses those scratch sectors.
 
 1. Four ARM cores and both MIPS processors report in through shared RAM.
    The ARM guest starts its own C52 program. GE2D paints the background.
@@ -224,8 +244,9 @@ loader to stop before any write.
    composition in the window. The display MIPS sets a 1080p timing,
    enables panel interrupt 35 and periodic timer interrupt 18, then
    sleeps. Its exception handler reads the panel clock and clears each
-   sampled flag. The test verifies both the panel timestamp and the
-   separate 10 ms timer on startup and again after wake. The AV core
+   sampled flag. The test checks [400 MHz video timestamps](STARTUP.md#video-timestamps)
+   across whole output periods and checks the separate 10 ms timer
+   on startup and again after wake. The AV core
    writes through all three indirect ports and reads each value
    through a different port. The test compares the readbacks and
    ready flags with the separate hardware counters.
@@ -236,7 +257,10 @@ loader to stop before any write.
    the controller. OK makes it draw a blue background on the direct
    display path. During that first primary switch it masks IRQ 116 in
    the interrupt distributor. It checks that the interrupt is pending
-   and only reaches CPU 0 when the program unmasks it.
+   and only reaches CPU 0 when the program unmasks it. The first
+   recorded flip must also carry the masked distributor state and
+   a C52 sample. Standby clears the live rows and retains them under
+   **Board → Startup timing → Last boot**.
 3. The virtual rear Input contact changes the controller's ADC reading.
    Three bars appear through the converter. The test checks the composed
    pixels.
@@ -292,10 +316,58 @@ through the volume range by IR, checks saturation at both ends and
 verifies that the C52 skips reserved amplifier codes.
 
 Run `python3 -B -m tests.boot_check --hdmi` for a short five-input test.
-The guest C52 copies a synthetic EDID into four DDC banks and raises the
+The generated ARM guest first [exercises event delivery](STARTUP.md#arm-event-wakeups)
+across all four cores for 256 rounds. CPU 0 posts the round number,
+sends two events and waits for each peer to acknowledge that number.
+The peers wait for a new round and send events back. CPU 0 also reads
+each of the 28 [locks between processors](HARDWARE.md#locks-and-wake-ups-between-processors)
+twice after freeing it. Only the first read may claim it. In 2,048 more
+rounds CPU 1 interrupts CPU 0 while holding a lock, and at most one
+release may come late. Then the guest masks the
+[board timer](STARTUP.md#arm-board-timer),
+waits for a pending event and stops the timer. The CPU interface must
+report no eligible interrupt until unmask, then acknowledge IRQ 57
+and return to idle after the clear and end of interrupt. CPU 0 also
+reads the upper half of the running counter between two full reads.
+
+The [display MIPS timer check](STARTUP.md#display-cp0-compare) keeps
+input 18 pending through a higher priority Compare event. The guest
+reads the priority from Cause before and after rearming Compare,
+then changes the priority of input 18 and clears it. It checks 16
+more Compare events with both software interrupts pending. The
+six-bit priority must change as one value. During normal
+operation it reads and acknowledges input 18 through the third
+byte of the pending register and checks the result with a word read.
+It also waits twice for a RAM word. First the ARM publishes a value
+with the display interrupts masked. The third display timer interrupt
+publishes a different value in the second wait. The test checks both
+results and the empty word after consumption.
+
+The AV MIPS checks its own scheduler timer, a Compare event on input 1
+with a Count rate of 350 MHz. The host can stop either MIPS core at any
+time. Both tests therefore repeat a step if Count has already passed the
+new Compare value, or if the host interrupted the reading of two clocks.
+The AV MIPS then writes one word to RAM above 1 GiB
+and one to the second RAM bank through the
+[fixed windows](HARDWARE.md#video-decoding-and-scan-out) of the media
+cores. The test finds both words where the ARM cores expect them. ARM
+CPU 0 [sends one transport packet](../demo/sx7a_boot_tsp.S) through a DMA
+port of the transport processor, takes IRQ 74 and finds the payload in
+the stream ring.
+
+The generated C52 program enters IDLE with two 16-bit timers running.
+Timer 1 overflows first with its interrupt masked. Timer 0 must wake
+the CPU. The first resumed instruction reads a marker set by the Timer 0
+handler. The test checks that marker, the pending Timer 1 flag and
+the two timer counts. The handler stops the timers one cycle apart.
+Both must include the cycle the simulator spends entering the handler.
+
+The guest C52 then copies a synthetic EDID into four DDC banks and raises the
 hot-plug pins. The display MIPS selects a powered socket and handles
 capture interrupt 33. The test reads the guest's timing measurements,
-video and audio packets, and PCM clock counters. It also checks a 5 V
+video and audio packets, and PCM clock counters. The elapsed capture
+ticks must agree with the source rate, including fractional rates and
+interlaced fields. The test also checks a 5 V
 plug with no picture and loss of each signal on unplug. On HDMI 5 the
 ARM guest uses I²C to program the converter and read its timing and
 audio status. The test retunes HDMI 5 from 1080p120 to 2160p60, verifies
@@ -309,8 +381,22 @@ reported by the converter. The test silences and unplugs that source
 while HDMI 1 stays locked, then checks the switch back to HDMI 1.
 The synthetic HDMI card also uses Menu to draw a black overlay over
 HDMI 5, Info to clear the same pixels and Exit to hide the overlay without
-erasing it. The test checks a return through HDMI 1 with an unchanged
-address and flip count. These key actions are specific to the test.
+erasing it. A fresh viewer must recognize the closed secondary plane
+even after missing the initial show and hide. The test checks a return
+through HDMI 1 with an unchanged address and flip count. It checks the
+first valid EDID on all five ports and compares EDID, lock, read and
+route times on both clocks for HDMI 1 and 5. These key actions are
+specific to the test.
+With the closed overlay still holding opaque black, the test switches
+to **Moving pattern**, waits for two distinct pictures on the same
+lock and then checks the original static chart. The separate desktop
+check compares complete moving frames with the converter raster and
+keeps the pan position in the 1∶1 view during a picture update.
+The [bench tests](../tests/test_board.py) reconstruct each supported
+raster size from one full image and the changing band of rows. After
+skipping pictures and restoring the static image, the reconstructed
+buffer must match a fresh read of the entire raster.
+
 On the main receiver the display processor marks each fresh capture
 after signal loss so the ARM can reveal a relocked input even when it
 missed the loss. The test cycles clock loss and recovery three times.
@@ -320,6 +406,27 @@ It compares every AV sample with the bench generator,
 checks the mailbox interrupt, verifies frame counts against timer
 acknowledgments and waits for format release after unplugging. For
 an audible check see [Stereo test](HARDWARE.md#stereo-test).
+
+The HDMI check switches between generated 800 × 600, 1024 × 768,
+640 × 480, 720 × 480, widescreen 576p50 and 1080p24. The MIPS guest
+selects fixed output totals from the incoming AVI video code. The
+first two PC inputs both have code zero, so it distinguishes them by
+their measured horizontal and vertical totals. The 640 and 720 pixel
+wide inputs both round to 59.94 Hz. At 25.175 and 27 MHz the test
+expects 2,274 and 2,275 whole processor lines per input period,
+respectively. Both use 2,275 processor and 1,122 panel lines for
+output. The 576p test uses 2,727 and 1,345.
+The display guest handles processor A interrupt 27, compares its output
+timestamp to the panel input and records the two upstream line counts.
+The test checks the guest timestamps for each pair of rasters.
+At 24 Hz it compares the processor and panel intervals with 300 MHz
+divided by 2,200 × 5,682 and 148.5 MHz divided by 2,208 × 1,401,
+respectively. It keeps HDMI 1 locked at 24 Hz while selecting a 50 Hz
+source on HDMI 5. The output must leave the 48 Hz film clock, clear
+both line counters and use the [provisional HDMI 5 clock](STARTUP.md#hdmi-5-and-the-background-receiver).
+Selecting HDMI 1 again restores both line counts and the 48 Hz output.
+This exercises the [two programmed rasters](STARTUP.md#display-processor-and-panel-clocks)
+without a stock image.
 
 ## Local guest
 
@@ -460,8 +567,17 @@ If the emulated controller cuts power before startup completes, try
 `--clock-divisor 4`. The CLI default is 1. Options 2, 4, 6, 8 and 16 allow
 more host time per guest second. The ARM, both MIPS processors, controller
 and remote share the setting. A six-second hold at divisor 4 takes about
-24 seconds on the host. The controller still decides when to cut power.
+24 seconds on an unloaded host. A slow host can take longer as
+the [main processors follow the controller](STARTUP.md#keeping-the-processors-together).
+The controller still decides when to cut power.
 The clock setting cannot fix a missing board configuration or service.
+Under **Hardware → Board → Startup timing**, select **Last boot** to
+see if the C52 asserted reset after a 40-second request and before any
+25-second request. Compare [Peak lag and Board delay](HARDWARE.md#reading-the-bench)
+to distinguish the worst stall from the cumulative delay. Slower guest speeds
+can help when host CPU time is limited. Opening the same original
+card again uses a fresh working copy.
+**Cold boot** in standby retains earlier writes on the current copy.
 
 After all processors start and button presses finish, choose **Session →
 Pause** to hold the current frame. The emulator stops the ARM cores,
@@ -502,10 +618,10 @@ Each enabled adapter gets its own `lumo-router` process with a separate
 libslirp NAT, DHCP lease and DNS forwarder (Ethernet `10.0.2.0/24`, Wi-Fi
 `10.0.3.0/24`, guest address `.15`). The router runs in its own Bubblewrap
 namespace that shares only the host network and `/etc/resolv.conf`. It
-forwards ARP, DHCP, DNS and TCP or UDP to public IPv4 addresses. It drops
-traffic to private, loopback, link-local, shared and documentation ranges,
-including your LAN and this PC. There is no inbound forwarding, tap or
-bridge. Routers restart with each main-board power-on and stop in standby.
+forwards ARP, DHCP, DNS and TCP, UDP or ping requests to public IPv4
+addresses. It drops traffic to private, loopback, link-local, shared and
+documentation ranges, including your LAN and this PC. There is no inbound
+forwarding, tap or bridge. Routers restart with each main-board power-on and stop in standby.
 **Board → Network** shows each link's state and counters, never addresses
 or packet contents.
 
@@ -534,8 +650,10 @@ To change the speed, use **Session → Cold boot at another speed** in
 standby. Choosing a rate starts the new boot immediately. The change
 applies to all processors and the infrared transmitter. A later wake
 uses that rate too. **Hardware → Board → Last boot** still shows the
-earlier speed and the readings taken before the reset. Event times
-continue from the previous boot in simulated seconds.
+earlier speed and the readings taken before the reset. The **Scaled
+host** counter continues across boots. **Recent events** starts a new
+C52 clock on each cold boot. A wake from standby keeps the same C52
+clock.
 
 ### Keep a changed card
 

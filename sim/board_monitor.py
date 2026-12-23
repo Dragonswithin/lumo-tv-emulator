@@ -1,97 +1,85 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Group passive hardware readings for the desktop. Never poll a guest driver."""
+"""Turn one `Machine.observe()` into the text of the board monitor.
 
-from functools import lru_cache
-import os
-import struct
+`describe` formats a topic from readings that were already taken, and
+`snapshot` keeps the formatted text of a boot that has ended. The readings
+come from sim/machine.py, sim/board_counters.py and the device modules.
+Nothing here polls a guest driver or keeps guest memory.
+"""
 from typing import NamedTuple
 
-from . import pcm, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from . import pcm, sx7a_cables as cables, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
-from .sx7_controller import CLOCK_HZ, PANEL
+from .sx7_controller import CLOCK_HZ
 
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
-          "display": "Display timing", "media": "Media processors",
+          "startup": "Startup timing", "display": "Display timing", "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
           "amp": "Amplifier", "i2c": "I²C devices", "network": "Network",
           "limits": "Model limits"}
 
 
 class BootReport(NamedTuple):
-    seconds: float
+    seconds: float  # session time on the scaled host clock
     divisor: int
     topics: dict
+    stop_seconds: float | None = None  # C52 clock at this boot's actual stop
 
 
-def snapshot(data, usb, elapsed_ns, divisor):
+def snapshot(data, usb, elapsed_ns, divisor, *, previous_stops):
     """Keep only formatted counter readings, never guest buffers, files or input events."""
-    return BootReport(elapsed_ns / 1e9, divisor,
-                      {topic: tuple(describe(topic, data, usb)) for topic in TOPICS})
+    # The controller retains only the most recent stop. A release can
+    # follow it, but a second stop overwrites the boot's request times.
+    stops = (data["power"][0] - previous_stops) & 0xffffffff
+    if stops != 1:
+        data = dict(data, power_trace=None)
+    topics = {topic: tuple(describe(topic, data, usb, stopped_divisor=divisor)) for topic in TOPICS}
+    if stops != 1:
+        note = (f"Controller recorded {stops:,} stops since launch.",
+                "No matching watchdog times for this boot.", "")
+        for name in ("startup", "controller"):
+            topics[name] = note + topics[name]
+    trace = data.get("power_trace")
+    stopped = trace.stopped_at / CLOCK_HZ if trace and trace.signal and trace.stopped_at else None
+    return BootReport(elapsed_ns / 1e9, divisor, topics, stopped)
 
 
-class ConverterActivity(NamedTuple):
-    main_requests: int
-    hdmi5_requests: int
-    watchdog_queries: int
-    placeholders: int
-    timing_reads: int
-    signal_reads: int
-
-
-class PanelActivity(NamedTuple):
-    primary: int
-    overlay: int
-    transfers: int
-    spi_bytes: int
-    ignored: int
-    commands: int
-    echoes: int
-    malformed: int
-    status_reads: int
-    reply_bytes: int
-    rejected: int
-    untracked: int
-    cover: int
-    reads: int
-    writes: int
-    activity: ConverterActivity | None = None
-
-    @property
-    def cover_name(self):
-        index = self.cover & 255
-        if index < 2:
-            return "Clear" if index else "No request"
-        if index < len(planes.FRCX_PALETTE):
-            return planes.FRCX_COLORS[planes.FRCX_PALETTE[index]].title()
-        return "Other"
-
-
-def panel_activity(video, link):
-    # Read only host observations from lumo-flip.h, lumo-dimming.h,
-    # frcx_report() and the C52 panel bus. Omit the converter command table.
-    layers = os.pread(video, 20, 0)
-    converter = os.pread(video, 32, planes.FRCX_COUNT)
-    summary = os.pread(video, 28, planes.FRCX_SCREEN + 4)
-    activity = None
-    if len(summary) == 28 and summary[:4] == b"FRC1":
-        activity = ConverterActivity(*struct.unpack_from("<6I", summary, 4))
-    bus = os.pread(link, 8, PANEL)
-    if len(layers) != 20 or len(converter) != 32 or len(bus) != 8:
-        raise ValueError("Incomplete panel observations")
-    first, second, *spi = struct.unpack("<5I", layers)
-    return PanelActivity(first & 3, second & 3, *spi, *struct.unpack("<8I", converter),
-                         *struct.unpack("=2I", bus), activity)
-
-
-def _watchdog_period(label, count, first):
-    noun = "request" if count == 1 else "requests"
-    lines = [f"{label:<14}{count:,} watchdog {noun}"]
+def _watchdog_period(count, first, other=None, stop=0, *, boot=None):
+    if boot:
+        noun = "request" if count == 1 else "requests"
+        lines = [f"{boot:<14}{count:,} watchdog {noun}"]
+    else:
+        lines = [f"25 s requests {count:,}"]
     if count:
         lines.append(f"First request {first / CLOCK_HZ:,.3f} s")
+    if other and other.count:
+        lines.extend([f"Other intervals {other.count:,}",
+                      f"First other   {other.first_seconds} s at {other.first_at / CLOCK_HZ:,.3f} s"])
+        if other.count > 1:
+            lines.append(f"Last other    {other.last_seconds} s at {other.last_at / CLOCK_HZ:,.3f} s")
+        # Report a measured gap, never an inferred deadline. A mailbox
+        # delivery does not tell us if the controller armed its watchdog.
+        if count and first >= other.last_at:
+            lines.append(f"{other.last_seconds} s to 25 s    {(first - other.last_at) / CLOCK_HZ:,.3f} s")
+        elif not count and stop >= other.last_at and stop:
+            lines.append(f"{other.last_seconds} s to stop    {(stop - other.last_at) / CLOCK_HZ:,.3f} s")
     return lines
 
 
-def _controller(data):
+def _pacing(pace, stopped):
+    if stopped:
+        lines = [f"Peak lag      {pace.stopped_peak_ms / 1000:,.3f} s"]
+        total = pace.stopped_delay_ms
+    else:
+        lines = [f"C52 lag       {pace.lag_ms / 1000:,.3f} s",
+                 f"Peak lag      {pace.peak_ms / 1000:,.3f} s"]
+        total = pace.delay_ms
+    if total is not None:
+        lines.append(f"Board delay   {total / 1000:,.3f} s")
+    return lines
+
+
+def _controller(data, stopped=False):
     stats = data["controller"]
     stops, restarts = data["power"]
     ticks = data["sockets"]["controller_ticks"]
@@ -109,16 +97,20 @@ def _controller(data):
         if trace.signal:
             lines.extend([f"Stop signal   {trace.edge}", f"Stopped at    {trace.stopped_at / CLOCK_HZ:,.3f} s"])
             if trace.requests:
-                lines += _watchdog_period("Stopped boot", trace.requests.stopped, trace.requests.first_before_stop)
+                lines += _watchdog_period(trace.requests.stopped, trace.requests.first_before_stop,
+                                          trace.stopped_intervals, trace.stopped_at, boot="Stopped boot")
             if 0 < trace.watchdog_before_stop <= trace.stopped_at:
                 gap = (trace.stopped_at - trace.watchdog_before_stop) / CLOCK_HZ
                 lines.append(f"Request to stop {gap:,.3f} s")
         if trace.started_at:
             lines.append(f"Restarted at  {trace.started_at / CLOCK_HZ:,.3f} s")
-        if trace.requests and stops == restarts:
-            lines += _watchdog_period("Running boot", trace.requests.current, trace.requests.first_at)
-        if trace.watchdog_at:
+        if not stopped and trace.requests and stops == restarts:
+            lines += _watchdog_period(trace.requests.current, trace.requests.first_at,
+                                      trace.running_intervals, boot="Running boot")
+        if not stopped and trace.watchdog_at and stops == restarts:
             lines.append(f"Last request  {trace.watchdog_at / CLOCK_HZ:,.3f} s")
+        if trace.pacing:
+            lines += _pacing(trace.pacing, stopped or stops != restarts)
     lines += ["", "Mailbox signals",
               f"ARM requests  {stats.requests:,}",
               f"ARM acks      {stats.acknowledgements:,}",
@@ -147,7 +139,9 @@ def _panel(panel, sockets, controls=None, gates=None):
                           f"Global/local  {int(state.global_on)} / {int(state.local_on)}",
                           f"Source select {state.source}",
                           f"Alpha blend   {state.alpha}",
-                          f"Opacity override {state.override}"])
+                          f"Opacity override {state.override}", state.key_request])
+            if state.post_alpha is not None:
+                lines.append(f"Post alpha    {int(state.post_alpha)}")
     if gates:
         lines.extend(["", "Overlay writes", "CPU       Global/local · Both on/off"])
         for cpu, row in gates.items():
@@ -172,6 +166,17 @@ def _panel(panel, sockets, controls=None, gates=None):
                       f"HDMI 5 requests {activity.hdmi5_requests:,}",
                       f"Timing reads  {activity.timing_reads:,}",
                       f"Signal reads  {activity.signal_reads:,}"])
+    if osd := panel.osd:
+        plane = {None: "—", False: "Off", True: "On"}[osd.plane]
+        source = "—" if osd.source is None else osd.source
+        lines.extend(["", "Converter OSD requests", f"Plane        {plane}",
+                      f"On / off     {osd.on:,} / {osd.off:,}",
+                      f"Last source  {source}", f"Source calls {osd.sources:,}",
+                      f"Blank calls  {osd.blanks:,}"])
+        if osd.off:
+            lines.append(f"Last off     {osd.off_ms / 1000:.3f} s ARM")
+        if osd.on:
+            lines.append(f"Last on      {osd.on_ms / 1000:.3f} s ARM")
     lines += ["", "C52 panel bus",
               f"Reads         {panel.reads:,}",
               f"Writes        {panel.writes:,}",
@@ -180,35 +185,6 @@ def _panel(panel, sockets, controls=None, gates=None):
               f"Bytes         {panel.spi_bytes:,}",
               f"Ignored       {panel.ignored:,}"]
     return lines
-
-# lumo-media-stats.h. Each counter has one writer. Never read the live
-# register file, where a read can claim a semaphore or consume a reply.
-MEDIA = struct.Struct("<19I")
-MEDIA_V1 = 0x3154414d
-
-
-class MediaActivity(NamedTuple):
-    raises: int
-    timers: int
-    timer_clears: int
-    reads: int
-    clears: int
-    ports: tuple
-    coalesced: int
-
-
-def media_activity(video):
-    raw = os.pread(video, 128 + MEDIA.size, 0x6600)
-    if len(raw) != 128 + MEDIA.size:
-        raise ValueError("Incomplete media processor counters")
-    active = {}
-    for name, offset in (("display", 0), ("av", 128)):
-        version, *values = MEDIA.unpack_from(raw, offset)
-        if version == MEDIA_V1:
-            ports = tuple(tuple(values[i:i + 4]) for i in range(5, 17, 4)) if name == "av" else ()
-            active[name] = MediaActivity(*values[:5], ports, values[17])
-    return active
-
 
 def _media(active):
     lines = []
@@ -234,24 +210,6 @@ def _media(active):
     return lines
 
 
-def missing_starts(video):
-    # lumo-i2c.h only counts START attempts without a modeled responder.
-    page = os.pread(video, 4096, 0x7000)
-    if len(page) != 4096:
-        raise ValueError("Incomplete I²C counter page")
-    return _targets(page)
-
-
-@lru_cache(maxsize=1)
-def _targets(page):
-    # The M60-D1 driver numbers masters 1, 2, 3, 0 as Linux buses 0..3.
-    return tuple((bus, address, writes, reads)
-                 for bus, master in enumerate((1, 2, 3, 0))
-                 for address, (writes, reads) in enumerate(
-                     struct.iter_unpack("<II", page[master * 1024:(master + 1) * 1024]))
-                 if writes or reads)
-
-
 def _time(ms):
     return f"{ms / 1000:.3f} s" if ms else "—"
 
@@ -264,6 +222,62 @@ def _locks(bits):
     if bits & 32:
         ports.append("5 " + ("read" if bits & 64 else "locked"))
     return ", ".join(ports) or "None"
+
+
+def _startup(data, stopped_divisor):
+    """Pair times at serviced edges. The two clocks have different origins."""
+    stopped = stopped_divisor is not None
+    if data.get("standby") and not stopped:
+        return ["Standby · see Last boot"]
+    frame = data["timing"]
+    lines = ["First mixer observations", "               ARM s     C52 s"]
+    for event in sorted(frame.startup, key=lambda row: row.arm_ns):
+        ticks = f"{event.c52_ticks / CLOCK_HZ:.3f}" if event.c52_ticks else "—"
+        lines.append(f"{event.label:<13}{event.arm_ns / 1e9:>8.3f}  {ticks:>8}")
+    if not frame.startup:
+        lines = ["No startup frames recorded"]
+    primary = frame.primary
+    if frame.irq.disables:
+        lines += ["", "First IRQ 116 mask", f"Mask start     {frame.irq.disable_ms / 1000:.3f} s ARM"]
+        if frame.interval:
+            lines.append(f"Mask length    {frame.interval.duration_ns / 1e9:.3f} s ARM")
+        elif not frame.irq.enabled and frame.irq.disables == 1:
+            lines.append("IRQ 116 still masked")
+    if primary:
+        phase = ("before mask", "while masked", "after unmask")[primary.phase]
+        lines.append(f"Primary flip   {phase}")
+        if frame.interval and primary.arm_ns < (1 << 32) * 1_000_000:
+            resume = frame.irq.resume_ms * 1_000_000 + frame.irq.resume_subms_ns
+            delta = primary.arm_ns - resume
+            lines.append(f"From unmask    {delta / 1e6:+,.3f} ms ARM")
+    if (ack := frame.irq.unmask_to_ack_ns) is not None:
+        lines.append(f"Unmask to ack  {ack / 1e3:,.3f} µs ARM")
+    masked = frame.interval.private_acks if frame.interval else ()
+    if frame.private_acks and (masked or any(frame.private_acks)):
+        lines += ["", "ARM private timer · IRQ 29", "CPU     Boot total    In mask"]
+        for i, total in enumerate(frame.private_acks):
+            count = f"{masked[i]:,}" if masked else "—"
+            lines.append(f"{i:<4}{total:>14,}{count:>11}")
+    trace = data.get("power_trace")
+    if trace and trace.pacing:
+        lines += ["", "Controller pacing", *_pacing(trace.pacing, stopped)]
+    if not trace or not trace.requests:
+        return lines
+    lines += ["", "Watchdog requests · C52 seconds"]
+    # A release can arrive before the host finishes collecting a stopped
+    # board. Only the saved counters describe the boot that produced its pixels.
+    if stopped:
+        lines += _watchdog_period(trace.requests.stopped, trace.requests.first_before_stop,
+                                  trace.stopped_intervals, trace.stopped_at)
+        lines += [f"{trace.edge} at {trace.stopped_at / CLOCK_HZ:,.3f} s"]
+        if trace.startup_reset:
+            note = ["Reset after a 40 s request and before any 25 s request."]
+            if stopped_divisor < 4:
+                note.append("For comparison, start a fresh copy at 1/4× guest speed.")
+            lines = [*note, "", *lines]
+    else:
+        lines += _watchdog_period(trace.requests.current, trace.requests.first_at, trace.running_intervals)
+    return lines
 
 
 def _display(frame):
@@ -281,6 +295,22 @@ def _display(frame):
              f"CPU accepted   {irq.accepted}"]
     if frame.panel.skipped:
         lines.insert(4, f"Panel skipped  {frame.panel.skipped}")
+    settings = []
+    if mode := frame.raster:
+        settings.extend([f"Active area    {mode.active}", f"Mixer total    {mode.total}"])
+    if frame.panel.totals:
+        x, y = frame.panel.totals
+        settings.append(f"Panel total    {x} × {y}")
+    if frame.panel.pll_base_hz:
+        settings.append(f"PLL base       {frame.panel.pll_base_hz / 1_000_000:g} MHz")
+    if frame.panel.processor_millihz and frame.panel.panel_millihz:
+        settings.extend(["Mixer clock    60 Hz · provisional",
+                         f"Processor A    {frame.panel.processor_millihz / 1000:.3f} Hz",
+                         f"Panel clock    {frame.panel.panel_millihz / 1000:.3f} Hz"])
+    elif settings or frame.panel.panel_millihz:
+        settings.append("Model clock    60 Hz · provisional")
+    if settings:
+        lines[:0] = [*settings, ""]
     for bit, (up, down) in enumerate(zip(frame.raised, frame.cleared, strict=True)):
         if up or down:
             lines.append(f"Source {bit} up/ack {up}/{down}")
@@ -355,7 +385,33 @@ def _capture(data):
             if port == 5:
                 lines.append(f"Test only    {tone.rate / 1000:g} kHz · 16 bit")
             lines.append(f"Test loop    {tone.rate // 100} frames")
+    # A connected source can be held off before any receiver produces
+    # a clock report. Keep the active input first, even with many cables.
+    for index, device in enumerate(wire.get("devices", ())[:len(cables.HDMI)]):
+        if device and index + 1 not in reports:
+            if lines:
+                lines.append("")
+            lines.extend(_awaiting_lock(wire, index, device))
     return lines or ["Waiting for HDMI lock"]
+
+
+def _awaiting_lock(wire, index, device):
+    port = index + 1
+    path = "Converter" if port == 5 else "Receiver"
+    lines = [f"HDMI {port} · {path}", "5 V test plug · no clock" if device == 1 else "Waiting for HDMI lock"]
+    if port == 5:
+        if edid := wire.get("edid5"):
+            lines.append("EDID          Valid" if edid["valid"] else "EDID          Unavailable")
+    elif "edid_ready" in wire:
+        selected = f'HDMI {wire["switch"]}' if wire["switch"] else "—"
+        lines.extend([f"Input switch  {selected}",
+                      "5 V sense     " + ("High" if wire["sense"][index] else "Low"),
+                      "Hot plug      " + ("High" if wire["hpd"][index] else "Low"),
+                      "DDC           " + ("Enabled" if wire["ddc"][index] else "Disabled"),
+                      "EDID          " + ("Valid" if wire["edid_ready"][index] else "Unavailable")])
+    if wire.get("edid_errors") and (error := wire["edid_errors"][index]):
+        lines.append(f"Failed check  {error}")
+    return lines
 
 
 def _input(data, port, report):
@@ -370,6 +426,10 @@ def _input(data, port, report):
         lines.append("Selected · timing read")
         if panel := data.get("panel"):
             lines.append(f"Video cover   {panel.cover_name}")
+            # lumo-video.h requires a new unblank after the main receiver
+            # loses lock. The last reported cover can still say Clear.
+            if port != 5 and (panel.cover & 255) == 1 and not sockets.get("screen_off"):
+                lines.append("Model requires a fresh clear")
         lines.append("No HDMI picture")
     elif report.get("sampled"):
         lines.append("Sampled · no panel route")
@@ -521,6 +581,9 @@ def _storage(data, usb):
                       f"Bytes written  {io.written_bytes:,}",
                       f"Read errors    {io.read_errors:,}",
                       f"Write errors   {io.write_errors:,}"])
+        if io.read_ns is not None and io.write_ns is not None:
+            lines.extend([f"Host read time {io.read_ns / 1e9:,.3f} s",
+                          f"Host write time {io.write_ns / 1e9:,.3f} s"])
     lines.append("USB · read only · last sample")
     for i, (kind, reads) in enumerate(zip(usb, data["usb_reads"], strict=True), 1):
         lines.append(f"USB {i}  " + ("Disconnected" if kind == "empty" else f"{kind} · {reads:,} reads"))
@@ -574,13 +637,15 @@ def _limits(data):
     return lines
 
 
-def describe(topic, data, usb):
+def describe(topic, data, usb, *, stopped_divisor=None):
     if topic == "limits":
         return _limits(data)
     if topic == "controller":
-        return _controller(data)
+        return _controller(data, stopped_divisor is not None)
     if topic == "storage":
         return _storage(data, usb)
+    if topic == "startup":
+        return _startup(data, stopped_divisor)
     if topic == "display":
         return _display(data["timing"])
     if topic == "media":

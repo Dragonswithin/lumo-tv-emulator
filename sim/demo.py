@@ -18,7 +18,7 @@ COUNTER_OFFSET = sum(size for _, size in profile.M60_D1.regions[:-1]) + 512 * CO
 COUNTER = struct.Struct("<8sII")
 
 
-def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False):
+def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False, storage_test=False):
     """Keep only .text. The programs run at fixed addresses and need no linker."""
     env = dict(os.environ, LC_ALL="C", TMPDIR=str(work))
 
@@ -38,7 +38,10 @@ def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False):
         tool("llvm-objcopy", "-O", "binary", "-j", ".text", obj, name + ".text")
 
     (work / "pcm.table").write_bytes(pcm.table())
-    build("display", "mipsel-none-elf", "sx7a_boot_media.S", "-DDISPLAY")
+    display = ["-DDISPLAY"]
+    if mixer_test:
+        display.append("-DDEMO_MIXER")
+    build("display", "mipsel-none-elf", "sx7a_boot_media.S", *display)
     build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
     address = f"-DDEMO_ADDRESS={ADDRESS}"
     options = ["-DDEMO_USB_READ"] if usb_test else []
@@ -53,7 +56,7 @@ def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False):
     # Make an omitted final DMA page distinguishable from zero-filled RAM.
     code = code.ljust(PAYLOAD - 4, b"\0") + b"END!"
     check = sum(word for word, in struct.iter_unpack("<I", code)) & 0xffffffff
-    build("loader", "armv7-none-eabi", "sx7a_loader.S", address,
+    build("loader", "armv7-none-eabi", "sx7a_loader.S", address, f"-DDEMO_STORAGE={int(storage_test)}",
           f"-DDEMO_BYTES={PAYLOAD}", f"-DDEMO_SUM={check}", f"-DDEMO_COUNTER={COUNTER_SECTOR}")
     loader = (work / "loader.text").read_bytes()
     if not 0 < len(loader) <= HANDOFF:

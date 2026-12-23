@@ -110,6 +110,79 @@ static void pp_chain(void)
     assert(!gpu_words(&mem, ROOT, (uint64_t)UINT32_MAX - 3, code, 2));
 }
 
+static void pp_branch(void)
+{
+    /* if (v.x >= 0.5) skip "$2 = $1 * 0.25". Bundles of 6, 6, 5 and 5
+     * words: load and copy, branch to the last bundle, scale, finish. */
+    uint32_t code[22] = {0};
+    uint32_t *b0 = code, *b1 = code + 6, *b2 = code + 12, *b3 = code + 17;
+    b0[0] = 6 | ((1 | 8 | 1024) << 7) | (6 << 19);
+    pp_varying(b0, 3, 0, 1);
+    pp_alu(b0, 66, 0, 1, 12, 2, 15);
+    b1[0] = 6 | ((512 | 1024) << 7) | (5 << 19);
+    set(b1, 32 + 4, 6, 48);         /* arg1 ^const0.x */
+    set(b1, 32 + 10, 6, 4);         /* arg0 $1.x */
+    set(b1, 32 + 16, 2, 3);         /* gt | eq */
+    set(b1, 32 + 41, 16, 11);       /* to b3, relative to b1 */
+    b2[0] = 5 | ((8 | 1024) << 7) | (5 << 19);
+    pp_alu(b2, 32, 0, 1, 12, 2, 15);
+    b3[0] = 5 | 32 | ((8 | 1024) << 7);
+    pp_alu(b3, 32, 0, 2, 12, 2, 15);
+    for (unsigned i = 0; i < 4; ++i) {
+        set(b0, 109 + 16 * i, 16, 0x3c00);   /* 1.0 */
+        set(b1, 105 + 16 * i, 16, 0x3800);   /* 0.5 */
+        set(b2, 75 + 16 * i, 16, 0x3400);    /* 0.25 */
+        set(b3, 75 + 16 * i, 16, 0x3c00);    /* 1.0 */
+    }
+    memset(ram, 0, sizeof(ram));
+    ram[ROOT / 4] = TABLE | 1;
+    ram[TABLE / 4 + 3] = TEX | 3;
+    memcpy(ram + TEX / 4, code, sizeof(code));
+    SX7FragmentProgram p;
+    assert(sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+    assert(sx7_pp_classify(&p) == SX7_FS_PROGRAM);
+    for (unsigned i = 0; i < 4; ++i) {
+        SX7Vec v = {{i * 0.25f + 0.125f, 0.5f, 0.75f, 1}};
+        float out[4], scale = v.c[0] >= 0.5f ? 1 : 0.25f;
+        assert(sx7_pp_eval(&mem, &p, &v, NULL, NULL, NULL, out));
+        for (unsigned k = 0; k < 4; ++k) {
+            assert(out[k] == v.c[k] * scale);
+        }
+    }
+    /* A select may discard an infinite reciprocal from the other path.
+     * As an output color, infinity saturates. */
+    SX7FragmentProgram q = {0};
+    uint8_t x = sx7_pp_emit(&q, PP_VARYING, 0, 0), y = sx7_pp_emit(&q, PP_VARYING, 1, 0);
+    uint8_t half = sx7_pp_emit(&q, PP_LITERAL, 0, 0x38);
+    uint8_t cond = sx7_pp_emit3(&q, PP_COND, x, half, 6);
+    uint8_t inverse = sx7_pp_emit(&q, PP_RCP, y, 0);
+    uint8_t pick = sx7_pp_emit3(&q, PP_SELECT, cond, x, inverse);
+    for (unsigned k = 0; k < 4; ++k) {
+        q.color[k] = pick;
+    }
+    SX7Vec taken = {{0.75f, 0, 0, 0}}, skipped = {{0.25f, 0, 0, 0}}, halved = {{0.25f, 2, 0, 0}};
+    float out[4];
+    assert(sx7_pp_eval(&mem, &q, &taken, NULL, NULL, NULL, out) && out[0] == 0.75f);
+    assert(sx7_pp_eval(&mem, &q, &skipped, NULL, NULL, NULL, out) && sx7_solid(out) == 0xffffffff);
+    assert(sx7_pp_eval(&mem, &q, &halved, NULL, NULL, NULL, out) && out[3] == 0.5f);
+    /* Backward, unaligned and never-taken branches and discard fail. */
+    ram[TEX / 4 + 6 + 2] = 0;
+    set(ram + TEX / 4 + 6, 32 + 41, 16, 0);
+    set(ram + TEX / 4 + 6, 32 + 57, 11, 2047);
+    assert(!sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+    memcpy(ram + TEX / 4, code, sizeof(code));
+    set(ram + TEX / 4 + 6, 32 + 41, 16, 10);
+    assert(!sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+    set(ram + TEX / 4 + 6, 32 + 41, 16, 11);
+    set(ram + TEX / 4 + 6, 32 + 16, 2, 0);
+    assert(!sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+    memcpy(ram + TEX / 4, code, sizeof(code));
+    ram[TEX / 4 + 7] = 0x007f0003;
+    assert(!sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+    memcpy(ram + TEX / 4, code, sizeof(code));
+    assert(sx7_pp_decode(&mem, ROOT, TEX | 6, 2, &p));
+}
+
 static void pp_sampling(void)
 {
     /* Sample a 2D RGBA image and modulate with the scalar from uniform
@@ -136,6 +209,13 @@ static void pp_sampling(void)
     SX7Vec v = {{0.75f, 0.5f, 0, 1}};
     assert(sx7_pp_eval(&mem, &p, &v, u, &sampler, map, out));
     assert(sx7_solid(out) == 0x80402010);
+    /* The coordinate can go to a register as well. Only 0 to 11 exist. */
+    for (unsigned dest = 1; dest < 15; ++dest) {
+        set(code, 32 + 24, 4, dest);
+        assert(sx7_pp_decode(&mem, ROOT, TEX | 7, 0, &p) == (dest < 12));
+        assert(dest >= 12 || sx7_pp_classify(&p) == SX7_FS_SAMPLE);
+    }
+    set(code, 32 + 24, 4, 15);
     /* An explicit level needs a defined scalar source. The vector
      * destination of this instruction isn't available as an input. */
     set(code, 66 + 17, 1, 1);
@@ -308,6 +388,40 @@ static void pp_equivalence(SX7Fragment type)
     d->fragment = type;
     assert(render(0));
     assert(result[0] && !memcmp(result, pass.pixels, sizeof(result)));
+    /* No other uniform or varying may tell the two apart, not even one that
+     * is infinite or not a number. The evaluator has to decline a uniform
+     * exactly where it cannot follow. The varyings change at all corners or
+     * at those of one side. The diagonal misses the pixel centers here. A
+     * slope may differ by one step because the evaluators weigh in 256ths. */
+    static const float odd[] = {8, -0.5f, INFINITY, -INFINITY, NAN};
+    static const uint8_t sides[] = {15, 9, 6, 3, 12};
+    assert(sx7_pp_direct(type, d->uniform));
+    d->vertices[2].position.c[1] = d->vertices[3].position.c[1] = 15;
+    const SX7Draw usual = *d;
+    for (unsigned n = 0; n < 5 * (9 + 5 * 12); ++n) {
+        unsigned at = n / 5, side = at < 9 ? 0 : sides[(at - 9) / 12];
+        *d = usual;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (side >> k & 1) {
+                d->vertices[k].varying[(at - 9) % 12 / 4].c[(at - 9) % 4] = odd[n % 5];
+            }
+        }
+        if (at < 9) {
+            d->uniform[at] = odd[n % 5];
+        }
+        d->fragment = SX7_FS_PROGRAM;
+        assert(render(0));
+        memcpy(result, pass.pixels, sizeof(result));
+        d->fragment = type;
+        assert(render(0));
+        bool same = true;
+        for (unsigned i = 0; i < 4 * 256; ++i) {
+            unsigned shift = i % 4 * 8;
+            same &= abs((int)(result[i / 4] >> shift & 255) - (int)(pass.pixels[i / 4] >> shift & 255)) <= 1;
+        }
+        assert(sx7_pp_direct(type, d->uniform) == same);
+    }
+    *d = usual;
     p->color[1] = one;
     assert(sx7_pp_classify(p) == SX7_FS_PROGRAM);
 }

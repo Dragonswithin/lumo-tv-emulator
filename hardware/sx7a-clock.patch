@@ -1,19 +1,64 @@
-Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-21.
 Upstream files retain their original notices and licenses. See NOTICE.md.
 
 --- a/system/cpu-timers.c
 +++ b/system/cpu-timers.c
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,44 @@
  #include "system/cpu-timers.h"
  #include "system/cpu-timers-internal.h"
  #include "exec/icount.h"
 +#include "hw/misc/lumo-clock.h"
 +
 +static unsigned sx7a_divisor = 1;
++static const SX7ClockPace *sx7a_ref;
++static uint64_t sx7a_last;
++
++static int64_t sx7a_time(const SX7ClockPace *ref, int64_t *unscaled)
++{
++    /* Read the controller publication before the host clock. */
++    uint64_t ceiling = qatomic_load_acquire(&ref->ceiling);
++    uint64_t lost = qatomic_load_acquire(&ref->lost);
++    uint64_t host = get_clock();
++    if (unscaled) {
++        *unscaled = host;
++    }
++    return sx7a_bounded_clock(host, ceiling, lost);
++}
++
++void sx7a_reference_clock(const SX7ClockPace *ref)
++{
++    if (sx7a_ref || !use_rt_clock) {
++        return;
++    }
++    /* On first contact or after QMP resume, keep the time this VM
++     * already accumulated. The ARM mirror can still have its last
++     * pre-pause value when a media VM starts running again. */
++    uint64_t ceiling = qatomic_load_acquire(&ref->ceiling);
++    if (ceiling && ceiling != sx7a_last && timers_state.cpu_ticks_enabled) {
++        seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                           &timers_state.vm_clock_lock);
++        int64_t host;
++        int64_t stamp = sx7a_time(ref, &host);
++        timers_state.cpu_clock_offset += host - stamp;
++        qatomic_store_release(&sx7a_ref, ref);
++        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                             &timers_state.vm_clock_lock);
++    }
++}
 
  /* clock and ticks */
 
-@@ -97,7 +100,8 @@
+@@ -77,7 +115,8 @@
+
+     time = timers_state.cpu_clock_offset;
+     if (timers_state.cpu_ticks_enabled) {
+-        time += get_clock();
++        const SX7ClockPace *ref = qatomic_load_acquire(&sx7a_ref);
++        time += ref ? sx7a_time(ref, NULL) : get_clock();
+     }
+
+     return time;
+@@ -97,7 +136,8 @@
          ti = cpu_get_clock_locked();
      } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
 
@@ -23,7 +68,18 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
  }
 
  /*
-@@ -269,6 +273,7 @@
+@@ -129,6 +169,10 @@
+     if (timers_state.cpu_ticks_enabled) {
+         timers_state.cpu_ticks_offset += cpu_get_host_ticks();
+         timers_state.cpu_clock_offset = cpu_get_clock_locked();
++        if (sx7a_ref) {
++            sx7a_last = qatomic_load_acquire(&sx7a_ref->ceiling);
++            qatomic_store_release(&sx7a_ref, NULL);
++        }
+         timers_state.cpu_ticks_enabled = 0;
+     }
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+@@ -269,6 +313,7 @@
  /* initialize timers state and the cpu throttle for convenience */
  void cpu_timers_init(void)
  {
@@ -31,3 +87,36 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
      seqlock_init(&timers_state.vm_clock_seqlock);
      qemu_spin_init(&timers_state.vm_clock_lock);
      vmstate_register(NULL, 0, &vmstate_timers, &timers_state);
+
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -32,4 +32,5 @@
+ #include "system/cpus.h"
+ #include "hw/core/cpu.h"
++#include "hw/misc/lumo-clock.h"
+
+ #ifdef CONFIG_POSIX
+@@ -57,4 +58,5 @@
+
+ QEMUTimerListGroup main_loop_tlg;
++static unsigned sx7a_host_divisor = 1;
+ static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
+
+@@ -641,6 +643,9 @@
+     for (type = 0; type < QEMU_CLOCK_MAX; type++) {
+         if (qemu_clock_use_for_deadline(type)) {
+-            deadline = qemu_soonest_timeout(deadline,
+-                                            timerlist_deadline_ns(tlg->tl[type]));
++            int64_t delay = timerlist_deadline_ns(tlg->tl[type]);
++            if (type == QEMU_CLOCK_VIRTUAL || type == QEMU_CLOCK_VIRTUAL_RT) {
++                delay = sx7a_host_wait_ns(delay, sx7a_host_divisor);
++            }
++            deadline = qemu_soonest_timeout(deadline, delay);
+         }
+     }
+@@ -671,4 +676,5 @@
+ {
+     QEMUClockType type;
++    sx7a_host_divisor = sx7a_clock_divisor();
+     for (type = 0; type < QEMU_CLOCK_MAX; type++) {
+         qemu_clock_init(type, notify_cb);

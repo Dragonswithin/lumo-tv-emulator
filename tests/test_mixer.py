@@ -3,8 +3,9 @@
 
 import os
 import struct
+from unittest.mock import patch
 
-from sim import board_monitor, media, sx7a_cables as cables, sx7a_mixer as mixer
+from sim import board_counters, board_monitor, media, sx7a_cables as cables, sx7a_mixer as mixer
 from sim import sx7b_display as planes, sx7_display as display
 from tests import test_scanout
 
@@ -78,6 +79,44 @@ class MixerHistory(test_scanout.ScanoutMemory):
         os.pwrite(self.video, bytes(4), planes.SX7A_LATCHED_OVERLAY)
         self.assertIn("Overlay off", self.settled())
 
+    def test_converter_primary_can_be_open_before_first_overlay_enable(self):
+        # An open converter plane and a closed secondary plane can share
+        # the same global word for the entire HDMI 1 -> 5 -> 1 sequence.
+        os.pwrite(self.bus, bytes([4]), mixer.BLENDER + 3)
+        os.pwrite(self.bus, bytes([4]), planes.SX7A_OSD + 0x40)
+        self.assertIn("Overlay clear", self.settled())
+        self.assertFalse(self.history.visibility.enabled_seen)
+        for pixel, label in ((b"\0\0\0\xff", "Black overlay"), (b"\x80\0\0\xff", "Graphics overlay")):
+            os.pwrite(self.ram, pixel * (display.SIZE // 4), self.overlay)
+            message = self.settled()
+            self.assertIn(label, message)
+            self.assertIn("gate off", message)
+            self.assertTrue(self.history.visibility.hidden)
+            self.assertEqual(self.previous[1][:4], pixel)
+        os.pwrite(self.ram, bytes([255]) * 4, self.primary)
+        self.assertIn("Primary graphics", self.settled())
+        self.assertTrue(self.history.visibility.hidden)
+        self.assertEqual(planes.switches(self.video), (5, 9))
+        # No latched primary, even though the registers still read on.
+        self.switches(4, 9)
+        self.assertIn("gate unknown", self.settled())
+        self.assertFalse(self.history.visibility.hidden)
+
+    def test_incomplete_primary_and_mixed_overlay_never_infer_hide(self):
+        visibility = mixer.Visibility()
+        previous = None
+        for global_bits, primary, overlay in ((4, 0, 0), (0, 4, 0), (4, 4, 4), (6, 4, 0)):
+            os.pwrite(self.bus, bytes([global_bits]), mixer.BLENDER + 3)
+            os.pwrite(self.bus, bytes([primary]), planes.SX7A_OSD + 0x40)
+            os.pwrite(self.bus, bytes([overlay]), mixer.OVERLAY + 0x40)
+            previous, hidden = visibility.capture(self, previous)
+            self.assertFalse(hidden)
+        state = mixer.gates(self)._replace(global_on=False)
+        with patch.object(mixer, "gates", side_effect=(state, state._replace(primary_local=False))):
+            self.assertIsNone(visibility.capture(self, previous))
+            self.assertFalse(visibility.hidden)
+            self.assertFalse(visibility.enabled_seen)
+
     def test_blend_selection_uses_source_and_explicit_opacity(self):
         os.pwrite(self.bus, bytes([6]), mixer.BLENDER + 3)  # IDs 1 and 2
         os.pwrite(self.bus, bytes([4]), mixer.OVERLAY + 0x40)
@@ -101,7 +140,7 @@ class MixerHistory(test_scanout.ScanoutMemory):
         self.assertEqual(controls.overlay, mixer.Plane(True, True, 3, True, True, None))
         link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
         data = dict(sockets=dict(cables={}, screen_off=False), plane_controls=controls,
-                    panel=board_monitor.panel_activity(self.video, link))
+                    panel=board_counters.panel_activity(self.video, link))
         report = board_monitor.describe("panel", data, ())
         for expected in ("Primary · plane 2", "Overlay · plane 1", "Alpha blend   both",
                          "Global/local  1 / 1", "Opacity override off"):
@@ -110,7 +149,7 @@ class MixerHistory(test_scanout.ScanoutMemory):
     def test_overlay_writes_are_diagnostic_only(self):
         link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
         data = dict(sockets=dict(cables={}, screen_off=False),
-                    panel=board_monitor.panel_activity(self.video, link))
+                    panel=board_counters.panel_activity(self.video, link))
         self.assertFalse(mixer.gate_activity(self.video))
         self.assertNotIn("Overlay writes", board_monitor.describe("panel", data, ()))
         for index, version in enumerate((b"GAT1", b"GAT2", b"GAT1")):
@@ -123,6 +162,37 @@ class MixerHistory(test_scanout.ScanoutMemory):
         for line in ("ARM       1,098 / 99 · 5 / 4", "AV        8 / 2 · 3 / 2"):
             self.assertIn(line, report)
         self.assertEqual(mixer.gates(self)[:2], (False, False))
+
+    def test_key_requests_follow_source_and_post_alpha_follows_plane(self):
+        # The converter primary and secondary can select any of the four
+        # sources. Shared key bits are independent of both plane gates.
+        bits = ((mixer.OUTSIDE_ALPHA, 24), (mixer.OUTSIDE_ALPHA, 30),
+                (mixer.POST_BLEND, 1), (mixer.SECOND_BLEND, 3))
+        os.pwrite(self.bus, bytes([4]), mixer.POST_BLEND)
+        os.pwrite(self.bus, bytes([2]), mixer.SECOND_BLEND)
+        for source, (address, shift) in enumerate(bits):
+            os.pwrite(self.bus, bytes([source << 1]), planes.SX7A_OSD + 0x2c)
+            os.pwrite(self.bus, bytes([(source << 1) | 1]), mixer.OVERLAY + 0x2c)
+            before = mixer.controls(self.bus)
+            self.assertFalse(before.primary.color_key or before.overlay.color_key)
+            old = int.from_bytes(os.pread(self.bus, 4, address), "little")
+            os.pwrite(self.bus, struct.pack("<I", old | (1 << shift)), address)
+            after = mixer.controls(self.bus)
+            self.assertTrue(after.primary.color_key and after.overlay.color_key)
+            self.assertTrue(after.primary.post_alpha)
+            self.assertIsNone(after.overlay.post_alpha)
+            self.assertFalse(after.primary.local_key_bit)
+            self.assertTrue(after.overlay.local_key_bit)
+            self.assertEqual(mixer.gates(self)[:2], (False, False))
+            os.pwrite(self.bus, struct.pack("<I", old), address)
+        os.pwrite(self.bus, bytes([4]), planes.SX7A_OSD + 0x2c)
+        os.pwrite(self.bus, bytes([2]), mixer.POST_BLEND)
+        state = mixer.controls(self.bus)
+        self.assertFalse(state.primary.post_alpha)
+        self.assertTrue(state.primary.color_key)
+        self.assertFalse(state.overlay.color_key)
+        self.assertEqual(state.primary.key_request, "Post key      1 · local bit 0")
+        self.assertEqual(state.overlay.key_request, "Color key     0 · local bit 1")
 
     def test_hdmi_1_and_5_keep_independent_revisit_baselines(self):
         self.assertIn("HDMI 5", self.settled())

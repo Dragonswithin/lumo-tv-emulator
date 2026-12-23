@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Observe the existing 488 controller edges. Only the C52 writes this report. */
+/* What the M60-D1's controller does to the main board, recorded for the host:
+ * supply drops, resets, starts and requests to its watchdog.
+ *
+ * lumo-8052.h calls this in the uCsim process. sample() finds the events in
+ * the supply and reset pins, record() stores them with the controller's tick,
+ * and pace() stores how far the simulation lags behind its deadline. The
+ * report is part of SX7Link (lumo-link.h) and only written here. Its sequence
+ * number is odd during a change. sim/sx7_controller.py reads it. Nothing here
+ * changes a pin, a timer or the watchdog. */
 #ifndef LUMO_POWER_H
 #define LUMO_POWER_H
 
@@ -36,14 +44,55 @@ struct SX7C52Power {
         return event;
     }
 
-    static void record(SX7Link *link, unsigned event, uint64_t ticks)
+    /* Sample before sleeping, after any debugger pause has been
+     * excluded from the deadline. Never adjust ticks or watchdogs. */
+    static void pace(SX7Link *link, uint64_t now, uint64_t due, unsigned divisor)
+    {
+        auto &p = link->pacing;
+        if (link->power.starts != link->power.stops) {
+            return;
+        }
+        uint64_t ms = now > due ? (now - due) / (1000000u * divisor) : 0;
+        uint32_t lag = ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+        auto &delay = link->delay;
+        uint64_t lost = __atomic_load_n(&link->sync.lost, __ATOMIC_RELAXED);
+        uint64_t total = (lost - delay.start_ns) / (1000000u * divisor);
+        uint32_t elapsed = total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+        if (p.layout && p.lag_ms == lag && delay.running_ms == elapsed) {
+            return;
+        }
+        __atomic_add_fetch(&link->power.sequence, 1, __ATOMIC_ACQ_REL);
+        p.layout = 1;
+        p.lag_ms = lag;
+        delay.layout = 1;
+        delay.running_ms = elapsed;
+        if (p.peak_ms < lag) {
+            p.peak_ms = lag;
+        }
+        __atomic_add_fetch(&link->power.sequence, 1, __ATOMIC_RELEASE);
+    }
+
+    static void record(SX7Link *link, unsigned event, uint64_t ticks, uint8_t seconds = 25)
     {
         auto &power = link->power;
+        auto &intervals = link->intervals;
         /* Publish an even sequence only after the counters and event times
          * agree. No mailbox contents or pin histories cross this interface. */
         __atomic_add_fetch(&power.sequence, 1, __ATOMIC_ACQ_REL);
         power.request_layout = 1;
-        if (event == WATCHDOG) {
+        intervals.layout = 1;
+        if (event == WATCHDOG && seconds != 25) {
+            if (power.starts == power.stops) {
+                auto &item = intervals.running;
+                if (!item.count) {
+                    item.first_at = ticks;
+                    item.first_seconds = seconds;
+                }
+                ++item.count;
+                item.last_at = ticks;
+                item.last_seconds = seconds;
+            }
+        } else if (event == WATCHDOG) {
             /* The mailbox count survives standby. Only a request while
              * running belongs to the current main processor interval. */
             if (power.starts == power.stops) {
@@ -55,12 +104,19 @@ struct SX7C52Power {
             }
             __atomic_add_fetch(&link->watchdog_requests, 1, __ATOMIC_RELEASE);
         } else if (event == START) {
+            intervals.running = {};
+            link->pacing.lag_ms = link->pacing.peak_ms = 0;
+            link->delay.running_ms = 0;
+            link->delay.start_ns = __atomic_load_n(&link->sync.lost, __ATOMIC_RELAXED);
             power.started_at = ticks;
             power.watchdog_at = 0;
             power.requests = 0;
             power.first_request_at = 0;
             power.starts = __atomic_add_fetch(&link->releases, 1, __ATOMIC_RELEASE);
         } else {
+            intervals.stopped = intervals.running;
+            link->pacing.stopped_peak_ms = link->pacing.peak_ms;
+            link->delay.stopped_ms = link->delay.running_ms;
             power.stop_signal = event;
             power.stopped_at = ticks;
             power.watchdog_before_stop = power.watchdog_at;

@@ -40,9 +40,11 @@ static bool sx7_equation_valid(SX7Equation eq)
 static bool sx7_color_state(const uint32_t *state, SX7Color *c, SX7Blend *mode)
 {
     uint32_t ctrl = state[2];
-    /* Normal triangle draws, single sample, no coverage conversion. */
-    if ((ctrl & 0x0f000000) != 0x0c000000 || !sx7_depth_state(state, &c->depth) ||
-        (state[8] & 0xfff8) != 0xf800) {
+    unsigned kind = (ctrl >> 24) & 15;
+    /* Kind 12 is a normal draw and kind 0 a screen reload. Single sample,
+     * no coverage conversion. The command decoder checks the primitive
+     * type in bits 10 and 11 of word 8. */
+    if ((kind != 12 && kind) || !sx7_depth_state(state, &c->depth) || (state[8] & 0xf3f8) != 0xf000) {
         return false;
     }
     c->compare = state[8] & 7;

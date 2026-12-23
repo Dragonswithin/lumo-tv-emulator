@@ -1,54 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Bounded Mali-400 triangle draws for the SX7A display. Command and texture
  * fields follow Mesa Lima's lima_gpu.h and genxml/common.xml. Accept a
- * complete batch before publishing any tile to the guest framebuffer. */
+ * complete batch before publishing any tile to the guest framebuffer.
+ * Rectangles and the shaders that lumo-fragment.h can decode run here.
+ * Every other shader, and any triangle in perspective, goes to
+ * lumo-general.h. */
 #ifndef LUMO_RASTER_H
 #define LUMO_RASTER_H
 
 #include <float.h>
 
-#include "lumo-tiles.h"
-#include "lumo-vertex.h"
-#include "lumo-texture.h"
-#include "lumo-fragment.h"
-#include "lumo-color.h"
+#include "lumo-draw.h"
+#include "lumo-general.h"
 #include "lumo-lanes.h"
-
-#define SX7_DRAW_LIMIT 512u
-#define SX7_VERTEX_LIMIT (4 * SX7_DRAW_LIMIT)
-#define SX7_ELEMENT_LIMIT (6 * SX7_DRAW_LIMIT)
-
-/* The host reports a fixed pipeline stage on rejection. No guest
- * addresses, commands, shader data or image contents leave the model. */
-typedef enum {
-    SX7_STAGE_MMU, SX7_STAGE_BATCH, SX7_STAGE_COMMAND, SX7_STAGE_STATE, SX7_STAGE_SHADER, SX7_STAGE_UNIFORMS,
-    SX7_STAGE_TEXTURE, SX7_STAGE_VERTEX, SX7_STAGE_TOPOLOGY, SX7_STAGE_RENDER, SX7_STAGE_WRITEBACK, SX7_STAGES
-} SX7Stage;
-
-typedef struct {
-    uint32_t rectangles, triangles, combined_rectangles, general_programs;
-} SX7DrawCounts;
-
-typedef struct {
-    SX7Vec position, varying[3];
-} SX7Vertex;
-
-typedef struct {
-    unsigned left, top, right, bottom;
-} SX7Scissor;
-
-typedef struct {
-    SX7Scissor clip;
-    SX7Vertex vertices[4];
-    uint16_t indices[6];
-    uint8_t cull;
-    SX7Fragment fragment;
-    SX7Blend blend;
-    SX7Color color;
-    float uniform[SX7_PP_ROWS * 4];
-    SX7FragmentProgram program;
-    SX7Texture texture;
-} SX7Draw;
 
 typedef struct {
     uint16_t lo, hi;
@@ -82,480 +46,9 @@ typedef struct {
     SX7RectLevel levels[2];
     /* Separate from the mip filter rows and from the previous framebuffer. */
     uint32_t fragments[TILE_COLS * TILE_WIDTH];
+    SX7General general;
     uint16_t x_weight[TILE_COLS * TILE_WIDTH], y_weight[TILE_ROWS * TILE_WIDTH];
 } SX7Raster;
-
-/* The GP can submit both buffers of a composition and both screen pages
- * before all four PPs finish the first job. The PP stream names the
- * geometry by block address, not by the order of register writes. */
-#define SX7_PENDING 4u
-
-typedef struct {
-    SX7Pass pass;
-    SX7Raster raster;
-} SX7Batch;
-
-static SX7Batch *sx7_batch(SX7Memory *mem, SX7Batch *queue, uint32_t root,
-                          const uint32_t *job, bool pixel)
-{
-    uint64_t addr = pixel ? job[0] : job[2];
-    uint32_t marker, list;
-    SX7Batch *available = NULL;
-    if (pixel) {
-        if ((addr & 7) || !virtual_word(mem, root, addr + 4, &marker) ||
-            (marker >> 16) != 0xb800 || !virtual_word(mem, root, addr + 8, &list)) {
-            return NULL;
-        }
-    } else {
-        uint32_t table;
-        if ((addr & 7) || job[3] < addr + 40 || !virtual_word(mem, root, addr + 32, &table) ||
-            !virtual_word(mem, root, table, &list) || !list || (list & 31)) {
-            return NULL;
-        }
-    }
-    for (unsigned i = 0; i < SX7_PENDING; ++i) {
-        SX7Pass *pass = &queue[i].pass;
-        if (!pass->remaining) {
-            if (!pixel && !available) {
-                available = &queue[i];
-            }
-            continue;
-        }
-        if (pass->directory != root) {
-            continue;
-        }
-        if (!pixel) {
-            /* A GP may reuse an unconsumed list after cancelling a frame.
-             * Never replace the data for an in-progress pixel job. */
-            if (list == pass->lists[0]) {
-                return pass->remaining == pass->columns * pass->rows ? &queue[i] : NULL;
-            }
-            continue;
-        }
-        unsigned x = marker & 255, y = (marker >> 8) & 255;
-        unsigned block = (y >> pass->step_y) * pass->stride + (x >> pass->step_x);
-        if (x < pass->columns && y < pass->rows && block < pass->blocks &&
-            list == (0xe0000002 | (pass->lists[block] >> 3))) {
-            if (available) {
-                return NULL;
-            }
-            available = &queue[i];
-        }
-    }
-    return available;
-}
-
-static bool sx7_attributes(SX7Memory *mem, uint32_t root, uint32_t addr, uint32_t fmt,
-                           unsigned index, SX7Vec *value)
-{
-    /* Lima vertex descriptors pack the component count, format and byte
-     * stride. Glyph draws can interleave coordinates with packed colors. */
-    enum { F32 = 0, F16 = 3, I16, U16, I8, U8, I8N, U8N, I16N, U16N };
-    unsigned count = (fmt & 3) + 1, type = (fmt >> 2) & 511;
-    if (type != F32 && (type < F16 || type > U16N)) {
-        return false;
-    }
-    unsigned size = type == F32 ? 4 : (type >= I8 && type <= U8N) ? 1 : 2;
-    uint32_t data[4];
-    uint64_t at = addr + (uint64_t)index * (fmt >> 11);
-    unsigned shift = at & 3, words = (shift + count * size + 3) / 4;
-    if ((at & (size - 1)) || words > 4 || !gpu_words(mem, root, at - shift, data, words)) {
-        return false;
-    }
-    *value = (SX7Vec){{0, 0, 0, 1}};
-    for (unsigned i = 0; i < count; i++) {
-        unsigned raw = sx7_field(data, (shift + i * size) * 8, size * 8);
-        if (type == F32 || type == F16) {
-            value->c[i] = type == F32 ? sx7_float(raw) : sx7_half(raw);
-        } else if (type & 1) {
-            value->c[i] = type >= U8N ? raw / (size == 1 ? 255.0f : 65535.0f) : (float)raw;
-        } else {
-            int sign = 1 << (size * 8 - 1);
-            int n = (int)(raw ^ sign) - sign;
-            value->c[i] = type >= I8N ? fmaxf(-1.0f, (float)n / (sign - 1)) : (float)n;
-        }
-    }
-    return true;
-}
-
-static bool sx7_vertices(SX7Memory *mem, uint32_t root, uint32_t vs, uint32_t position,
-                         bool indexed, unsigned varyings, SX7Vertex *vertices, unsigned *available,
-                         unsigned *produced)
-{
-    uint32_t c[20], input[32], output[32];
-    if (!indexed) {
-        if (!gpu_words(mem, root, vs, c, 4) || c[0] != 0x28000 || c[1] != 0x50000000 ||
-            c[2] != 1 || c[3] != 0x50000000) {
-            return false;
-        }
-        vs += 16;
-    }
-    if (!gpu_words(mem, root, vs, c, 20) || (c[1] & 0xf0000fff) != 0x30000000 ||
-        (c[3] & 0xf0000fff) != 0x40000000 || c[5] != 0x10000040 || c[7] != 0x10000042 ||
-        c[8] != 3 || c[9] != 0x10000041 || (c[11] & 0xf001ffff) != 0x20000000 ||
-        (c[13] & 0xf001ffff) != 0x20000008 || (c[14] & 0xffffff) != (unsigned)indexed ||
-        c[15] > (*available >> 8) || c[16] || c[17] != 0x60000000 ||
-        c[18] != (indexed ? 0x18000u : 0) || c[19] != 0x50000000) {
-        return false;
-    }
-    unsigned count = (c[15] << 8) | (c[14] >> 24);
-    unsigned na = (c[11] >> 17) & 2047, nv = (c[13] >> 17) & 2047;
-    unsigned shader_bytes = (c[3] >> 12) & 65535, constant_bytes = (c[1] >> 12) & 65535;
-    if (!count || count > *available || !na || !nv || na > 16 || nv > 4 || varyings >= nv ||
-        (shader_bytes & 15) || (constant_bytes & 15) ||
-        shader_bytes > SX7_VS_LIMIT * 16 || constant_bytes > SX7_GP_UNIFORMS * 16 ||
-        c[6] != (((na - 1) << 24) | ((nv - 1) << 8)) ||
-        !gpu_words(mem, root, c[10], input, na * 2) || !gpu_words(mem, root, c[12], output, nv * 2)) {
-        return false;
-    }
-    SX7VertexProgram prog;
-    prog.length = shader_bytes / 16;
-    prog.rows = constant_bytes / 16;
-    for (unsigned i = 0; i < prog.length; i++) {
-        if (!gpu_words(mem, root, c[2] + 16ULL * i, prog.code[i], 4)) {
-            return false;
-        }
-    }
-    for (unsigned i = 0; i < prog.rows; i++) {
-        uint32_t raw[4];
-        if (!gpu_words(mem, root, c[0] + 16ULL * i, raw, 4)) {
-            return false;
-        }
-        memcpy(prog.uniforms[i].c, raw, sizeof(raw));
-    }
-    /* Position has a 16-byte stride and is not a fragment interpolator. */
-    if (output[2 * nv - 1] != 0x8020 || output[2 * nv - 2] != position) {
-        return false;
-    }
-    for (unsigned i = 0; i < count; i++) {
-        SX7Vec attributes[16] = {0}, varying[16] = {0};
-        for (unsigned k = 0; k < na; k++) {
-            if (!sx7_attributes(mem, root, input[2 * k], input[2 * k + 1], i, &attributes[k])) {
-                return false;
-            }
-        }
-        if (!sx7_vertex(&prog, attributes, varying)) {
-            return false;
-        }
-        SX7Vertex *dst = &vertices[i];
-        *dst = (SX7Vertex){ .position = varying[nv - 1] };
-        for (unsigned k = 0; k < nv - 1; k++) {
-            dst->varying[k] = varying[k];
-        }
-    }
-    *produced = count;
-    *available -= count;
-    return true;
-}
-
-static bool sx7_fragment(SX7Memory *mem, uint32_t root, uint32_t rsw, SX7Draw *draw, SX7Stage *stage)
-{
-    uint32_t state[16], constants, raw[SX7_PP_ROWS * 2];
-    *stage = SX7_STAGE_STATE;
-    if (!gpu_words(mem, root, rsw, state, 16) ||
-        !sx7_color_state(state, &draw->color, &draw->blend)) {
-        return false;
-    }
-    *stage = SX7_STAGE_SHADER;
-    if (!sx7_pp_decode(mem, root, state[9], (state[8] >> 16) & 15, &draw->program)) {
-        return false;
-    }
-    draw->fragment = sx7_pp_classify(&draw->program);
-    *stage = SX7_STAGE_UNIFORMS;
-    /* The uniform table encodes log2 of the number of eight-byte rows. */
-    unsigned rows = draw->program.rows;
-    if (rows && ((1u << (state[11] & 15)) < rows ||
-                 !virtual_word(mem, root, state[11] & ~15u, &constants) ||
-                 !gpu_words(mem, root, constants, raw, 2 * rows))) {
-        return false;
-    }
-    for (unsigned i = 0; i < rows * 4; i++) {
-        draw->uniform[i] = sx7_half(raw[i >> 1] >> (16 * (i & 1)));
-        if (!isfinite(draw->uniform[i])) {
-            return false;
-        }
-    }
-    *stage = SX7_STAGE_TEXTURE;
-    return !draw->program.coord[0] ||
-           (sx7_texture(mem, root, state[12] & ~15u, &draw->texture) &&
-            !(draw->program.lod && draw->texture.unnormalized));
-}
-
-/* The driver chains 8 KiB VS command buffers with JUMP. The GP end
- * address is in the last buffer. The gap between buffers can be large
- * and can contain other mappings. Never walk that gap as commands. */
-static bool sx7_vs_next(SX7Memory *mem, uint32_t root, uint32_t *cursor, uint32_t end, unsigned bytes)
-{
-    uint32_t pair[2], pc = *cursor;
-    if (pc == end || !gpu_words(mem, root, pc, pair, 2)) {
-        return false;
-    }
-    if (pair[1] == 0xf0000000) {
-        if (!pair[0] || (pair[0] & 7) || pair[0] == pc) {
-            return false;
-        }
-        pc = pair[0];
-    }
-    /* Allow one jump per draw. A second jump will fail VS validation.
-     * The draw limit bounds the entire walk, including cyclic lists. */
-    if (pc > UINT32_MAX - bytes || (end >= pc && end - pc < bytes)) {
-        return false;
-    }
-    *cursor = pc;
-    return true;
-}
-
-enum { SX7_TRIANGLES = 4, SX7_TRIANGLE_STRIP = 5, SX7_TRIANGLE_FAN = 6 };
-
-/* The vertex stream is already based at the minimum index. An indexed
- * draw supplies absolute indices, whereas a draw-arrays command consumes
- * the transformed vertices in order. A subrange can start mid-word. */
-static bool sx7_elements(SX7Memory *mem, uint32_t root, uint32_t addr, unsigned size,
-                         unsigned start, unsigned count, unsigned vertices, uint16_t *elements)
-{
-    if (!count || count > SX7_ELEMENT_LIMIT || vertices > SX7_VERTEX_LIMIT) {
-        return false;
-    }
-    if (!size) {
-        if (count != vertices) {
-            return false;
-        }
-        for (unsigned i = 0; i < count; ++i) {
-            elements[i] = i;
-        }
-        return true;
-    }
-    if (!addr || (size != 1 && size != 2 && size != 4) || (addr & (size - 1))) {
-        return false;
-    }
-    unsigned offset = addr & 3, words = (offset + size * count + 3) / 4;
-    uint32_t packed[SX7_ELEMENT_LIMIT];
-    if (!gpu_words(mem, root, addr & ~3u, packed, words)) {
-        return false;
-    }
-    uint32_t mask = UINT32_MAX >> (32 - size * 8);
-    for (unsigned i = 0; i < count; ++i, offset += size) {
-        uint32_t index = (packed[offset >> 2] >> (8 * (offset & 3))) & mask;
-        if (index < start || index - start >= vertices) {
-            return false;
-        }
-        elements[i] = index - start;
-    }
-    return true;
-}
-
-/* Keep two consecutive triangles together only if they fit in four
- * vertex slots. A single triangle gets a degenerate second triangle.
- * The rectangle path still verifies coverage and the shared diagonal. */
-static bool sx7_assemble(SX7Raster *r, const SX7Draw *state, unsigned mode, unsigned count)
-{
-    if (mode < SX7_TRIANGLES || mode > SX7_TRIANGLE_FAN || count < 3 ||
-        count > SX7_ELEMENT_LIMIT || (mode == SX7_TRIANGLES && count % 3)) {
-        return false;
-    }
-    unsigned triangles = mode == SX7_TRIANGLES ? count / 3 : count - 2;
-    const uint16_t *list = r->elements;
-    for (unsigned i = 0; i < triangles; ) {
-        if (r->count >= SX7_DRAW_LIMIT) {
-            return false;
-        }
-        SX7Draw *draw = &r->draws[r->count++];
-        if (draw != state) {
-            *draw = *state;
-        }
-        uint16_t unique[4], local[6] = {0};
-        unsigned used = 0;
-        for (unsigned pair = 0; pair < 2 && i < triangles; ++pair) {
-            unsigned a = mode == SX7_TRIANGLES ? 3 * i : i;
-            unsigned flip = mode == SX7_TRIANGLE_STRIP && (i & 1);
-            unsigned refs[] = {mode == SX7_TRIANGLE_FAN ? 0 : a + flip, a + 1 - flip, a + 2};
-            unsigned n = used, k;
-            for (k = 0; k < 3; ++k) {
-                uint16_t index = list[refs[k]];
-                if (index >= SX7_VERTEX_LIMIT) {
-                    return false;
-                }
-                unsigned slot = 0;
-                while (slot < n && unique[slot] != index) {
-                    ++slot;
-                }
-                if (slot == 4) {
-                    break;
-                }
-                if (slot == n) {
-                    unique[n++] = index;
-                }
-                local[pair * 3 + k] = slot;
-            }
-            if (k != 3) {
-                memset(local + 3, 0, 3 * sizeof(*local));
-                break;
-            }
-            used = n;
-            ++i;
-        }
-        memcpy(draw->indices, local, sizeof(local));
-        for (unsigned j = 0; j < 4; ++j) {
-            draw->vertices[j] = r->transformed[unique[j < used ? j : 0]];
-        }
-    }
-    return true;
-}
-
-/* A scissor survives until the next scissor word, including across draws. */
-static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
-                           uint32_t root, const uint32_t *gp)
-{
-    batch->count = 0;
-    batch->stage = SX7_STAGE_COMMAND;
-    if (!tile_grid(mem, pass, root, gp, true) || gp[3] - gp[2] > SX7_DRAW_LIMIT * 256) {
-        return false;
-    }
-    uint32_t vs = gp[0], state = 0, position = 0, indices = 0;
-    SX7Scissor clip = {0, 0, pass->width, pass->height};
-    unsigned available = SX7_VERTEX_LIMIT, index_size = 0, cull = 0;
-    bool setup = false, dest = false, arrays = false, end_arrays = false;
-    for (uint32_t pc = gp[2] + 72; pc < gp[3] - 8; pc += 8) {
-        uint32_t pair[2];
-        if (!gpu_words(mem, root, pc, pair, 2)) {
-            return false;
-        }
-        uint32_t value = pair[0], op = pair[1];
-        if (end_arrays) {
-            if (op != 0x60000000 || value != 0x10001) {
-                return false;
-            }
-            end_arrays = false;
-        } else if (op == 0x60000000 && value == 0x10002 && !setup && !arrays) {
-            arrays = true;
-        } else if (op == 0x1000010b && !setup) {
-            /* A non-indexed array and byte indices both encode 0x2200.
-             * Their PLBU and VS array semaphores distinguish the two. */
-            cull = (value >> 17) & 3;
-            value &= ~0x60000u;
-            if (value == 0x2200) {
-                index_size = arrays ? 0 : 1;
-            } else if (!arrays && (value == 0x2600 || value == 0x2a00)) {
-                index_size = value == 0x2600 ? 2 : 4;
-            } else {
-                return false;
-            }
-            setup = true;
-        } else if (op >> 28 == 8) {
-            if (!setup || state || !value || !(op << 4)) {
-                return false;
-            }
-            state = value;
-            position = op << 4;
-        } else if (op >= 0x10000105 && op <= 0x10000108) {
-            /* Viewport scale and translation are vertex shader constants. */
-            if (!isfinite(sx7_float(value))) {
-                return false;
-            }
-        } else if (op >> 28 == 7) {
-            clip.left = ((op & 8191) << 2) | (value >> 30);
-            clip.top = value & 32767;
-            clip.right = 1 + ((op >> 13) & 32767);
-            clip.bottom = 1 + ((value >> 15) & 32767);
-        } else if (op == 0x1000010a && !value) {
-            continue;
-        } else if (op == 0x10000100 && !arrays && position && position == value) {
-            dest = true;
-        } else if (op == 0x60000000 && value == 0x10001 && !arrays) {
-            continue;
-        } else if (op == 0x10000101 && !arrays && !indices && value) {
-            indices = value;
-        } else if (!(op & 0xffc00000)) {
-            unsigned mode = (op >> 16) & 31;
-            bool indexed = (op >> 21) & 1;
-            unsigned count = ((op & 0xffff) << 8) | (value >> 24);
-            unsigned bytes = indexed ? 80 : 96;
-            if (!state || indexed == arrays || (indexed && (!dest || !indices)) ||
-                count < 3 || count > SX7_ELEMENT_LIMIT || batch->count == SX7_DRAW_LIMIT ||
-                !sx7_vs_next(mem, root, &vs, gp[1], bytes)) {
-                return false;
-            }
-            SX7Draw *draw = &batch->draws[batch->count];
-            memset(draw, 0, sizeof(*draw));
-            draw->clip = clip;
-            draw->cull = cull;
-            unsigned vertices;
-            if (!sx7_fragment(mem, root, state, draw, &batch->stage)) {
-                return false;
-            }
-            batch->stage = SX7_STAGE_VERTEX;
-            if (!sx7_vertices(mem, root, vs, position, indexed, draw->program.varyings,
-                              batch->transformed, &available, &vertices)) {
-                return false;
-            }
-            batch->stage = SX7_STAGE_TOPOLOGY;
-            if (!sx7_elements(mem, root, indices, index_size, value & 0xffffff, count,
-                              vertices, batch->elements) ||
-                !sx7_assemble(batch, draw, mode, count)) {
-                return false;
-            }
-            batch->stage = SX7_STAGE_COMMAND;
-            vs += bytes;
-            end_arrays = arrays;
-            state = position = indices = 0;
-            dest = setup = arrays = false;
-        } else {
-            return false;
-        }
-    }
-    return !state && !setup && !indices && !arrays && !end_arrays && vs == gp[1] && batch->count;
-}
-
-static inline unsigned sx7_unorm(float value)
-{
-    return (unsigned)(sx7_clampf(value, 0.0f, 1.0f) * 255.0f + 0.5f);
-}
-
-/* Edge functions at pixel centers, using a half-open rule along shared
- * edges. The compositor projects its vertices into framebuffer coordinates. */
-static inline float sx7_edge(const float *a, const float *b, float x, float y)
-{
-    /* The endpoints are single-precision shader outputs. Keep both
-     * products exact through subtraction before rounding the weight.
-     * Otherwise the two directions of a shared diagonal can both lose
-     * the same pixel (or both blend it). */
-    return ((double)b[0] - a[0]) * ((double)y - a[1]) -
-           ((double)b[1] - a[1]) * ((double)x - a[0]);
-}
-
-static inline bool sx7_inside(float weight, const float *a, const float *b)
-{
-    return weight > 0 || (weight == 0 && (a[1] > b[1] || (a[1] == b[1] && a[0] < b[0])));
-}
-
-/* Two independent 16-bit lanes. Round dst * inv / 255, then saturate
- * both additions even when the supplied color is not premultiplied. */
-static inline uint32_t sx7_over_pair(uint32_t src, uint32_t dst, unsigned inv)
-{
-    const uint32_t mask = 0x00ff00ff;
-    uint32_t n = (dst & mask) * inv + 0x00800080;
-    n = ((n + ((n >> 8) & mask)) >> 8) & mask;
-    n += src & mask;
-    return (n & mask) | (((n >> 8) & 0x00010001) * 255);
-}
-
-static inline uint32_t sx7_over(uint32_t src, uint32_t dst)
-{
-    unsigned inv = 255 - (src >> 24);
-    if (!inv) {
-        return src;
-    }
-    if (!src) {
-        return dst;
-    }
-    return sx7_over_pair(src, dst, inv) | (sx7_over_pair(src >> 8, dst >> 8, inv) << 8);
-}
-
-static inline uint32_t sx7_solid(const float *u)
-{
-    return (sx7_unorm(u[3]) << 24) | (sx7_unorm(u[0]) << 16) |
-           (sx7_unorm(u[1]) << 8) | sx7_unorm(u[2]);
-}
 
 /* Four corners alone do not make a rectangle. Each triangle must have
  * three distinct vertices and the shared edge must be a diagonal. */
@@ -625,7 +118,8 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
     for (unsigned i = 0; edges && i < 8; ++i) {
         float a = v[0]->varying[i / 4].c[i % 4], b = v[1]->varying[i / 4].c[i % 4];
         float c = v[2]->varying[i / 4].c[i % 4], e = v[3]->varying[i / 4].c[i % 4];
-        if (!(a == b && c == e) && !(a == c && b == e)) {
+        /* A sample starts from `a`. */
+        if ((!(a == b && c == e) && !(a == c && b == e)) || !isfinite(a)) {
             return false;
         }
         if (solid_edge && !(fabsf(a) <= 0x1p24f && fabsf(e) <= 0x1p24f)) {
@@ -648,12 +142,13 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
         return true;
     }
     /* Reuse the samples of one axis only if the other axis cannot
-     * influence it. Rotations and shears still use the triangles. */
+     * influence it. Rotations, shears and coordinates without a finite
+     * slope still use the triangles. */
     unsigned uv = edges ? 2 : 0;
-    return v[0]->varying[uv].c[0] == v[2]->varying[uv].c[0] &&
-           v[1]->varying[uv].c[0] == v[3]->varying[uv].c[0] &&
-           v[0]->varying[uv].c[1] == v[1]->varying[uv].c[1] &&
-           v[2]->varying[uv].c[1] == v[3]->varying[uv].c[1];
+    const float *low = v[0]->varying[uv].c, *high = v[3]->varying[uv].c;
+    return low[0] == v[2]->varying[uv].c[0] && high[0] == v[1]->varying[uv].c[0] &&
+           low[1] == v[1]->varying[uv].c[1] && high[1] == v[2]->varying[uv].c[1] &&
+           isfinite(low[0]) && isfinite(low[1]) && isfinite(high[0]) && isfinite(high[1]);
 }
 
 /* The saturated minimum commutes with quantizing positive coverage.
@@ -693,7 +188,7 @@ static inline bool sx7_rect_weights(uint16_t *out, unsigned start, unsigned end,
     return true;
 }
 
-static bool sx7_rect_axis(SX7Axis *out, unsigned start, unsigned end, const SX7Draw *d,
+static void sx7_rect_axis(SX7Axis *out, unsigned start, unsigned end, const SX7Draw *d,
                           const SX7Vertex *v[4], unsigned uv, unsigned k, const SX7Texture *t)
 {
     unsigned n = k ? t->height : t->width;
@@ -706,13 +201,9 @@ static bool sx7_rect_axis(SX7Axis *out, unsigned start, unsigned end, const SX7D
         } else if (d->fragment == SX7_FS_EDGE) {
             coord = sx7_clampf(coord, 0, 1) * d->uniform[6 + k] + d->uniform[4 + k];
         }
-        float value = t->unnormalized ? coord : coord * n;
-        if (!isfinite(value)) {
-            return false;
-        }
-        out[i] = sx7_axis(value, n, t->wrap[k], t->nearest);
+        /* A finite coordinate can still leave the range of a float. */
+        out[i] = sx7_axis(sx7_finite(t->unnormalized ? coord : coord * n), n, t->wrap[k], t->nearest);
     }
-    return true;
 }
 
 /* A 32-bit texel never straddles a page. Keep the actual bus page of
@@ -1028,14 +519,12 @@ static inline void sx7_shade_span(uint32_t *dst, const uint32_t *top, const uint
     }
 }
 
-static bool sx7_prepare_rect_level(SX7RectLevel *level, const SX7Texture *t,
+static void sx7_prepare_rect_level(SX7RectLevel *level, const SX7Texture *t,
                                    const SX7Draw *d, const SX7Vertex *v[4], unsigned uv,
                                    SX7Scissor clip)
 {
-    if (!sx7_rect_axis(level->cols, clip.left, clip.right, d, v, uv, 0, t) ||
-        !sx7_rect_axis(level->rows, clip.top, clip.bottom, d, v, uv, 1, t)) {
-        return false;
-    }
+    sx7_rect_axis(level->cols, clip.left, clip.right, d, v, uv, 0, t);
+    sx7_rect_axis(level->rows, clip.top, clip.bottom, d, v, uv, 1, t);
     /* Both layouts can reuse the column portion of the address.
      * The within-tile bit spread is linear under XOR. */
     const SX7Axis *cols = level->cols;
@@ -1067,7 +556,6 @@ static bool sx7_prepare_rect_level(SX7RectLevel *level, const SX7Texture *t,
     level->contiguous = contiguous;
     level->shared_taps = shared;
     level->cached[0] = level->cached[1] = -2;
-    return true;
 }
 
 typedef struct {
@@ -1206,9 +694,6 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
             double extent = (double)v[3]->varying[uv].c[k] - v[0]->varying[uv].c[k];
             double scale = t->unnormalized ? 1 : k ? t->height : t->width;
             double delta = extent * scale / ((double)v[3]->position.c[k] - v[0]->position.c[k]);
-            if (!isfinite(delta)) {
-                return false;
-            }
             footprint2 = fmax(footprint2, delta * delta);
         }
     }
@@ -1217,9 +702,7 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
         return false;
     }
     for (unsigned i = 0; i <= (sampler.weight != 0); ++i) {
-        if (!sx7_prepare_rect_level(&r->levels[i], &sampler.level[i], d, v, uv, clip)) {
-            return false;
-        }
+        sx7_prepare_rect_level(&r->levels[i], &sampler.level[i], d, v, uv, clip);
     }
     bool rgb = d->fragment == SX7_FS_RGB;
     bool mapped = d->fragment == SX7_FS_SAMPLE_CLAMP || d->fragment == SX7_FS_EDGE;
@@ -1361,6 +844,7 @@ static void sx7_uv(const SX7Draw *d, const SX7Vertex *a, const SX7Vertex *b,
         } else if (d->fragment == SX7_FS_SAMPLE_CLAMP) {
             uv[k] = fmaxf(fminf(uv[k], d->uniform[6 + k]), d->uniform[4 + k]);
         }
+        uv[k] = sx7_finite(uv[k]);
     }
 }
 
@@ -1392,9 +876,6 @@ static bool sx7_quad_filter(const SX7Draw *d, const SX7Vertex *a, const SX7Verte
             double u = ((double)uv[i][0] - uv[0][0]) * (t->unnormalized ? 1 : t->width);
             double v = ((double)uv[i][1] - uv[0][1]) * (t->unnormalized ? 1 : t->height);
             double span = u * u + v * v;
-            if (!isfinite(span)) {
-                return false;
-            }
             if (span > footprint2) {
                 footprint2 = span;
             }
@@ -1443,41 +924,18 @@ static inline float sx7_edge_coverage(const SX7Vertex *a, const SX7Vertex *b, co
 static bool sx7_triangle(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
                          const SX7Draw *draw, unsigned first, unsigned *budget)
 {
-    const SX7Vertex *a = &draw->vertices[draw->indices[first]];
-    const SX7Vertex *b = &draw->vertices[draw->indices[first + 1]];
-    const SX7Vertex *c = &draw->vertices[draw->indices[first + 2]];
-    float area = sx7_edge(a->position.c, b->position.c, c->position.c[0], c->position.c[1]);
-    if (!isfinite(area)) {
-        return false;
-    }
-    /* Screen coordinates grow down the target. The PLBU culls clockwise
-     * faces with bit 17 and counterclockwise faces with bit 18. Determine
-     * facing before the edge coverage code normalizes the orientation. */
-    bool ccw = area < 0;
-    if (area == 0 || (draw->cull & (ccw ? 2 : 1))) {
+    SX7Triangle tri;
+    if (!sx7_triangle_setup(pass, draw, first, &tri)) {
         return true;
     }
-    if (area < 0) {
-        const SX7Vertex *temp = b;
-        b = c;
-        c = temp;
-        area = -area;
-    }
+    const SX7Vertex *a = tri.a, *b = tri.b, *c = tri.c;
     const float *p = a->position.c, *q = b->position.c, *s = c->position.c;
+    float area = tri.area;
     if (p[3] != 1 || q[3] != 1 || s[3] != 1) {
         return false;
     }
     const SX7Depth *depth = &draw->color.depth;
-    if (depth->active && (!isfinite(p[2]) || !isfinite(q[2]) || !isfinite(s[2]))) {
-        return false;
-    }
-    unsigned x0 = fmaxf(draw->clip.left, fminf(pass->width, fminf(p[0], fminf(q[0], s[0]))));
-    unsigned y0 = fmaxf(draw->clip.top, fminf(pass->height, fminf(p[1], fminf(q[1], s[1]))));
-    unsigned x1 = fmaxf(0, fminf(pass->width, fminf(draw->clip.right, ceilf(fmaxf(p[0], fmaxf(q[0], s[0]))))));
-    unsigned y1 = fmaxf(0, fminf(pass->height, fminf(draw->clip.bottom, ceilf(fmaxf(p[1], fmaxf(q[1], s[1]))))));
-    if (x1 <= x0 || y1 <= y0) {
-        return true;
-    }
+    unsigned x0 = tri.x0, y0 = tri.y0, x1 = tri.x1, y1 = tri.y1;
     unsigned pixels = (x1 - x0) * (y1 - y0);
     unsigned cost = draw->fragment == SX7_FS_PROGRAM ? 1 + draw->program.length / 8 : 1;
     cost += depth->active;
@@ -1558,30 +1016,39 @@ static bool sx7_triangle(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
                     src = sx7_mix(0, src, (unsigned)(sx7_clampf(alpha, 0, 1) * 256 + 0.5f));
                 }
             }
-            if (depth->active) {
-                if (!sx7_compare(draw->color.compare, src >> 24, draw->color.ref)) {
-                    continue;
-                }
-                /* Window-space Z is affine. Use the same 16x16 swizzle as
-                 * the output tile so fragment and PP addressing agree. */
-                double z = ((double)p[2] * fa + (double)q[2] * fb + (double)s[2] * fc) / area;
-                uint32_t value = z <= 0 ? 0 : z >= 1 ? 0xffffff : (uint32_t)(z * 0xffffff + 0.5);
-                unsigned tile = (y / 16) * ((pass->width + 15) / 16) + x / 16;
-                if (!sx7_depth_test(depth, ccw, value, r->depth + tile * 256 + sx7_texel(x, y))) {
-                    continue;
-                }
-            }
-            uint32_t *dst = r->pixels + y * pass->width + x;
-            *dst = draw->blend == SX7_OVER ? sx7_over(src, *dst) :
-                   draw->blend == SX7_COMBINE ? sx7_combine(&draw->color, src, *dst) : src;
+            /* Window-space Z is affine. */
+            double z = depth->active ? ((double)p[2] * fa + (double)q[2] * fb + (double)s[2] * fc) / area : 0;
+            sx7_output(pass, draw, r->pixels, r->depth, x, y, z, tri.ccw, src);
         }
     }
     return true;
 }
 
+/* Mark every tile that a draw can reach. The write-back unit can leave the
+ * others alone, which is how the driver copies into part of a texture. */
+static void sx7_touch(SX7Pass *pass, const SX7Draw *draw)
+{
+    unsigned columns = (pass->width + 15) / TILE_WIDTH;
+    for (unsigned first = 0; first < 6; first += 3) {
+        SX7Triangle t;
+        if (sx7_triangle_setup(pass, draw, first, &t)) {
+            unsigned left = t.x0 / TILE_WIDTH, right = (t.x1 - 1) / TILE_WIDTH;
+            for (unsigned y = t.y0 / TILE_WIDTH; y <= (t.y1 - 1) / TILE_WIDTH; ++y) {
+                memset(pass->touched + y * columns + left, 1, right - left + 1);
+            }
+        }
+    }
+}
+
+/* Later passes and a GPU reset wait until a pass is drawn, and on the SX7B
+ * so does the ARM. A guest must therefore not ask for endless work. A unit
+ * is one pixel of a draw's bounds, or up to eight operations of its
+ * program. The limit allows 32 plain layers of the largest pass and keeps a
+ * full-HD page of many shaded layers within a few seconds. */
+#define SX7_WORK_LIMIT (1u << 29)
+
 static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32_t pp[static 7])
 {
-    unsigned budget = 64 * 1024 * 1024;
     r->counts = (SX7DrawCounts){0};
     uint32_t clear = pp[6];
     bool depth = false;
@@ -1591,6 +1058,10 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
         pass->width > TILE_COLS * 16 || pass->height > TILE_ROWS * 16) {
         return false;
     }
+    unsigned budget = SX7_WORK_LIMIT;
+    unsigned tiles = ((pass->width + 15) / TILE_WIDTH) * ((pass->height + 15) / TILE_WIDTH);
+    r->general.budget = SX7_GENERAL_LIMIT;
+    memset(pass->touched, 0, tiles);
     /* Reuse translations for a run of glyphs from the same atlas. Never
      * carry a page mapping into another job or cache guest pixel values. */
     const SX7Texture *mapped = NULL;
@@ -1602,8 +1073,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
             }
             /* Keep Z/S local even if the job omits the depth writeback.
              * Round up the edges to fill the entire last physical tile. */
-            unsigned tiles = ((pass->width + 15) / 16) * ((pass->height + 15) / 16);
-            for (unsigned k = 0; k < tiles * 256; ++k) {
+            for (unsigned k = 0; k < tiles * TILE_PIXELS; ++k) {
                 r->depth[k] = pp[4] | (pp[5] << 24);
             }
             depth = true;
@@ -1613,6 +1083,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
                 return false;
             }
         }
+        sx7_touch(pass, draw);
         if (sx7_textured(draw)) {
             const SX7Texture *t = &draw->texture;
             if (!mapped || t->max_lod || mapped->max_lod ||
@@ -1632,7 +1103,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
                 mapped = t;
             }
         } else if (draw->fragment != SX7_FS_SOLID && draw->fragment != SX7_FS_SOLID_EDGE &&
-                   draw->fragment != SX7_FS_PROGRAM) {
+                   draw->fragment != SX7_FS_PROGRAM && draw->fragment != SX7_FS_GENERAL) {
             return false;
         }
         const SX7Vertex *v[4];
@@ -1648,7 +1119,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
         r->counts.rectangles += rect;
         r->counts.triangles += !rect;
         r->counts.combined_rectangles += rect && draw->blend == SX7_COMBINE;
-        r->counts.general_programs += draw->fragment == SX7_FS_PROGRAM;
+        r->counts.general_programs += draw->fragment == SX7_FS_PROGRAM || draw->fragment == SX7_FS_GENERAL;
         if (!i) {
             /* The browser often starts with a full-screen solid quad.
              * Combine it with the initial clear once, after validating
@@ -1675,6 +1146,10 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
         }
         if (rect) {
             if (!sx7_rect_draw(mem, pass, r, draw, v, clip, &budget)) {
+                return false;
+            }
+        } else if (draw->fragment == SX7_FS_GENERAL) {
+            if (!sx7_general_draw(mem, pass, &r->general, draw, r->pixels, r->depth)) {
                 return false;
             }
         } else if (!sx7_triangle(mem, pass, r, draw, 0, &budget) ||

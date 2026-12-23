@@ -40,8 +40,10 @@ no guest OS, setup wizard or TV apps.
 
 1. Open **Hardware → Ports** and select **HDMI 5**. Choose **Test pattern** and then
    **Select HDMI 5**. The remote sends a virtual infrared frame.
-2. Change the resolution, refresh rate or color sampling. Use **1∶1** and
-   drag the chart to inspect fine detail. Unplug the source with **Disconnected**.
+2. Change the resolution, refresh rate or color sampling. Try **Moving
+   pattern** to follow a target with one black mark per port number.
+   Use **1∶1** and drag the chart to inspect fine detail. Unplug the
+   source with **Disconnected**.
 3. Under **Hardware → Board**, attach the light sensor and compare the
    slider with the raw sample. Hold two rear buttons to inspect their
    voltages as ADC counts.
@@ -56,7 +58,8 @@ input. **Play stereo test** plays three seconds on your computer's
 default output, first left, then right, then both. This uses PySide6
 Qt Multimedia. HDMI 5 reports only the rate, so its test uses 16-bit
 samples. **Hardware → Board → Amplifier** shows gain, mute and shutdown
-settings. The emulator stays silent until you press Play.
+settings. The emulator stays silent until you press Play or turn on
+**Session → TV sound**, which plays what the guest sends to its speakers.
 
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.
@@ -96,7 +99,14 @@ After standby, use **Hardware → Board → Last boot** to compare the last
 readings with the running TV. **Panel output** shows the graphics pages,
 HDMI path and any solid color covering the input. **Standby controller**
 shows whether the C52 clock and button sampling continue after the
-main processors stop.
+main processors stop. **Startup timing** puts the first graphics frames,
+valid HDMI profiles, signal lock, timing read and panel route alongside
+the controller's watchdog requests. **Peak lag** shows the worst
+single delay. **Board delay** totals the time the emulator
+[slowed the board to keep the clocks together](docs/STARTUP.md#keeping-the-processors-together).
+If a reset follows the
+40-second request before any 25-second requests, compare
+[a fresh copy at quarter speed](docs/STARTUP.md#limited-host-cpu-time).
 
 To identify a file without starting the TV, use
 
@@ -143,11 +153,15 @@ To keep the emulator off your desktop during testing, run
 desktop controls and generated guest, including HDMI, USB, memory-only
 Ethernet and standby.
 
-**Experimental.** The public engines reached the language wizard on a
-private offline checkpoint. Right and Left on the virtual remote changed
-the on-screen selection. A stock installation with its original service
-configuration has yet to reach that screen in the public launcher.
-See [both boot results](docs/HARDWARE.md#local-boot-observations).
+**Experimental.** A stock M60-D1 card runs from a fresh installation
+through setup to SmartCast Home and its [everyday features](docs/STARTUP.md#stock-features):
+settings, apps, HDMI inputs, USB files and unprotected live channels. The
+development host runs Home at half speed. The card needs a few documented
+[file changes](docs/STARTUP.md#guest-file-changes).
+Protected playback and Netflix [cannot be emulated](docs/STARTUP.md#not-emulated).
+Without the changes, a fresh installation waits for a
+[certificate](docs/HARDWARE.md#local-api-certificate-not-emulated) that only
+the factory can issue.
 
 The project includes no TV firmware, provisioned device identity, keys,
 accounts, certificates or online services. Guest networking stays isolated

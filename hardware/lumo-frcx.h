@@ -56,8 +56,11 @@
 #define FRCX_TICK_NS INT64_C(100000000)
 #define FRCX_PARAMETERS 0x01f0u
 #define FRCX_VIDEO_BLANK 0x0402u
+#define FRCX_OSD_PLANE 0x0413u
+#define FRCX_OSD_BLANK 0x0418u
 #define FRCX_INPUT 0x0506u
 #define FRCX_MP_SOURCE 0x050eu
+#define FRCX_OSD_SOURCE 0x050fu
 #define FRCX_HDMI_STATUS 0x0512u
 #define FRCX_STATUS_READ 0x80000000u
 #define FRCX_SSR 0x052eu
@@ -79,6 +82,8 @@
 #define FRCX_SCREEN (FRCX_COUNT + 32u + FRCX_SLOTS * FRCX_RECORD)
 #define FRCX_ACTIVITY (FRCX_SCREEN + 4u)
 #define FRCX_ACTIVITY_V1 0x31435246u
+#define FRCX_OSD (FRCX_ACTIVITY + 28u)
+#define FRCX_OSD_V1 0x3144534fu
 
 typedef struct {
     uint16_t command, argument, size;
@@ -102,6 +107,11 @@ typedef struct {
     uint32_t main_requests, hdmi5_requests, watchdog_queries, placeholders;
     uint32_t timing_reads, signal_reads;
     uint32_t blank_argb, blank_requests;
+    /* Requests to the converter, independent of the SX7 mixer gates.
+     * Zero means no recognized request. Codes on the wire are biased
+     * by one so an explicit off or source zero remains distinguishable. */
+    uint32_t osd_plane, osd_on, osd_off, osd_on_ms, osd_off_ms;
+    uint32_t osd_source, osd_sources, osd_blanks;
     uint32_t route, ssr_size, accepted, cover_seen;
     uint32_t *monitor;
     uint32_t presented, sequence, publication;
@@ -359,6 +369,26 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
                         (uint32_t)parameters[2] << 8 | parameters[3];
         f->blank_requests++;
     }
+    /* libDisplay passes one byte for the converter plane, four for
+     * separate blanking, and a selector, a word and 64 bytes of window
+     * data for the OSD input. Only retain recognized selector codes.
+     * None of these requests establishes the SX7 plane priority. */
+    if (command == FRCX_OSD_PLANE && size == 1 && parameters[0] <= 1) {
+        f->osd_plane = parameters[0] + 1u;
+        if (parameters[0]) {
+            f->osd_on++;
+            f->osd_on_ms = now / 1000000;
+        } else {
+            f->osd_off++;
+            f->osd_off_ms = now / 1000000;
+        }
+    } else if (command == FRCX_OSD_BLANK && size == 4) {
+        f->osd_blanks++;
+    } else if (command == FRCX_OSD_SOURCE && size == 69) {
+        f->osd_sources++;
+        f->osd_source = !memcmp(parameters + 1, "\0\0\0\0", 4) &&
+                        (parameters[0] <= 1 || parameters[0] == 12) ? parameters[0] + 1u : 0;
+    }
     /* FrcSetMPSource takes a byte and a 32-bit argument. The 488
      * firmware selects 5 for the main chip, 6 for the HDMI 5 receiver.
      * Retain only the enumerated input for a known routing command. */
@@ -497,6 +527,21 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
                                  f->signal_reads};
     for (unsigned i = 0; i < sizeof(activity) / sizeof(activity[0]); i++) {
         sx7_put(page, FRCX_ACTIVITY + 4 * i, 4, activity[i]);
+    }
+    /* A command increments exactly one of these counts. Publish it once,
+     * with matching sequence words around the state and both ARM times. */
+    uint32_t seq = f->osd_on + f->osd_off + f->osd_sources + f->osd_blanks;
+    if (sx7_get(page, FRCX_OSD, 4) != seq) {
+        const uint32_t osd[] = {FRCX_OSD_V1, f->osd_plane, f->osd_on, f->osd_off,
+                                f->osd_on_ms, f->osd_off_ms, f->osd_source,
+                                f->osd_sources, f->osd_blanks};
+        sx7_put(page, FRCX_OSD, 4, seq);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (unsigned i = 0; i < sizeof(osd) / sizeof(osd[0]); i++) {
+            sx7_put(page, FRCX_OSD + 4 + 4 * i, 4, osd[i]);
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        sx7_put(page, FRCX_OSD + 4 + sizeof(osd), 4, seq);
     }
     for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
         uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;

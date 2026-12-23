@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Specializations for the M60-D1's single, fixed C52. */
+/* Specializations for the M60-D1's single, fixed C52. sx7a-c52.patch
+ * calls them from uCsim: cached timer cells, a cheap interrupt test, the
+ * baud generator and the pin level of the HDMI-CEC wire. */
 #ifndef LUMO_C52_H
 #define LUMO_C52_H
 
@@ -46,6 +48,19 @@ static inline bool sx7a_c52_pending(uint8_t ie, uint8_t tcon, uint8_t scon, uint
     unsigned timers = (ie & 0x0a) << 4;    /* ET0, ET1 -> TF0, TF1 */
     return (tcon & (external | timers)) ||
            ((ie & 0x10) && (scon & 3)) || ((ie & 0x20) && (t2con & 0xc0));
+}
+
+/* Level of each port 0 pin as the program reads it. Pin 7 is the
+ * HDMI-CEC wire, which the program drives and samples in software. Bit 7
+ * of SFR 0xd2 enables that pin's driver. To look for an acknowledgement
+ * the program pulls the wire low, clears the enable and reads the pin,
+ * so a released pin follows the bus and not the level it last drove.
+ * pins holds the outside levels. No CEC device is modeled, so the wire
+ * idles high. The outside levels of the other pins while released are
+ * not known, and they keep the simulator's rule of latch and pin. */
+static inline unsigned sx7a_c52_port0(unsigned latch, unsigned pins, unsigned enable)
+{
+    return (latch | (~enable & 0x80u)) & pins & 0xffu;
 }
 
 /* The baud generator advances six counts per machine cycle. Between

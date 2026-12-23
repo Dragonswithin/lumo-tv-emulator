@@ -4,7 +4,7 @@
 #include <assert.h>
 
 #define LUMO_SX7B_DRAW 1
-#include "../hardware/lumo-tiles.h"
+#include "../hardware/lumo-writeback.h"
 
 #define DIRECTORY 0x1000u
 #define TABLES 0x2000u
@@ -117,9 +117,13 @@ int main(void)
     pp[133]--;
     assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
     pp[133]++;
-    pp[6] = pp[7] = pp[8] = pp[9] = 1;
+    pp[9] = 1;
     assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
-    pp[6] = pp[7] = pp[8] = pp[9] = 0;
+    pp[9] = 0;
+    /* The write-back applies the box, so the box has to match the target. */
+    pp[11] = 0;
+    assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
+    pp[11] = 1079;
     assert(pass.remaining == TILES && ram[COLOR / 4] == 0x5a5a5a5a && !ram[DEPTH / 4]);
     for (unsigned core = 0; core < 4; core++) {
         stream(core);
@@ -142,28 +146,20 @@ int main(void)
         }
         assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
     }
-    /* The M60-D1 submits the same clear on another page without Z/S.
-     * Disabling that writeback must leave the previous depth plane intact. */
+    /* Another page gets a color without Z/S. Disabling that writeback must
+     * leave the previous depth plane intact. */
     fixture();
     memset(pp + 128, 0, 64 * sizeof(*pp));
     assert(prepare_tiles(&mem, &pass, DIRECTORY, gp));
-    stream(0);
-    pp[6] = pp[7] = pp[8] = pp[9] = 0xff000000u;
-    assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
-    pp[6] = pp[7] = pp[8] = pp[9] = 0;
-#ifdef LUMO_SX7A_488
+    pp[6] = pp[7] = pp[8] = pp[9] = 0xff282838u;
     for (unsigned core = 0; core < 4; core++) {
         stream(core);
         assert(clear_tiles(&mem, &pass, DIRECTORY, pp));
     }
     assert(!pass.remaining);
     for (unsigned i = 0; i < 1920 * 1080; i++) {
-        assert(!ram[COLOR / 4 + i]);
+        assert(ram[COLOR / 4 + i] == 0xff282838u);
     }
-#else
-    assert(!clear_tiles(&mem, &pass, DIRECTORY, pp));
-    assert(pass.remaining == TILES && ram[COLOR / 4] == 0x5a5a5a5a);
-#endif
     for (unsigned i = 0; i < TILES * 256; i++) {
         assert(ram[DEPTH / 4 + i] == 0x86ffffff);
     }

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SX7 register storage shared only between the three isolated CPU models.
  * LUMO_SX7B_BOARD builds answer the read-only SoC model word here for both
- * CPUs (lumo-model.h). */
+ * CPUs (lumo-model.h). lumo-locks.h owns the locks between processors. */
 #ifndef LUMO_SX7_BUS_H
 #define LUMO_SX7_BUS_H
 
@@ -10,6 +10,7 @@
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
 #include "system/hostmem.h"
+#include "hw/misc/lumo-locks.h"
 #ifdef LUMO_SX7B_BOARD
 #include "hw/misc/lumo-model.h"
 #endif
@@ -61,10 +62,8 @@ static inline uint32_t sx7_get(uint8_t *bus, uint32_t reg, unsigned size)
 #endif
     uint32_t offset = reg & (SX7_IO_BYTES - 1);
     uint8_t *p = bus + offset;
-    /* These twelve semaphores are initialized and released with a one.
-     * A successful read claims the cell for a single bus master. */
-    if (size == 4 && offset >= 0x05024070 && offset < 0x050240a0) {
-        return le32_to_cpu(qatomic_xchg((uint32_t *)p, 0));
+    if (size == 4 && sx7_lock_cell(offset)) {
+        return sx7_lock_claim((uint32_t *)p);
     }
     switch (size) {
     case 1:
@@ -85,9 +84,10 @@ static inline void sx7_put(uint8_t *bus, uint32_t reg, unsigned size, uint32_t v
         return;
     }
 #endif
-    uint8_t *p = bus + (reg & (SX7_IO_BYTES - 1));
-    if (size == 4 && (reg & 0x0fffffff) >= 0x05024070 && (reg & 0x0fffffff) < 0x050240a0) {
-        qatomic_store_release((uint32_t *)p, cpu_to_le32(value));
+    uint32_t offset = reg & (SX7_IO_BYTES - 1);
+    uint8_t *p = bus + offset;
+    if (size == 4 && sx7_lock_cell(offset)) {
+        sx7_lock_release((uint32_t *)p, value);
         return;
     }
     switch (size) {

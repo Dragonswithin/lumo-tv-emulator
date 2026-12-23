@@ -9,8 +9,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QF
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
 from . import backends, engines, firmware, library, light, machine, network, profile, sx7a_cables as cables
-from .desktop import Window, local_files, speed_label
-from .sx7a_widgets import Choice, button, label, layout, restyle
+from .desktop import Window, local_files
+from .sx7a_widgets import Choice, button, label, layout, restyle, speed_label
 
 
 def choose_name(parent, default):
@@ -248,6 +248,8 @@ class CardDialog(QDialog):
         row = layout(options, True, gap=12)
         row.addWidget(label("Guest speed", "socket"))
         self.speed = Choice("Guest clock speed", {n: speed_label(n) for n in machine.CLOCK_DIVISORS})
+        self.speed.setToolTip("A slower guest clock allows more host time per simulated second. "
+                              "If the controller resets during startup, try 1/4× on a fresh copy.")
         self.speed.setMinimumWidth(85)
         self.speed.setCurrentIndex(self.speed.findData(2))
         row.addWidget(self.speed)

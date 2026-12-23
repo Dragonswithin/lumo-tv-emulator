@@ -34,6 +34,9 @@ static bool recovery_flip(SX7 *s)
 
 #ifdef LUMO_SX7A_488
 #include "lumo-frame-stats.h"
+#ifdef LUMO_SX7B_DRAW
+#include "lumo-startup.h"
+#endif
 
 static void blend_count(SX7 *s, unsigned at)
 {
@@ -117,12 +120,7 @@ static bool blend_tick(SX7 *s, int64_t now)
             sx7_put(s->video, BLEND_SKIPPED, 4, sx7_get(s->video, BLEND_SKIPPED, 4) + skipped);
         }
 #ifdef LUMO_SX7B_DRAW
-        /* The first completed primary switch, independent of whether
-         * Linux has unmasked the shared distributor line. */
-        if (!sx7_get(s->video, BLEND_FIRST_MS, 4) && (sx7_get(s->video, 0, 4) >> 2)) {
-            sx7_put(s->video, BLEND_FIRST_MASK, 4, enabled);
-            sx7_put(s->video, BLEND_FIRST_MS, 4, now / 1000000);
-        }
+        sx7a_startup_frame(s, now, enabled);
 #endif
         blend_count(s, BLEND_BOUNDARIES);
         if (enabled) {

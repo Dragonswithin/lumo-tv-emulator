@@ -7,10 +7,20 @@
 #include <stdint.h>
 #ifdef LUMO_SX7A_488
 #include "lumo-edid.h"
+#include "lumo-clock.h"
 #endif
 
 #define LINK_BYTES (1024 * 1024)
 #define SX7_ROM_BYTES 65536
+
+#ifdef LUMO_SX7A_488
+/* Other watchdog intervals on the same wire as the application's
+ * 25-second request. Record deliveries only, never a presumed expiry. */
+typedef struct {
+    uint32_t count, first_seconds, last_seconds, reserved;
+    uint64_t first_at, last_at;
+} SX7Intervals;
+#endif
 
 typedef struct {
     uint32_t released;
@@ -62,6 +72,23 @@ typedef struct {
         uint32_t request_layout, requests, requests_before_stop, reserved;
         uint64_t first_request_at, first_before_stop;
     } power;
+    /* Appended for older clients. Protected by power.sequence. */
+    struct {
+        uint32_t layout, reserved;
+        SX7Intervals running, stopped;
+    } intervals;
+    /* Guest ms behind the C52's own pacing deadline, never an offset
+     * between processors. The stopped peak survives a warm restart. */
+    struct {
+        uint32_t layout, lag_ms, peak_ms, stopped_peak_ms;
+    } pacing;
+    /* Cumulative delay of the shared clock, in guest ms per main
+     * boot. The C52 keeps the underlying host offset across resets. */
+    struct {
+        uint32_t layout, running_ms, stopped_ms, reserved;
+        uint64_t start_ns;
+    } delay;
+    SX7ClockPace sync;
 #endif
 } SX7Link;
 
@@ -84,12 +111,12 @@ static inline uint16_t sx7a_keypad_sample(unsigned channel, uint32_t contacts)
     }
 }
 
-/* Only count the TV app's 25-second request on a new mailbox transfer.
- * The boot loader and the kernel request different intervals. */
-static inline int sx7a_watchdog_request(uint8_t changed, const uint8_t *packet)
+/* Require a new transfer in addition to the watchdog command header.
+ * A retained packet can still be present on an acknowledgment edge. */
+static inline int sx7a_watchdog_command(uint8_t changed, const uint8_t *packet)
 {
     return (changed & 8) && packet[0] == 0x11 && packet[1] == 8 && packet[2] == 0xff &&
-           packet[3] == 0x15 && packet[4] == 5 && packet[5] == 25;
+           packet[3] == 0x15 && packet[4] == 5;
 }
 
 #endif

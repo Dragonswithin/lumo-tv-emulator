@@ -13,7 +13,7 @@ typedef struct {
     uint16_t avbank[65536];
 } SX7Media;
 
-static uint8_t counters[0x6700], cells[0x4100];
+static uint8_t counters[0x6700], cells[0x4100], clock_select[4];
 
 static uint8_t *location(uint8_t *base, uint32_t reg, unsigned size)
 {
@@ -21,6 +21,9 @@ static uint8_t *location(uint8_t *base, uint32_t reg, unsigned size)
     if (base == counters) {
         assert(reg >= 0x6600 && reg <= sizeof(counters) - 4);
         return counters + reg;
+    }
+    if (reg == 0x1500e938) {
+        return clock_select; /* read through the register file like the rest */
     }
     assert(base == cells && (reg & 0xffff) <= sizeof(cells) - 4);
     return cells + (reg & 0xffff);
@@ -85,7 +88,7 @@ static void check_timer(SX7Media *s)
     uint32_t reload = media_reload(s);
     uint32_t status = s->timer_base + 0x18;
     uint32_t flag = s->display ? 1 : 2;
-    uint32_t source = 1u << (s->display ? 18 : 1);
+    uint32_t source = 1u << media_timer_input(s);
     uint32_t ticks = s->display ? 1000000 : 2000000;
     const uint64_t period = 10000000;
     sx7_put(cells, reload, 4, ticks);
@@ -95,9 +98,16 @@ static void check_timer(SX7Media *s)
     sx7_put(cells, reload + 8, 4, 1);
     media_timer_program(s, 5);
     assert(s->next == 5 + period);
+#ifdef LUMO_SX7A_488
+    assert(media_timer_deadline(s, 5) == 5 + SX7A_POLL_NS);
+    assert(media_timer_deadline(s, period) == 5 + period);
+#endif
     assert(!media_timer_tick(s, 4 + period));
     assert(media_timer_tick(s, 5 + period + 186042));
     assert(s->timer_pending && s->next == 5 + 2 * period);
+#ifdef LUMO_SX7A_488
+    assert(media_timer_deadline(s, 2 * period) == 2 * period + SX7A_POLL_NS);
+#endif
     assert(!media_timer_ack(s, status, 3 ^ flag));
     assert(!media_timer_ack(s, s->intc + 0x124, ~source));
     assert(!media_timer_tick(s, 5 + 6 * period + 7));
@@ -124,17 +134,57 @@ static void check_timer(SX7Media *s)
     sx7_put(cells, reload, 4, 1);
     assert(!media_timer_tick(s, period));
     assert(s->next == period + (s->display ? 10 : 5));
+#ifdef LUMO_SX7A_488
+    assert(media_timer_deadline(s, period) == period + SX7A_POLL_NS);
+    assert(media_timer_deadline(s, INT64_MAX - 1) == INT64_MAX);
+#endif
     assert(media_timer_tick(s, INT64_MAX));
     assert(s->next > INT64_MAX && !media_timer_tick(s, INT64_MAX));
+#ifdef LUMO_SX7A_488
+    /* The low interrupt word places the display timer in byte 2,
+     * the AV timer in byte 3. Ignore every neighboring byte. */
+    unsigned lane = s->display ? 2 : 3;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i != lane) {
+            assert(!media_timer_ack(s, s->intc + 0x124 + i, 0xff));
+        }
+    }
+    assert(s->timer_pending);
+    assert(media_timer_ack(s, s->intc + 0x124 + lane, source >> (lane * 8)));
+    assert(!s->timer_pending && !media_timer_ack(s, status, flag));
+#else
     assert(media_timer_ack(s, status, flag));
+#endif
     sx7_put(cells, reload, 4, UINT32_MAX);
     media_timer_program(s, 1);
     assert(s->next == 1 + (uint64_t)UINT32_MAX * (s->display ? 10 : 5));
 }
 
+#ifdef LUMO_SX7A_488
+/* A tick is Compare in counts of half the core clock. The AV scheduler
+ * needs 10 ms from 3,500,000. The display firmware works out its own. */
+static void check_clock(SX7Media *s)
+{
+    const uint32_t rates[][2] = {{0, 333}, {1, 333}, {2, 648}, {8, 500}, {9, 576}, {13, 576}, {10, 333}};
+    s->display = false;
+    assert(media_core_hz(s) / 2 / 100 == 3500000);
+    assert(media_timer_input(s) == 28 && MEDIA_AV_COMPARE == 1);
+    s->display = true;
+    assert(media_timer_input(s) == 18);
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); ++i) {
+        sx7_put(clock_select, SX7A_DISPLAY_CLOCK, 4, rates[i][0]);
+        assert(media_core_hz(s) == rates[i][1] * 1000000u);
+    }
+    s->display = false;
+}
+#endif
+
 int main(void)
 {
     SX7Media s = { .registers = cells, .video = counters };
+#ifdef LUMO_SX7A_488
+    check_clock(&s);
+#endif
     check_inbox(&s);
     check_timer(&s);
     s.display = true;

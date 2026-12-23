@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Model the independent mixer, panel and CPU interrupt observations."""
+"""Model the independent mixer, panel and CPU interrupt observations.
+
+Each test writes the reports of the device models and, where needed, raster
+registers into anonymous files, then checks what sim/sx7a_timing.py reads
+and how sim/board_monitor.py words it. Torn, missing and older reports must
+not turn into a value.
+"""
 
 from dataclasses import replace
 import os
@@ -7,7 +13,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from sim import board_monitor, events, media, sx7a_timing as timing
+from sim import board_counters, board_monitor, events, media, sx7a_timing as timing
 
 
 class TimingTest(unittest.TestCase):
@@ -20,16 +26,16 @@ class TimingTest(unittest.TestCase):
 
     def test_private_media_counters(self):
         def panel():
-            return board_monitor.describe("media", dict(media=board_monitor.media_activity(self.video)), ())
+            return board_monitor.describe("media", dict(media=board_counters.media_activity(self.video)), ())
 
         self.assertEqual(panel().count("No counter report"), 2)
-        report = board_monitor.MEDIA
+        report = board_counters.MEDIA
         os.pwrite(self.video, report.pack(1, *range(18)), 0x6600)
-        self.assertEqual(board_monitor.media_activity(self.video), {})
-        os.pwrite(self.video, report.pack(board_monitor.MEDIA_V1, 100, 200, 80, 70, 62, *range(12), 120), 0x6600)
+        self.assertEqual(board_counters.media_activity(self.video), {})
+        os.pwrite(self.video, report.pack(board_counters.MEDIA_V1, 100, 200, 80, 70, 62, *range(12), 120), 0x6600)
         self.assertEqual(panel().count("No counter report"), 1)
-        os.pwrite(self.video, report.pack(board_monitor.MEDIA_V1, 12, 15, 14, 3, 1, *range(12), 0), 0x6680)
-        stats = board_monitor.media_activity(self.video)
+        os.pwrite(self.video, report.pack(board_counters.MEDIA_V1, 12, 15, 14, 3, 1, *range(12), 0), 0x6680)
+        stats = board_counters.media_activity(self.video)
         self.assertEqual(stats["display"].raises, 100)
         self.assertEqual(stats["display"].ports, ())
         self.assertEqual(stats["display"].coalesced, 120)
@@ -66,6 +72,125 @@ class TimingTest(unittest.TestCase):
         short = self.enterContext(media.trial_disk("sx7video", timing.OFFSET + timing.REPORT.size - 1))
         with self.assertRaises(ValueError):
             timing.read(short)
+
+    def test_output_geometry_requires_two_matching_valid_samples(self):
+        bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
+        self.assertIsNone(timing.read(self.video).raster)
+        self.assertIsNone(timing.read(self.video, bus).raster)
+        first = timing.RASTER.pack(4640, 2200, 3840, 2160)
+        second = timing.RASTER.pack(2200, 1125, 1920, 1080)
+        with patch.object(os, "pread", side_effect=(first, second)):
+            self.assertIsNone(timing.raster(bus))
+        for raw in (first, second, timing.RASTER.pack(1920, 1125, 1920, 1080)):
+            os.pwrite(bus, raw, timing.RASTER_AT)
+            frame = timing.read(self.video, bus)
+            if raw in (first, second):
+                self.assertEqual(frame.raster, timing.Raster(*timing.RASTER.unpack(raw)))
+                lines = board_monitor.describe("display", dict(timing=frame), ())
+                self.assertIn("Active area    " + frame.raster.active, lines)
+                self.assertIn("Mixer total    " + frame.raster.total, lines)
+                self.assertIn("Model clock    60 Hz · provisional", lines)
+            else:
+                self.assertIsNone(frame.raster)
+
+    def test_panel_pll_reference_is_independent_of_geometry_and_output_clock(self):
+        bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
+        early = timing.RASTER.pack(4640, 2200, 3840, 2160)
+        os.pwrite(bus, early, timing.RASTER_AT)
+        raw = timing.PANEL_TIMING.pack(2207, 1120)
+        os.pwrite(bus, raw, 0x09a00808)
+        for code, mhz in ((1, "594"), (9, "297"), (17, "148.5"), (31, "148.5")):
+            os.pwrite(bus, bytes([0xe2 if code == 31 else 98]), 0x0500e87b)
+            os.pwrite(bus, bytes([code]), 0x0500e892)
+            frame = timing.read(self.video, bus)
+            lines = board_monitor.describe("display", dict(timing=frame), ())
+            self.assertIn("PLL base       " + mhz + " MHz", lines)
+            self.assertIn("Active area    3840 × 2160", lines)
+            self.assertIn("Mixer total    4640 × 2200", lines)
+            self.assertIn("Panel total    2208 × 1121", lines)
+            self.assertIn("Model clock    60 Hz · provisional", lines)
+        # Drop only the field that changed, or an unrecognized frequency family.
+        os.pwrite(bus, bytes([28]), timing.PLL_AT)
+        self.assertEqual(timing._panel_settings(bus), ((2208, 1121), None))
+        first, second = timing.PLL.pack(98, 1), timing.PLL.pack(98, 17)
+        with patch.object(os, "pread", side_effect=(raw, first, raw, second)):
+            self.assertEqual(timing._panel_settings(bus), ((2208, 1121), None))
+        changed = timing.PANEL_TIMING.pack(2207, 1334)
+        with patch.object(os, "pread", side_effect=(raw, second, changed, second)):
+            self.assertEqual(timing._panel_settings(bus), (None, 148_500_000))
+        with patch.object(os, "pread", side_effect=(raw[:2], second[:5])):
+            self.assertEqual(timing._panel_settings(bus), (None, None))
+
+    def test_processor_and_panel_hz_come_from_the_last_edge(self):
+        def display():
+            frame = timing.read(self.video)
+            return board_monitor.describe("display", dict(timing=frame), ())
+
+        at = timing.OFFSET + 31 * 4
+        self.assertEqual(timing.read(self.video).panel.panel_millihz, 0)
+        self.assertFalse(any("clock" in row for row in display()))
+        os.pwrite(self.video, struct.pack("<HH", 48005, 23999), at)
+        lines = display()
+        self.assertIn("Processor A    23.999 Hz", lines)
+        self.assertIn("Panel clock    48.005 Hz", lines)
+        self.assertIn("Mixer clock    60 Hz · provisional", lines)
+        os.pwrite(self.video, struct.pack("<HH", 60000, 0), at)
+        self.assertIn("Model clock    60 Hz · provisional", display())
+        self.assertFalse(any("Processor A" in row for row in display()))
+
+    def test_first_frames_keep_arm_and_controller_times_separate(self):
+        at = timing.STARTUP_AT
+        slot = timing.STARTUP
+        self.assertIsNone(timing.read(self.video).primary)
+        # All these flips and the unmask fall in the same millisecond.
+        os.pwrite(self.video, struct.pack("<I", 290), timing.OFFSET + 20 * 4)
+        os.pwrite(self.video, struct.pack("<I", 900_000), timing.OFFSET + 49 * 4)
+        os.pwrite(self.video, timing.INTERVAL.pack(*([0] * 10), b"MSK1"),
+                  timing.OFFSET + timing.REPORT.size)
+        ticks = 50 * board_monitor.CLOCK_HZ
+        os.pwrite(self.video, slot.pack(b"FST1", 0, 100_000_000, 0), at + slot.size)
+        os.pwrite(self.video, slot.pack(b"FST1", 2, 6_500_000_000, ticks), at + 16 * slot.size)
+        for phase, ns in ((2, 290_905_000), (1, 290_839_000)):
+            os.pwrite(self.video, slot.pack(b"FST1", phase, ns, ticks - 1), at)
+            frame = timing.read(self.video)
+            self.assertEqual(frame.primary, timing.FirstFrame(0, phase, ns, ticks - 1))
+            self.assertEqual(frame.first_flip_while_masked, phase == 1)
+        self.assertEqual(frame.startup[-1].label, "HDMI 5 route")
+        lines = board_monitor.describe("startup", dict(timing=frame), ())
+        self.assertEqual([line.split() for line in lines[2:5]],
+                         [["Full", "overlay", "0.100", "—"], ["Primary", "flip", "0.291", "50.000"],
+                          ["HDMI", "5", "route", "6.500", "50.000"]])
+        self.assertIn("Primary flip   while masked", lines)
+        self.assertIn("From unmask    -0.061 ms ARM", lines)
+        self.assertEqual(board_monitor.describe("startup", dict(standby=True), ()), ["Standby · see Last boot"])
+
+    def test_profile_ready_can_precede_lock_or_have_no_cable(self):
+        slot = timing.STARTUP
+        for index, seconds in ((2, 20), (17, 12), (21, 10)):
+            row = slot.pack(b"FST1", 2, seconds * 10**9, (seconds + 1) * board_monitor.CLOCK_HZ)
+            os.pwrite(self.video, row, timing.STARTUP_AT + index * slot.size)
+        frame = timing.read(self.video)
+        self.assertIsNone(frame.primary)
+        lines = board_monitor.describe("startup", dict(timing=frame), ())
+        self.assertEqual([line.split() for line in lines if line.startswith("HDMI")],
+                         [["HDMI", "5", "EDID", "10.000", "11.000"],
+                          ["HDMI", "1", "EDID", "12.000", "13.000"],
+                          ["HDMI", "1", "lock", "20.000", "21.000"]])
+
+    def test_unpublished_startup_frames_do_not_hide_completed_rows(self):
+        pack = timing.STARTUP.pack
+        first = pack(b"FST1", 1, 123, 456)
+        second = pack(b"FST1", 2, 0, 0)
+        invalid = pack(b"FST1", 3, 123, 456) + pack(b"FST2", 0, 123, 456)
+        raw = (first + second + invalid).ljust(timing.STARTUP.size * len(timing.STARTUP_LABELS), b"\0")
+        with patch.object(os, "pread", side_effect=(raw, bytes(len(first)) + second)):
+            self.assertEqual(timing._first_frames(self.video), (timing.FirstFrame(1, 2, 0, 0),))
+        with patch.object(os, "pread", return_value=raw[:-1]):
+            self.assertEqual(timing._first_frames(self.video), ())
+        os.pwrite(self.video, raw, timing.STARTUP_AT)
+        self.assertEqual(len(timing.read(self.video).startup), 2)
+        media.erase(self.video, "sx7video", 1 << 20)
+        self.assertFalse(timing.read(self.video).startup)
 
     def test_submillisecond_ack_with_and_without_new_edges(self):
         report = timing.read(self.video)
@@ -124,6 +249,30 @@ class TimingTest(unittest.TestCase):
         short = self.enterContext(media.trial_disk("sx7video", pos))
         self.assertIsNone(timing.read(short).interval)
 
+    def test_private_timer_acks_show_boot_and_mask_even_without_a_flip(self):
+        high = 1 << 31
+        os.pwrite(self.video, struct.pack("<4I", high | 1200, high, 25, 6), 0x1000)
+        frame = timing.read(self.video)
+        self.assertEqual(frame.private_acks, (1200, 0, 25, 6))
+        self.assertFalse(frame.primary)
+        waiting = replace(frame, irq=replace(frame.irq, enabled=False, resume_ms=0))
+        lines = board_monitor.describe("startup", dict(timing=waiting), ())
+        self.assertIn("IRQ 116 still masked", lines)
+        self.assertEqual(next(line for line in lines if line.startswith("0 ")).split(), ["0", "1,200", "—"])
+
+        # Do not interpret a baseline or partial publication as four zero deltas.
+        base = timing.OFFSET + timing.REPORT.size
+        os.pwrite(self.video, timing.INTERVAL.pack(*([0] * 10), b"MSK1"), base)
+        os.pwrite(self.video, struct.pack("<4I", high | 5, high, 1, high), 0x6b30)
+        self.assertFalse(timing.read(self.video).interval.private_acks)
+        os.pwrite(self.video, struct.pack("<I", high | 1), 0x6b38)
+        frame = timing.read(self.video)
+        self.assertEqual(frame.interval.private_acks, (5, 0, 1, 0))
+        lines = board_monitor.describe("startup", dict(timing=frame), ())
+        self.assertIn("Mask length    0.090 s ARM", lines)
+        self.assertEqual(next(line for line in lines if line.startswith("0 ")).split(), ["0", "1,200", "5"])
+        self.assertEqual(next(line for line in lines if line.startswith("1 ")).split(), ["1", "0", "0"])
+
     def test_masked_pulses_can_see_a_lock_between_unlocked_endpoints(self):
         base = timing.OFFSET + timing.REPORT.size
         os.pwrite(self.video, timing.INTERVAL.pack(6, *([0] * 9), b"MSK1"), base)
@@ -160,16 +309,16 @@ class TimingTest(unittest.TestCase):
         self.assertIn("+2 more", changes.unanswered([(i, 68, 1, 1) for i in range(3)])[0])
 
     def test_unanswered_i2c_by_bus_and_direction(self):
-        self.assertEqual(board_monitor.missing_starts(self.video), ())
+        self.assertEqual(board_counters.missing_starts(self.video), ())
         os.pwrite(self.video, bytes(range(16)), 0x6ff0)
         address = 0x44
         for bus, master in enumerate((1, 2, 3, 0)):
             at = 0x7000 + master * 1024 + 8 * address
             os.pwrite(self.video, bytes([bus + 1, 0, 0, 0, 9 - bus, 0, 0, 0]), at)
-        self.assertEqual(board_monitor.missing_starts(self.video),
+        self.assertEqual(board_counters.missing_starts(self.video),
                          tuple((i, address, i + 1, 9 - i) for i in range(4)))
         media.erase(self.video, "sx7video", 1 << 20)
-        self.assertEqual(board_monitor.missing_starts(self.video), ())
+        self.assertEqual(board_counters.missing_starts(self.video), ())
 
     def test_timing_lines_separate_sources_from_shared_irq(self):
         lines = board_monitor.describe("display", {"timing": timing.read(self.video)}, ())

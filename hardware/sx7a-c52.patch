@@ -1,4 +1,4 @@
-Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-18.
+Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-21.
 Upstream files retain their original notices and licenses. See NOTICE.md.
 
 --- a/src/sims/s51.src/uc51.cc
@@ -10,14 +10,29 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
 +  /* The private board has no debugger or instruction history consumer. */
    if (state == stGO)
      {
-@@ -2004,5 +2004,5 @@
+@@ -1916,5 +1916,14 @@
+       post_inst();
+     }
++  else if (state == stIDLE)
++    {
++      /* No instruction runs post_inst() in idle. Keep the board
++       * clock, external inputs and peripheral timers running. */
++      controller_cycle(this);
++      inst_ticks= 0;
++      tick(1);
++      tick_hw(inst_ticks);
++    }
+   else
+     {
+       // tick hw in idle state
+@@ -2004,5 +2013,5 @@
  cl_51core::do_interrupt(void)
  {
 -  int i, ie= 0;
 +  int i;
  
    if (interrupt->was_reti)
-@@ -2011,5 +2011,8 @@
+@@ -2011,5 +2020,8 @@
        return(resGO);
      }
 -  if (!((ie= sfr->get(IE)) & bmEA))
@@ -27,6 +42,54 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
 +      !sx7a_c52_pending(ie, *io.tcon, *io.scon, *io.t2con)))
      return(resGO);
    class it_level *il= (class it_level *)(it_levels->top()), *IL= 0;
+@@ -2025,11 +2037,6 @@
+ 	      pr <= il->level)
+ 	    continue;
+-	  if (state == stIDLE)
+-	    {
+-	      state= stGO;
+-	      sfr->set(PCON, sfr->get(PCON) & ~bmIDL);
+-	      interrupt->was_reti= true;
+-	      return(resGO);
+-	    }
++	  /* accept_it clears IDL. Vector to the pending interrupt
++	   * before the instruction following IDLE can execute. */
+ 	  is->clear();
+ 	  sim->app->get_commander()->
+@@ -2063,4 +2070,7 @@
+   it_levels->push(il);
+   tick(1);
++  /* Interrupt entry is outside post_inst(). Account for its cycle
++   * once on the peripherals as well as on the controller clock. */
++  tick_hw(1);
+   int res= inst_lcall(0, il->addr, true);
+   if (res != resGO)
+--- a/src/sims/s51.src/port.cc
++++ b/src/sims/s51.src/port.cc
+@@ -37,4 +37,5 @@
+ 
+ #include "portcl.h"
++#include "lumo-c52.h"
+ 
+ 
+@@ -137,10 +138,16 @@
+ cl_port::read(class cl_memory_cell *cell)
+ {
++  /* SFR 0xd2 enables the port 0 drivers. See lumo-c52.h. */
++  const bool wire= addr_p == P0;
++  const unsigned level= !wire ? 0 : sx7a_c52_port0(cell_p->get(), port_pins,
++    uc->address_space(MEM_SFR_ID)->get(0xd2));
+   if (cell == cell_p)
+-    return(cell->get() & port_pins);
++    return(wire ? level : cell->get() & port_pins);
+   t_addr ba;
+   if (bas->is_owned(cell, &ba))
+     {
+       int bi= ba - addr_p;
++      if (wire)
++	return (level >> bi) & 1;
+       bool cv= cell->get();
+       bool pv= port_pins & (1 << bi);
 --- a/src/sims/s51.src/timer0cl.h
 +++ b/src/sims/s51.src/timer0cl.h
 @@ -36,4 +36,5 @@

@@ -86,6 +86,8 @@ cp /board/lumo-wifi.c hw/usb/
 cp /board/lumo-*.h include/hw/misc/
 sed -i '1i#define LUMO_SX7B_DRAW 1' include/hw/misc/lumo-{2d,utgard}.h
 if [[ $BOARD == m60 ]]; then
+    patch --silent -p1 -F0 -f < /board/sx7a-sector.patch
+    patch --silent -p1 -F0 -f < /board/sx7a-event.patch
     # The define follows each file's license line.
     sed -i '1a#define LUMO_SX7A_488 1' hw/arm/lumo-sx7.c hw/mips/lumo-media.c
     sed -i '1i#define LUMO_SX7A_488 1' include/hw/misc/lumo-keys.h

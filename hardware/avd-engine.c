@@ -1,0 +1,711 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The SX7A stream decoder (AVD), an Amphion Malone VPU with its own
+ * processor, as a separate host process. sim/decoder.py builds it on
+ * demand and runs it in a sandbox next to the CPU engines. The same process
+ * and thread serve the chip's two other decoders, which have interfaces of
+ * their own: a second processor for HEVC (hardware/avd-vdsp.h) and a block
+ * without one for VP9 (hardware/avd-g2.h).
+ *
+ * Arguments: descriptors of the shared guest RAM, of the 1 MiB sx7video
+ * page, of the picture file (hardware/avd-present.h) and of the sx7io
+ * register file. hardware/lumo-avd.h in the AV core forwards the boot,
+ * doorbell and interrupt registers through AVD_PAGE in the video page. All
+ * other traffic is the firmware's own shared-memory interface: a command
+ * ring, a message ring and per-stream tables inside the block whose
+ * address the firmware supplies at boot. Only the input ring descriptors
+ * live elsewhere. The demultiplexer owns them, in the memory of its
+ * transport processor (hardware/lumo-tsp.h), and the decoder reads them
+ * through a window of its own. Offsets follow the stock AV firmware's
+ * accesses. Names follow the mainline Linux Amphion driver, which
+ * documents a newer revision of the same interface.
+ *
+ * Every guest address and length is checked before use. Streams come from
+ * the network, so decoding belongs in this process and never in QEMU.
+ *
+ * One thread serves all streams. A stream has at most one outstanding
+ * request: find a header, or decode one picture. Each names the kind of
+ * picture that it accepts and passes over the others. After a flush the
+ * firmware first asks for an I picture, then for the next I or P picture, so
+ * whatever lacks its references is left out. Requests wait for input bytes
+ * or a free frame store (hardware/avd-stores.h) and complete in order. A
+ * picture of a new size also waits until the firmware has attached memory
+ * again. Its driver does so during a request only after a resolution event.
+ * libavcodec produces the pixels (hardware/avd-codec.h), so decoding time,
+ * bus load and the performance counters in the picture table are not
+ * modeled. Encrypted input, JPEG, VC-1, AVS, RealVideo and VP6/VP8 are not
+ * supported. Their requests stay outstanding, as for a stream with no
+ * recognizable start.
+ *
+ * The firmware dates pictures itself, by the read pointer that it finds
+ * after each one. Input in PES packets carries its own time stamps
+ * (hardware/avd-pes.h). The engine writes them to the frame's slot in the
+ * user data buffer. Captions and other user data are not extracted. */
+#include "avd-codec.h"
+#include "avd-frames.h"
+#include "avd-g2.h"
+#include "avd-guest.h"
+#include "avd-pes.h"
+#include "avd-present.h"
+#include "avd-stores.h"
+#include "avd-vdsp.h"
+#include "lumo-avd.h"
+#include <errno.h>
+#include <sys/mman.h>
+#include <time.h>
+
+#define PAGE_BYTES (1u << 20)
+
+/* The decoder's window onto the transport processor's memory. The stock
+ * firmware subtracts 0x15080000 from a descriptor's bus address. */
+#define TSP_WINDOW 0x10000u
+#define TSP_BYTES  0x8000u
+#define TSP_FILE   0x05090000        /* 0x15090000 in the sx7io file */
+#define STREAMS 3u
+#define CHUNK 65536u
+#define IDLE_NS 2000000
+
+enum command {
+    CMD_PARSE_SEQUENCE = 1, CMD_PARSE_I, CMD_PARSE_IP, CMD_PARSE_ANY, CMD_DECODE,
+    CMD_SKIP = 10, CMD_START = 16, CMD_STOP, CMD_ABORT, CMD_RESET_BUFFER,
+    CMD_RELEASE_STORE = 21, CMD_ATTACH_MEMORY = 22,
+};
+
+/* What a decode command accepts. The firmware has another value, 5, for one
+ * of its fast playback modes, taken to mean any picture too. */
+enum { DECODE_I = 1, DECODE_ANY = 3, DECODE_IP = 4 };
+
+enum event {
+    EV_RESET_DONE = 1, EV_SEQUENCE, EV_PICTURE, EV_DECODED, EV_INPUT_LOW,
+    EV_RESIZED = 11, EV_MEMORY = 14, EV_FRAME_READY = 17, EV_BUFFER_RESET = 19,
+    EV_START_DONE = 24, EV_STOPPED, EV_ABORTED,
+};
+
+/* Offsets in the shared interface block. */
+enum {
+    IF_COMMANDS = 0x08, IF_MESSAGES = 0x20, IF_IRQ_MASK = 0x38, IF_PITCH = 0x44,
+    IF_CONFIG = 0x50, IF_INPUT = 0x6c, IF_SEQUENCES = 0x78, IF_PICTURES = 0x80,
+    IF_VERSION = 0xa4, IF_MEMORY = 0xc8, IF_MEMORY_STRIDE = 0x2c,
+    IF_SLOTS = 0x14c, IF_SLOTS_STRIDE = 0x0c, /* base, size or 0, slot size */
+    SEQUENCE_STRIDE = 0x40, PICTURE_STRIDE = 0x98,
+};
+/* A frame's slot: the time stamp in two words of its head. */
+enum { SLOT_TIME = 0x10, SLOT_HEAD = 0x60 };
+#define CONFIG_PES 0x20000000u
+#define CONFIG_END 0x80000000u
+#define STORE_END  0x666u
+#define STORE_SKIPPED 0x100u
+
+enum want { NOTHING, HEADER, PICTURE };
+
+struct stream {
+    struct codec codec;
+    struct pes pes;
+    bool open, held, announced, low, ended;
+    enum want want;
+    enum command filter;        /* the parse command that finds the same pictures */
+    struct coded_picture next;  /* valid while held */
+    struct sequence sequence;
+    uint32_t fetch, read;       /* input pointers with their wrap counters */
+    uint8_t *data;              /* copied from the ring, not yet parsed */
+    unsigned have, used;
+    struct stores stores;
+    unsigned columns, rows;     /* picture size for which memory was attached */
+};
+
+static uint32_t *transport;
+static uint32_t block;
+static uint32_t *picture;
+static struct stream streams[STREAMS];
+
+static void trace_words(unsigned stream, const char *kind, unsigned code, unsigned count, const uint32_t *words)
+{
+    char line[16 * 9 + 1] = " 0";
+    for (unsigned i = 0, at = 0; tracing && i < count && i < 16; i++) {
+        at += snprintf(line + at, sizeof(line) - at, " %x", words[i]);
+    }
+    trace("avd: %u %s %u%s\n", stream, kind, code, line);
+}
+
+/* Publish the whole message before its pointer. A masked event is still
+ * queued but raises no interrupt. The firmware reads it with the next one. */
+static void send(unsigned stream, enum event event, unsigned count, const uint32_t *words)
+{
+    struct ring r;
+    for (int tries = 0; ; tries++) {
+        if (!ring_open(&r, block + IF_MESSAGES)) {
+            return;
+        }
+        if (ring_used(&r) + count + 1 < r.words) {
+            break;
+        }
+        if (tries == 100) {
+            trace("avd: message ring full, event %u lost\n", event);
+            return;
+        }
+        usleep(1000);
+    }
+    put(r.write, event | count << 16 | stream << 24);
+    for (unsigned i = 0; i < count; i++) {
+        put(ring_at(&r, r.write, 1 + i), words[i]);
+    }
+    put(r.at, ring_at(&r, r.write, 1 + count));
+    if (get(block + IF_IRQ_MASK + 4 * stream) >> event & 1 || event == EV_RESET_DONE) {
+        __atomic_add_fetch(page + AVD_EVENTS, 1, __ATOMIC_SEQ_CST);
+    }
+    trace_words(stream, "event", event, count, words);
+}
+
+/* Input ring: 30 address bits with a 2-bit wrap counter on top, so equal
+ * addresses mean empty or full depending on the counters. */
+struct input { uint32_t *descriptor, write, start, size; };
+
+static bool input_open(const struct stream *s, struct input *in)
+{
+    uint32_t at = get(block + IF_INPUT + 4 * (s - streams)) - TSP_WINDOW;
+    if (at & 3 || at > TSP_BYTES - 16) {
+        return false;
+    }
+    in->descriptor = transport + at / 4;
+    in->write = __atomic_load_n(in->descriptor, __ATOMIC_ACQUIRE);
+    in->start = __atomic_load_n(in->descriptor + 2, __ATOMIC_ACQUIRE);
+    in->size = __atomic_load_n(in->descriptor + 3, __ATOMIC_ACQUIRE) - in->start;
+    return guest(in->start, in->size) && in->size <= 64u << 20 &&
+           (in->write & 0x3fffffff) - in->start <= in->size;
+}
+
+static void input_consumed(const struct input *in, uint32_t pointer)
+{
+    __atomic_store_n(in->descriptor + 1, pointer, __ATOMIC_RELEASE);
+}
+
+static uint32_t input_add(const struct input *in, uint32_t pointer, uint32_t bytes)
+{
+    uint32_t wraps = pointer >> 30, offset = (pointer & 0x3fffffff) - in->start + bytes;
+    if (offset >= in->size) {
+        offset -= in->size;
+        wraps++;
+    }
+    return wraps << 30 | (in->start + offset);
+}
+
+/* Copy bytes that may run across the end of the ring. */
+static void input_copy(const struct input *in, uint32_t pointer, uint8_t *data, uint32_t bytes)
+{
+    uint32_t offset = (pointer & 0x3fffffff) - in->start, part = in->size - offset;
+    part = part < bytes ? part : bytes;
+    if (part) {
+        memcpy(data, guest(in->start + offset, part), part);
+    }
+    if (part < bytes) {
+        memcpy(data + part, guest(in->start, bytes - part), bytes - part);
+    }
+}
+
+static uint32_t input_used(const struct input *in, uint32_t pointer)
+{
+    uint32_t from = (pointer & 0x3fffffff) - in->start, to = (in->write & 0x3fffffff) - in->start;
+    if (from >= in->size || (from == to && !((pointer ^ in->write) >> 30))) {
+        return 0;
+    }
+    return to > from ? to - from : in->size - from + to;
+}
+
+/* Decode ahead until one picture is known. Returns false without input. */
+static bool look_ahead(struct stream *s)
+{
+    struct input in;
+    if (s->held) {
+        return true;
+    }
+    if (!s->open || !input_open(s, &in)) {
+        return false;
+    }
+    while (!s->held) {
+        if (s->used == s->have) {
+            uint32_t part = input_used(&in, s->fetch);
+            part = part < CHUNK ? part : CHUNK;
+            if (part) {
+                input_copy(&in, s->fetch, s->data, part);
+            }
+            s->used = 0;
+            s->have = part;
+            if (s->pes.on) {
+                part = pes_strip(&s->pes, s->data, part, &s->have);
+            }
+            if (part) {
+                memset(s->data + s->have, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                s->fetch = input_add(&in, s->fetch, part);
+                s->ended = false;
+                if (!s->have) {
+                    continue; /* nothing but packet headers */
+                }
+            } else if (s->ended || !(get(block + IF_CONFIG + 4 * (s - streams)) & CONFIG_END)) {
+                return false;
+            }
+        }
+        int used = codec_feed(&s->codec, s->data + s->used, s->have - s->used, &s->next, &s->held);
+        if (used < 0) {
+            return false;
+        }
+        s->used += used;
+        if (!s->have && !s->held) {
+            codec_drain(&s->codec);
+            s->ended = true;
+            s->fetch = in.write; /* skips the start of a cut packet header */
+        }
+    }
+    s->announced = false;
+    if (s->next.sequence) {
+        codec_sequence(&s->codec, &s->sequence);
+    }
+    return true;
+}
+
+static unsigned rate_code(unsigned x100)
+{
+    static const uint16_t rates[] = {2397, 2400, 2500, 2997, 3000, 5000, 5994, 6000};
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); i++) {
+        if (x100 + 1 >= rates[i] && x100 <= rates[i] + 1u) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* H.264 table E-1, or the MPEG-2 display shape. 255 selects the explicit
+ * ratio in the next two words. */
+static unsigned aspect_code(const struct stream *s)
+{
+    static const uint8_t sar[][2] = {
+        {1, 1}, {12, 11}, {10, 11}, {16, 11}, {40, 33}, {24, 11}, {20, 11}, {32, 11},
+        {80, 33}, {18, 11}, {15, 11}, {64, 33}, {160, 99}, {4, 3}, {3, 2}, {2, 1},
+    };
+    const struct sequence *q = &s->sequence;
+    if (!q->sar_width || !q->sar_height) {
+        return 1;
+    }
+    if (s->codec.format == AVD_MPEG2) {
+        unsigned shape = 100ull * q->width * q->sar_width / ((uint64_t)q->height * q->sar_height);
+        return q->sar_width == q->sar_height ? 1 : shape < 150 ? 2 : shape < 200 ? 3 : 4;
+    }
+    for (unsigned i = 0; i < sizeof(sar) / sizeof(*sar); i++) {
+        if (q->sar_width * sar[i][1] == q->sar_height * sar[i][0]) {
+            return i + 1;
+        }
+    }
+    return 255;
+}
+
+static void write_table(uint32_t pointer, uint32_t stride, unsigned stream, const uint32_t *words, unsigned count)
+{
+    uint32_t at = get(block + pointer) + stride * stream;
+    for (unsigned i = 0; i < count; i++) {
+        put(at + 4 * i, words[i]);
+    }
+}
+
+/* The size of a picture in whole macroblocks. The firmware compares it with
+ * the size before and attaches memory again when it differs. */
+static bool resized(const struct stream *s)
+{
+    return s->columns != (s->sequence.width + 15) / 16 || s->rows != (s->sequence.height + 15) / 16;
+}
+
+/* Tell the firmware of the held picture. */
+static void announce(struct stream *s)
+{
+    unsigned id = s - streams;
+    const struct sequence *q = &s->sequence;
+    if (s->next.sequence) {
+        bool avc = s->codec.format == AVD_AVC || s->codec.format == AVD_MVC;
+        uint32_t words[SEQUENCE_STRIDE / 4] = {
+            q->references, q->buffers, q->progressive, q->height, q->width, q->sar_width, q->sar_height,
+            rate_code(q->rate_x100), aspect_code(s), avc ? q->profile << 8 | q->level : q->profile << 4 | q->level,
+            q->coded_height, q->coded_width, 0, 1, avc && !q->progressive, avc && !q->progressive,
+        };
+        write_table(IF_SEQUENCES, SEQUENCE_STRIDE, id, words, SEQUENCE_STRIDE / 4);
+        send(id, EV_SEQUENCE, 0, NULL);
+    }
+    if (s->want == PICTURE && resized(s)) {
+        send(id, EV_RESIZED, 0, NULL);
+    }
+    send(id, EV_PICTURE, 0, NULL);
+    s->announced = true;
+}
+
+/* Divide the region that the firmware named into frame stores. It rounds
+ * the height up to 16 lines, or 32 for MPEG-2 field pictures, and its frame
+ * records must land where avd_layout() leaves room. */
+static void attach_memory(struct stream *s)
+{
+    unsigned id = s - streams;
+    uint32_t region = block + IF_MEMORY + IF_MEMORY_STRIDE * id;
+    uint32_t base = get(region), size = get(region + 4);
+    struct avd_layout layout = {.bytes = 1};
+    bool good = avd_layout(&layout, get(block + IF_PITCH + 4 * id), s->sequence.coded_height,
+                           s->codec.format == AVD_MPEG2 ? 32 : 16) &&
+                layout.pitch >= s->sequence.coded_width && guest(base, size);
+    stores_attach(&s->stores, &layout, base, good ? size : 0);
+    if (!s->stores.count) {
+        trace("avd: no frame store fits in %08x+%x\n", base, size);
+    }
+    s->columns = (s->sequence.width + 15) / 16;
+    s->rows = (s->sequence.height + 15) / 16;
+}
+
+/* Fill the slot of a frame from a packetized stream. Zero means no time
+ * stamp to the firmware. Returns the slot's address, or 0 without one. */
+static uint32_t date(const struct stream *s, unsigned store)
+{
+    uint32_t at = block + IF_SLOTS + IF_SLOTS_STRIDE * (s - streams);
+    uint32_t size = get(at + 4), bytes = get(at + 8);
+    uint64_t slot = get(at) + (uint64_t)store * bytes;
+    if (!s->pes.on || bytes < SLOT_HEAD || (size && size / bytes <= store) ||
+        slot & 3 || slot > UINT32_MAX || !guest(slot, SLOT_HEAD)) {
+        return 0;
+    }
+    uint64_t time = s->stores.at[store].time == PES_UNDATED ? 0 : s->stores.at[store].time;
+    for (unsigned i = 0; i < SLOT_HEAD; i += 4) {
+        put(slot + i, i == SLOT_TIME ? time : i == SLOT_TIME + 4 ? time >> 32 : 0);
+    }
+    return slot;
+}
+
+/* Hand over the frames that are due. */
+static void show(struct stream *s)
+{
+    const struct avd_layout *l = &s->stores.layout;
+    const AVFrame *f;
+    while ((f = codec_output(&s->codec))) {
+        uint64_t number = f->pts;
+        if (s->held && number >= s->next.number) {
+            return; /* decoded ahead, not yet requested */
+        }
+        unsigned store = stores_show(&s->stores, number);
+        if (store < STORES) {
+            uint32_t at = stores_luma(&s->stores, store);
+            uint8_t *luma = guest(at, l->bytes);
+            if (luma) {
+                codec_store(f, luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows);
+                picture_keep(&(struct picture_source){
+                    luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows, f->width, f->height,
+                });
+            }
+            send(s - streams, EV_FRAME_READY, 7, (uint32_t[7]){store, at, l->chroma, [5] = date(s, store)});
+        }
+        codec_release(&s->codec);
+    }
+}
+
+/* Return the input behind the held picture, if any, to the writer. The
+ * firmware matches its own time stamps by the read pointer that it finds
+ * when it hears of the picture. Move it exactly past the picture. Returns
+ * the time stamp from the stream. */
+static uint64_t leave(struct stream *s)
+{
+    struct input in;
+    uint64_t left = s->held ? s->next.bytes : 0, time = PES_UNDATED;
+    if (left && s->pes.on) {
+        left = pes_pass(&s->pes, left, &time);
+    }
+    if (input_open(s, &in)) {
+        while (left) {
+            uint32_t part = left < in.size ? left : in.size;
+            s->read = input_add(&in, s->read, part);
+            left -= part;
+        }
+        input_consumed(&in, s->read);
+    }
+    s->held = false;
+    return time;
+}
+
+static void finish(struct stream *s, uint32_t store)
+{
+    unsigned id = s - streams;
+    const struct sequence *q = &s->sequence;
+    uint32_t luma = store < STORES ? stores_luma(&s->stores, store) : 0;
+    uint32_t words[PICTURE_STRIDE / 4] = {
+        [0] = s->next.type, [1] = 3, [3] = luma, [4] = store,
+        [5] = !s->next.bottom_first, [6] = s->next.repeat, [7] = q->height, [8] = q->width, [34] = luma,
+    };
+    write_table(IF_PICTURES, PICTURE_STRIDE, id, words, PICTURE_STRIDE / 4);
+    uint64_t time = leave(s);
+    if (store < STORES) {
+        s->stores.at[store].time = time;
+    }
+    s->want = NOTHING;
+    send(id, EV_DECODED, 0, NULL);
+}
+
+static bool passed_over(const struct stream *s)
+{
+    return (s->filter == CMD_PARSE_SEQUENCE && !s->next.sequence) || (s->filter == CMD_PARSE_I && !s->next.entry) ||
+           (s->filter == CMD_PARSE_IP && s->next.type == AVD_B && !s->next.entry);
+}
+
+static bool advance(struct stream *s)
+{
+    if (s->want == NOTHING) {
+        return false;
+    }
+    if (!look_ahead(s)) {
+        if (s->want == PICTURE && s->ended) {
+            show(s);
+            s->read = s->fetch;
+            finish(s, STORE_END);
+            return true;
+        }
+        if (!s->low) {
+            s->low = true;
+            send(s - streams, EV_INPUT_LOW, 0, NULL);
+        }
+        return false;
+    }
+    s->low = false;
+    if (passed_over(s)) {
+        leave(s);
+        show(s);
+        return true;
+    }
+    if (s->want == HEADER) {
+        s->want = NOTHING;
+        announce(s);
+        return true;
+    }
+    if (resized(s)) {
+        if (s->announced) {
+            return false; /* until the firmware has attached memory */
+        }
+        show(s); /* the last frames of the old size */
+        announce(s);
+        return true;
+    }
+    unsigned store = stores_take(&s->stores, s->next.number);
+    if (store == STORES) {
+        return false; /* every store is on screen or waiting for its turn */
+    }
+    if (!s->announced) {
+        announce(s);
+    }
+    finish(s, store);
+    if (s->next.lost) {
+        s->stores.at[store].state = FREE;
+    }
+    show(s);
+    return true;
+}
+
+static void cancel(struct stream *s)
+{
+    s->want = NOTHING;
+    s->held = s->low = s->ended = false;
+    s->have = s->used = 0;
+    pes_reset(&s->pes, s->pes.on);
+    codec_reset(&s->codec);
+    stores_cancel(&s->stores);
+}
+
+/* A new stream has no memory yet, and no frame of the old one is in use. */
+static void forget(struct stream *s)
+{
+    cancel(s);
+    s->stores = (struct stores){0};
+    s->sequence = (struct sequence){0};
+    s->columns = s->rows = 0;
+}
+
+static void attach_input(struct stream *s, bool discard)
+{
+    struct input in;
+    if (input_open(s, &in)) {
+        s->read = discard ? in.write : __atomic_load_n(in.descriptor + 1, __ATOMIC_ACQUIRE);
+        s->fetch = s->read;
+        input_consumed(&in, s->read);
+    }
+}
+
+static void command(unsigned id, unsigned op, unsigned count, const uint32_t *words)
+{
+    struct stream *s = &streams[id];
+    trace_words(id, "command", op, count, words);
+    switch (op) {
+    case CMD_START: {
+        uint32_t config = get(block + IF_CONFIG + 4 * id);
+        forget(s);
+        pes_reset(&s->pes, config & CONFIG_PES);
+        s->open = codec_open(&s->codec, config & 255);
+        attach_input(s, false);
+        if (!s->open) {
+            trace("avd: unsupported stream configuration %08x\n", config);
+        }
+        send(id, EV_START_DONE, 0, NULL);
+        break;
+    }
+    case CMD_STOP:
+        forget(s);
+        codec_close(&s->codec);
+        s->open = false;
+        send(id, EV_STOPPED, 0, NULL);
+        break;
+    case CMD_ABORT:
+        cancel(s);
+        attach_input(s, false);
+        send(id, EV_ABORTED, 0, NULL);
+        break;
+    case CMD_RESET_BUFFER:
+        cancel(s);
+        attach_input(s, true);
+        send(id, EV_BUFFER_RESET, 0, NULL);
+        break;
+    case CMD_PARSE_SEQUENCE:
+    case CMD_PARSE_I:
+    case CMD_PARSE_IP:
+    case CMD_PARSE_ANY:
+        s->want = HEADER;
+        s->filter = op;
+        break;
+    case CMD_DECODE:
+        s->want = PICTURE;
+        s->filter = words[0] == DECODE_I ? CMD_PARSE_I : words[0] == DECODE_IP ? CMD_PARSE_IP : CMD_PARSE_ANY;
+        break;
+    case CMD_SKIP:
+        if (s->held) {
+            finish(s, STORE_SKIPPED);
+        }
+        break;
+    case CMD_ATTACH_MEMORY:
+        attach_memory(s);
+        /* Frame stores, then macroblock information buffers. The firmware
+         * refuses a stream unless the stores exceed its reference frames
+         * by four. It only logs the second count, taken to be equal. */
+        uint32_t report = s->stores.count | s->stores.count << 16;
+        send(id, EV_MEMORY, 1, &report);
+        break;
+    case CMD_RELEASE_STORE:
+        stores_release(&s->stores, words[0], words[1]);
+        break;
+    default:
+        trace("avd: unknown command %u\n", op);
+    }
+}
+
+static bool commands(void)
+{
+    struct ring r;
+    bool any = false;
+    while (ring_open(&r, block + IF_COMMANDS) && r.read != r.write) {
+        uint32_t head = get(r.read), words[16] = {0};
+        unsigned count = head >> 16 & 255;
+        if (count >= 16 || count + 1 > ring_used(&r)) {
+            put(r.at + 4, r.write);
+            trace("avd: damaged command %08x\n", head);
+            return any;
+        }
+        for (unsigned i = 0; i < count; i++) {
+            words[i] = get(ring_at(&r, r.read, 1 + i));
+        }
+        put(r.at + 4, ring_at(&r, r.read, 1 + count));
+        if (head >> 24 < STREAMS) {
+            command(head >> 24, head & 0xffff, count, words);
+        }
+        any = true;
+    }
+    return any;
+}
+
+/* Show the frame that the scan-out engine reads. Its address register
+ * holds either an AV address or, for upper memory, the plain RAM offset.
+ * The caller retries when the words were busy. */
+static bool present(uint32_t sequence)
+{
+    uint32_t address = __atomic_load_n(page + AVD_SCAN_LUMA, __ATOMIC_RELAXED);
+    uint32_t blank = __atomic_load_n(page + AVD_SCAN_BLANK, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if ((sequence & 1) || __atomic_load_n(page + AVD_SCAN, __ATOMIC_RELAXED) != sequence) {
+        return false;
+    }
+    const uint8_t *luma = address && !blank ? guest(address, 1) : NULL;
+    struct picture_source frame;
+    if (luma && picture_find(luma, &frame)) {
+        picture_show(picture, &frame);
+    } else if (picture[PICTURE_COLUMNS]) {
+        picture_show(picture, NULL);
+    }
+    return true;
+}
+
+static void boot(uint32_t base)
+{
+    for (unsigned i = 0; i < STREAMS; i++) {
+        struct stream *s = &streams[i];
+        uint8_t *data = s->data;
+        codec_close(&s->codec);
+        *s = (struct stream){.data = data};
+    }
+    picture_show(picture, NULL);
+    block = guest(base, 0x2000) ? base : 0;
+    trace("avd: boot %08x\n", base);
+    if (block) {
+        put(block + IF_VERSION, 0x00010000);
+        send(0, EV_RESET_DONE, 0, NULL);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 5) {
+        return 2;
+    }
+    tracing = getenv("LUMO_AVD_TRACE") != NULL;
+    ram = mmap(NULL, RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
+    uint8_t *video = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[2]), 0);
+    picture = mmap(NULL, (size_t)PICTURE_MIB << 20, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[3]), 0);
+    transport = mmap(NULL, TSP_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[4]), TSP_FILE);
+    if (ram == MAP_FAILED || video == MAP_FAILED || (void *)picture == MAP_FAILED ||
+        (void *)transport == MAP_FAILED || !vdsp_open(atoi(argv[4])) || !g2_open(atoi(argv[4]))) {
+        return 2;
+    }
+    page = (uint32_t *)(video + AVD_PAGE);
+    for (unsigned i = 0; i < STREAMS; i++) {
+        streams[i].data = malloc(CHUNK + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!streams[i].data) {
+            return 2;
+        }
+    }
+    av_log_set_level(AV_LOG_QUIET);
+    uint32_t epoch = 0, scanned = 0;
+    __atomic_store_n(page + AVD_READY, AVD_V1, __ATOMIC_RELEASE);
+    for (;;) {
+        /* Sample the doorbell first. Work that arrives later changes it. */
+        uint32_t rung = __atomic_load_n(page + AVD_COMMANDS, __ATOMIC_ACQUIRE);
+        uint32_t now = __atomic_load_n(page + AVD_EPOCH, __ATOMIC_ACQUIRE);
+        bool busy = false;
+        if (now != epoch) {
+            epoch = now;
+            boot(__atomic_load_n(page + AVD_BASE, __ATOMIC_ACQUIRE));
+        }
+        if (block) {
+            busy = commands();
+            for (unsigned i = 0; i < STREAMS; i++) {
+                busy |= advance(&streams[i]);
+            }
+        }
+        busy |= vdsp_poll();
+        busy |= g2_poll();
+        uint32_t scan = __atomic_load_n(page + AVD_SCAN, __ATOMIC_ACQUIRE);
+        if (scan != scanned && present(scan)) {
+            scanned = scan;
+        }
+        if (!busy) {
+            /* New input bytes arrive without a doorbell. So do all the
+             * commands of the HEVC decoder. */
+            bool waiting = vdsp_runs & 1;
+            for (unsigned i = 0; i < STREAMS; i++) {
+                waiting |= streams[i].want != NOTHING;
+            }
+            struct timespec limit = {0, waiting ? IDLE_NS : 50 * IDLE_NS};
+            syscall(SYS_futex, page + AVD_COMMANDS, FUTEX_WAIT, rung, &limit, NULL, 0);
+        }
+    }
+}

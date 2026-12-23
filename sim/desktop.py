@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Qt display, physical contacts, infrared handset and virtual inputs."""
+"""The Qt window: panel picture, physical contacts, handset and session menu.
+
+`Window` polls one board on a timer, composes its layers for the panel
+and forwards remote and front keys. The virtual ports and board readings
+beside the picture are in sim/sx7a_inputs.py.
+"""
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QIcon, QShortcut, QTextCursor
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QWidget)
+from PySide6.QtCore import QEvent, QTimer
+from PySide6.QtGui import QIcon, QShortcut
+from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWidget
 
-from . import board_monitor, events, hdmi, light, network, profile, sx7a_mixer
+from . import hdmi, network, profile, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
-from .stereo import StereoTest
-from . import sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
-from .sx7a_devices import Checks, Source
+from .sound import Switch
+from . import sx7a_signals as signals, sx7b_display as planes
+from .sx7a_inputs import Inputs
 from .sx7a_web import WebRemote
-from .sx7a_widgets import Choice, KeyStrip, Panel, button, label, layout, restyle
+from .sx7a_widgets import Choice, KeyStrip, Panel, button, frame, label, layout, restyle, speed_label
 
 TITLE = "Lumo TV Emulator"
 APP_ID = "org.lumotv.Emulator.Public"
-
-
-def speed_label(divisor):
-    return "1×" if divisor == 1 else f"1/{divisor}×"
 
 
 def mode_label(board):
@@ -50,302 +50,13 @@ def application():
     return app
 
 
-def frame(name):
-    obj = QFrame()
-    obj.setObjectName(name)
-    return obj
-
-
-class EventHistory(QPlainTextEdit):
-    """Follow new events unless the reader has scrolled up."""
-
-    def __init__(self):
-        super().__init__()
-        self.saved_top = None
-        self.setReadOnly(True)
-        self.setAccessibleName("Recent hardware events")
-        self.setToolTip("Last 64 hardware changes. Times are observed in simulated seconds.")
-        self.setMaximumBlockCount(64)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
-        self.setMinimumHeight(98)
-
-    def resizeEvent(self, event):
-        bar = self.verticalScrollBar()
-        follow = bar.value() == bar.maximum()
-        super().resizeEvent(event)
-        if follow:
-            bar.setValue(bar.maximum())
-
-    def hideEvent(self, event):
-        # Qt scrolls to the last appended line on show, even when the
-        # reader had scrolled back before switching tabs. A cursor tracks
-        # the same event as older blocks roll off the front of the log.
-        bar = self.verticalScrollBar()
-        self.saved_top = None
-        if bar.value() < bar.maximum():
-            block = self.firstVisibleBlock()
-            self.saved_top = QTextCursor(block), bar.value() - block.firstLineNumber()
-        super().hideEvent(event)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        bar = self.verticalScrollBar()
-        if self.saved_top is None:
-            bar.setValue(bar.maximum())
-        else:
-            cursor, offset = self.saved_top
-            bar.setValue(cursor.block().firstLineNumber() + offset)
-            self.saved_top = None
-
-
-class Inputs(QFrame):
-    def __init__(self, board):
-        super().__init__()
-        self.board = board
-        self.setObjectName("side")
-        self.setFixedWidth(269)
-        root = layout(self, margins=(9, 10, 9, 8), gap=6)
-        tabs = frame("tabs")
-        tab_row = layout(tabs, True, margins=(3, 3, 3, 3), gap=3)
-        self.sections = QButtonGroup(self)
-        self.pages = QStackedWidget()
-        root.addWidget(tabs)
-        root.addWidget(self.pages, 1)
-        self.sections.idClicked.connect(self.pages.setCurrentIndex)
-        box = self.section(tab_row, "Ports")
-        self.sections.button(0).setChecked(True)
-        box.addWidget(label("VIDEO & AUDIO", "category"))
-        self.port = Choice("Connector", {i: p.name for i, p in enumerate(cables.SOCKETS)})
-        self.plug = Choice("Attached device", {})
-        box.addWidget(self.port)
-        box.addWidget(self.plug)
-        self.sources = QStackedWidget()
-        for i in range(5):
-            source = Source(i)
-            if board.cables.devices[i] > 1:
-                source.select(board.cables.devices[i])
-            source.audio.setCurrentIndex(source.audio.findData(board.cables.audio[i]))
-            source.changed.connect(lambda i=i: self.set_device(i, self.source(i).word))
-            source.audio_changed.connect(lambda i=i: self.audio(i))
-            self.sources.addWidget(source)
-        box.addWidget(self.sources)
-        self.route = button("Select HDMI 1", "input")
-        self.route.setToolTip("Send a discrete infrared input key")
-        self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
-        box.addWidget(self.route)
-        self.stereo = StereoTest()
-        box.addWidget(self.stereo)
-        self.info = label("", "muted")
-        self.info.setWordWrap(True)
-        box.addWidget(self.info)
-        self.usb_controls = []
-        if not board.driver:
-            box.addWidget(label("USB  ·  READ ONLY", "category"))
-            for i in range(len(board.usb.buses)):
-                row = layout(None, True, gap=7)
-                row.addWidget(label(f"USB {i+1}", "socket"))
-                control = Choice(f"USB {i+1}", {})
-                control.activated.connect(lambda _, i=i: self.set_usb(i))
-                self.usb_controls.append(control)
-                row.addWidget(control, 1)
-                box.addLayout(row)
-            self.usb_note = label("", "status")
-            self.usb_note.setWordWrap(True)
-            box.addWidget(self.usb_note)
-            self.refresh_usb()
-        box.addStretch(1)
-        box = self.section(tab_row, "Board")
-        box.addWidget(label("BOARD MONITOR", "category"))
-        topics = board_monitor.TOPICS
-        if board.driver:
-            topics = {key: topics[key] for key in ("overview", "capture", "amp", "limits")}
-        self.topic = Choice("Board monitor", topics)
-        box.addWidget(self.topic)
-        self.period = frame("tabs")
-        periods = layout(self.period, True, margins=(3, 3, 3, 3), gap=3)
-        self.live = button("Live", role="tab")
-        self.previous = button("Last boot", role="tab")
-        for choice in (self.live, self.previous):
-            choice.setCheckable(True)
-            choice.setAutoExclusive(True)
-            periods.addWidget(choice, 1)
-        self.live.setChecked(True)
-        self.previous.setToolTip("Readings at the last main board power loss in this session.")
-        self.period.hide()
-        box.addWidget(self.period)
-        self.observations = None
-        self.ambient = QFrame()
-        controls = layout(self.ambient, gap=6)
-        controls.addWidget(label("AMBIENT LIGHT", "category"))
-        box.addWidget(self.ambient)
-        self.sensor = Choice("Light sensor", {0: "Disconnected", 1: "JSA1130  ·  Raw counts"})
-        self.sensor.setCurrentIndex(int(light.light_status(board.video) is not None))
-        self.sensor.setEnabled(board.driver)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, light.LIGHT_MAX)
-        self.slider.setValue((light.light_status(board.video) or {"level": 512})["level"])
-        self.slider.setAccessibleName("Ambient light level")
-        self.readout = label("", "muted")
-        controls.addWidget(self.sensor)
-        controls.addWidget(self.slider)
-        controls.addWidget(self.readout)
-        self.sensor.setVisible(board.driver)
-        self.slider.valueChanged.connect(self.light_changed)
-        self.sensor.currentIndexChanged.connect(self.light_changed)
-        self.light_changed()
-        self.probes = label("", "clock")
-        self.probes.setWordWrap(True)
-        box.addWidget(self.probes)
-        self.topic.currentIndexChanged.connect(self.show_probes)
-        self.previous.toggled.connect(self.show_probes)
-        box.addWidget(label("RECENT EVENTS", "category"))
-        self.changes = events.Changes()
-        self.history = EventHistory()
-        box.addWidget(self.history, 1)
-        self.checks = Checks(board.driver)
-        self.section(tab_row, "Checks").addWidget(self.checks, 1)
-        self.port.currentIndexChanged.connect(self.change_port)
-        self.plug.currentIndexChanged.connect(self.change_plug)
-        self.change_port()
-
-    def section(self, row, name):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        scroll.setWidget(content)
-        tab = button(name, role="tab")
-        tab.setCheckable(True)
-        self.sections.addButton(tab, self.pages.addWidget(scroll))
-        row.addWidget(tab, 1)
-        return layout(content, margins=(3, 0, 5, 6), gap=8)
-
-    def source(self, index):
-        return self.sources.widget(index)
-
-    def refresh_usb(self):
-        for i, control in enumerate(self.usb_controls):
-            control.clear()
-            for kind, name in self.board.usb.options(i).items():
-                control.addItem(name, kind)
-            control.setCurrentIndex(control.findData(self.board.usb.selected[i]))
-
-    def set_usb(self, index):
-        try:
-            self.board.usb.set_port(index, self.usb_controls[index].currentData())
-            self.usb_note.clear()
-        except (ValueError, OSError, RuntimeError) as exc:
-            self.usb_note.setText(str(exc))
-        self.refresh_usb()
-
-    def change_port(self):
-        self.stereo.stop()
-        i = self.port.currentIndex()
-        if i < len(cables.HDMI) and not self.checks.results:
-            self.checks.port.setCurrentIndex(i)
-        self.plug.blockSignals(True)
-        self.plug.clear()
-        self.plug.addItem("Disconnected", 0)
-        for j, title in enumerate(cables.SOCKETS[i].devices, 1):
-            self.plug.addItem(title, j)
-        if i < 5:
-            self.plug.addItem("Test pattern", 2)
-            self.sources.setCurrentIndex(i)
-            self.route.setText(f"Select HDMI {i + 1}")
-        current = self.board.cables.devices[i]
-        self.plug.setCurrentIndex(2 if i < 5 and current > 1 else current)
-        self.plug.blockSignals(False)
-        self.refresh()
-
-    def refresh(self):
-        i = self.port.currentIndex()
-        diagnostic = i < 5 and (self.board.demo or self.board.driver)
-        show = diagnostic and self.plug.currentData() == 2 and bool(self.board.cables.audio[i])
-        self.stereo.setVisible(show)
-        self.info.setVisible(not show)
-        self.sources.setVisible(i < 5 and self.plug.currentData() == 2)
-        self.route.setVisible(i < 5)
-        restyle(self.plug, "connected", bool(self.plug.currentData()))
-        if i >= 5:
-            self.info.setText("Cable state only. Analog and optical waveforms are still unimplemented.")
-        elif self.plug.currentData() == 1:
-            self.info.setText("5 V presence only. Select Test pattern for a video signal.")
-        elif self.plug.currentData() == 2:
-            self.info.setText("Choose an audio format to enable the stereo test." if diagnostic else
-                              "SDR chart with optional silent PCM. Select the input to view it.")
-        else:
-            self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
-
-    def change_plug(self):
-        i = self.port.currentIndex()
-        kind = self.plug.currentData()
-        self.set_device(i, self.source(i).word if i < 5 and kind == 2 else kind)
-        self.refresh()
-
-    def set_device(self, i, device):
-        self.stereo.stop()
-        self.board.cables.connect(self.board.video, cables.packet(i, device))
-
-    def audio(self, i):
-        self.stereo.stop()
-        mode = self.source(i).audio.currentData()
-        self.board.cables.connect(self.board.video, cables.audio_packet(i, mode))
-        self.refresh()
-
-    def light_changed(self):
-        attached = bool(self.sensor.currentData())
-        self.slider.setVisible(attached)
-        light.set_light(self.board.video, self.slider.value() if attached else None)
-
-    def update_state(self, data):
-        sockets = data["sockets"]
-        ports = sockets["cables"]
-        i = self.port.currentIndex()
-        self.route.setEnabled(self.board.remote.ready)
-        if not self.stereo.isHidden():
-            self.stereo.update_state(self.board, data, i + 1)
-        if i < 5 and self.sources.isVisible():
-            self.source(i).report(ports.get("profiles", [None] * 5)[i],
-                                  ports.get("converter_status" if i == 4 else "audio"))
-        raw = sockets["light"]
-        if raw is None:
-            note = "No sensor attached" if self.board.driver else "Attach on the bench before boot."
-        else:
-            samples = raw["samples"]
-            note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
-        self.readout.setText(note)
-        self.observations = data
-        self.show_probes()
-        if changes := self.changes.sample(self.board, data):
-            self.record(*changes)
-
-    def show_probes(self):
-        if self.observations is not None:
-            topic = self.topic.currentData()
-            last = None if self.board.driver else self.board.last_boot
-            self.period.setVisible(last is not None)
-            review = last is not None and self.previous.isChecked()
-            self.ambient.setVisible(topic == "overview" and not review)
-            if review:
-                rate = speed_label(last.divisor)
-                lines = [f"At {last.seconds:.1f} s  ·  {rate}", "", *last.topics[topic]]
-            else:
-                usb = () if self.board.driver else self.board.usb.selected
-                lines = board_monitor.describe(topic, self.observations, usb)
-            self.probes.setText("\n".join(lines))
-
-    def record(self, *changes):
-        stamp = f"{self.board.elapsed_ns / 1e9:.1f}s"
-        self.history.appendPlainText("\n".join(f"{stamp}  {msg}" for msg in changes))
-
-
 class Window(QMainWindow):
     BOTH_PANELS = 1150
 
     def __init__(self, board, *, load_card=None, end_session=None, save_card=None):
         super().__init__()
         self.board = board
-        self.current = None
+        self.current = self.publication = self.frame = None
         self.mixer = sx7a_mixer.History()
         self.mixer_boot = None
         self.overlay_hidden = False
@@ -376,6 +87,7 @@ class Window(QMainWindow):
         self.save_card = None
         self.end_session = None
         self.session_menu = None
+        self.sound = None
         self.load_card = load_card
         if load_card is not None:
             self.setAcceptDrops(True)
@@ -390,6 +102,7 @@ class Window(QMainWindow):
             self.pause = menu.addAction("Pause")
             self.pause.setEnabled(False)
             self.pause.triggered.connect(self.toggle_pause)
+            self.sound = Switch(menu.addAction("TV sound"), lambda text: self.inputs.record(text))
             self.cold_boot = menu.addAction("Cold boot · Standby required")
             self.cold_boot.setEnabled(False)
             self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
@@ -627,7 +340,10 @@ class Window(QMainWindow):
                 self.finish_check(str(exc))
             return
         try:
-            self.render_board(self.board.poll())
+            data = self.board.poll()
+            self.render_board(data)
+            if self.sound:
+                self.sound.poll(self.board, data)
         except (OSError, ValueError, RuntimeError) as exc:
             self.fail(exc)
 
@@ -646,8 +362,74 @@ class Window(QMainWindow):
             self.speeds.setEnabled(False)
         if self.save_card:
             self.save_card.setEnabled(False)
+        if self.sound:
+            self.sound.stop()
         self.board.error = str(exc)
         self.board.stack.close()
+
+    def reset_scanout(self):
+        # A stop and release may fit in one poll. The new board may
+        # already use the same HDMI port and an incomplete graphics page.
+        # Never hold pixels, visibility or a native view from the old boot.
+        self.mixer_boot = self.board.last_boot
+        self.mixer = sx7a_mixer.History()
+        self.overlay_hidden = False
+        self.current = self.publication = self.last = self.frame = None
+        self.layers = "Waiting for scanout"
+        self.native.setChecked(False)
+        self.panel.set_pattern(None)
+        self.panel.present(None, None)
+
+    def render_source(self, picture):
+        # A frame can change without a new lock or a new source format.
+        # Keep the last complete frame during a write, never across locks.
+        monitor = self.board.monitor
+        status = monitor.status() if picture else None
+        if self.current and (picture != self.current or
+                             (status is not None and status[:2] != self.publication[:2])):
+            self.current = self.publication = None
+            self.panel.set_pattern(None)
+            self.native.setChecked(False)
+        if not status or not status[0] or status == self.publication or self.board.screen_off:
+            return
+        i, word = picture[0] - 1, picture[1]
+        mode = signals.SOURCES[i][word].mode
+        # Within a generator lock only the rows swept by the target
+        # can change, even after missed pictures or a return to still.
+        refresh = self.current is not None and not self.panel.pattern.isNull()
+        pixels = monitor.read(i, word, expected=status, target_only=refresh)
+        if pixels is None:
+            return
+        if refresh:
+            self.panel.update_target(pixels, mode)
+        else:
+            if self.board.driver:
+                self.panel.present(None, None)
+            self.panel.set_pattern(pixels, mode)
+        self.current, self.publication = picture, status
+
+    def render_frame(self):
+        """Draw the guest's decoded video where an HDMI source would be."""
+        if self.current or not self.board.display or self.board.standby or self.board.screen_off:
+            self.frame = None  # render_source or the slate owns the picture now
+            return
+        frame = self.board.picture.read(self.frame)
+        if frame is None:
+            return
+        self.frame, width, height, pixels = frame
+        if width:
+            self.panel.set_frame(pixels, width, height)
+        elif not self.panel.pattern.isNull():
+            self.panel.set_pattern(None)
+
+    def scaler_window(self):
+        """The guest's scaler window for the source or frame now in the panel."""
+        if self.panel.pattern.isNull() or self.board.driver:
+            return None
+        if self.current:
+            mode = signals.SOURCES[self.current[0] - 1][self.current[1]].mode
+            return sx7a_window.read(self.board.bus, (mode.width, mode.height))
+        return sx7a_window.read(self.board.bus, self.panel.pattern.size().toTuple())
 
     def render_board(self, data):
         board = self.board
@@ -656,8 +438,7 @@ class Window(QMainWindow):
         active = ports.get("active")
         if not board.driver:
             if self.mixer_boot is not board.last_boot:
-                self.mixer_boot = board.last_boot
-                self.mixer = sx7a_mixer.History()
+                self.reset_scanout()
             if board.screen_off or board.standby:
                 self.mixer.disconnect()
         self.inputs.update_state(data)
@@ -681,17 +462,10 @@ class Window(QMainWindow):
                 self.save_card.setEnabled(can_save)
                 self.save_card.setText("Save card…" if can_save else "Save card · Standby required")
         picture = (active, ports["devices"][active-1]) if active and not board.standby else None
-        if picture != self.current:
-            self.current = None
-            self.panel.set_pattern(None)
-            self.native.setChecked(False)
-            if picture:
-                i, word = active - 1, picture[1]
-                if pixels := board.monitor.read(i, word):
-                    if board.driver:
-                        self.panel.present(None, None)
-                    self.panel.set_pattern(pixels, signals.SOURCES[i][word].mode)
-                    self.current = picture
+        self.render_source(picture)
+        if not board.driver:
+            self.render_frame()
+        self.panel.place(self.scaler_window())
         self.native.setEnabled(self.current is not None)
         status = "Standby" if board.standby else ""
         if board.driver:
@@ -750,12 +524,14 @@ class Window(QMainWindow):
         layers, hidden = capture if capture is not None else (None, False)
         if message := self.mixer.observe(self.board, before, layers, self.last):
             self.inputs.record(message)
-        if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden):
+        direct = planes.direct_path(self.board.bus)
+        if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden
+                                   or direct != self.panel.direct):
             visible = (layers[0], None) if hidden else layers
-            self.panel.present(visible[0], self.board.cover, visible[1])
+            self.panel.present(visible[0], self.board.cover, visible[1], direct=direct)
             self.overlay_hidden = hidden
             self.last = layers
-            status = planes.layer_status(*visible)
+            status = planes.layer_status(*visible, direct=direct)
             if status != self.layers:
                 self.layers = status
                 self.inputs.record(status)
@@ -770,6 +546,8 @@ class Window(QMainWindow):
     def closeEvent(self, e):
         self.timer.stop()
         self.inputs.stereo.stop()
+        if self.sound:
+            self.sound.stop()
         self.keys.cancel()
         self.remote.update_state(None)
         super().closeEvent(e)

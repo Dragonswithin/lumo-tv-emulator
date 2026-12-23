@@ -5,7 +5,7 @@
 #include <string.h>
 
 #include "../hardware/lumo-2d.h"
-#include "../hardware/lumo-tiles.h"
+#include "../hardware/lumo-writeback.h"
 
 #define LEN 0x10000u
 #define DIR 0x1000u

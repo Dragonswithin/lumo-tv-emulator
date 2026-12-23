@@ -3,6 +3,7 @@
  * one-instruction programs from draw_pass() in sx7a_raster.c. The GP
  * transforms four points and the PP draws the indexed triangles across
  * 64 tiles. The target is a subrectangle in the 480-wide startup plane.
+ * The GPU works beside the ARM, which polls each job for its completion.
  */
 .equ GPU,        0xf6020000
 .equ DIRECTORY,  0x20000
@@ -10,6 +11,17 @@
 .equ COMMANDS,   0x22000
 .equ TARGET,     0x4000 + 16 + (72 * 480 + 172) * 4
 .equ BLOCKING,   0x00030003
+
+/* Read a raw interrupt word until these bits are set, about a second at
+ * most. The last value goes to r1. Changes r3 and r4. */
+.macro wait_job reg, bits
+    mov     r3, #0x100000
+1:  ldr     r1, [r0, #\reg]
+    and     r4, r1, #\bits
+    cmp     r4, #\bits
+    subsne  r3, r3, #1
+    bne     1b
+.endm
 
 .macro draw_diamond
     copy_program gpu_data, gpu_end, COMMANDS
@@ -47,7 +59,7 @@
     set 0x14, 0x3a00
     set 0x20, 3
     ldr     r2, =RESULTS
-    ldr     r1, [r0, #0x24]
+    wait_job 0x24, 3
     str     r1, [r2, #24]
     str     r1, [r0, #0x28]
 
@@ -69,7 +81,7 @@
     ldr     r0, =(GPU + 0x9000)
     set 0x24, 0xffffffff
     set 0x0c, 64
-    ldr     r1, [r0, #0x20]
+    wait_job 0x20, 1
     str     r1, [r2, #28]
     str     r1, [r0, #0x24]
     dsb sy

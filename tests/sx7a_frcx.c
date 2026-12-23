@@ -16,11 +16,13 @@ static uint32_t sx7_get(uint8_t *bus, uint32_t address, unsigned size);
 static void sx7_put(uint8_t *bus, uint32_t address, unsigned size, uint32_t value);
 #include "../hardware/lumo-frcx.h"
 #include "../hardware/lumo-light.h"
+#include "../hardware/lumo-retimer.h"
 
 typedef struct {
     SX7Amp amp;
     SX7Frcx frcx;
     SX7Light light;
+    SX7Retimer retimer;
     uint8_t registers[0x4000];
     /* The real shared page is aligned for structured EDID reports. */
     _Alignas(SX7DdcReport) uint8_t video[0x8000];
@@ -30,6 +32,7 @@ typedef struct {
 static SX7 board;
 static int64_t now = 1;
 static bool lines[160];
+static uint32_t capture_route; /* the display processor's capture block */
 
 static int64_t qemu_clock_get_ns(int kind)
 {
@@ -57,7 +60,11 @@ static uint8_t *checked(uint8_t *bus, uint32_t address, unsigned size)
                && address + size <= sizeof(board.video) && !(address % size));
         return bus + address;
     }
-    assert(bus == board.registers && size == 1 && address - I2C_BASE < sizeof(board.registers));
+    assert(bus == board.registers);
+    if (address == SX7A_CAP_ROUTE && size == 4) {
+        return (uint8_t *)&capture_route;
+    }
+    assert(size == 1 && address - I2C_BASE < sizeof(board.registers));
     return bus + (address - I2C_BASE);
 }
 
@@ -392,6 +399,35 @@ static void screen_power(void)
     assert(counter(7) == prior);  /* Video beneath the OSD is an independent control. */
 }
 
+static void osd_requests(void)
+{
+    uint8_t reply[FRCX_REPLY], arg[69] = {0};
+    uint32_t cover = counter(7);
+    assert(!ask(FRCX_OSD_PLANE, arg, 1, reply));
+    uint32_t off = board.frcx.osd_off_ms;
+    assert(board.frcx.osd_plane == 1 && board.frcx.osd_off == 1);
+    now += 10000000;
+    arg[0] = 1;
+    unsigned size = build(FRCX_OSD_PLANE, arg, 1);
+    frame[size - 1] ^= 1;
+    write_sub(FRCX_SUB_COMMAND, frame, size);
+    assert(!status() && !board.frcx.osd_on);
+    assert(!ask(FRCX_OSD_PLANE, arg, 2, reply) && !board.frcx.osd_on);
+    assert(!ask(FRCX_OSD_PLANE, arg, 1, reply));
+    assert(board.frcx.osd_plane == 2 && board.frcx.osd_on_ms - off >= 10);
+    assert(!ask(FRCX_OSD_BLANK, arg, 4, reply));
+    for (unsigned i = 0; i < 4; ++i) {
+        arg[0] = (uint8_t[]){0, 1, 12, 42}[i];
+        assert(!ask(FRCX_OSD_SOURCE, arg, sizeof(arg), reply));
+        assert(board.frcx.osd_source == (i == 3 ? 0 : arg[0] + 1u));
+    }
+    assert(!board.frcx.screen_off && counter(7) == cover);
+    const uint32_t expected[] = {7, FRCX_OSD_V1, 2, 1, 1, board.frcx.osd_on_ms, off, 0, 4, 1, 7};
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        assert(sx7_get(board.video, FRCX_OSD + 4 * i, 4) == expected[i]);
+    }
+}
+
 static void checksum(uint8_t *block)
 {
     block[127] = 0;
@@ -434,15 +470,26 @@ static void edid(void)
     checksum(ext);
     assert(ask(FRCX_SET_EDID, data, sizeof(data), reply) == 0);
     assert(board.frcx.caps.flags == (valid | SX7A_EDID_UHD60 | SX7A_EDID_PQ));
+    SX7Edid cap;
+    e[1]--;
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_HEADER_ERROR));
+    e[1]++;
+    e[126]++;
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_LAYOUT_ERROR));
+    e[126]--;
+    e[127]++;
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_BASE_CHECKSUM));
+    e[127]--;
     ext[127]++;
-    assert(sx7a_edid(&(SX7Edid){0}, e) == SX7A_EDID_WRITTEN);
+    assert(ask(FRCX_SET_EDID, data, sizeof(data), reply) == 0);
+    assert(sx7_get(board.video, SX7A_HDMI5_DISPLAY, 4) == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM));
+    assert(!board.frcx.caps.vic[1] && !board.frcx.caps.vic[3]);
     ext[7] = 0xff;
     checksum(ext);
-    assert(sx7a_edid(&(SX7Edid){0}, e) == SX7A_EDID_WRITTEN);
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_BLOCK_ERROR));
 
     /* A capability map can precede a video block. Retain descriptor
      * numbers even when the simulator has no source for that VIC. */
-    SX7Edid cap;
     e[35] = 5;
     e[36] = 0xc0;
     e[38] = e[40] = 209;
@@ -475,7 +522,7 @@ static void edid(void)
     assert((sx7a_edid(&cap, e) & SX7A_EDID_VALID) && cap.y420[1] == (1u << 31));
     ext[2]--;
     checksum(ext);
-    assert(sx7a_edid(&cap, e) == SX7A_EDID_WRITTEN);
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_BLOCK_ERROR));
     assert(!cap.clock_mhz && !cap.pc && !cap.vic[1] && !cap.y420[3]);
 
     /* M60-D1 audio descriptors. Reserved triplets precede LPCM. */
@@ -517,7 +564,7 @@ static void edid(void)
     assert(sx7a_edid(&cap, e) & SX7A_EDID_BASIC_AUDIO);
     assert(cap.stereo == 0x49 && cap.channels == 2);
     ext[127]++;
-    assert(sx7a_edid(&cap, e) == SX7A_EDID_WRITTEN && !cap.stereo);
+    assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM) && !cap.stereo);
 }
 
 static void hdmi5(void)
@@ -710,6 +757,15 @@ static void check_monitor(void)
     assert(monitor[0] == 1 && monitor[1] == main);
     assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == main);
     assert(monitor[SX7A_PATTERN_OFFSET / 4] == 0xffffffff);
+    /* Decoded video replaces the main input while the cable stays locked.
+     * HDMI returns with the capture route alone, under the same cover. */
+    capture_route = SX7A_CAP_DECODER << 16 | 0x2110012;
+    i2c_tick(&board, now);
+    assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    assert(board.frcx.accepted == main && sx7_get(board.video, SX7A_FRC_SOURCE, 4) == 5);
+    capture_route = 7u << 16 | 0x2110012;
+    i2c_tick(&board, now);
+    assert(monitor[0] == 2 && sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == main);
     /* Toggling motion must not synthesize edges, expose a different
      * receiver or cause a new lock. Ignore an incomplete report. */
     SX7Receiver test = {.stable = main & 65535, .port = 1, .edges = 1};
@@ -722,7 +778,7 @@ static void check_monitor(void)
     test.port = 0;
     sx7a_report_edges(board.video, SX7A_RX_EDGES, &test);
     i2c_tick(&board, now);
-    assert(monitor[0] == 1 && monitor[2] == tag + 2 && monitor[3] == 1);
+    assert(monitor[0] == 2 && monitor[2] == tag + 2 && monitor[3] == 1);
     assert(row[256] == 0xffffffff);
     sx7_put(board.video, SX7A_RX_EDGES + 36, 4, 0);
     sx7_put(board.video, SX7A_RX_EDGES + 8, 4, 50);
@@ -731,15 +787,15 @@ static void check_monitor(void)
     test.edges = (UINT64_C(1) << 32) + 121;
     sx7a_report_edges(board.video, SX7A_RX_EDGES, &test);
     i2c_tick(&board, now);
-    assert(monitor[0] == 1 && monitor[3] == 121 && monitor[4] == 1 && row[256] == bar);
+    assert(monitor[0] == 2 && monitor[3] == 121 && monitor[4] == 1 && row[256] == bar);
     monitor[5] = 16;
     i2c_tick(&board, now);
-    assert(monitor[0] == 1 && !monitor[3] && !monitor[4]);
+    assert(monitor[0] == 2 && !monitor[3] && !monitor[4]);
     now += SX7A_PLUG_NS;
     i2c_tick(&board, now);
     now += 100000000;
     i2c_tick(&board, now);
-    assert(board.frcx.hdmi.stable && monitor[0] == 1);
+    assert(board.frcx.hdmi.stable && monitor[0] == 2);
     assert(!ask(FRCX_VIDEO_BLANK, black, 4, reply));
     input[0] = 6;
     assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
@@ -750,12 +806,34 @@ static void check_monitor(void)
     read_sub(FRCX_SUB_REPLY, reply, 16);
     assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
     assert(ask(FRCX_INPUT, clear, 1, reply) == 13);
-    assert(monitor[0] == 2 && monitor[1] == hdmi5);
+    assert(monitor[0] == 3 && monitor[1] == hdmi5);
     assert(monitor[3] && monitor[3] == board.frcx.hdmi.edges);
     assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == hdmi5);
+    /* HDMI 5 enters the converter behind the capture block. */
+    capture_route = SX7A_CAP_DECODER << 16;
+    i2c_tick(&board, now);
+    assert(monitor[0] == 3 && sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == hdmi5);
+    capture_route = 0;
     sx7_put(board.video, SX7A_CABLES, 4, 1);
     i2c_tick(&board, now);
     assert(!monitor[0] && !monitor[3] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+
+    /* On HDMI 1, changing only the rate can leave the old cover clear.
+     * Neither the previous picture nor a new one may appear on that alone. */
+    input[0] = 5;
+    assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
+    assert(!ask(FRCX_VIDEO_BLANK, clear, 4, reply));
+    assert(monitor[0] && monitor[1] == main);
+    const uint32_t slower = 0x1801f; /* HDMI 1, 1080p50 */
+    sx7_put(board.video, SX7A_SOURCE(0), 4, slower & 65535);
+    i2c_tick(&board, now);
+    assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    sx7_put(board.video, SX7A_RX_CLOCK, 4, slower);
+    sx7_put(board.video, SX7A_RX_READ, 4, slower);
+    i2c_tick(&board, now);
+    assert(!board.frcx.blank_argb && !monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    assert(!ask(FRCX_VIDEO_BLANK, clear, 4, reply));
+    assert(monitor[0] && monitor[1] == slower);
     assert(!ask(FRCX_MP_SOURCE, input, 1, reply));
     assert(!sx7_get(board.video, SX7A_FRC_SOURCE, 4));
     board.frcx.monitor = NULL;
@@ -931,10 +1009,30 @@ int main(void)
     for (unsigned i = 0; i < 160; i++) {
         board.irq[i] = i;
     }
+    now = INT64_MAX - 90000;
+    assert(i2c_complete_at(0) == INT64_MAX && i2c_complete_at(32) == INT64_MAX);
+    now = 1;
     /* Another address on the converter's port stays unattached. */
     post(4, 0x38);
     post(8, FRCX_SUB_COMMAND);
-    run(FRCX_START, nack);
+    post(0, I2C_ENABLE | FRCX_START);
+    int64_t due = now + 90000;
+    assert(sx7a_i2c_deadline(&board, now, now + SX7A_POLL_NS) == due);
+    assert(sx7a_i2c_deadline(&board, now, due - 1) == due - 1);
+    f->hdmi.acquire = now + 17;
+    assert(sx7a_i2c_deadline(&board, now, due) == now + 17);
+    f->hdmi.acquire = 0;
+    now = due - 1;
+    sx7a_i2c_access(&board, PORT + 12);
+    assert(!lines[IRQ]);
+    now = due;
+    sx7a_i2c_access(&board, PORT + 4096 + 12);
+    assert(!lines[IRQ]);
+    sx7a_i2c_access(&board, PORT + 12);
+    assert(lines[IRQ] && sx7_get(board.registers, PORT + 12, 1) == nack);
+    post(12, 15);
+    i2c_tick(&board, now);
+    assert(!lines[IRQ] && !board.i2c_due[FRCX_PORT]);
     assert(!f->active && !f->rejected && !f->count);
     uint32_t missing = I2C_MISSING + (FRCX_PORT * 256u + 0x38) * 4u;
     assert(sx7_get(board.video, missing, 4) == 1);
@@ -1067,6 +1165,7 @@ int main(void)
     }
     video_blank();
     screen_power();
+    osd_requests();
     hdmi5();
     edid();
     input_timing();

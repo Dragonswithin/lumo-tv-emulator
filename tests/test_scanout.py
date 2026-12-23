@@ -6,7 +6,8 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from sim import board_monitor, media, sx7_controller as controller, sx7_display as display, sx7b_display as planes
+from sim import board_counters, board_monitor, media, sx7_controller as controller
+from sim import sx7_display as display, sx7b_display as planes
 
 
 class ScanoutMemory(unittest.TestCase):
@@ -36,6 +37,34 @@ class ScanoutMemory(unittest.TestCase):
 
 
 class Scanout(ScanoutMemory):
+    def test_converter_osd_is_a_versioned_request_report(self):
+        link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
+        report = board_counters.OSD_REPORT
+        pos = board_counters.OSD_OFFSET
+        self.assertIsNone(board_counters.converter_osd(self.video))
+        fields = [7, b"OSD1", 1, 1, 2, 3214, 5501, 1, 3, 1, 7]
+        raw = report.pack(*fields)
+        for index, invalid in ((0, 6), (1, b"OSD2"), (2, 3), (7, 12), (8, 4), (-1, 8)):
+            changed = fields.copy()
+            changed[index] = invalid
+            os.pwrite(self.video, report.pack(*changed), pos)
+            self.assertIsNone(board_counters.converter_osd(self.video))
+        for reads in ((raw[:-1],), (raw, bytes(4))):
+            with patch.object(os, "pread", side_effect=reads):
+                self.assertIsNone(board_counters.converter_osd(self.video))
+        os.pwrite(self.video, raw, pos)
+        panel = board_counters.panel_activity(self.video, link)
+        self.assertEqual(panel.osd, board_counters.ConverterOSD(False, 1, 2, 3214, 5501, 0, 3, 1))
+        data = dict(panel=panel, sockets=dict(cables=dict(route="main"), screen_off=False))
+        lines = board_monitor.describe("panel", data, ())
+        for line in ("Plane        Off", "Last source  0", "Source calls 3", "Last off     5.501 s ARM",
+                     "Last on      3.214 s ARM", "Blank calls  1"):
+            self.assertIn(line, lines)
+        # A source request without a recognized selector has no known value.
+        fields[7] = 0
+        os.pwrite(self.video, report.pack(*fields), pos)
+        self.assertIsNone(board_counters.converter_osd(self.video).source)
+
     def test_monitor_counts_passes_and_rejections_separately(self):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
@@ -54,7 +83,7 @@ class Scanout(ScanoutMemory):
                   planes.FRCX_COUNT)
         os.pwrite(self.video, b"private", planes.FRCX_COUNT + 32)
         sockets = dict(cables=dict(route="main"), screen_off=False)
-        data = dict(sockets=sockets, panel=board_monitor.panel_activity(self.video, link))
+        data = dict(sockets=sockets, panel=board_counters.panel_activity(self.video, link))
         lines = board_monitor.describe("panel", data, ())
         for text in ("Primary       Page 2", "Overlay       Startup", "Commands      72",
                      "Cover count   13", "Video cover   Black", "Bytes         1,123",
@@ -64,7 +93,7 @@ class Scanout(ScanoutMemory):
         self.assertNotIn("private", "\n".join(lines))
         self.assertIsNone(data["panel"].activity)
         os.pwrite(self.video, struct.pack("<4s6I", b"FRC1", 6, 7, 8, 9, 10, 11), planes.FRCX_SCREEN + 4)
-        data["panel"] = board_monitor.panel_activity(self.video, link)
+        data["panel"] = board_counters.panel_activity(self.video, link)
         self.assertEqual(data["panel"].activity, (6, 7, 8, 9, 10, 11))
         lines = board_monitor.describe("panel", data, ())
         self.assertIn("Placeholders  9", lines)
@@ -81,12 +110,21 @@ class Scanout(ScanoutMemory):
             self.assertEqual(capture.count("Sampled · no panel route"), 1)
             self.assertEqual("Screen off" in capture, sockets["screen_off"])
             self.assertNotIn("Routed to panel", capture)
+        # An old clear is still reported during a main receiver retune.
+        # HDMI 5 can follow a new timing read with the cover left clear.
+        data["panel"] = data["panel"]._replace(cover=13 << 8 | 1)
+        note = "Model requires a fresh clear"
+        for route, off, active, expected in (("main", False, None, True), ("main", True, None, False),
+                                             ("main", False, 1, False), ("converter", False, None, False)):
+            sockets["cables"].update(route=route, active=active)
+            sockets["screen_off"] = off
+            self.assertEqual(note in board_monitor.describe("capture", data, ()), expected)
         data["panel"] = data["panel"]._replace(cover=0xff)
         self.assertIn("Video cover   Other", board_monitor.describe("panel", data, ()))
         self.assertEqual(board_monitor.describe("panel", dict(standby=True), ()), ["Standby · panel off"])
         with self.assertRaisesRegex(ValueError, "Incomplete panel"):
             short = self.enterContext(media.trial_disk("sx7video", planes.FRCX_COVER + 3))
-            board_monitor.panel_activity(short, link)
+            board_counters.panel_activity(short, link)
 
     def test_status_requires_visible_pixels(self):
         clear = b"\xff\xff\xff\x00"
@@ -96,22 +134,32 @@ class Scanout(ScanoutMemory):
         self.assertEqual(planes.layer_status(visible, clear), "Primary graphics")
         self.assertEqual(planes.layer_status(clear, visible), "Graphics overlay")
         startup = bytes(planes.STARTUP_BYTES - 4) + visible
-        self.assertEqual(planes.layer_status(visible, startup), "Startup layer")
+        self.assertEqual(planes.layer_status(clear, startup), "Startup layer")
+        # The converter adds the primary above the main picture. On the
+        # direct path the overlay is the upper of the two.
+        self.assertEqual(planes.layer_status(visible, startup), "Primary graphics")
+        self.assertEqual(planes.layer_status(visible, startup, direct=True), "Startup layer")
 
-    def test_full_black_page_hides_the_input(self):
+    def test_full_black_page_hides_the_layers_below(self):
         black = b"\0\0\0\xff" * (display.SIZE // 4)
         clear = bytes(display.SIZE)
         startup = black[:planes.STARTUP_BYTES]
-        self.assertEqual(planes.layer_status(clear, black), "Black overlay")
-        self.assertEqual(planes.layer_status(black, clear), "Black primary")
-        self.assertEqual(planes.layer_status(black, black), "Black overlay")
-        self.assertEqual(planes.layer_status(black, startup), "Startup layer")
+        for direct in (False, True):
+            self.assertEqual(planes.layer_status(clear, black, direct=direct), "Black overlay")
+            self.assertEqual(planes.layer_status(black, clear, direct=direct), "Black primary")
+        self.assertEqual(planes.layer_status(black, black), "Black primary")
+        self.assertEqual(planes.layer_status(black, startup), "Black primary")
+        self.assertEqual(planes.layer_status(black, black, direct=True), "Black overlay")
+        self.assertEqual(planes.layer_status(black, startup, direct=True), "Startup layer")
         # A single nonblack or nonopaque pixel anywhere rules out the label.
         for position in (0, len(planes.BLACK_ROWS) + 2, -1):
             partial = bytearray(black)
             partial[position] ^= 1
-            self.assertEqual(planes.layer_status(black, bytes(partial)), "Graphics overlay")
+            self.assertEqual(planes.layer_status(black, bytes(partial), direct=True), "Graphics overlay")
+            self.assertEqual(planes.layer_status(clear, bytes(partial)), "Graphics overlay")
             self.assertEqual(planes.layer_status(bytes(partial), None), "Primary graphics")
+            # The label still says that the black overlay hides the input.
+            self.assertEqual(planes.layer_status(bytes(partial), black), "Black overlay")
 
     def test_converter_cover_and_screen_power_are_independent(self):
         def output():
@@ -230,4 +278,11 @@ class Scanout(ScanoutMemory):
         self.assertIsNone(planes.stable_layers(self))
         os.pwrite(self.video, struct.pack("<I", page), planes.SX7A_LATCHED_OVERLAY)
         os.pwrite(self.ram, b"layer", page)
+        self.assertEqual(planes.stable_layers(self)[1][:5], b"layer")
+        # A 2160p input scales the same page to twice the size. Both
+        # copies of the target must agree, and the origin stays.
+        for index, word in ((0, 3840 << 16 | 256), (1, 2160 << 16 | 12)):
+            for copy in (index, index + 20):
+                self.assertEqual(planes.stable_layers(self) is None, copy != 0)
+                os.pwrite(self.bus, struct.pack("<I", word), display.PLANE + 0x800 + 4 * copy)
         self.assertEqual(planes.stable_layers(self)[1][:5], b"layer")

@@ -69,8 +69,8 @@ class Board:
         return data
 
     def poll(self):
-        # The IR transmitter uses board time. The UI heartbeat and the
-        # keypad's lost-contact safety timeout continue to use host time.
+        # Scaled host time bounds a missing IR reply even if the C52 stalls.
+        # Guest key timing and the CPU event history use the C52 itself.
         self.elapsed_ns = (time.monotonic_ns() - self.started) // self.clock_divisor
         self.advance(self.elapsed_ns)
         return self.observe()

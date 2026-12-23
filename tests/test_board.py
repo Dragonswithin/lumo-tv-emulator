@@ -106,6 +106,36 @@ class Devices(unittest.TestCase):
         self.assertIsNone(monitor.read(0, word))
         with patch.object(monitor, "status", side_effect=[old, None]):
             self.assertIsNone(monitor.read(0, word, expected=old))
+        with patch.object(monitor, "status", side_effect=[old, None]):
+            self.assertIsNone(monitor.read(0, word, expected=old, target_only=True))
+
+    def test_target_rows_reconstruct_every_generator_size(self):
+        # Check the Python copy bounds against the C renderer after
+        # skipping pictures, crossing bars and turning motion off.
+        board = self.board
+        monitor = board.monitor
+        sizes = {}
+        for signal in signals.SOURCES[0].values():
+            mode = signal.mode
+            sizes.setdefault((mode.image_width, mode.height), signal)
+        for dimensions, source in sizes.items():
+            with self.subTest(dimensions=dimensions):
+                board.cables.connect(board.video, cables.packet(0, source.word))
+                self.assertEqual(self.step()["active"], 1)
+                lock = monitor.status()[:2]
+                frame = bytearray(monitor.read(0, source.word))
+                offset, size = source.mode.target_band
+                self.assertTrue(0 < size < len(frame) // 4)
+                for moving, delay in ((True, 100), (True, 940), (False, 100)):
+                    monitor.motion(0, moving)
+                    self.step(delay)
+                    status = monitor.status()
+                    self.assertEqual(status[:2], lock)
+                    self.assertEqual(bool(status[3]), moving)
+                    update = monitor.read(0, source.word, expected=status, target_only=True)
+                    self.assertEqual(len(update), size)
+                    frame[offset:offset + size] = update
+                    self.assertTrue(frame == monitor.read(0, source.word))
 
     def test_receiver_observations_without_output_route(self):
         board = self.board

@@ -30,7 +30,13 @@ typedef struct {
     uint32_t fraction, sampled_edges, posted, cleared;
 } SX7Receiver;
 
-/* One optional, silent LPCM stream on the selected HDMI receiver. */
+static inline int64_t sx7a_receiver_deadline(const SX7Receiver *rx)
+{
+    return rx->stable ? rx->next : rx->acquire;
+}
+
+/* One optional LPCM stream on the selected HDMI receiver. Its samples are
+ * made in lumo-audio-in.h. */
 typedef struct {
     uint32_t mode, n, cts, rate;
     uint64_t first_edge, frames;

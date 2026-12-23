@@ -1,8 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Straight-line Utgard pixel programs. Field offsets are from Mesa
- * Lima's ir/pp/codegen.h. Decode once per draw. Each register component
- * names the expression that most recently wrote it. Index zero denotes
- * an unwritten value, never an implicit zero pixel. */
+/* Utgard pixel programs. Field offsets are from Mesa Lima's
+ * ir/pp/codegen.h. Decode once per draw. Each register component names
+ * the expression that most recently wrote it. Index zero denotes an
+ * unwritten value, never an implicit zero pixel. Forward conditional
+ * branches are predicated: both paths are decoded and every register the
+ * skipped bundles changed becomes a per-pixel select at the target.
+ * Backward branches, discard, temporary stores, framebuffer fetch and
+ * all samplers but the first are declined, which hands the program to
+ * the slower interpreter in lumo-pixel.h. Values follow IEEE arithmetic
+ * (rcp(0) is infinity), as a skipped path or an app's own data may divide by
+ * zero. The sampler takes such a coordinate as sx7_finite gives it. An
+ * output color can hold any value, and sx7_unorm brings it into range. */
 #ifndef LUMO_FRAGMENT_H
 #define LUMO_FRAGMENT_H
 
@@ -11,6 +19,7 @@
 #define SX7_PP_INSTRUCTIONS 16
 #define SX7_PP_NODES 128
 #define SX7_PP_ROWS 16
+#define SX7_PP_BRANCHES 4
 
 typedef enum {
     SX7_FS_UNKNOWN,
@@ -23,16 +32,19 @@ typedef enum {
     SX7_FS_RGB,
     SX7_FS_EDGE,
     SX7_FS_PROGRAM,
+    SX7_FS_GENERAL,  /* not decoded here; lumo-general.h runs it */
 } SX7Fragment;
 
 typedef enum {
     PP_NONE, PP_LITERAL, PP_UNIFORM, PP_VARYING, PP_TEXTURE,
     PP_MUL, PP_ADD, PP_MIN, PP_MAX, PP_SAT, PP_POS, PP_NEG, PP_ABS,
-    PP_FLOOR, PP_CEIL, PP_FRACT, PP_RCP
+    PP_FLOOR, PP_CEIL, PP_FRACT, PP_RCP,
+    PP_COND,   /* 1 or 0: a compared with b by mask c (1 lt, 2 eq, 4 gt) */
+    PP_SELECT  /* a != 0 ? b : c */
 } SX7Operation;
 
 typedef struct {
-    uint8_t op, a, b;
+    uint8_t op, a, b, c;
 } SX7Expression;
 
 typedef struct {
@@ -41,30 +53,51 @@ typedef struct {
     bool explicit_lod;
 } SX7FragmentProgram;
 
+/* A forward branch waiting for its target bundle. The registers hold
+ * the values seen by the taken path. */
+typedef struct {
+    unsigned target;
+    uint8_t cond, reg[12][4];
+} SX7PPBranch;
+
 typedef struct {
     SX7FragmentProgram *program;
     uint8_t reg[16][4], vec_mul[4], scalar_mul;
+    SX7PPBranch pending[SX7_PP_BRANCHES];
+    unsigned branches, offset;
+    bool predicated, jump;
+    unsigned jump_target;
 } SX7PP;
 
-static uint8_t sx7_pp_lookup(const SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b)
+static uint8_t sx7_pp_find(const SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b, unsigned c)
 {
     for (unsigned i = 1; i <= p->length; ++i) {
         SX7Expression e = p->nodes[i];
-        if (e.op == op && e.a == a && e.b == b) {
+        if (e.op == op && e.a == a && e.b == b && e.c == c) {
             return i;
         }
     }
     return 0;
 }
 
-static uint8_t sx7_pp_emit(SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b)
+static uint8_t sx7_pp_lookup(const SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b)
 {
-    uint8_t id = sx7_pp_lookup(p, op, a, b);
+    return sx7_pp_find(p, op, a, b, 0);
+}
+
+static uint8_t sx7_pp_emit3(SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b, unsigned c)
+{
+    uint8_t id = sx7_pp_find(p, op, a, b, c);
     if (!id && p->length + 1 < SX7_PP_NODES) {
         id = ++p->length;
-        p->nodes[id] = (SX7Expression){op, a, b};
+        p->nodes[id] = (SX7Expression){op, a, b, c};
     }
     return id;
+}
+
+static uint8_t sx7_pp_emit(SX7FragmentProgram *p, unsigned op, unsigned a, unsigned b)
+{
+    return sx7_pp_emit3(p, op, a, b, 0);
 }
 
 static uint8_t sx7_pp_modify(SX7FragmentProgram *p, uint8_t value, bool absolute, bool negate)
@@ -136,7 +169,7 @@ static bool sx7_pp_varying(SX7PP *s, const uint32_t *words, unsigned at, bool sa
     unsigned type = sx7_field(words, at + 2, 2), perspective = sx7_field(words, at, 2);
     unsigned dest = sx7_field(words, at + 24, 4), mask = sx7_field(words, at + 28, 4);
     uint8_t result[4] = {0};
-    if (!mask || (sampler && (dest != 15 || (mask & 3) != 3))) {
+    if (!mask || (sampler && (mask & 3) != 3)) {
         return false;
     }
     if (type == 0 && !perspective) {
@@ -149,10 +182,10 @@ static bool sx7_pp_varying(SX7PP *s, const uint32_t *words, unsigned at, bool sa
         if (p->varyings <= first / 4) {
             p->varyings = first / 4 + 1;
         }
-        /* A vec2 can be placed in either half of a vector register. */
-        unsigned shift = width == 4 ? 0 : __builtin_ctz(mask);
-        for (unsigned k = 0; k < width && k + shift < 4; ++k) {
-            result[k + shift] = sx7_pp_emit(p, PP_VARYING, first + k, 0);
+        /* A narrow load repeats across the vector register. The mask
+         * picks components in place. */
+        for (unsigned k = 0; k < 4; ++k) {
+            result[k] = k < width ? sx7_pp_emit(p, PP_VARYING, first + k, 0) : result[k % width];
         }
     } else if (type == 1 && !perspective && !sx7_field(words, at + 6, 1)) {
         unsigned source = sx7_field(words, at + 10, 4);
@@ -167,8 +200,13 @@ static bool sx7_pp_varying(SX7PP *s, const uint32_t *words, unsigned at, bool sa
     } else {
         return false;
     }
+    /* A sampler takes the value directly. Register 15 then drops it. A
+     * driver's reload program writes it to an ordinary register as well. */
+    if ((!sampler || dest != 15) && !sx7_pp_write(s, dest, mask, result)) {
+        return false;
+    }
     if (!sampler) {
-        return sx7_pp_write(s, dest, mask, result);
+        return true;
     }
     if (!result[0] || !result[1] || p->coord[0]) {
         return false;
@@ -237,19 +275,19 @@ static bool sx7_pp_vector(SX7PP *s, const uint32_t *words, unsigned at, bool acc
     return sx7_pp_write(s, dest, mask, result);
 }
 
-static uint8_t sx7_pp_scalar_arg(SX7PP *s, const uint32_t *words, unsigned at, bool forward)
+static uint8_t sx7_pp_scalar_arg(SX7PP *s, const uint8_t (*reg)[4], const uint32_t *words, unsigned at, bool forward)
 {
     unsigned source = sx7_field(words, at, 6);
-    uint8_t id = forward ? s->scalar_mul : s->reg[source / 4][source % 4];
+    uint8_t id = forward ? s->scalar_mul : reg[source / 4][source % 4];
     return sx7_pp_modify(s->program, id, sx7_field(words, at + 6, 1), sx7_field(words, at + 7, 1));
 }
 
-static bool sx7_pp_scalar(SX7PP *s, const uint32_t *words, unsigned at, bool acc)
+static bool sx7_pp_scalar(SX7PP *s, const uint8_t (*reg)[4], const uint32_t *words, unsigned at, bool acc)
 {
     unsigned dest = sx7_field(words, at + 16, 6), op = sx7_field(words, at + 25, 5);
     unsigned modifier = sx7_field(words, at + 23, 2);
-    uint8_t a = sx7_pp_scalar_arg(s, words, at, acc && sx7_field(words, at + 30, 1));
-    uint8_t b = sx7_pp_scalar_arg(s, words, at + 8, false);
+    uint8_t a = sx7_pp_scalar_arg(s, reg, words, at, acc && sx7_field(words, at + 30, 1));
+    uint8_t b = sx7_pp_scalar_arg(s, reg, words, at + 8, false);
     uint8_t result = sx7_pp_alu(s->program, acc, op, modifier, a, b);
     if (!result) {
         return false;
@@ -263,6 +301,16 @@ static bool sx7_pp_scalar(SX7PP *s, const uint32_t *words, unsigned at, bool acc
     }
     s->reg[dest / 4][dest % 4] = result;
     return true;
+}
+
+/* The vector and scalar units of a stage, at zero when unused. Both read
+ * their registers before one of them writes. */
+static bool sx7_pp_stage(SX7PP *s, const uint32_t *words, unsigned vector, unsigned scalar, bool acc)
+{
+    uint8_t before[16][4];
+    memcpy(before, s->reg, sizeof(before));
+    return (!vector || sx7_pp_vector(s, words, vector, acc)) &&
+           (!scalar || sx7_pp_scalar(s, before, words, scalar, acc));
 }
 
 static bool sx7_pp_combine(SX7PP *s, const uint32_t *words, unsigned at)
@@ -295,6 +343,76 @@ static bool sx7_pp_combine(SX7PP *s, const uint32_t *words, unsigned at)
     return value != 0;
 }
 
+/* The branch pipe compares two scalar registers after the other pipes
+ * of its bundle have written them. Mesa encodes discard with a fixed
+ * pattern, which is not supported. A taken forward branch skips to a
+ * later bundle in the same program. */
+static bool sx7_pp_branch(SX7PP *s, const uint32_t *words, unsigned at)
+{
+    if (sx7_field(words, at, 16) == 3 && sx7_field(words, at + 16, 16) == 0x7f) {
+        return false;
+    }
+    unsigned mask = sx7_field(words, at + 18, 1) | (sx7_field(words, at + 17, 1) << 1) |
+                    (sx7_field(words, at + 16, 1) << 2);
+    if (sx7_field(words, at, 4) || sx7_field(words, at + 19, 11) || sx7_field(words, at + 30, 11)) {
+        return false;
+    }
+    uint32_t raw = sx7_field(words, at + 41, 16) | (sx7_field(words, at + 57, 11) << 16);
+    int32_t target = (int32_t)(raw << 5) >> 5;
+    if (target <= 0 || !mask) {
+        /* Backward branches are loops. A branch that is never taken is rejected
+         * too, because the encoder would not emit one. */
+        return false;
+    }
+    if (mask == 7) {
+        s->jump = true;
+        s->jump_target = s->offset + (unsigned)target;
+        return true;
+    }
+    unsigned a = sx7_field(words, at + 10, 6), b = sx7_field(words, at + 4, 6);
+    uint8_t left = s->reg[a / 4][a % 4], right = s->reg[b / 4][b % 4];
+    if (!left || !right || s->branches == SX7_PP_BRANCHES) {
+        return false;
+    }
+    SX7PPBranch *pending = &s->pending[s->branches];
+    pending->cond = sx7_pp_emit3(s->program, PP_COND, left, right, mask);
+    pending->target = s->offset + (unsigned)target;
+    memcpy(pending->reg, s->reg, sizeof(pending->reg));
+    if (!pending->cond) {
+        return false;
+    }
+    s->branches++;
+    s->predicated = true;
+    return true;
+}
+
+/* Join every branch that targets the bundle at the current offset. The
+ * taken path keeps the registers it had at the branch. */
+static bool sx7_pp_join(SX7PP *s)
+{
+    while (s->branches && s->pending[s->branches - 1].target == s->offset) {
+        SX7PPBranch *b = &s->pending[--s->branches];
+        for (unsigned r = 0; r < 12; ++r) {
+            for (unsigned k = 0; k < 4; ++k) {
+                uint8_t taken = b->reg[r][k], fall = s->reg[r][k];
+                if (taken != fall) {
+                    s->reg[r][k] = taken && fall ? sx7_pp_emit3(s->program, PP_SELECT, b->cond, taken, fall) : 0;
+                    if (taken && fall && !s->reg[r][k]) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned i = 0; i < s->branches; ++i) {
+        if (s->pending[i].target <= s->offset) {
+            return false;
+        }
+    }
+    s->predicated = s->branches != 0;
+    return true;
+}
+
 /* Validate the length of the entire bundle before reading a field that
  * could straddle a word. Constants are available to all pipes in that
  * bundle. Uniform, sampler and forwarding registers are not persistent. */
@@ -302,8 +420,10 @@ static bool sx7_pp_instruction(SX7PP *s, const uint32_t *words, unsigned n)
 {
     static const uint8_t size[] = {34, 62, 41, 43, 30, 44, 31, 30, 41, 73, 64, 64};
     unsigned fields = (words[0] >> 7) & 4095, bits = 32, at[12] = {0};
-    if (!n || (words[0] & 31) != n || !fields || (fields & 0x300) || (words[0] >> 26)) {
-        /* Branches, temporary stores and framebuffer fetch are unsupported. */
+    if (!n || (words[0] & 31) != n || !fields || (fields & 0x100) || (words[0] >> 26) ||
+        ((fields & 0x200) && (fields & 0x80))) {
+        /* Temporary stores and framebuffer fetch are unsupported. The
+         * branch and combine pipes cannot share a bundle. */
         return false;
     }
     for (unsigned k = 0; k < 12; ++k) {
@@ -334,7 +454,8 @@ static bool sx7_pp_instruction(SX7PP *s, const uint32_t *words, unsigned n)
      * comes from the incoming register file or this bundle's constants,
      * before the varying pipe writes its destination. */
     if (at[1]) {
-        if (!at[0] || sx7_field(words, at[1] + 24, 18)) {
+        /* A predicated sample would need per-pixel texture addressing. */
+        if (!at[0] || s->predicated || sx7_field(words, at[1] + 24, 18)) {
             return false;
         }
         bool explicit_lod = sx7_field(words, at[1] + 17, 1);
@@ -352,11 +473,10 @@ static bool sx7_pp_instruction(SX7PP *s, const uint32_t *words, unsigned n)
     }
     return (!at[0] || sx7_pp_varying(s, words, at[0], at[1] != 0)) &&
            (!at[2] || sx7_pp_uniform(s, words, at[2])) &&
-           (!at[3] || sx7_pp_vector(s, words, at[3], false)) &&
-           (!at[4] || sx7_pp_scalar(s, words, at[4], false)) &&
-           (!at[5] || sx7_pp_vector(s, words, at[5], true)) &&
-           (!at[6] || sx7_pp_scalar(s, words, at[6], true)) &&
-           (!at[7] || sx7_pp_combine(s, words, at[7]));
+           sx7_pp_stage(s, words, at[3], at[4], false) &&
+           sx7_pp_stage(s, words, at[5], at[6], true) &&
+           (!at[7] || sx7_pp_combine(s, words, at[7])) &&
+           (!at[9] || sx7_pp_branch(s, words, at[9]));
 }
 
 static bool sx7_pp_decode(SX7Memory *mem, uint32_t root, uint32_t code, unsigned output,
@@ -371,14 +491,32 @@ static bool sx7_pp_decode(SX7Memory *mem, uint32_t root, uint32_t code, unsigned
     }
     for (unsigned i = 0; i < SX7_PP_INSTRUCTIONS; ++i) {
         uint32_t words[31];
-        if (!length || length > 31 || !gpu_words(mem, root, pc, words, length) ||
+        if (!length || length > 31 || !sx7_pp_join(&s) || !gpu_words(mem, root, pc, words, length) ||
             !sx7_pp_instruction(&s, words, length)) {
             return false;
         }
-        if (words[0] & 32) {
+        if (s.jump) {
+            /* Skip whole bundles to an unconditional forward target. */
+            if (words[0] & 32) {
+                return false;
+            }
+            while (s.offset + length < s.jump_target) {
+                s.offset += length;
+                pc += 4 * length;
+                length = (words[0] >> 19) & 63;
+                if (!length || length > 31 || !gpu_words(mem, root, pc, words, length) || (words[0] & 32)) {
+                    return false;
+                }
+            }
+            s.jump = false;
+        } else if (words[0] & 32) {
+            if (s.branches) {
+                return false;
+            }
             memcpy(p->color, s.reg[output], sizeof(p->color));
             return p->color[0] && p->color[1] && p->color[2] && p->color[3];
         }
+        s.offset += length;
         pc += 4 * length;
         length = (words[0] >> 19) & 63;
     }
@@ -390,7 +528,7 @@ static bool sx7_pp_sample(SX7Memory *mem, const SX7FragmentProgram *p, const flo
 {
     SX7Sampler selected;
     if (p->lod) {
-        double lod = value[p->lod];
+        double lod = sx7_finite(value[p->lod]);
         if (!p->explicit_lod) {
             lod += sampler->implicit_lod;
         }
@@ -399,7 +537,8 @@ static bool sx7_pp_sample(SX7Memory *mem, const SX7FragmentProgram *p, const flo
         }
         sampler = &selected;
     }
-    return sx7_sample_lod(mem, sampler, mapping, value[p->coord[0]], value[p->coord[1]], texel);
+    return sx7_sample_lod(mem, sampler, mapping, sx7_finite(value[p->coord[0]]),
+                          sx7_finite(value[p->coord[1]]), texel);
 }
 
 /* Helper lanes must use the same arithmetic as visible pixels to find
@@ -412,15 +551,15 @@ static bool sx7_pp_run(SX7Memory *mem, const SX7FragmentProgram *p, const SX7Vec
     uint32_t texel = 0;
     for (unsigned i = 1; i <= p->length; ++i) {
         SX7Expression e = p->nodes[i];
-        unsigned a = e.a, b = e.b;
+        unsigned a = e.a, b = e.b, c = e.c;
         switch (e.op) {
         case PP_LITERAL: value[i] = sx7_half(a | (b << 8)); break;
         case PP_UNIFORM: value[i] = uniform[a]; break;
         case PP_VARYING: value[i] = varying[a / 4].c[a % 4]; break;
         case PP_TEXTURE:
             if (coordinates_only) {
-                color[0] = value[p->coord[0]];
-                color[1] = value[p->coord[1]];
+                color[0] = sx7_finite(value[p->coord[0]]);
+                color[1] = sx7_finite(value[p->coord[1]]);
                 return true;
             }
             if (!a && !sx7_pp_sample(mem, p, value, texture, mapping, &texel)) {
@@ -439,16 +578,13 @@ static bool sx7_pp_run(SX7Memory *mem, const SX7FragmentProgram *p, const SX7Vec
         case PP_FLOOR: value[i] = floorf(value[a]); break;
         case PP_CEIL: value[i] = ceilf(value[a]); break;
         case PP_FRACT: value[i] = value[a] - floorf(value[a]); break;
-        case PP_RCP:
-            if (value[a] == 0) {
-                return false;
-            }
-            value[i] = 1 / value[a];
+        case PP_RCP: value[i] = 1 / value[a]; break;
+        case PP_COND:
+            value[i] = ((c & 1) && value[a] < value[b]) || ((c & 2) && value[a] == value[b]) ||
+                       ((c & 4) && value[a] > value[b]);
             break;
+        case PP_SELECT: value[i] = value[a] != 0 ? value[b] : value[c]; break;
         default: return false;
-        }
-        if (!isfinite(value[i])) {
-            return false;
         }
     }
     if (coordinates_only) {
@@ -562,5 +698,21 @@ static SX7Fragment sx7_pp_classify(const SX7FragmentProgram *p)
         return SX7_FS_SAMPLE_EDGE;
     }
     return transform ? SX7_FS_EDGE : SX7_FS_PROGRAM;
+}
+
+/* Whether the optimized evaluator matches the expression for these uniforms.
+ * It uses opacity, and a color that edge coverage scales, as weights that
+ * end at one. The hardware saturates only the product, so 2 doubles a color. */
+static bool sx7_pp_direct(SX7Fragment type, const float *uniform)
+{
+    unsigned first = type == SX7_FS_SAMPLE || type == SX7_FS_SAMPLE_EDGE ? 4 :
+                     type == SX7_FS_SAMPLE_CLAMP || type == SX7_FS_EDGE ? 8 : 0;
+    unsigned end = first ? first + 1 : type == SX7_FS_SOLID_EDGE ? 4 : 0;
+    for (unsigned i = first; i < end; ++i) {
+        if (uniform[i] > 1) {
+            return false;
+        }
+    }
+    return true;
 }
 #endif

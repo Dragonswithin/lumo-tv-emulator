@@ -1,0 +1,113 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-20.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -184,4 +184,5 @@
+     bool drop_cache;
+     bool check_cache_dropped;
++    bool lumo_unlinked_file;
+     struct {
+         uint64_t discard_nb_ok;
+@@ -804,4 +805,5 @@
+         } else {
+             s->has_fallocate = true;
++            s->lumo_unlinked_file = st.st_nlink == 0;
+         }
+     } else {
+@@ -2625,4 +2627,16 @@
+ 
+     assert(qiov->size == bytes);
++#if defined(CONFIG_LINUX) && defined(RWF_NOWAIT)
++    /* The SX7A SD controller issues one synchronous call per sector.
++     * Try the host page cache on the private working card. A short
++     * read, miss or unsupported flag takes the normal worker path.
++     * Leave writes, read-only media and direct I/O alone. */
++    if (s->lumo_unlinked_file && (bs->open_flags & BDRV_O_RDWR) &&
++        !(bs->open_flags & BDRV_O_NOCACHE) && type == QEMU_AIO_READ &&
++        !flags && bytes == BDRV_SECTOR_SIZE && qiov->niov == 1 &&
++        preadv2(s->fd, qiov->iov, 1, offset, RWF_NOWAIT) == BDRV_SECTOR_SIZE) {
++        return 0;
++    }
++#endif
+     ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
+     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2691,6 +2691,26 @@
+ }
+ 
++/*
++ * SX7A SDHCI offers complete FIFO blocks to the bus. Avoid 512 callbacks
++ * per ordinary eMMC sector. Keep partial transfers and other partitions
++ * on the byte path. Each card operation still completes one block at a time.
++ */
++static bool sx7a_whole_sector(SDState *sd, uint32_t blk_len, size_t offered)
++{
++    unsigned part;
++
++    if (offered != sizeof(sd->data) || blk_len != offered ||
++        sd->data_offset || !sd_is_emmc(sd)) {
++        return false;
++    }
++    part = sd->ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK;
++    return part == EXT_CSD_PART_CONFIG_ACC_DEFAULT ||
++           (sd->current_cmd == 18 && (part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
++                                      part == EXT_CSD_PART_CONFIG_ACC_BOOT2));
++}
++
+ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
+ {
++    const size_t offered = length;
+     unsigned int partition_access;
+     uint32_t blk_len;
+@@ -2729,8 +2749,4 @@
+ 
+     case 25:  /* CMD25:  WRITE_MULTIPLE_BLOCK */
+-        /*
+-         * Only read one byte at a time. We will be called again with the
+-         * remaining.
+-         */
+         length = 1;
+ 
+@@ -2748,5 +2764,11 @@
+             }
+         }
+-        sd->data[sd->data_offset++] = value[0];
++        if (sx7a_whole_sector(sd, blk_len, offered)) {
++            length = offered;
++            memcpy(sd->data, value, length);
++            sd->data_offset = length;
++        } else {
++            sd->data[sd->data_offset++] = value[0];
++        }
+         if (sd->data_offset >= blk_len) {
+             /* TODO: Check CRC before committing */
+@@ -2843,4 +2865,5 @@
+ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+ {
++    const size_t offered = length;
+     /* TODO: Append CRCs */
+     const uint8_t dummy_byte = 0x00;
+@@ -2887,8 +2910,4 @@
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+-        /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
+-         */
+         length = 1;
+ 
+@@ -2907,5 +2926,11 @@
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        if (sx7a_whole_sector(sd, blk_len, offered)) {
++            length = offered;
++            memcpy(value, sd->data, length);
++            sd->data_offset = length;
++        } else {
++            *value = sd->data[sd->data_offset++];
++        }
+ 
+         if (sd->data_offset >= blk_len) {

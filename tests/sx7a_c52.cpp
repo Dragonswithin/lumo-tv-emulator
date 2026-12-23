@@ -16,7 +16,50 @@ static_assert(offsetof(SX7Link, hold_clock) == 65912 && offsetof(SX7Link, clock_
               "Controller clock handshake in the shared link");
 static_assert(offsetof(SX7Link, power) == 65920 && sizeof(SX7Link::power) == 80,
               "C52 event times in sim/sx7_controller.py");
+static_assert(offsetof(SX7Link, intervals) == 66000 && sizeof(SX7Link::intervals) == 72,
+              "Other watchdog intervals in sim/sx7_controller.py");
+static_assert(offsetof(SX7Link, pacing) == 66072 && sizeof(SX7Link::pacing) == 16,
+              "Pacing observations in sim/sx7_controller.py");
+static_assert(offsetof(SX7Link, delay) == 66088 && sizeof(SX7Link::delay) == 24,
+              "Delay across a restart in sim/sx7_controller.py");
 static_assert(sizeof(SX7Link) <= LINK_BYTES, "the link fits its shared file");
+
+static void pacing()
+{
+    SX7Link link = {};
+    const auto &pace = link.pacing;
+    const uint64_t due = UINT64_C(123456789123);
+    for (unsigned divisor : {1, 2, 4, 6, 8, 16}) {
+        SX7C52Power::pace(&link, due - 1, due, divisor);
+        assert(pace.layout == 1 && !pace.lag_ms && !pace.peak_ms);
+        assert(link.power.sequence && !(link.power.sequence & 1));
+        uint32_t seq = link.power.sequence;
+        SX7C52Power::pace(&link, due + 999999 * divisor, due, divisor);
+        assert(!pace.lag_ms && link.power.sequence == seq);
+        /* The same guest lag at every speed. Duration spent paused
+         * moves both arguments together and cannot become lateness. */
+        uint64_t delay = UINT64_C(21075000000) * divisor;
+        link.sync.lost = link.delay.start_ns + delay;
+        SX7C52Power::pace(&link, due + delay, due, divisor);
+        assert(link.delay.layout && link.delay.running_ms == 21075);
+        assert(pace.lag_ms == 21075 && pace.peak_ms == 21075);
+        SX7C52Power::pace(&link, due + delay + 3000000 * divisor, due + delay, divisor);
+        assert(pace.lag_ms == 3 && pace.peak_ms == 21075);
+        assert(pace.stopped_peak_ms == (divisor == 1 ? 0u : 21075u));
+        SX7C52Power::record(&link, SX7C52Power::RESET_ASSERTED, 100);
+        link.sync.lost += delay;
+        SX7C52Power::pace(&link, due + delay * 2, due, divisor);
+        assert(pace.stopped_peak_ms == 21075 && pace.peak_ms == 21075);
+        assert(link.delay.stopped_ms == 21075 && link.delay.running_ms == 21075);
+        SX7C52Power::record(&link, SX7C52Power::START, 200);
+        assert(!link.delay.running_ms && link.delay.stopped_ms == 21075);
+        assert(link.delay.start_ns == link.sync.lost);
+        assert(!pace.lag_ms && !pace.peak_ms && pace.stopped_peak_ms == 21075);
+        assert(!link.power.requests && !link.watchdog_requests);
+    }
+    SX7C52Power::pace(&link, UINT64_MAX, due, 1);
+    assert(pace.lag_ms == UINT32_MAX && pace.peak_ms == UINT32_MAX);
+}
 
 static void power()
 {
@@ -52,16 +95,26 @@ static void power()
         assert(!trace.watchdog_at && trace.sequence == 2 + signal * 4);
         assert(link.watchdog_requests == 1);
     }
+    const auto &other = link.intervals;
+    board.record(&link, SX7C52Power::WATCHDOG, ++now, 40);
+    board.record(&link, SX7C52Power::WATCHDOG, ++now, 60);
+    assert(other.layout == 1 && other.running.count == 2 && !other.stopped.count);
+    assert(other.running.first_seconds == 40 && other.running.first_at == now - 1);
+    assert(other.running.last_seconds == 60 && other.running.last_at == now);
+    assert(link.watchdog_requests == 1 && !trace.requests);
     board.record(&link, SX7C52Power::WATCHDOG, ++now);
     board.record(&link, SX7C52Power::WATCHDOG, ++now);
     assert(trace.request_layout == 1 && trace.requests == 2 && trace.first_request_at == now - 1);
     board.record(&link, SX7C52Power::RESET_ASSERTED, ++now);
+    assert(other.stopped.count == 2 && other.stopped.last_at == now - 3);
     /* A late delivery increments the lifetime counter only. */
     board.record(&link, SX7C52Power::WATCHDOG, ++now);
     assert(link.watchdog_requests == 4 && trace.watchdog_before_stop == now - 2);
     assert(trace.requests_before_stop == 2 && trace.first_before_stop == now - 3);
     board.record(&link, SX7C52Power::START, ++now);
     assert(!trace.requests && !trace.first_request_at && !trace.watchdog_at);
+    assert(!other.running.count && !other.running.first_at && !other.running.last_at);
+    assert(other.stopped.count == 2 && other.stopped.last_seconds == 60);
     board.record(&link, SX7C52Power::WATCHDOG, ++now);
     assert(trace.requests == 1 && trace.first_request_at == now && link.watchdog_requests == 5);
     assert(trace.requests_before_stop == 2 && trace.first_before_stop == now - 5);
@@ -103,8 +156,20 @@ static void ddc()
     assert(link.ddc[2].begin == previous);
     ram.bytes[0xfeff] ^= 1;
     sx7a_ddc_sample(&ram, &link, 7, 8, true);
-    assert(link.ddc[2].begin != previous && link.ddc[2].caps.flags == SX7A_EDID_WRITTEN);
+    assert(link.ddc[2].begin != previous);
+    assert(link.ddc[2].caps.flags == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM));
     assert(link.hdmi == 0xbff);
+    /* Retry a late correction at the next pin sample, even if DDC and
+     * HPD stay high. Repeated failures must not publish new reports. */
+    uint32_t pending = link.ddc[2].begin, neighbor = link.ddc[0].begin;
+    assert(!link.ddc[2].caps.vic[0]);
+    sx7a_ddc_sample(&ram, &link, 7, 8, false);
+    assert(link.hdmi == 0xbff && link.ddc[2].begin == pending);
+    ram.bytes[0xfeff] ^= 1;
+    sx7a_ddc_sample(&ram, &link, 7, 8, false);
+    assert(link.hdmi == 0xfff && link.ddc[2].begin != pending);
+    assert(link.ddc[2].begin == link.ddc[2].end && link.ddc[2].caps.vic[0] == (1u << 18));
+    assert(link.ddc[0].begin == neighbor);
     ram.bytes[0xfb04] = 0;
     sx7a_ddc_sample(&ram, &link, 0, 0, false);
     assert(!link.hdmi && !link.ddc[2].caps.flags);
@@ -187,6 +252,24 @@ static void interrupts()
     }
 }
 
+/* A poll nobody answers: pull the CEC wire low, release it, read it. */
+static void cec()
+{
+    assert(!(sx7a_c52_port0(0x7f, 0xff, 0x80) & 0x80));
+    assert(sx7a_c52_port0(0x7f, 0xff, 0x00) & 0x80);
+    /* Another device holding the wire low acknowledges the poll. */
+    assert(!(sx7a_c52_port0(0x7f, 0x7f, 0x00) & 0x80));
+    assert(!(sx7a_c52_port0(0xff, 0x7f, 0x80) & 0x80));
+    /* The rest of the port ignores the enables. */
+    for (unsigned latch = 0; latch < 256; latch += 5) {
+        for (unsigned pins = 0; pins < 256; pins += 3) {
+            for (unsigned enable : {0x00u, 0x55u, 0x7fu, 0xffu}) {
+                assert((sx7a_c52_port0(latch, pins, enable) & 0x7f) == (latch & pins & 0x7f));
+            }
+        }
+    }
+}
+
 static void baud(unsigned initial, unsigned reload, int ticks)
 {
     Cell lo = {uint8_t(initial)}, hi = {uint8_t(initial >> 8)};
@@ -208,6 +291,8 @@ static void baud(unsigned initial, unsigned reload, int ticks)
 
 int main()
 {
+    cec();
+    pacing();
     power();
     ddc();
     registers();

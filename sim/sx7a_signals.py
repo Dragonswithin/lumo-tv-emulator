@@ -44,6 +44,14 @@ class Timing:
         return self.width // 2 if self.code in (6, 7, 21, 22) else self.width
 
     @property
+    def target_band(self):
+        """Byte offset and length of all rows sx7a_move_target can modify."""
+        stride = self.image_width * 4
+        top = (self.height // 4) & ~1
+        rows = 16 * ((self.height // 128) & ~1)
+        return top * stride, rows * stride
+
+    @property
     def resolution(self):
         return f"{self.image_width} × {self.height}{'i' if self.interlaced else 'p'}"
 
@@ -270,26 +278,34 @@ class Monitor:
         if type(port) is not int or not 0 <= port < len(SOURCES) or type(enabled) is not bool:
             raise ValueError("Invalid motion control")
         mask = self.moving | (1 << port) if enabled else self.moving & ~(1 << port)
+        self._write_motion(mask)
+        self.moving = mask
+
+    def restore_motion(self):
+        """Reapply host cable settings after the processor-owned raster is cleared."""
+        self._write_motion(self.moving)
+
+    def _write_motion(self, mask):
         if os.pwrite(self.fd, mask.to_bytes(4, "little"), self.STATUS.size) != 4:
             raise OSError("Incomplete motion control")
-        self.moving = mask
 
     def status(self):
         """None means a transient write. A zero generation means a cover."""
         values = self.STATUS.unpack(os.pread(self.fd, self.STATUS.size, 0))
         return None if values[2] & 1 else values
 
-    def read(self, port, word, *, expected=None):
+    def read(self, port, word, *, expected=None, target_only=False):
+        """Copy a complete raster, or just the moving band within one lock."""
         if not 0 <= port < len(SOURCES) or word not in SOURCES[port]:
             return None
         mode = SOURCES[port][word].mode
-        size = mode.image_width * mode.height * 4
+        offset, size = mode.target_band if target_only else (0, mode.image_width * mode.height * 4)
         status = self.status()
         if status is None or (expected is not None and status != expected):
             return None
         if not status[0] or status[1] != (((port + 1) << 16) | word):
             return None
-        data = os.pread(self.fd, size, self.OFFSET)
+        data = os.pread(self.fd, size, self.OFFSET + offset)
         if len(data) == size and self.status() == status:
             return data
         return None

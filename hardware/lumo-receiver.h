@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SX7A input capture. The switch and timing counters feed the MIPS
- * firmware. HDMI 5 has its own receiver in the FRCX. No protected input. */
+ * firmware. HDMI 5 has its own receiver in the FRCX. No protected input.
+ * Decoded video reaches the same capture interrupt through lumo-feed.h. */
 #ifndef LUMO_RECEIVER_H
 #define LUMO_RECEIVER_H
 
@@ -24,6 +25,7 @@
 #define SX7A_CAP_IRQ    33u
 #define SX7A_CAP_EVENTS 0x83u
 
+#include "lumo-feed.h"
 #include "lumo-hdmi-audio.h"
 
 /* The display CPU reads the reciprocal clock as four little-endian
@@ -167,7 +169,20 @@ static inline unsigned sx7a_cap_enabled(SX7Media *s)
 
 /* Input 33 handles capture sync, virtual sync and data enable. The
  * driver clears the high status byte with a strobe one byte lower.
- * The three sub-frame events currently share a vertical edge. */
+ * The three sub-frame events currently share a vertical edge. Returns
+ * true when no event was still waiting for the driver. */
+static bool sx7a_capture_post(SX7Media *s, int64_t edge)
+{
+    unsigned enabled = sx7a_cap_enabled(s);
+    if (!enabled) {
+        return false;
+    }
+    uint32_t saved = sx7_get(s->registers, SX7A_CAP_STATUS, 4);
+    sx7_put(s->registers, SX7A_CAP_STATUS, 4, saved | (enabled << 24));
+    sx7_put(s->registers, PROC_A + 0x64, 4, sx7a_video_stamp(edge));
+    return !((saved >> 24) & enabled);
+}
+
 static void sx7a_capture_edge(SX7Media *s, int64_t edge)
 {
     if (s->capture.detect_pending) {
@@ -181,14 +196,9 @@ static void sx7a_capture_edge(SX7Media *s, int64_t edge)
         info |= SX7A_RX_AUDIO;
     }
     sx7_put(s->registers, SX7A_RX_INFO, 1, info | SX7A_RX_AVI);
-    unsigned enabled = sx7a_cap_enabled(s);
-    if (enabled) {
-        uint32_t saved = sx7_get(s->registers, SX7A_CAP_STATUS, 4);
-        if (!((saved >> 24) & enabled)) {
-            ++s->capture.rx.posted;
-        }
-        sx7_put(s->registers, SX7A_CAP_STATUS, 4, saved | (enabled << 24));
-        sx7_put(s->registers, PROC_A + 0x64, 4, edge / 10);
+    /* A cable stays locked behind another selected source. */
+    if (!s->feed.next && sx7a_capture_post(s, edge)) {
+        ++s->capture.rx.posted;
     }
 }
 
@@ -206,10 +216,17 @@ static void sx7a_receiver(SX7Media *s, unsigned lines, int64_t now)
     unsigned present = lines & ddc & (ddc >> 4) & (ddc >> 8);
     /* Each connected PC sees its own pins, even when another port
      * feeds the shared clock recovery and timing hardware. */
+    uint32_t clocks = 0;
     for (unsigned i = 0; i < 4; ++i) {
-        if (sx7a_drive(&c->drive_at[i], present & (1u << i), now) && i == channel) {
-            source = sx7_get(s->video, SX7A_SOURCE(port), 4);
+        uint32_t word = sx7a_drive(&c->drive_at[i], present & (1u << i), now)
+                            ? sx7_get(s->video, SX7A_SOURCE(ports[i]), 4) : 0;
+        clocks |= (uint32_t)(word != 0) << i;
+        if (i == channel) {
+            source = word;
         }
+    }
+    if (sx7_get(s->video, SX7A_CLOCKS, 4) != clocks) {
+        sx7_put(s->video, SX7A_CLOCKS, 4, clocks);
     }
     uint32_t stable = sx7a_sample(&c->rx, port, source, now);
     uint32_t measured = stable ? ((port + 1) << 16) | stable : 0;

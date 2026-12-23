@@ -56,6 +56,16 @@ def label(text="", role=""):
     return result
 
 
+def frame(name):
+    obj = QFrame()
+    obj.setObjectName(name)
+    return obj
+
+
+def speed_label(divisor):
+    return "1×" if divisor == 1 else f"1/{divisor}×"
+
+
 def layout(parent, horizontal=False, *, margins=(0, 0, 0, 0), gap=0):
     box = (QHBoxLayout if horizontal else QVBoxLayout)(parent)
     box.setContentsMargins(*margins)
@@ -136,7 +146,9 @@ class Panel(QWidget):
         self.setAccessibleName("Emulated TV display")
         self.setToolTip("Click to use the arrow keys and Enter as a remote. Double-click to expand.")
         self.image = QImage()
+        self.direct = False
         self.pattern = QImage()
+        self.placed = None
         self.aspect = 16 / 9
         self.native = False
         self.drag = None
@@ -175,6 +187,28 @@ class Panel(QWidget):
             x, y = map(int, mode.aspect.split(":"))
             self.aspect = x / y
             self.inspect(self.native)
+
+    def set_frame(self, data, width, height):
+        """Show one decoded frame as the source picture. Its pixels count as
+        square until place() has the guest's own window."""
+        self.pattern = QImage(data, width, height, width * 4, QImage.Format_RGB32).copy()
+        self.aspect = width / height
+        self.update()
+
+    def place(self, window):
+        """Set the guest's scaler window (sim/sx7a_window.py). None restores the aspect fit."""
+        if self.placed != window:
+            self.placed = window
+            self.update()
+
+    def update_target(self, data, mode):
+        """Replace complete rows without interrupting a native-view drag."""
+        offset, size = mode.target_band
+        if (self.pattern.width() != mode.image_width or self.pattern.height() != mode.height
+                or self.pattern.bytesPerLine() != mode.image_width * 4 or len(data) != size):
+            raise ValueError("Unexpected target dimensions")
+        self.pattern.bits()[offset:offset + size] = data
+        self.update()
 
     def inspect(self, active):
         self.native = active and not self.pattern.isNull()
@@ -239,8 +273,10 @@ class Panel(QWidget):
             raise ValueError("Unexpected scanout dimensions")
         return QImage(pixels, w, h, w * 4, QImage.Format_ARGB32).copy()
 
-    def present(self, pixels, color, overlay=None):
+    def present(self, pixels, color, overlay=None, *, direct=False):
+        """Show a stable pair of planes. sx7b_display.layer_status explains their order."""
         self.slate = None
+        self.direct = direct
         self.color = color
         self.image = self.layer(pixels)
         self.overlay = self.layer(overlay, secondary=True)
@@ -268,25 +304,41 @@ class Panel(QWidget):
                 if self.native:
                     p.drawImage(self.source_rect(), self.pattern)
                     return
-                # Reference aspect fit. The panel scaler and overscan are
-                # independent of the guest's 1920 x 1080 graphics canvas.
-                pw = min(w, h * self.aspect)
-                ph = pw / self.aspect
-                target = QRectF((self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph)
+                # The panel scaler and overscan are independent of the
+                # guest's 1920 x 1080 graphics canvas. Until the guest
+                # programs the scaler, use a reference aspect fit.
+                source = QRectF(self.pattern.rect())
+                if self.placed:
+                    (left, top, wide, high), (x, y, pw, ph) = self.placed
+                    source = QRectF(left * source.width(), top * source.height(),
+                                    wide * source.width(), high * source.height())
+                    target = QRectF(rect.x() + x * w, rect.y() + y * h, pw * w, ph * h)
+                else:
+                    pw = min(w, h * self.aspect)
+                    ph = pw / self.aspect
+                    target = QRectF((self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph)
                 p.setRenderHint(QPainter.SmoothPixmapTransform)
-                p.drawImage(target, self.pattern)
-            if not self.image.isNull():
-                p.setRenderHint(QPainter.SmoothPixmapTransform)
-                p.drawImage(rect, self.image)
-            if not self.overlay.isNull():
-                target = rect
-                if self.overlay.width() == planes.STARTUP_SIZE[0]:
-                    # The startup layer occupies the centered 960 × 540
-                    # area of the 3840 × 2160 panel timing.
-                    target = QRectF(0, 0, w / 4, h / 4)
-                    target.moveCenter(rect.center())
-                p.setRenderHint(QPainter.SmoothPixmapTransform)
-                p.drawImage(target, self.overlay)
+                p.drawImage(target, self.pattern, source)
+            order = (self.draw_primary, self.draw_overlay)
+            for draw in order if self.direct else reversed(order):
+                draw(p, rect)
+
+    def draw_primary(self, p, rect):
+        if not self.image.isNull():
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(rect, self.image)
+
+    def draw_overlay(self, p, rect):
+        if self.overlay.isNull():
+            return
+        target = rect
+        if self.overlay.width() == planes.STARTUP_SIZE[0]:
+            # The startup layer occupies the centered 960 × 540
+            # area of the 3840 × 2160 panel timing.
+            target = QRectF(0, 0, rect.width() / 4, rect.height() / 4)
+            target.moveCenter(rect.center())
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawImage(target, self.overlay)
 
     def draw_slate(self, p):
         # A quiet alignment grid and a small color-bar emblem distinguish

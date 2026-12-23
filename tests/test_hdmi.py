@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from sim import hdmi, media, sx7a_cables as cables, sx7a_signals as signals
+from sim import board_monitor, hdmi, media, sx7a_cables as cables, sx7a_signals as signals
 
 
 class LinkBudget(unittest.TestCase):
@@ -59,8 +59,103 @@ class LinkBudget(unittest.TestCase):
                 self.assertTrue(converter[key] and not main[key])
             self.assertIsNone(cables.capabilities(fd, 128))
 
+    def test_report_is_read_again_while_the_model_writes_it(self):
+        key, mode, read = (1 << 16) | signals.DEFAULT, 7, os.pread
+        with media.trial_disk("test", 1 << 16) as fd:
+            os.pwrite(fd, cables.DDC_REPORT.pack(5, 2, 600, *([0] * 12), 5), 0)
+            os.pwrite(fd, cables.AUDIO_REPORT.pack(5, key, mode, 6144, 148500, 0, 0, bytes(14), 5),
+                      cables.AUDIO_REPORT_OFFSET)
+            os.pwrite(fd, cables.EDGE_REPORT.pack(5, key, 61, 10**9, 61, 61, 61, 5), cables.RX_EDGES)
+            for layout, sample in ((cables.DDC_REPORT, lambda: cables.capabilities(fd, 0)),
+                                   (cables.AUDIO_REPORT, lambda: cables.audio_read(fd, key, mode)),
+                                   (cables.EDGE_REPORT, lambda: cables.cadence(fd, key))):
+                for busy in (0, cables.READ_ATTEMPTS - 1, cables.READ_ATTEMPTS):
+                    updates = iter(range(busy))
+
+                    def pread(file, size, offset):
+                        data = read(file, size, offset)
+                        # The first tag of an update is there, the last one is not.
+                        return b"\6" + data[1:] if size == layout.size and next(updates, None) is not None else data
+
+                    with self.subTest(size=layout.size, busy=busy), patch.object(cables.os, "pread", pread):
+                        self.assertEqual(sample() is not None, busy < cables.READ_ATTEMPTS)
+
 
 class Checks(unittest.TestCase):
+    def test_controller_enable_and_edid_are_independent_before_lock(self):
+        bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
+        video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        devices = list(cables.EMPTY)
+        devices[0] = devices[4] = signals.DEFAULT
+        devices[2] = 1
+        plugs = cables.Cables(devices)
+        plugs.publish(video)
+        # Channel 2 is HDMI 1. DDC is enabled on all four ports, but
+        # only three have accepted EDID data. HDMI 5 uses the converter.
+        os.pwrite(bus, bytes([4]), cables.SENSE)
+        os.pwrite(bus, bytes([2]), cables.SELECT)
+        os.pwrite(video, (0xbff).to_bytes(4, "little"), cables.DDC_LINES)
+        os.pwrite(video, (1).to_bytes(4, "little"), cables.CABLES + 12)
+
+        def sample():
+            wire = plugs.status(video, bus, True)
+            return board_monitor.describe("capture", {"sockets": {"cables": wire}}, ())
+
+        lines = sample()
+        self.assertEqual(lines[:7], ["HDMI 1 · Receiver", "Waiting for HDMI lock",
+                                    "Input switch  HDMI 1", "5 V sense     High",
+                                    "Hot plug      High", "DDC           Enabled", "EDID          Unavailable"])
+        self.assertIn("5 V test plug · no clock", lines)
+        self.assertEqual(lines[-3:], ["HDMI 5 · Converter", "Waiting for HDMI lock", "EDID          Unavailable"])
+        # Pin evidence remains valid even without a capability snapshot.
+        os.pwrite(video, (0xfff).to_bytes(4, "little"), cables.DDC_LINES)
+        self.assertEqual(sample()[6], "EDID          Valid")
+        os.pwrite(video, cables.RECEIVERS.pack(0, 0, (1 << 16) | signals.DEFAULT, 0),
+                  cables.SOURCES + cables.GENERATORS.size)
+        lines = sample()
+        self.assertEqual(lines[:2], ["HDMI 1 · Receiver", "Clock locked · awaiting read"])
+        self.assertEqual(lines.count("HDMI 1 · Receiver"), 1)
+
+    def test_edid_failure_identifies_only_the_rejected_channel(self):
+        bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
+        video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        link = self.enterContext(media.trial_disk("controller", 1 << 20))
+        devices = list(cables.EMPTY)
+        devices[0] = devices[4] = signals.DEFAULT
+        plugs = cables.Cables(devices)
+        plugs.publish(video)
+        offset = cables.CONTROLLER_DDC + 2 * cables.DDC_REPORT.size
+
+        def report(reason, end=7):
+            flags = (reason << 16) | 1
+            os.pwrite(link, cables.DDC_REPORT.pack(7, flags, *([0] * 13), end), offset)
+
+        def sample():
+            return plugs.status(video, bus, True, link)
+
+        report(3)
+        self.assertNotIn("edid_errors", sample())  # disabled bank
+        os.pwrite(video, (0xbff).to_bytes(4, "little"), cables.DDC_LINES)
+        for code, check in enumerate(("Base header", "Extension layout", "Base checksum",
+                                      "CTA checksum", "CTA block length"), 1):
+            report(code)
+            wire = sample()
+            self.assertEqual(wire["edid_errors"], [check, None, None, None, None])
+            self.assertIsNone(wire["profiles"][0])
+            self.assertNotIn("active", wire)
+        report(4, 6)  # changing
+        self.assertNotIn("edid_errors", sample())
+        report(0)  # previous engine
+        self.assertNotIn("edid_errors", sample())
+        report(5)
+        os.pwrite(video, (0x40001).to_bytes(4, "little"), cables.CABLES + 12)
+        lines = board_monitor.describe("capture", {"sockets": {"cables": sample()}}, ())
+        self.assertEqual([s for s in lines if s.startswith("Failed check")],
+                         ["Failed check  CTA block length", "Failed check  CTA checksum"])
+        os.pwrite(video, (0xfff).to_bytes(4, "little"), cables.DDC_LINES)
+        os.pwrite(video, (3).to_bytes(4, "little"), cables.CABLES + 12)
+        self.assertNotIn("edid_errors", sample())  # valid lines override stale reports
+
     def test_plans_follow_each_socket(self):
         for i, menu in enumerate(signals.SOURCES):
             with self.subTest(port=i + 1):

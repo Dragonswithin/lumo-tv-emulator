@@ -103,14 +103,15 @@ int main(void)
         assert(sx7a_keypad_sample(1, keys) == 1023);
     }
     uint8_t packet[16] = {0x11, 8, 0xff, 0x15, 5, 25};
-    assert(sx7a_watchdog_request(8, packet));
-    assert(!sx7a_watchdog_request(16, packet));
-    for (unsigned i = 0; i < 6; i++) {
+    assert(sx7a_watchdog_command(8, packet));
+    assert(!sx7a_watchdog_command(16, packet));
+    for (unsigned i = 0; i < 5; i++) {
         packet[i] ^= 1;
-        assert(!sx7a_watchdog_request(8, packet));
+        assert(!sx7a_watchdog_command(8, packet));
         packet[i] ^= 1;
     }
     packet[5] = 40;
-    assert(!sx7a_watchdog_request(8, packet));
+    assert(sx7a_watchdog_command(8, packet));
+    assert(!sx7a_watchdog_command(0, packet));
     return 0;
 }

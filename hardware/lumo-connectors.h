@@ -21,6 +21,7 @@
 #define SX7A_RX_EDGES       0x6040u
 #define SX7A_HDMI5_EDGES    0x6080u
 #define SX7A_DDC_LINES      0x60c0u
+#define SX7A_CLOCKS         0x60c4u /* sources sending a clock, receiver switch order */
 #define SX7A_AVI_READ       0x60d0u
 #define SX7A_FRC_CAPS       0x6100u
 #define SX7A_RX_STEREO(i)   (0x6140u + 4u * (i)) /* C52 channel order */

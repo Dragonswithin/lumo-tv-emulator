@@ -1,4 +1,4 @@
-Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-18.
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-21.
 Upstream files retain their original notices and licenses. See NOTICE.md.
 
 --- a/target/mips/tcg/system/tlb_helper.c
@@ -13,31 +13,149 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
                  } else {
                      /*
                       * Vectored Interrupts
+--- a/target/mips/cpu.h
++++ b/target/mips/cpu.h
+@@ -1224,6 +1224,7 @@
+ #if !defined(CONFIG_USER_ONLY)
+     CPUMIPSTLBContext *tlb;
+     qemu_irq irq[8];
++    qemu_irq veic_timer; /* Optional Compare input to an external controller */
+     MemoryRegion *itc_tag; /* ITC Configuration Tags */
+
+     /* Loongson IOCSR memory */
+@@ -1408,6 +1409,7 @@
+ /* HW declaration specific to the MIPS target */
+ void cpu_mips_soft_irq(CPUMIPSState *env, int irq, int level);
+ void cpu_mips_irq_init_cpu(MIPSCPU *cpu);
++void cpu_mips_set_ripl(MIPSCPU *cpu, unsigned level);
+ void cpu_mips_clock_init(MIPSCPU *cpu);
+
+ #endif /* !CONFIG_USER_ONLY */
+--- a/hw/mips/mips_int.c
++++ b/hw/mips/mips_int.c
+@@ -22,14 +22,41 @@
+
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
++#include "qemu/bitops.h"
+ #include "hw/core/irq.h"
+ #include "target/mips/cpu.h"
++
++static void cpu_mips_update_irq(MIPSCPU *cpu)
++{
++    CPUMIPSState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++
++    if (env->CP0_Cause & CP0Ca_IP_mask) {
++        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++    } else {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++    }
++}
++
++/* A VEIC presents the complete priority at once. Driving IP2 through
++ * IP7 separately allows an intermediate priority to select a vector. */
++void cpu_mips_set_ripl(MIPSCPU *cpu, unsigned level)
++{
++    CPUMIPSState *env = &cpu->env;
++    int32_t previous, cause;
++
++    BQL_LOCK_GUARD();
++    do {
++        previous = qatomic_read(&env->CP0_Cause);
++        cause = deposit32(previous, CP0Ca_IP + 2, 6, level);
++    } while (qatomic_cmpxchg(&env->CP0_Cause, previous, cause) != previous);
++    cpu_mips_update_irq(cpu);
++}
+
+ static void cpu_mips_irq_request(void *opaque, int irq, int level)
+ {
+     MIPSCPU *cpu = opaque;
+     CPUMIPSState *env = &cpu->env;
+-    CPUState *cs = CPU(cpu);
+
+     if (irq < 0 || irq > 7) {
+         return;
+@@ -43,11 +70,7 @@
+         env->CP0_Cause &= ~(1 << (irq + CP0Ca_IP));
+     }
+
+-    if (env->CP0_Cause & CP0Ca_IP_mask) {
+-        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+-    } else {
+-        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+-    }
++    cpu_mips_update_irq(cpu);
+ }
+
+ void cpu_mips_irq_init_cpu(MIPSCPU *cpu)
 --- a/target/mips/system/cp0_timer.c
 +++ b/target/mips/system/cp0_timer.c
-@@ -58,7 +58,11 @@
+@@ -22,6 +22,7 @@
+
+ #include "qemu/osdep.h"
+ #include "hw/core/irq.h"
++#include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "internal.h"
+
+@@ -51,6 +52,17 @@
+     timer_mod(env->timer, next_ns);
+ }
+
++/* A VEIC owns all encoded priority bits. Send Compare to its optional
++ * timer input instead of driving a single CPU pin. A board without
++ * a connected input can still observe Cause.TI. */
++static qemu_irq cpu_mips_timer_irq(CPUMIPSState *env)
++{
++    if (env->CP0_Config3 & (1u << CP0C3_VEIC)) {
++        return env->veic_timer;
++    }
++    return env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 7];
++}
++
+ /* Expire the timer.  */
+ static void cpu_mips_timer_expire(CPUMIPSState *env)
+ {
+@@ -58,7 +70,7 @@
      if (env->insn_flags & ISA_MIPS_R2) {
          env->CP0_Cause |= 1 << CP0Ca_TI;
      }
 -    qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
-+    /* With an external controller the encoded RIPL owns the IP lines.
-+     * The compare event remains visible through Cause.TI. */
-+    if (!(env->CP0_Config3 & (1 << CP0C3_VEIC))) {
-+        qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
-+    }
++    qemu_irq_raise(cpu_mips_timer_irq(env));
  }
- 
+
  uint32_t cpu_mips_get_count(CPUMIPSState *env)
-@@ -106,7 +110,11 @@
+@@ -71,8 +83,12 @@
+         now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         if (timer_pending(env->timer)
+             && timer_expired(env->timer, now_ns)) {
+-            /* The timer has already expired.  */
+-            cpu_mips_timer_expire(env);
++            /* Serialize a late Count read with the timer callback. It
++             * may already have run while we waited for the lock. */
++            BQL_LOCK_GUARD();
++            if (timer_pending(env->timer) && timer_expired(env->timer, now_ns)) {
++                cpu_mips_timer_expire(env);
++            }
+         }
+
+         return cpu_mips_get_count_val(env);
+@@ -99,6 +115,8 @@
+
+ void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value)
+ {
++    /* Rearm, clear TI and withdraw the interrupt as one operation. */
++    BQL_LOCK_GUARD();
+     env->CP0_Compare = value;
+     if (!(env->CP0_Cause & (1 << CP0Ca_DC))) {
+         cpu_mips_timer_update(env);
+@@ -106,7 +124,7 @@
      if (env->insn_flags & ISA_MIPS_R2) {
          env->CP0_Cause &= ~(1 << CP0Ca_TI);
      }
 -    qemu_irq_lower(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
-+    /* With an external controller the encoded RIPL owns the IP lines.
-+     * The compare event remains visible through Cause.TI. */
-+    if (!(env->CP0_Config3 & (1 << CP0C3_VEIC))) {
-+        qemu_irq_lower(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
-+    }
++    qemu_irq_lower(cpu_mips_timer_irq(env));
  }
- 
+
  void cpu_mips_start_count(CPUMIPSState *env)

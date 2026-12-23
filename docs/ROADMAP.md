@@ -1,6 +1,13 @@
 # Emulator roadmap
 
-The target for normal M60-D1 stock startup is the language wizard.
+The [handoff](HANDOFF.md) records the state of the M60-D1 work, the last
+checks and what is still open.
+
+A [fresh stock installation reaches the language wizard](STARTUP.md#fresh-installation-to-the-language-wizard)
+at normal speed, and at half speed the TV runs through
+[SmartCast Home and its everyday features](STARTUP.md#stock-features).
+Both need documented guest-file changes, because the secure world and the
+factory's keys [cannot be emulated](STARTUP.md#not-emulated).
 The [boot observations](HARDWARE.md#local-boot-observations) distinguish
 a prepared offline checkpoint from a fresh public installation. Neither
 an emulated device nor a driver in multi-model firmware establishes what
@@ -8,49 +15,121 @@ the physical TV does.
 
 ## Remaining work in order
 
-1. **HDMI 5 visibility.** The [panel report](HARDWARE.md#comparing-hdmi-5-layers)
-   separates the pixels, per-processor visibility writes, latched slot and
-   opacity request. The generated guest now checks opaque black, an
-   in-place clear, an explicit hide and a return through HDMI 1.
-   The missing comparison is a stable stock chart under a clear cover before
-   Menu, during Menu, after dismissal and on return via HDMI 1. Verify the
-   stock priority and blending equation before changing either.
-2. **Display timing.** The [matched boots](HARDWARE.md#fresh-installation-comparisons)
-   show the first primary flip on either side of the first IRQ 116 unmask.
-   The interval report separates mixer skips, panel interrupts, receiver
-   lock and CPU acknowledgment delay. It now checks lock and matching
-   timing reads at each masked IRQ rise as well as both endpoints.
-   Compare a stock boot with a source locked during that interval.
-   The 60 Hz mixer boundary is provisional.
-3. **Boot reliability.** Repeat fresh boots from the same initial card
-   and compare the first screen, C52 stop signal, request times and restart
-   counts. A completed watchdog request cannot establish why power dropped.
-   Keep cold boots separate from restarts that retain the controller.
-4. **Graphics.** Strided and clipped 2D operations have pixel checks,
-   including disjoint rows within overlapping address ranges. Use the
-   rejection counters to select additional commands, shaders, textures
-   and blend modes. Keep checksums and mapped-memory tests for each.
-5. **HDMI audio.** The synthetic loop checks the AV processors and
-   amplifier settings. Stock main-receiver PCM reads and converter timing
-   reads are observable separately. Establish a complete HDMI 5 audio
-   status read and trace sample delivery through AV, amplifier, speakers
-   and digital output. Register activity alone cannot establish playback.
-6. **USB and converter.** The synthetic boot reads FAT32 sectors through
-   EHCI0 and xHCI, including rereads and gaps. The combined Broadcom radio
-   stays on internal EHCI1.
-   Physical socket order and secondary SPI programming remain unverified.
-   Distinguish [file reads](HARDWARE.md#reading-the-bench) from installation.
-7. **UHD and HDR.** Compare captured timings with the EDID bandwidth,
-   chroma, bit depth and HDR declarations for each input. The generated
-   HDR10 decoder check runs separately. Stock panel output, HDR metadata
-   processing and tone mapping still need evidence.
-8. **Other peripherals.** The stock PS8409 driver accepts
-   [address `0x4c`](HARDWARE.md#unanswered-address-0x4c). Establish
-   which driver issued the unanswered requests on i2c-1 before adding
-   a responder. The stock guest read the JSA1130 at `0x44` across its
-   full range without dimming SPI transfers. Check the same sequence
-   with auto-brightness known to be active. Lux calibration is unknown.
-   The generated guest exercises Ethernet DMA and reads the internal
-   radio descriptors. Verify stock throughput and radio data transfer.
-   The demultiplexer, analog and optical paths need independent observations.
-   Keep DRM and secure-world limits explicit in boot reports.
+1. **Display composition.** The [stock HDMI comparison](STARTUP.md#stock-hdmi-and-menu-comparison)
+   now passes on a prepared card. The chart survives the trip through
+   HDMI 1 and 5, the menu responds to Down, and Exit restores all chart
+   pixels. The [visibility controls](HARDWARE.md#comparing-hdmi-5-layers)
+   distinguish a closed secondary plane from an enabled black screen.
+   Screen Off still blanks every pixel until the guest restores video.
+   Find a stock transition with two enabled, overlapping full-size layers
+   before changing the priority or blend equation.
+2. **Display timing.** [Startup timing](HARDWARE.md#reading-the-bench)
+   pairs the first flip, overlay, valid EDIDs, locks, reads and routes
+   with the C52 clock. In [four stock boots](STARTUP.md#irq-116-during-startup)
+   the guest flipped the primary before re-enabling IRQ 116. The
+   driver can wait for source 2 before re-enabling that interrupt.
+   The physical shared IRQ rate alone cannot determine source phase.
+   [Video timestamps](STARTUP.md#video-timestamps) use the display
+   processor's 400 MHz scale. The [two programmed clocks](STARTUP.md#display-processor-and-panel-clocks)
+   follow vertical trim on [four PC timings](STARTUP.md#pc-timings-near-60-hz)
+   and the observed [480p and 576p](STARTUP.md#standard-definition-input-changes),
+   720p and 1080p main paths, including two panel frames per
+   24 Hz processor frame. On [interlaced inputs](STARTUP.md#interlaced-line-limits)
+   the same estimate fell below the guest's programmed minimum.
+   The ARM mixer, boot display, interlaced inputs and other modes
+   still use a provisional 60 Hz cadence.
+   [HDMI 5](STARTUP.md#hdmi-5-and-the-background-receiver) no longer
+   uses the main receiver's clock. Establish the output rate through
+   the converter and explain the [occasional missing HDMI 1 profile](HARDWARE.md#hdmi-checks).
+   [Host waits](STARTUP.md#slower-guest-clocks-and-host-waits)
+   now follow the guest speed setting. [Device deadlines](STARTUP.md#device-deadlines)
+   reduce the polling delay for media timers, display edges and I²C.
+   [Display CP0 Compare](STARTUP.md#display-cp0-compare) now signals
+   the interrupt controller on expiry and acknowledgment.
+   Long ARM mixer delays under load still need investigation.
+   The [ARM board timer](STARTUP.md#arm-board-timer)
+   preserves its phase and raises a pending IRQ 57 on unmask.
+   [C52 timers](STARTUP.md#c52-idle-and-wake) can now wake the
+   controller from IDLE.
+3. **Boot reliability.** Separate a reset before the first 25-second
+   watchdog request from a running application with a blank display.
+   [Matched starts](STARTUP.md#matched-starts-with-an-empty-factory-filesystem)
+   track stop signals, request gaps and first screens. The controller
+   retains its clock on a warm restart and starts over on a cold boot.
+   [Full-sector transfers](STARTUP.md#full-sector-emmc-transfers) reduced
+   the delay to the first flip. Coalescing [ARM event wakeups](STARTUP.md#arm-event-wakeups)
+   shortened the gap to the first application watchdog request in
+   normal-speed trials. Two [fresh boots with the combined changes](STARTUP.md#startup-with-the-combined-changes)
+   reached nine application requests each without a reset. Under
+   [limited CPU time](STARTUP.md#limited-host-cpu-time) one normal-speed
+   boot stopped before its first application request. A later set
+   reached five or more requests at all three speeds. Now the
+   [three QEMU clocks follow the controller](STARTUP.md#keeping-the-processors-together)
+   during host scheduling delays. Compare **C52 lag**, **Peak lag**
+   and **Board delay** when checking for host contention. The
+   [ARM work comparison](STARTUP.md#arm-work-before-the-watchdog-deadline)
+   found the highest instruction count in a boot that reset. Identify
+   waits and scheduling delays before using throughput to predict progress.
+   [Setup after a normal shutdown](STARTUP.md#setup-after-a-normal-shutdown)
+   can retain Welcome, leave burn-in off and still withhold application
+   startup. Without the guest change the original services still wait for
+   the [local API certificate](HARDWARE.md#local-api-certificate-not-emulated).
+4. **Graphics.** Home, the settings, the media player and the apps no
+   longer draw anything that the models reject. Cube maps, multisampling,
+   polygon offset, shader-written depth, function calls in pixel programs
+   and branches in vertex programs remain. Add them when the rejection
+   counters show a stock draw that needs one. Keep checksums and
+   mapped-memory tests for each operation.
+5. **Sound.** PCM from files, apps, live channels and all five HDMI
+   inputs [reaches the speakers](HARDWARE.md#hdmi-sound) with the stock
+   volume and balance. Compressed sound, the optical output and the audio
+   processor's other effects are missing. The converter's reply for HDMI 5
+   gives only whole kHz.
+6. **USB and converter.** The stock player [plays files](STARTUP.md#usb-media)
+   from a drive on EHCI0 or xHCI. The combined Broadcom radio stays on
+   internal EHCI1. Physical socket order, installing an update and
+   secondary SPI programming remain unverified.
+7. **UHD and HDR.** 2160p HEVC files and 2160p60 HDMI pictures have the
+   right geometry. Compare captured timings with the EDID bandwidth,
+   chroma, bit depth and HDR declarations for each input. Stock panel
+   output, HDR metadata processing and tone mapping still need evidence.
+8. **Other peripherals.** Model an HDMI-CEC device to exercise device
+   control and the audio return channel. Look for physical evidence of the
+   [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far rests on the
+   stock software's board table. The panel's response to the
+   [light sensor](STARTUP.md#ambient-light) lies in the converter's own
+   program, and lux calibration is unknown. Verify stock Ethernet
+   throughput and Wi-Fi data transfer. Test Bluetooth with
+   [Lumo TV](https://github.com/Dragonswithin/lumo-tv/blob/main/docs/bluetooth.md), because the stock software leaves it switched off. Its
+   labs use four simulated peers over a software link, and the modeled
+   controller holds one link. The broadcast, analog and optical
+   paths need independent observations. Keep DRM and secure-world limits
+   explicit in boot reports.
+9. **Speed.** Home and the apps run at half speed on the development
+   host. The guest's clock then [falls behind](STARTUP.md#effects-of-the-slower-clock).
+   Measure where the host time goes before changing anything: the shader
+   interpreter, the two media cores or the ARM cores.
+   When other programs keep the host busy, the guest's clock holds its set
+   pace while its processors wait for a core, so
+   [SmartCast's deadlines pass](STARTUP.md#effects-of-the-slower-clock)
+   before the work is done. Look into slowing that clock by itself then.
+10. **Agent access over MCP.** Let an AI agent use the emulator as a
+    person does, through one local MCP server on stdio. Not started. The
+    model is the pattern of the Craft desktop applications, where a
+    command such as `photocraft-cli mcp` serves the same commands as the
+    window and either runs headless or joins the open window.
+    - One command list behind the window, a command line and the server:
+      remote keys, front keys, cables and test sources, USB devices, light
+      level, standby, cold boot, speed and card saves.
+    - Observations that need no screenshot: power state, layers, board
+      monitor topics, rejection counters and network state. Add a capture
+      of the guest's own 1920 x 1080 picture and a wait for a condition,
+      such as standby or a new frame. Fixed delays proved unreliable in
+      scripted stock runs.
+    - Off until the user turns it on, with no network listener. Folders
+      for reading cards and for writing captures are granted at launch.
+      The network choice and the card stay under the user's control.
+    - It controls the emulator only, never a physical TV. Stock log text,
+      card contents and device identifiers are not returned by default.
+    - Use the standard library or ask before adding an MCP dependency.
+      Test each command without a guest first.

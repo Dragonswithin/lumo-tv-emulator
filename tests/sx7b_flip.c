@@ -164,6 +164,25 @@ int main(void)
         assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
         assert(sx7_get(regs, second + 0x20, 4) & SX7B_REQUEST);
     }
+    /* A 2160p input makes the driver scale the same page to twice the
+     * size. Every copy of the larger target has to agree as well. */
+    sx7_put(regs, second, 4, 0x0f000100);
+    sx7_put(regs, second + 4, 4, 0x0870000c);
+    sx7_put(regs, second + 8, 4, 0xc28e4f7c);
+    sx7_put(regs, second + 0x50, 4, 0x0f000100);
+    sx7_put(regs, second + 0x54, 4, 0x0870000c);
+    sx7_put(regs, second + 0x58, 4, 0x028e4f7c);
+    const uint32_t larger[] = {0, 4, 0x50, 0x54};
+    for (unsigned i = 0; i < sizeof(larger) / sizeof(larger[0]); ++i) {
+        uint32_t at = second + larger[i];
+        uint32_t value = sx7_get(regs, at, 4);
+        sx7_put(regs, at, 4, i & 1 ? 0x0438000c : 0x07800100);
+        assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 16);
+        sx7_put(regs, at, 4, value);
+    }
+    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 21);
+    assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == 0x28e4f7c0);
+    assert(sx7_get(regs, second + 0x20, 4) == SX7B_FORMAT);
     memset(cell(regs, second, 4), 0, 0x5c);
     /* The direct panel starts at 1080p and can then scale to 4K. */
     prepare(0, first_page);

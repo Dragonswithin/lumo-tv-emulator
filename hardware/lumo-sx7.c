@@ -14,6 +14,11 @@
 #include "qemu/log.h"
 #include "qemu/fifo8.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "qemu/notify.h"
+#include "qemu/processor.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "hw/core/irq.h"
 #include "hw/core/boards.h"
@@ -49,6 +54,8 @@ unsigned sx7a_turing_offset[4];
 #include "hw/misc/lumo-gates.h"
 #include "hw/misc/lumo-gmac.h"
 #include "hw/misc/lumo-light.h"
+#include "hw/misc/lumo-retimer.h"
+#include "hw/misc/lumo-tsp.h"
 #include "hw/misc/lumo-usb.h"
 #endif
 
@@ -58,9 +65,15 @@ unsigned sx7a_turing_offset[4];
 
 typedef struct {
     QEMUTimer *tick;
+#ifdef LUMO_SX7A_488
+    int64_t tick_due;
+#endif
     QEMUTimer *mailbox;
     SX7Controller controller;
-    uint8_t *pool;
+#ifdef LUMO_SX7A_488
+    SX7Tsp tsp;
+#endif
+    uint8_t *ram, *pool; /* start of RAM, and of the 2D engine's surfaces */
     bool unhandled_2d;
     int64_t i2c_due[4];
     int64_t vblank;
@@ -79,6 +92,7 @@ typedef struct {
     SX7Frcx frcx;
     SX7GMAC ethernet;
     SX7Light light;
+    SX7Retimer retimer;
 #endif
     GHashTable *traced;
     struct arm_boot_info info;
@@ -131,15 +145,29 @@ static void mail_tick(void *opaque)
     controller_irq(&s->controller, s->irq);
 #ifdef LUMO_SX7A_488
     if (s->controller.link) {
+        const SX7ClockPace *ref = &s->controller.link->sync;
+        sx7a_forward_clock((SX7ClockPace *)(s->video + SX7A_REFERENCE), ref);
+        sx7a_reference_clock(ref);
         uint32_t lines = qatomic_load_acquire(&s->controller.link->hdmi);
         sx7a_ddc_mirror(s->video, lines, s->controller.link->ddc);
     }
 #endif
     i2c_tick(s, now);
     blend_tick(s, now);
+#ifdef LUMO_SX7A_488
+    int64_t wake = sx7a_after_ns(now, SX7A_POLL_NS);
+    wake = sx7a_earlier(now, wake, s->vblank);
+    if (wake > now) {
+        timer_mod(s->mailbox, sx7a_i2c_deadline(s, now, wake));
+    }
+#else
     timer_mod(s->mailbox, now + 200000);
+#endif
 }
 
+#ifdef LUMO_SX7A_488
+#include "hw/misc/lumo-arm-timer.h"
+#else
 static void tick(void *opaque)
 {
     SX7 *s = opaque;
@@ -179,6 +207,7 @@ static void timer_write(SX7 *s, uint32_t off, uint32_t value)
         break;
     }
 }
+#endif
 
 static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -186,6 +215,7 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
     uint32_t reg = IO_BASE + offset;
 #ifdef LUMO_SX7A_488
     sx7a_mixer_access(s, reg);
+    sx7a_i2c_access(s, reg);
 #endif
     uint32_t value = sx7_get(s->registers, reg, size);
     unsigned cpu = current_cpu ? current_cpu->cpu_index : 4;
@@ -209,6 +239,9 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
     }
     if (reg == I2C_BASE + (LIGHT_PORT << 12) + 8 && size == 1 && s->light.reading) {
         return light_pop(&s->light, s->video);
+    }
+    if (reg == I2C_BASE + (RETIMER_PORT << 12) + 8 && size == 1 && s->retimer.reading) {
+        return retimer_pop(&s->retimer, s->video);
     }
     if (s->controller.link && size == 1 && reg >= MCU_BASE && reg <= MCU_BASE + MCU_RUNNING) {
         uint8_t byte;
@@ -242,11 +275,19 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
         return 0x9700; /* HiDTVPro SX7 SoC model */
     }
 #endif
-    if (reg == CLOCK_BASE + 4) {
-        return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
+    uint32_t word = reg;
+#ifdef LUMO_SX7A_488
+    word &= ~3u;
+#endif
+    unsigned shift = 8 * (reg - word);
+    if (word == CLOCK_BASE + 4) {
+        return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK) >> shift;
     }
-    if (reg == CLOCK_BASE + 0x18) {
-        return s->pending;
+    if (word == CLOCK_BASE + 0x18) {
+#ifdef LUMO_SX7A_488
+        arm_timer_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+#endif
+        return s->pending >> shift;
     }
     trace_access(s, reg, false, value);
     return value;
@@ -293,6 +334,7 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     uint32_t reg = IO_BASE + offset;
 #ifdef LUMO_SX7A_488
     sx7a_mixer_access(s, reg);
+    sx7a_i2c_access(s, reg);
 #endif
     unsigned cpu = current_cpu ? current_cpu->cpu_index : 5;
     value &= ~(uint64_t)sx7a_turing_access(&s->turing, sx7a_tls_page, reg, size, true, cpu);
@@ -329,9 +371,22 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
         value = dram_write(s, reg, value);
     }
     if (reg - CLOCK_BASE < 32) {
+#ifdef LUMO_SX7A_488
+        arm_timer_write(s, reg - CLOCK_BASE, value, size);
+#else
         timer_write(s, reg - CLOCK_BASE, value);
+#endif
     }
     value = i2c_write(s, reg, value);
+#ifdef LUMO_SX7A_488
+    /* Even a single nine-clock transfer can finish before the next
+     * mailbox poll. Never postpone an earlier mixer or bus deadline. */
+    uint32_t off = reg - I2C_BASE;
+    unsigned port = off >> 12;
+    if (port < I2C_PORTS && !(off & 4095) && s->i2c_due[port]) {
+        timer_mod_anticipate_ns(s->mailbox, s->i2c_due[port]);
+    }
+#endif
     /* Process the clear strobes before retaining the new control
      * bytes in the register file. */
     blend_write(s, reg, value);
@@ -340,6 +395,13 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     sx7a_overlay_write(s->video, s->registers, GATES_ARM, reg, size, value);
 #endif
     sx7_put(s->registers, reg, size, value);
+#ifdef LUMO_SX7A_488
+    if (tsp_write(&s->tsp, s->registers, s->ram, reg)) {
+        for (unsigned port = 0; port < TSP_PORTS; port++) {
+            qemu_set_irq(s->irq[TSP_DMA_IRQ + port], tsp_dma_pending(s->registers, port));
+        }
+    }
+#endif
     if (reg == BLIT_BASE + 0x24 && size == 4 && (value & 0x80000000u)) {
         uint32_t words[0xe4 / 4 + 1] = {0};
         for (unsigned i = 0x24 / 4; i < ARRAY_SIZE(words); i++) {
@@ -560,6 +622,7 @@ static void sx7_prepare(MachineState *ms, SX7 *s)
 
 #include "target/arm/cpu.h"
 #include "hw/misc/lumo-modes.h"
+#include "hw/misc/lumo-wakeup.h"
 
 static void sx7b_cpu_mode(ARMCPU *cpu, void *opaque)
 {
@@ -633,7 +696,8 @@ static void sx7_common(MachineState *ms, bool installer)
     sx7_ram(s, ms, 2, 0x80000000, 1536 * MiB, GiB);
 #endif
     /* The graphics profile supplies the backing offset for its bounded pool. */
-    s->pool = memory_region_get_ram_ptr(ms->ram) + SURFACE_OFFSET;
+    s->ram = memory_region_get_ram_ptr(ms->ram);
+    s->pool = s->ram + SURFACE_OFFSET;
 
     for (unsigned i = 0; i < n; ++i) {
         Object *cpu = object_new(ms->cpu_type);
@@ -653,11 +717,11 @@ static void sx7_common(MachineState *ms, bool installer)
     }
     for (unsigned i = 0; i < n; ++i) {
         DeviceState *cpu = DEVICE(qemu_get_cpu(i));
-        sysbus_connect_irq(cluster, i, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
         sysbus_connect_irq(cluster, i + n, qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
         sysbus_connect_irq(cluster, i + n * 2, qdev_get_gpio_in(cpu, ARM_CPU_VIRQ));
         sysbus_connect_irq(cluster, i + n * 3, qdev_get_gpio_in(cpu, ARM_CPU_VFIQ));
     }
+    wakeup_connect(cluster, n);
     sysbus_create_varargs("l2x0", PRIVATE_BASE + 0x2000, NULL);
 
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, tick, s);
@@ -679,7 +743,7 @@ static void sx7_common(MachineState *ms, bool installer)
     sx7_markers_load();
 #endif
 #ifdef LUMO_SX7A_488
-    sx7_lan_init(&s->ethernet, memory_region_get_ram_ptr(ms->ram), s->irq);
+    sx7_lan_init(&s->ethernet, s->ram, s->irq);
 #endif
     if (!installer) {
         s->controller.link = sx7_backend("/objects/sx7mcu", LINK_BYTES);

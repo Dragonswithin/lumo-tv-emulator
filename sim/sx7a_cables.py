@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""M60-D1 signal connectors. Only the host-side wire levels are writable."""
+"""The M60-D1's signal connectors: what is plugged in, and what the TV makes of it.
+
+`Cables` holds the cables and each HDMI port's picture and sound source and
+writes them to the sx7video file (hardware/lumo-connectors.h). They survive
+a power cycle of the board. `status` collects what the receivers, the
+controller and the converter report about them, without identity data. The
+host writes nothing but its own three selections. A report that a model is
+just changing is read again, up to READ_ATTEMPTS times, and then left out.
+"""
 
 from dataclasses import dataclass
 import os
@@ -32,6 +40,7 @@ AUDIO_REPORT = struct.Struct("<6IQ14s2xI")
 # SX7Link and SX7DdcReport. Only derived capabilities cross this link.
 CONTROLLER_DDC = 65656
 DDC_REPORT = struct.Struct("=16I")
+READ_ATTEMPTS = 4
 SENSE = 0x09c00360
 SELECT = 0x09c00376
 SWITCH = (2, 0, 1, 3)
@@ -69,14 +78,37 @@ def passive_plugs(wire):
             yield socket.name, socket.devices[device - 1] if device else None
 
 
+def _report(fd, layout, offset):
+    """Unpack a report that a device model writes between two equal tags.
+
+    Different tags mean that it is being written, so read again. The host
+    can stop the writer halfway, and the window must not wait for that.
+    A zero tag means that there is no report yet.
+    """
+    for _ in range(READ_ATTEMPTS):
+        raw = os.pread(fd, layout.size, offset)
+        if len(raw) != layout.size:
+            return None
+        report = layout.unpack(raw)
+        if report[0] == report[-1] and os.pread(fd, 4, offset) == raw[:4]:
+            return report if report[0] else None
+    return None
+
+
+def _edid_error(flags):
+    # First failed check, from lumo-edid.h. Earlier engines omit it.
+    if flags & 3 == 1:
+        return {1: "Base header", 2: "Extension layout", 3: "Base checksum",
+                4: "CTA checksum", 5: "CTA block length"}.get(flags >> 16)
+    return None
+
+
 def capabilities(fd, offset):
     """Read matching video and audio capabilities without identity data."""
-    raw = os.pread(fd, DDC_REPORT.size, offset)
-    if len(raw) != DDC_REPORT.size:
+    report = _report(fd, DDC_REPORT, offset)
+    if not report or not report[1] & 2:
         return None
-    start, flags, clock, pc, *maps, stereo, channels, speakers, end = DDC_REPORT.unpack(raw)
-    if not start or start != end or not flags & 2 or os.pread(fd, 4, offset) != raw[:4]:
-        return None
+    _, flags, clock, pc, *maps, stereo, channels, speakers, _ = report
     vic, y420 = (sum(word << (32 * i) for i, word in enumerate(group))
                  for group in (maps[:4], maps[4:]))
     return dict(clock=clock, pc=pc, vic=vic, y420=y420, scdc=bool(flags & 256),
@@ -107,12 +139,11 @@ def audio_read(video, key, mode):
     if not 0 <= port < 4 or not 1 <= mode <= len(PCM):
         return None
     source = signals.SOURCES[port].get(key & 0xffff)
-    raw = os.pread(video, AUDIO_REPORT.size, AUDIO_REPORT_OFFSET)
-    if not source or len(raw) != AUDIO_REPORT.size:
+    report = _report(video, AUDIO_REPORT, AUDIO_REPORT_OFFSET)
+    if not source or not report:
         return None
-    start, lock, selected, n, cts, status, frames, packet, end = AUDIO_REPORT.unpack(raw)
-    if (not start or start != end or lock != key or selected != mode
-            or os.pread(video, 4, AUDIO_REPORT_OFFSET) != raw[:4]):
+    _, lock, selected, n, cts, status, frames, packet, _ = report
+    if lock != key or selected != mode:
         return None
     rate, bits = PCM[mode - 1]
     r, depth = divmod(mode - 1, 3)
@@ -146,11 +177,10 @@ def converter_read(video, word, mode):
 def cadence(video, key):
     """Count vertical periods in the receiver's own clock domain."""
     offset = HDMI5_EDGES if key >> 16 == 5 else RX_EDGES
-    start, source, edges, ns, observed, posted, ack, end = EDGE_REPORT.unpack(
-        os.pread(video, EDGE_REPORT.size, offset))
-    if (not start or start != end or key != source or edges < 2 or not ns
-            or not 0 < observed <= edges or not ack <= posted <= observed
-            or os.pread(video, 4, offset) != start.to_bytes(4, "little")):
+    if not (report := _report(video, EDGE_REPORT, offset)):
+        return None
+    _, source, edges, ns, observed, posted, ack, _ = report
+    if key != source or edges < 2 or not ns or not 0 < observed <= edges or not ack <= posted <= observed:
         return None
     return dict(edges=edges, ns=ns, observed=observed, posted=posted, ack=ack,
                 hz=(edges - 1) * 1_000_000_000 / ns)
@@ -224,11 +254,26 @@ class Cables:
             profiles = [capabilities(link, CONTROLLER_DDC + i * DDC_REPORT.size)
                         if link is not None and lines & (0x100 << i) else None for i in SWITCH]
             profiles.append(capabilities(video, HDMI5_DDC) if flags & 2 else None)
+            # A missing capability copy alone says nothing about whether
+            # the controller rejected a table. Require DDC on, valid low
+            # and a stable rejection report from that same channel.
+            errors = [None] * 4 + [_edid_error(flags)]
+            if link is not None:
+                for port, i in enumerate(SWITCH):
+                    if lines & (0x10 << i) and not lines & (0x100 << i):
+                        if report := _report(link, DDC_REPORT, CONTROLLER_DDC + i * DDC_REPORT.size):
+                            errors[port] = _edid_error(report[1])
+            if any(errors):
+                result["edid_errors"] = errors
             result.update(
                 sense=[bool(switch & (1 << i)) for i in SWITCH],
                 hpd_request=[bool(requests & (1 << i)) if requests & (256 << i) else None for i in SWITCH],
                 hpd=[bool(lines & (1 << i)) for i in SWITCH],
                 ddc=[bool(lines & (16 << i)) for i in SWITCH],
+                # The receiver uses this bit alongside HPD and DDC. A
+                # concurrent capability copy can be unavailable even with
+                # the bit high, so do not infer it from the parsed profile.
+                edid_ready=[bool(lines & (256 << i)) for i in SWITCH],
                 profiles=profiles,
                 switch=SWITCH.index(selected) + 1 if selected in SWITCH else None,
                 converter_events=events)

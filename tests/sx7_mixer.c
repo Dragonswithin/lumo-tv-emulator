@@ -14,6 +14,7 @@ typedef struct {
     uint8_t registers[4 * 4096], video[0x7000];
     int64_t vblank;
     unsigned irq[160];
+    struct { struct TestLink { uint64_t clock_ticks; } *link; } controller;
 } SX7;
 static SX7 chip;
 static unsigned edges;
@@ -88,6 +89,109 @@ static void qemu_set_irq(unsigned irq, bool level)
 
 #include "../hardware/lumo-blend.h"
 
+#ifdef LUMO_SX7A_488
+static void first(unsigned event, unsigned phase, uint64_t ns, uint64_t ticks)
+{
+    uint32_t at = SX7A_STARTUP_AT(event);
+    assert(sx7_get(chip.video, at, 4) == SX7A_STARTUP_V1);
+    assert(sx7_get(chip.video, at + 4, 4) == phase);
+    assert(sx7_get(chip.video, at + 8, 4) == (uint32_t)ns);
+    assert(sx7_get(chip.video, at + 12, 4) == ns >> 32);
+    assert(sx7_get(chip.video, at + 16, 4) == (uint32_t)ticks);
+    assert(sx7_get(chip.video, at + 20, 4) == ticks >> 32);
+}
+
+static void startup(void)
+{
+    uint8_t *v = chip.video;
+    uint32_t mode = SX7A_SOURCE_ON | 16u; /* 1080p60 */
+    uint32_t main = 4u << 16 | mode, aux = 5u << 16 | mode;
+    uint64_t ns = 42500123456ull, ticks = 5980123456ull;
+    struct TestLink link = { ticks };
+    chip.controller.link = &link;
+    memset(v, 0, sizeof(chip.video));
+    sx7_put(v, 0, 4, 5);
+    sx7_put(v, 4, 4, 7); /* logo */
+    sx7a_startup_frame(&chip, 0, 8);
+    first(SX7A_FIRST_PRIMARY, 0, 0, ticks);
+    assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_OVERLAY), 4));
+
+    /* A stale lock, a different selected mode and an invalid port must
+     * never claim the first observation. HDMI 5 has no port prefix. */
+    sx7_put(v, SX7A_SOURCE(3), 4, mode);
+    sx7_put(v, SX7A_SOURCE(4), 4, mode + 1);
+    sx7_put(v, SX7A_RX_CLOCK, 4, main);
+    sx7_put(v, SX7A_HDMI5_CLOCK, 4, mode);
+    sx7_put(v, SX7A_CABLES, 4, 16);
+    sx7a_startup_frame(&chip, ns - 2, 12);
+    sx7_put(v, SX7A_CABLES, 4, 24);
+    sx7_put(v, SX7A_RX_CLOCK, 4, aux);
+    sx7_put(v, SX7A_HDMI5_CLOCK, 4, aux);
+    sx7a_startup_frame(&chip, ns - 1, 12);
+    for (unsigned i = SX7A_FIRST_LOCK; i < SX7A_FIRST_COUNT; ++i) {
+        assert(!sx7_get(v, SX7A_STARTUP_AT(i), 4));
+    }
+
+    sx7_put(v, SX7A_GIC_MIXER + 4 * MIX_DISABLES, 4, 1);
+    sx7_put(v, 4, 4, 9); /* full page */
+    sx7_put(v, SX7A_RX_CLOCK, 4, main);
+    sx7_put(v, SX7A_RX_READ, 4, main);
+    sx7_put(v, SX7A_SOURCE(4), 4, mode);
+    sx7_put(v, SX7A_HDMI5_CLOCK, 4, mode);
+    sx7_put(v, SX7A_HDMI5_READ, 4, mode + 1);
+    sx7_put(v, SX7A_FRC_SOURCE, 4, 6);
+    sx7_put(v, SX7A_FRC_ACTIVE, 4, main);
+    sx7a_startup_frame(&chip, ns, 12);
+    first(SX7A_FIRST_OVERLAY, 1, ns, ticks);
+    first(SX7A_FIRST_LOCK + 3, 1, ns, ticks);
+    first(SX7A_FIRST_READ + 3, 1, ns, ticks);
+    first(SX7A_FIRST_LOCK + 4, 1, ns, ticks);
+    assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_READ + 4), 4));
+    assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_ROUTE + 3), 4));
+    assert(!sx7_get(v, BLEND_FIRST_MS, 4) && sx7_get(v, BLEND_FIRST_MASK, 4) == 8);
+
+    link.clock_ticks++;
+    sx7_put(v, SX7A_GIC_MIXER + 4 * MIX_ENABLED, 4, 1);
+    sx7_put(v, SX7A_HDMI5_READ, 4, mode);
+    sx7_put(v, SX7A_FRC_ACTIVE, 4, aux);
+    sx7a_startup_frame(&chip, ns + 1, 12);
+    first(SX7A_FIRST_READ + 4, 2, ns + 1, ticks + 1);
+    first(SX7A_FIRST_ROUTE + 4, 2, ns + 1, ticks + 1);
+    sx7_put(v, SX7A_GIC_MIXER + 4 * MIX_DISABLES, 4, 2);
+    sx7_put(v, SX7A_GIC_MIXER + 4 * MIX_ENABLED, 4, 0);
+    sx7_put(v, SX7A_FRC_SOURCE, 4, 5);
+    sx7_put(v, SX7A_FRC_ACTIVE, 4, main);
+    sx7a_startup_frame(&chip, ns + 2, 12);
+    first(SX7A_FIRST_ROUTE + 3, 2, ns + 2, ticks + 1);
+    first(SX7A_FIRST_LOCK + 4, 1, ns, ticks);
+    first(SX7A_FIRST_PRIMARY, 0, 0, ticks);
+
+    /* The TV can publish a sink profile before any source is connected.
+     * HDMI 1 is channel 2. A valid bit and an enable on different
+     * channels are insufficient, as is a converter write alone. */
+    sx7_put(v, SX7A_CABLES, 4, 0);
+    sx7_put(v, SX7A_DDC_LINES, 4, 0x410);
+    sx7_put(v, SX7A_HDMI5_DISPLAY, 4, 1);
+    sx7a_startup_frame(&chip, ns + 3, 12);
+    for (unsigned i = 0; i < 5; ++i) {
+        assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_EDID + i), 4));
+    }
+    unsigned channels[] = {2, 0, 1, 3};
+    for (unsigned i = 0; i < 4; ++i) {
+        sx7_put(v, SX7A_DDC_LINES, 4, 0x110u << channels[i]);
+        sx7a_startup_frame(&chip, ns + 4 + i, 12);
+        first(SX7A_FIRST_EDID + i, 2, ns + 4 + i, ticks + 1);
+    }
+    sx7_put(v, SX7A_DDC_LINES, 4, 0xfff);
+    sx7_put(v, SX7A_HDMI5_DISPLAY, 4, 3);
+    sx7a_startup_frame(&chip, ns + 8, 12);
+    first(SX7A_FIRST_EDID + 4, 2, ns + 8, ticks + 1);
+    first(SX7A_FIRST_EDID, 2, ns + 4, ticks + 1);
+    assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_LOCK), 4));
+    chip.controller.link = NULL;
+}
+#endif
+
 int main(void)
 {
     uint8_t *r = chip.registers;
@@ -137,6 +241,7 @@ int main(void)
     assert(sx7_get(chip.video, BLEND_FIRST_MS, 4) == 16);
     assert(sx7_get(chip.video, BLEND_FIRST_MASK, 4) == 8);
     assert(sx7_get(chip.video, BLEND_MMIO, 4) == 1);
+    first(SX7A_FIRST_PRIMARY, 0, sx7_next_frame(0), 0);
     /* The registers are byte addressable. An unrelated lane in the
      * global word cannot trigger a transition. Repeated writes count
      * as accesses, never as multiple show requests. */
@@ -166,6 +271,7 @@ int main(void)
     gate_write(GATES_DISPLAY, 0x19541803, 1, 0);
     assert(sx7_get(chip.video, GATES_AV + 36, 4) == 1);
     assert(sx7_get(chip.video, GATES_DISPLAY + 28, 4) == 1);
+    startup();
 #endif
     return 0;
 }

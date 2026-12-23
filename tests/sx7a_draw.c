@@ -12,6 +12,7 @@
 #define WORK (FIRST + 2u * PAGE)
 #define IMAGE (WORK + PAGE)
 #define ATLAS (IMAGE + PAGE)
+#define FRAMES (SX7A_FRAMES_BASE / 16u)
 #define XY(x, y) (((uint32_t)(x) << 16) | (y))
 
 /* Compare the row walker with a byte map, including a narrow mask on
@@ -184,10 +185,11 @@ static void scale_test(uint8_t *pool, uint32_t *work, uint32_t *image)
     assert(blit(pool, r) && d[0] == 0xff012345);
     r[0xa8/4] = IMAGE;
     d[0] = 0xfe331100;
-    unsigned bad[][2] = {{0xa0, 0x40020000}, {0xa4, 0x70106001}, {0xa4, 0x70016002},
+    unsigned bad[][2] = {{0xa0, 0x40020000}, {0xa4, 0x70106001}, {0xa4, 0x70010fff},
                          {0xa8, WORK + 3 * 1920 / 4 + 1}, {0xa8, SURFACE_END / 16 - 1},
-                         {0xc0, 0x81001}, {0xc4, 0x1000000}, {0xc8, 0}, {0xcc, 1},
-                         {0x64, XY(7, 6)}, {0x24, 0xac000071}, {0x2c, 0x89192000}};
+                         {0xc0, 0x81001}, {0xc0, 0x80001}, {0xc0, 0x4001}, {0xc0, 0xc4001}, {0xc4, 0x1000000}, {0xc8, 0}, {0xcc, 1},
+                         {0x64, XY(7, 6)}, {0x24, 0xac000071}, {0x24, 0xa8100071},
+                         {0x2c, 0x89192000}, {0x2c, 0x89890400}};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
         uint32_t *reg = r + bad[i][0] / 4, old = *reg;
         *reg = bad[i][1];
@@ -234,14 +236,91 @@ static void scale_test(uint8_t *pool, uint32_t *work, uint32_t *image)
     assert(!work[315 * 1920 - 1] && !work[765 * 1920]);
 }
 
+/* The stock photo viewer in small. It clears a letterboxed thumbnail,
+ * scales the decoded picture into it and moves the result to a page in
+ * blocks. Both pictures sit in the video processor's frame memory. */
+static void photo(uint8_t *pool, uint32_t *work)
+{
+    enum { W = 40, H = 24, PITCH = 48, TW = 20, TH = 16, TP = 32 };
+    const uint32_t decoded = FRAMES + 0xa00000 / 16, bars = 0x80102030;
+    uint32_t *picture = rectangle(pool, decoded, PITCH, 0, W, H);
+    uint32_t *thumb = rectangle(pool, FRAMES, TP, 0, TW, TH);
+    assert((uint8_t *)thumb == pool && picture && !rectangle(pool, FRAMES, TP, XY(TP - 1, 0), 2, 1));
+    for (unsigned i = 0; i < PITCH * (H + 1); ++i) {
+        picture[i] = i % PITCH < W && i < PITCH * H ? i * 0x1c4d6e33u : 0xffffffff;
+    }
+    for (unsigned i = 0; i < TP * TH; ++i) {
+        thumb[i] = 0x55555555;
+    }
+    /* The fill keeps the clamp and scale flags of an earlier copy. */
+    uint32_t r[64] = {
+        [0x24/4] = 0xa4100052, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80805000,
+        [0x40/4] = XY(TW - 1, TH - 1), [0x64/4] = XY(TW - 1, TH - 1),
+        [0x68/4] = FRAMES, [0x6c/4] = TP, [0x70/4] = 0x84e4e400,
+        [0xa0/4] = 0x40000000, [0xa4/4] = XY(0x5000 | (W - 1), 0x4000 | (H - 1)),
+        [0xa8/4] = decoded, [0xac/4] = PITCH, [0xb0/4] = 0x80e4e400,
+        [0xc0/4] = 0x64000 | (H - 1), [0xe4/4] = bars,
+    };
+    assert(blit(pool, r));
+    /* An unblended scaled copy replaces alpha too. */
+    r[0x24/4] = 0xa4100051;
+    r[0x2c/4] = 0x80800000;
+    r[0x34/4] = r[0x38/4] = r[0x60/4] = XY(0, 2);
+    r[0x40/4] = XY(TW - 1, 11);
+    r[0x64/4] = XY(TW - 1, 13);
+    r[0xc4/4] = ((W - 1) << 16) / (TW - 1);
+    r[0xc8/4] = ((H - 1) << 16) / 11;
+    assert(blit(pool, r));
+    for (unsigned y = 0; y < TH; ++y) {
+        for (unsigned x = 0; x < TP; ++x) {
+            uint32_t expected = x < TW ? bars : 0x55555555;
+            if (x < TW && y >= 2 && y < 14) {
+                unsigned sx = x * r[0xc4/4], sy = (y - 2) * r[0xc8/4];
+                const uint32_t *a = picture + (sy >> 16) * PITCH + (sx >> 16);
+                expected = sx7a_filter(a, a + PITCH, 1, sx & 65535u, sy & 65535u);
+            }
+            assert(thumb[y * TP + x] == expected);
+        }
+    }
+    /* The transition copies 5 x 5 blocks to the same place on the page. */
+    memset(work, 0, SX7B_PAGE_BYTES);
+    uint32_t move[64] = {
+        [0x24/4] = 0xa0000051, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80800000,
+        [0x40/4] = XY(4, 4), [0x64/4] = XY(1919, 1079),
+        [0x68/4] = WORK, [0x6c/4] = 1920, [0x70/4] = 0x84e4e400,
+        [0xa8/4] = FRAMES, [0xac/4] = TP, [0xb0/4] = 0x80e4e400,
+    };
+    for (unsigned i = 0; i < 12; ++i) {
+        move[0x38/4] = move[0x3c/4] = XY(i % 4 * 5, i / 4 * 5);
+        assert(blit(pool, move));
+    }
+    for (unsigned y = 0; y < TH; ++y) {
+        for (unsigned x = 0; x < TP; ++x) {
+            assert(work[y * 1920 + x] == (x < TW && y < 15 ? thumb[y * TP + x] : 0));
+        }
+    }
+    /* Neither end of the frame memory may leak into its neighbours. */
+    const uint32_t first = thumb[0];
+    const uint32_t outside[] = {FRAMES - 1, SX7A_FRAMES_END / 16 - 1, SX7A_FRAMES_END / 16, FIRST - 1};
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(!rectangle(pool, outside[i], TP, 0, 5, 1));
+        move[0x68/4] = outside[i];
+        assert(!blit(pool, move));
+    }
+    assert(rectangle(pool, SX7A_FRAMES_END / 16 - 1, 4, 0, 4, 1));
+    assert(!rectangle(pool, FRAMES, 4097, 0, 4097, 1) && !rectangle(pool, FRAMES, 4096, 1, 1, 4096));
+    assert(rectangle(pool, FRAMES, 4096, 0, 4096, 4096) && thumb[0] == first);
+}
+
 int main(void)
 {
     row_intersections();
     over_rows();
     straight_rows();
     filter_rows();
-    uint8_t *pool = calloc(1, SURFACE_END - SURFACE_BASE + 4096);
+    uint8_t *pool = calloc(1, SURFACE_END - SURFACE_ORIGIN + 4096);
     assert(pool);
+    uint8_t *pages = pool + (SURFACE_BASE - SURFACE_ORIGIN);
     uint32_t *work = rectangle(pool, WORK, 1920, 0, 1920, 1080);
     uint32_t *image = rectangle(pool, IMAGE, 1920, 0, 1920, 1080);
     assert(work && image);
@@ -422,7 +501,7 @@ int main(void)
     r[0x64/4] = XY(1919, 1079);
 
     /* A8 coverage uses a byte pitch, including row padding. */
-    uint8_t *glyph = pool + (ATLAS - FIRST) * 16u + 736 + 33;
+    uint8_t *glyph = pages + (ATLAS - FIRST) * 16u + 736 + 33;
     glyph[1] = 128;
     glyph[2] = glyph[736] = 255;
     r[0x2c/4] = 0x89192000;
@@ -482,7 +561,7 @@ int main(void)
     r[0xac/4] = 1920;
     r[0xb0/4] = 0x80e4e400;
     assert(blit(pool, r));
-    uint32_t *display = (uint32_t *)pool + 5 * 1920 + 19;
+    uint32_t *display = (uint32_t *)pages + 5 * 1920 + 19;
     assert(!memcmp(display, line, 3 * sizeof(*line)) && !display[-1] && !display[3]);
 
     r[0x24/4] = 0xa8000071;
@@ -516,6 +595,7 @@ int main(void)
     memset(work, 0, SX7B_PAGE_BYTES);
     memset(image, 0, 192 * 108 * 4);
     scale_test(pool, work, image);
+    photo(pool, work);
     free(pool);
     return 0;
 }

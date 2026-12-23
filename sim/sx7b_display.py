@@ -25,7 +25,7 @@ FRCX_COVER = FRCX_COUNT + 28
 FRCX_SCREEN = FRCX_COUNT + 32 + 64 * 12
 FRCX_PALETTE = (None, None, "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff")
 FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blue"), strict=True))
-# Keep these in enum order from SX7Stage in lumo-raster.h.
+# Keep these in enum order from SX7Stage in lumo-draw.h.
 GPU_STAGES = ("MMU", "batch", "command", "state", "shader", "uniforms", "texture",
               "vertex", "topology", "render", "writeback")
 GPU_TOTALS = struct.Struct(f"<{8 + len(GPU_STAGES)}I")
@@ -47,8 +47,14 @@ def graphics_activity(video: int) -> dict:
                 blits=totals[-2], blit_rejections=totals[-1])
 
 
-def layer_status(primary: bytes | None, overlay: bytes | None) -> str:
-    """Describe a stable pair once per change. Transparent pages leave the input visible."""
+def layer_status(primary: bytes | None, overlay: bytes | None, *, direct=False) -> str:
+    """Name the layer that decides what a viewer sees, once per change.
+
+    An opaque black page hides everything below it. Transparent pages leave
+    the input visible. The converter adds the primary plane to the finished
+    main picture, which already contains the overlay. On the direct path
+    both share the main mixer and the overlay is on top.
+    """
     def black(pixels):
         # Only a complete opaque page can hide an entire layer below it.
         return (pixels is not None and len(pixels) == display.SIZE and
@@ -63,13 +69,20 @@ def layer_status(primary: bytes | None, overlay: bytes | None) -> str:
         alpha = pixels[3::4]
         return alpha.count(0) != len(alpha)
 
-    if black(overlay):
-        return "Black overlay"
+    if direct:
+        if black(overlay):
+            return "Black overlay"
+    elif black(primary):
+        return "Black primary"
+    elif black(overlay):
+        return "Black overlay"  # hides the input, not the graphics above it
+    elif visible(primary):
+        return "Primary graphics"
     if visible(overlay):
         return "Startup layer" if len(overlay) == STARTUP_BYTES else "Graphics overlay"
-    if black(primary):
+    if direct and black(primary):
         return "Black primary"
-    if visible(primary):
+    if direct and visible(primary):
         return "Primary graphics"
     if primary or overlay:
         return "Transparent graphics"
@@ -121,7 +134,8 @@ def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel
                         or address + display.SIZE > SX7A_LOGO_AREA):
                     return None
                 buffers = (address,) if secondary else (*SX7A_BUFFERS, address)
-            targets = ((1920, 1080),)
+            # The driver scales the overlay to the mixer's active picture.
+            targets = ((1920, 1080), PANEL_SIZE) if secondary else ((1920, 1080),)
         elif secondary:
             return None
         else:

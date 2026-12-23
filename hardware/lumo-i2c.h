@@ -2,10 +2,11 @@
 /* The four HiDTV I2C masters: control, address, FIFO data, status and
  * receive count registers, a nominal 100 kHz clock and one interrupt each.
  * Both graphics variants have a board-specific amplifier (lumo-amp.h).
- * The SX7A 488 adds a frame-rate converter (lumo-frcx.h) and an optional
- * ambient light sensor (lumo-light.h) on the same master. Each device
- * decides whether a command is acknowledged. No host bus is exposed.
- * Unattached addresses receive a NACK.
+ * The SX7A 488 adds a frame-rate converter (lumo-frcx.h), the HDMI 1
+ * retimer (lumo-retimer.h) and an optional ambient light sensor
+ * (lumo-light.h) on the same master. Each device decides whether a command
+ * is acknowledged. No host bus is exposed. Unattached addresses receive a
+ * NACK.
  *
  * Ports are numbered by register block from 0xf502b000. The stock driver
  * registers them in another order: ports 0 to 3 are its i2c-3, i2c-0,
@@ -26,6 +27,7 @@
 #endif
 
 #ifdef LUMO_SX7A_488
+#include "lumo-clock.h"
 #include "lumo-cadence.h"
 #include "lumo-video.h"
 
@@ -100,7 +102,7 @@ static void i2c_tick(SX7 *s, int64_t now)
     if (sx7_get(s->video, SX7A_HDMI5_STATUS, 4) != s->frcx.hdmi_status) {
         sx7_put(s->video, SX7A_HDMI5_STATUS, 4, s->frcx.hdmi_status);
     }
-    sx7a_video_tick(&s->frcx, s->video);
+    sx7a_video_tick(&s->frcx, s->video, s->registers);
 #endif
     for (unsigned i = 0; i < I2C_PORTS; i++) {
         if (s->i2c_due[i] && now >= s->i2c_due[i]) {
@@ -122,6 +124,12 @@ static void i2c_tick(SX7 *s, int64_t now)
                 i2c_status(s, i, ok ? done : I2C_DONE | I2C_NACK);
                 continue;
             }
+            if (i == RETIMER_PORT && s->retimer.command) {
+                uint8_t done = s->retimer.command == RETIMER_STOP ? I2C_ENDED : I2C_DONE;
+                bool ok = retimer_finish(&s->retimer);
+                i2c_status(s, i, ok ? done : I2C_DONE | I2C_NACK);
+                continue;
+            }
             if (i == FRCX_PORT && s->frcx.command) {
                 uint8_t done = s->frcx.command == FRCX_STOP ? I2C_ENDED : I2C_DONE;
                 bool ok = frcx_finish(&s->frcx, now);
@@ -138,6 +146,42 @@ static void i2c_tick(SX7 *s, int64_t now)
             i2c_status(s, i, I2C_DONE | I2C_NACK);
         }
     }
+}
+
+#ifdef LUMO_SX7A_488
+/* The guest can poll status or issue a new transfer before QEMU has
+ * dispatched the last completion. Finish it before the register access. */
+static inline void sx7a_i2c_access(SX7 *s, uint32_t reg)
+{
+    unsigned off = reg - I2C_BASE;
+    unsigned port = off >> 12;
+    if (port < I2C_PORTS && (off & 4095) < 48 && s->i2c_due[port]) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (now >= s->i2c_due[port]) {
+            i2c_tick(s, now);
+        }
+    }
+}
+
+static inline int64_t sx7a_i2c_deadline(const SX7 *s, int64_t now, int64_t wake)
+{
+    for (unsigned i = 0; i < I2C_PORTS; ++i) {
+        wake = sx7a_earlier(now, wake, s->i2c_due[i]);
+    }
+    return sx7a_earlier(now, wake, sx7a_receiver_deadline(&s->frcx.hdmi));
+}
+#endif
+
+/* Nine clocks at a nominal 100 kHz per address or data byte. */
+static int64_t i2c_complete_at(unsigned bytes)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t duration = INT64_C(90000) * (1 + bytes);
+#ifdef LUMO_SX7A_488
+    return sx7a_after_ns(now, duration);
+#else
+    return now + duration;
+#endif
 }
 
 static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
@@ -158,6 +202,16 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
                (sx7_get(s->registers, reg - 4, 1) >> 1) == LIGHT_ADDRESS &&
                light_present(sx7_get(s->video, LIGHT_INPUT, 4))) {
         light_push(&s->light, value);
+    }
+    if (index == RETIMER_PORT && (off & 4095) == 4) {
+        if (s->retimer.command) {
+            s->retimer.overrun = true;
+        } else {
+            retimer_release(&s->retimer);
+        }
+    } else if (index == RETIMER_PORT && (off & 4095) == 8 &&
+               (sx7_get(s->registers, reg - 4, 1) >> 1) == RETIMER_ADDRESS) {
+        retimer_push(&s->retimer, value);
     }
     if (index == FRCX_PORT && (off & 4095) == 4) {
         /* A new address byte empties the FIFO. Another device's address
@@ -222,6 +276,10 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
                 light_release(&s->light);
                 value &= ~LIGHT_COMMANDS;
             }
+            if (index == RETIMER_PORT) {
+                retimer_release(&s->retimer);
+                value &= ~RETIMER_COMMANDS;
+            }
             if (index == FRCX_PORT) {
                 frcx_release(&s->frcx);
                 value &= ~FRCX_COMMANDS;
@@ -243,7 +301,7 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
                 if (a->command == AMP_STOP || bytes > AMP_FIFO) {
                     bytes = 0;
                 }
-                s->i2c_due[index] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 90000 * (1 + bytes);
+                s->i2c_due[index] = i2c_complete_at(bytes);
             }
             value &= ~AMP_COMMANDS;
 #endif
@@ -262,9 +320,25 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
                 if (l->command == LIGHT_STOP || bytes > sizeof(l->tx)) {
                     bytes = 0;
                 }
-                s->i2c_due[index] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 90000 * (1 + bytes);
+                s->i2c_due[index] = i2c_complete_at(bytes);
             }
             value &= ~LIGHT_COMMANDS;
+        } else if (index == RETIMER_PORT && (value & RETIMER_COMMANDS) &&
+                   (sx7_get(s->registers, reg + 4, 1) >> 1) == RETIMER_ADDRESS) {
+            SX7Retimer *r = &s->retimer;
+            if (s->i2c_due[index]) {
+                r->overrun = true;
+            } else {
+                r->command = value & RETIMER_COMMANDS;
+                r->wire = sx7_get(s->registers, reg + 4, 1);
+                r->receive = sx7_get(s->registers, reg + 44, 1);
+                unsigned bytes = (r->wire & 1) ? r->receive : r->count;
+                if (r->command == RETIMER_STOP || bytes > sizeof(r->tx)) {
+                    bytes = 0;
+                }
+                s->i2c_due[index] = i2c_complete_at(bytes);
+            }
+            value &= ~RETIMER_COMMANDS;
         } else if (index == FRCX_PORT && (value & FRCX_COMMANDS) &&
                    (sx7_get(s->registers, reg + 4, 1) >> 1) == FRCX_ADDRESS) {
             SX7Frcx *f = &s->frcx;
@@ -278,7 +352,7 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
                 if (f->command == FRCX_STOP || bytes > FRCX_FIFO) {
                     bytes = 0;
                 }
-                s->i2c_due[index] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 90000 * (1 + bytes);
+                s->i2c_due[index] = i2c_complete_at(bytes);
             }
             value &= ~FRCX_COMMANDS;
 #endif
@@ -286,8 +360,7 @@ static uint32_t i2c_write(SX7 *s, uint32_t reg, uint32_t value)
 #ifdef LUMO_SX7A_488
             i2c_unattached(s, index, sx7_get(s->registers, reg + 4, 1));
 #endif
-            /* Nine clocks at a nominal 100 kHz, sampled on the next bus tick. */
-            s->i2c_due[index] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 90000;
+            s->i2c_due[index] = i2c_complete_at(0);
         }
         value &= ~I2C_GO;
         break;

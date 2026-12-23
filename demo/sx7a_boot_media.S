@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Independent MIPS display and AV tests. Each reports its startup
  * through shared low RAM. No device firmware is used.
+ *
+ * The host can stop either core between any two instructions. The timer
+ * tests therefore check that a new Compare value still lies ahead and that
+ * two clocks were read at the same moment, and repeat the step if not.
  */
 .set noreorder
 .set mips32r2
@@ -20,6 +24,21 @@
     addiu   $13, $13, 1
 .endm
 
+    /* Set Compare 0x30000 counts ahead, from Count in $10. A value that
+     * Count has already passed would match only after a full wrap, about
+     * 15 seconds later. Uses $11 and $12. */
+.macro arm_compare
+9:  mfc0    $10, $9
+    lui     $11, 3
+    addu    $11, $10, $11
+    mtc0    $11, $11
+    ehb
+    mfc0    $12, $9
+    subu    $12, $12, $11
+    bgez    $12, 9b
+    nop
+.endm
+
     /* General exception vector in this program, in the cached alias
      * of the display CPU entry page. Keep Cause.IV clear. */
     lui     $9, 0x8bc0
@@ -31,6 +50,21 @@
     lui     $18, 0xb9c0            /* HDMI receiver */
     lui     $19, 0xb990            /* input capture */
     lui     $20, 0xb948            /* display timer */
+#ifdef DEMO_MIXER
+    addiu   $9, $zero, -1
+    sw      $9, 0x100($17)
+    sw      $9, 0x104($17)
+    bal     compare_test
+    nop
+    addiu   $9, $zero, 1
+    mtc0    $9, $12
+    ehb
+    lui     $25, 0x8bc0
+    ori     $25, $25, 0x500        /* cached alias of wait_ready */
+    jalr    $25
+    sw      $9, 0x24c($8)          /* request work from ARM */
+    sw      $23, 0x250($8)
+#endif
     addiu   $9, $zero, 2
     sb      $9, 0x376($18)         /* HDMI 1 at startup */
     ori     $9, $zero, 0x8300
@@ -41,10 +75,30 @@
     sw      $9, 0x48($17)          /* timer input 18 */
     addiu   $9, $zero, -11
     sw      $9, 0x100($17)         /* unmask inputs 33 and 35 */
+#ifdef DEMO_MIXER
+    addiu   $9, $zero, 1
+    sw      $9, 0x6c($17)          /* processor A input 27 */
+    lui     $9, 0xf7fb
+#else
     lui     $9, 0xfffb
+#endif
     ori     $9, $9, 0xffff
     sw      $9, 0x104($17)
 
+#ifdef DEMO_MIXER
+    /* The capture handler uses the AVI code or measured PC totals. */
+    lui     $12, 0xb500
+    ori     $12, $12, 0xe800
+    addiu   $9, $zero, 98
+    sb      $9, 0x7b($12)
+    addiu   $9, $zero, 16
+    sb      $9, 0x92($12)
+    lui     $12, 0xb930
+    sw      $zero, 4($12)
+    addiu   $9, $zero, 0x900
+    sw      $9, 0x7f8($12)
+    move    $24, $zero             /* last programmed timing */
+#endif
     lui     $9, 0x0780
     ori     $9, $9, 1080
     sw      $9, 0x808($16)
@@ -59,9 +113,28 @@
     sync
     mtc0    $9, $12                /* exit reset, use EBase and enable interrupts */
     ehb
+#ifdef DEMO_MIXER
+    jalr    $25                    /* timer interrupts while waiting */
+    nop
+    sw      $23, 0x254($8)
+    mtc0    $9, $12
+    ehb
+#endif
     addiu   $9, $zero, 0x44
     sw      $9, 16($8)
 #else
+    /* Read Count and the free-running timer at one moment. Two reads of
+     * Count around the timer must be less than 47 us apart. Uses $13. */
+.macro read_clocks count, timer
+8:  mfc0    \count, $9
+    lw      \timer, 0x1004($17)
+    mfc0    $13, $9
+    subu    $13, $13, \count
+    srl     $13, $13, 14
+    bnez    $13, 8b
+    nop
+.endm
+
     /* Three test registers in the shared indirect bank. Request each
      * through a different port and check the ready bits around reads. */
     lui     $16, 0xb100
@@ -97,10 +170,29 @@
     lui     $17, 0xb001            /* AV interrupt controller */
     addiu   $9, $zero, -1
     sw      $9, 0x100($17)
-    addiu   $9, $zero, -19
-    sw      $9, 0x104($17)         /* unmask timer 1 and mailbox 4 */
+
+    bal     clock_test
+    nop
+
+    /* Leave a word in RAM above 1 GiB and in the second bank, through the
+     * two fixed windows, and read both back. */
+    lui     $10, 0x3000            /* bus 0x70000000, RAM at 1 GiB */
+    lui     $11, 0x4000            /* bus 0x80000000 */
+    ori     $12, $zero, 0x5231
+    ori     $13, $zero, 0x5232
+    sw      $12, 0x3c0($10)
+    sw      $13, 0x3c0($11)
+    sync
+    lw      $12, 0x3c0($10)
+    lw      $13, 0x3c0($11)
+    sw      $12, 0x2ac($8)
+    sw      $13, 0x2b0($8)
+
+    lui     $9, 0xefff
+    ori     $9, $9, 0xffef
+    sw      $9, 0x104($17)         /* unmask timer 28 and mailbox 4 */
     addiu   $9, $zero, 1
-    sw      $9, 4($17)
+    sw      $9, 0x70($17)
     sw      $9, 0x10($17)
     lui     $10, 0x001e
     ori     $10, $10, 0x8480
@@ -124,11 +216,52 @@
     andi    $10, $10, 1
     beqz    $10, panel
     nop
+#ifdef DEMO_MIXER
+    /* Input 18 is bit 2 in byte 2. Verify a narrow acknowledgment
+     * against the full pending word before falling back to status. */
+    lbu     $11, 0x126($17)
+    andi    $11, $11, 4
+    sb      $11, 0x126($17)
+    lw      $12, 0x124($17)
+    srl     $12, $12, 16
+    andi    $12, $12, 4
+    bnez    $12, 1f
+    nop
+    sw      $11, 0x244($8)
+    b       2f
+    nop
+1:
+#endif
     sw      $10, 0x18($20)
+2:
     lw      $11, 0x22c($8)
     addiu   $11, $11, 1
     sw      $11, 0x22c($8)
+#ifdef DEMO_MIXER
+    addiu   $12, $zero, 3
+    bne     $11, $12, panel
+    addiu   $12, $zero, 0x4952
+    sw      $12, 0x248($8)         /* third interrupt publishes work */
+#endif
 panel:
+#ifdef DEMO_MIXER
+    lw      $10, 0x124($17)
+    srl     $10, $10, 27
+    andi    $10, $10, 1
+    beqz    $10, 1f
+    lui     $12, 0xb930
+    lw      $11, 0x68($12)        /* processor A output, panel input */
+    sw      $11, 0x234($8)
+    lw      $11, 0x864($16)
+    sw      $11, 0x238($8)
+    lw      $11, 0x70($12)
+    sw      $11, 0x23c($8)
+    lw      $11, 0x870($16)
+    sw      $11, 0x240($8)
+    addiu   $11, $zero, 9
+    sw      $11, 0x7f4($12)
+1:
+#endif
     lw      $27, 0x120($17)
     andi    $10, $27, 10
     beqz    $10, finish            /* timer alone never sends a new packet */
@@ -141,8 +274,8 @@ panel:
     beqz    $10, capture
     nop
     sw      $26, 72($8)
-    lw      $11, 0x864($16)
-    sw      $11, 68($8)            /* 100 MHz panel timestamp */
+    lw      $11, 0x868($16)
+    sw      $11, 68($8)            /* 400 MHz panel timestamp */
     lui     $12, 0x0100
     ori     $12, $12, 1
     sw      $12, 0x134($16)        /* clear the sampled flag, preserve enable */
@@ -200,6 +333,9 @@ capture:
     andi    $10, $10, 0x83
     beqz    $10, done
     sll     $10, $10, 16
+    lui     $11, 0xb930
+    lw      $11, 0x64($11)
+    sw      $11, 0x230($8)        /* PROC A capture timestamp */
     sw      $10, 0xfcc($19)       /* clear only the flags observed */
     lbu     $10, 0x0f($18)
     andi    $10, $10, 10
@@ -215,6 +351,14 @@ capture:
     ori     $11, $zero, 0x82
     sb      $11, 0x112($18)
     sample  0x113, 100, 17        /* AVI InfoFrame */
+#ifdef DEMO_MIXER
+    lbu     $11, 107($8)           /* VIC */
+    lw      $12, 92($8)            /* no VIC on DMT, use both totals */
+    movz    $11, $12, $11
+    bne     $11, $24, raster
+    move    $24, $11
+raster_done:
+#endif
     andi    $11, $10, 8
     beqz    $11, publish
     nop
@@ -281,9 +425,167 @@ notify_av:
 finish:
     sync
     eret
+#ifdef DEMO_MIXER
+    .org 0x500
+wait_ready:
+    mfc0    $22, $12
+    addiu   $22, $22, -1           /* current Status with IE clear */
+    lui     $21, 0x8001
+    addiu   $21, $21, 0x248
+1:  lw      $23, 0($21)
+    nop
+    beqz    $23, 1b
+    nop
+    mtc0    $22, $12
+    ehb
+    sw      $zero, 0($21)
+    sync
+    jr      $31
+    nop
+
+compare_test:
+    /* Hold timer 18 pending at priority 2. Keep CPU interrupts off so
+     * we can inspect the external controller directly in Cause.RIPL. */
+    addiu   $9, $zero, 2
+    sw      $9, 0x48($17)
+    addiu   $9, $zero, 7
+    sw      $9, 0($17)             /* CP0 Compare on input 0 */
+    lui     $9, 0xfffb
+    ori     $9, $9, 0xfffe
+    sw      $9, 0x104($17)
+    addiu   $9, $zero, 10000
+    sw      $9, 0($20)
+    addiu   $9, $zero, 1
+    sw      $9, 8($20)
+1:  lw      $10, 0x18($20)
+    andi    $10, $10, 1
+    beqz    $10, 1b
+    nop
+    sw      $zero, 8($20)
+    mfc0    $11, $13
+    sw      $11, 0x270($8)
+
+    /* Check the next Compare expiry, then rearm it well in the
+     * future. No device read or polling delay between writing Compare
+     * and checking that RIPL immediately returned to priority 2. */
+    arm_compare
+2:  mfc0    $10, $9
+    mfc0    $11, $13
+    ext     $12, $11, 10, 6
+    xori    $12, $12, 7
+    bnez    $12, 2b
+    nop
+    sw      $11, 0x274($8)
+    lui     $12, 0x4000
+    addu    $10, $10, $12
+    mtc0    $10, $11
+    ehb
+    mfc0    $11, $13
+    sw      $11, 0x278($8)
+
+    /* A priority change affects the outstanding request as well. */
+    addiu   $10, $zero, 5
+    sw      $10, 0x48($17)
+    mfc0    $11, $13
+    sw      $11, 0x27c($8)
+    sw      $9, 0x18($20)
+    mfc0    $11, $13
+    sw      $11, 0x280($8)
+
+    /* Poll Cause without a Count read so the timer fires asynchronously.
+     * Sample the first nonzero priority. Both software interrupts must
+     * stay pending while RIPL changes between zero and all six bits. */
+    addiu   $9, $zero, 0x300
+    mtc0    $9, $13
+    ehb
+    addiu   $10, $zero, 63
+    sw      $10, 0($17)
+    addiu   $14, $zero, 16
+    move    $15, $zero
+3:  arm_compare
+4:  mfc0    $11, $13
+    andi    $12, $11, 0xfc00
+    beqz    $12, 4b
+    nop
+    andi    $12, $11, 0xff00
+    xori    $12, $12, 0xff00
+    lui     $11, 0x4000
+    addu    $10, $11, $10
+    mtc0    $10, $11
+    ehb
+    mfc0    $11, $13
+    andi    $11, $11, 0xff00
+    xori    $11, $11, 0x0300
+    or      $12, $12, $11
+    sltiu   $12, $12, 1
+    addu    $15, $15, $12
+    addiu   $14, $14, -1
+    bnez    $14, 3b
+    nop
+    sw      $15, 0x284($8)
+    mtc0    $zero, $13
+    ehb
+    addiu   $9, $zero, -1
+    sw      $9, 0x104($17)
+    sw      $zero, 0($17)
+    sync
+    jr      $31
+    nop
+
+    /* Fixed 2200 and 2208 column outputs. The two raster totals
+     * use lines minus one. Only film doubles the frame rate. */
+raster:
+    lui     $12, 0xb930
+    sw      $zero, 4($12)
+    addiu   $11, $24, -32
+    beqz    $11, film
+    move    $15, $zero
+    /* The four captured bytes are H then V, high byte first. */
+    lui     $11, 0x7402
+    ori     $11, $11, 0x2004       /* 1056 x 628 */
+    beq     $11, $24, svga
+    lui     $11, 0x2603
+    ori     $11, $11, 0x4005       /* 1344 x 806 */
+    beq     $11, $24, xga
+    addiu   $11, $24, -1
+    sltiu   $11, $11, 3
+    bnez    $11, sd480
+    addiu   $11, $24, -17
+    sltiu   $11, $11, 2
+    beqz    $11, raster_done       /* shared clock for the other tests */
+    nop
+    lui     $13, 2726              /* 576p50 */
+    b       totals
+    lui     $14, 1344
+svga:
+    lui     $13, 2260              /* 800 x 600, DMT 09 */
+    b       totals
+    lui     $14, 1114
+xga:
+    lui     $13, 2272              /* 1024 x 768, DMT 10 */
+    b       totals
+    lui     $14, 1120
+sd480:
+    lui     $13, 2274              /* 640 or 720 x 480 at 59.94 */
+    b       totals
+    lui     $14, 1121
+film:
+    lui     $15, 1
+    lui     $13, 5681              /* 1080p24 */
+    lui     $14, 1400
+totals:
+    ori     $13, $13, 2199
+    ori     $14, $14, 2207
+    sw      $13, 8($12)
+    sw      $15, 0x814($16)
+    sw      $14, 0x808($16)
+    addiu   $11, $zero, 1
+    b       raster_done
+    sw      $11, 4($12)
+#endif
 #else
     .org 0x180
-    /* The AV core synthesizes a diagnostic, not the silent HDMI input.
+    /* The AV core synthesizes a diagnostic. It does not record HDMI.
      * Keep a 10 ms loop in shared RAM until the format changes. */
     mfc0    $26, $13
     lw      $11, 0x1018($17)
@@ -374,6 +676,42 @@ acknowledge:
 finish:
     sync
     eret
+
+clock_test:
+    /* CP0 Compare is input 1. Time one expiry with Count and with the
+     * free-running 200 MHz timer, then rearm it. Interrupts are still
+     * off, so Cause.RIPL shows the controller's output. */
+    addiu   $9, $zero, 6
+    sw      $9, 4($17)
+    addiu   $9, $zero, -3
+    sw      $9, 0x104($17)
+7:  read_clocks $10, $14
+    lui     $11, 0x30
+    addu    $11, $10, $11
+    mtc0    $11, $11
+    ehb
+    mfc0    $12, $9
+    subu    $12, $12, $11
+    bgez    $12, 7b                /* already passed, as in arm_compare */
+    nop
+1:  mfc0    $11, $13
+    andi    $12, $11, 0xfc00
+    beqz    $12, 1b
+    nop
+    read_clocks $12, $15
+    sw      $11, 0x288($8)
+    lui     $11, 0x4000
+    addu    $11, $12, $11
+    mtc0    $11, $11
+    ehb
+    mfc0    $11, $13
+    sw      $11, 0x28c($8)
+    subu    $12, $12, $10
+    sw      $12, 0x290($8)
+    subu    $14, $14, $15          /* this timer counts down */
+    sw      $14, 0x294($8)
+    jr      $31
+    nop
     .org 0x400
     .incbin "pcm.table"
 #endif

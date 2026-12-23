@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Compare HDMI 1 and 5 submissions and track the stock secondary plane controls."""
+"""Follow the ARM's graphics mixer through the host's copy of its registers.
+
+`Visibility` captures the guest's two graphics planes and tells an overlay
+that the guest has hidden from one that it never enabled. `History` writes a
+line for the event list when the planes over HDMI 1 or 5 settle in a new
+state, with what changed since the last state of that port. `controls` and
+`gate_activity` supply the board monitor. Reads never reach a guest
+register. A sample taken while the guest changes something is dropped.
+sim/desktop.py owns one `History` per board.
+"""
 
 import os
 import struct
@@ -11,6 +20,8 @@ from . import sx7_display, sx7a_cables as cables, sx7b_display as planes
 OVERLAY = sx7_display.PLANE + 0x800
 BLENDER = sx7_display.PLANE + 0x1800
 OUTSIDE_ALPHA = 0x09560034
+POST_BLEND = 0x09a0015c
+SECOND_BLEND = 0x09560270
 GATE_REPORT = 0x6a00
 GATE_WORDS = struct.Struct("<4s9I")
 GATE_WRITERS = ("ARM", "Display", "AV")
@@ -47,6 +58,9 @@ class Plane(NamedTuple):
     inside: bool
     outside: bool | None
     opacity: int | None
+    color_key: bool = False
+    local_key_bit: bool = False
+    post_alpha: bool | None = None
 
     @property
     def alpha(self):
@@ -57,6 +71,13 @@ class Plane(NamedTuple):
     @property
     def override(self):
         return "off" if self.opacity is None else str(self.opacity)
+
+    @property
+    def key_request(self):
+        # Keep the external request and local bit separate. Both can be
+        # clear before the guest has programmed any key.
+        source = "Post key" if self.source == 2 else "Color key"
+        return f"{source:<14}{int(self.color_key)} · local bit {int(self.local_key_bit)}"
 
 
 class Controls(NamedTuple):
@@ -77,16 +98,27 @@ def _controls(bus, mixer, overlay):
     direct = planes.direct_path(bus)
     primary = _read(bus, sx7_display.PLANE if direct else planes.SX7A_OSD, 0x68)
     outside = int.from_bytes(_read(bus, OUTSIDE_ALPHA, 4), "little")
+    post = _read(bus, POST_BLEND, 1)[0]
 
     def decode(index, data):
         # SetOSDAlphaBlendingMode indexes the outside enable by the source
         # selector, not by plane ID. ID 2 can also use an independent blender.
         source = (data[0x2c] >> 1) & 3
         external = None if index == 2 else bool(outside & (1 << (12 + source)))
+        # The group 215 display module is loaded with post_blend=1.
+        # prolx_get_colorkey indexes by source, whereas the independent
+        # alpha enable in SetOSDAlphaBlendingMode uses the plane ID.
+        if source < 2:
+            key = outside & (1 << (24 if source == 0 else 30))
+        elif source == 2:
+            key = post & 2
+        else:
+            key = _read(bus, SECOND_BLEND, 1)[0] & 8
         # prolx_set_flashopaque leaves the old byte in place on disable.
         opacity = data[0x64] if data[0x37] & 2 else None
         return Plane(bool(mixer[3] & (1 << index)), bool(data[0x40] & 4),
-                     source, bool(data[0x29] & 4), external, opacity)
+                     source, bool(data[0x29] & 4), external, opacity, bool(key),
+                     bool(data[0x2c] & 1), bool(post & 4) if index == 2 else None)
 
     return Controls(direct, decode(0 if direct else 2, primary), decode(1, overlay))
 
@@ -96,10 +128,21 @@ def controls(bus):
     return _controls(bus, _read(bus, BLENDER, 4), _read(bus, OVERLAY, 0x68))
 
 
+class Gates(NamedTuple):
+    global_on: bool
+    local_on: bool
+    direct: bool
+    primary_global: bool
+    primary_local: bool
+
+
 def gates(board):
-    """488 driver show_plane(1): global bit 25 and local control bit 2."""
-    return (bool(_read(board.bus, BLENDER, 4)[3] & 2),
-            bool(_read(board.bus, OVERLAY + 0x40, 4)[0] & 4), planes.direct_path(board.bus))
+    """Profile 488 prolx_is_plane_open reads bits 25 and 26 of the same word."""
+    enabled = _read(board.bus, BLENDER, 4)[3]
+    direct = planes.direct_path(board.bus)
+    return Gates(bool(enabled & 2), bool(_read(board.bus, OVERLAY + 0x40, 4)[0] & 4),
+                 direct, bool(enabled & 4),
+                 not direct and bool(_read(board.bus, planes.SX7A_OSD + 0x40, 4)[0] & 4))
 
 
 class Visibility:
@@ -107,6 +150,7 @@ class Visibility:
 
     def __init__(self):
         self.enabled_seen = False
+        self.hidden = False
         self.waiting = None
 
     def capture(self, board, previous):
@@ -119,12 +163,19 @@ class Visibility:
             return None
         # Leave the startup logo and direct path alone. The two show writes
         # can straddle a poll. Only suppress a surface when both bits agree.
-        if before[2] or not layers[1] or len(layers[1]) != sx7_display.SIZE:
+        if before.direct or not layers[1] or len(layers[1]) != sx7_display.SIZE:
             self.enabled_seen = False
+            self.hidden = False
             return layers, False
-        if all(before[:2]):
+        if before.global_on and before.local_on:
             self.enabled_seen = True
-        return layers, self.enabled_seen and not any(before[:2])
+        # A converter primary can be open before the first full secondary
+        # page is submitted. Bit 26 in that same status word, the local
+        # enable and a valid latched primary distinguish this from reset.
+        # Never decide visibility from the contents of either surface.
+        primary_open = layers[0] is not None and before.primary_global and before.primary_local
+        self.hidden = (self.enabled_seen or primary_open) and not before.global_on and not before.local_on
+        return layers, self.hidden
 
 
 class Sample(NamedTuple):
@@ -222,7 +273,7 @@ class History:
         elif control.global_on:
             gate = "on"
         else:
-            gate = "off" if self.visibility.enabled_seen else "unknown"
+            gate = "off" if self.visibility.hidden else "unknown"
         entry = (before.picture, primary_kind, kind, before.mixer, before.controls, gate)
         if entry == self.reported:
             return

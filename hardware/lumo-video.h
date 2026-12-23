@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Observe the input the guest routed to the converter. A test source
- * must be sampled by the firmware and selected under a clear cover.
+ * must be sampled by the firmware and selected under a clear cover. The
+ * main path carries decoded video instead of HDMI while its capture block
+ * (lumo-feed.h) selects the decoder.
  * The monitor is host-only, outside emulated physical memory. When the
  * host sets a socket's motion bit, the converter advances the target
  * once per picture counted from the selected receiver's vertical edges. */
 #ifndef LUMO_VIDEO_H
 #define LUMO_VIDEO_H
+
+#include "lumo-feed.h"
 
 static inline uint32_t sx7a_routed_source(SX7Frcx *f, uint8_t *video)
 {
@@ -103,9 +107,14 @@ static void sx7a_publish_pattern(SX7Frcx *f, uint8_t *video, uint32_t key)
     __atomic_store_n(mem + 2, f->publication, __ATOMIC_RELEASE);
 }
 
-static void sx7a_video_tick(SX7Frcx *f, uint8_t *video)
+static void sx7a_video_tick(SX7Frcx *f, uint8_t *video, uint8_t *bus)
 {
     uint32_t key = sx7a_routed_source(f, video);
+    /* A locked cable stays accepted behind decoded video. The guest can
+     * select it again without another cover. */
+    if (f->route == 5 && sx7a_feed_selected(bus)) {
+        key = 0;
+    }
     if (sx7_get(video, SX7A_FRC_SOURCE, 4) != f->route) {
         sx7_put(video, SX7A_FRC_SOURCE, 4, f->route);
     }

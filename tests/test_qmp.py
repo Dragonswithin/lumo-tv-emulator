@@ -88,6 +88,12 @@ class StorageTest(unittest.TestCase):
         self.assertIn("Write errors   2", lines)
         self.assertIn("USB 1  sample · 7 reads", lines)
         self.assertIn("USB 2  Disconnected", lines)
+        self.assertNotIn("Host read time", "\n".join(lines))
+        rows[-1]["stats"].update(rd_total_time_ns=5_325_000_000, wr_total_time_ns=6_500_000)
+        data = dict(card_io=qmp.CardIO.sample(rows), usb_reads=())
+        lines = board_monitor.describe("storage", data, ())
+        self.assertIn("Host read time 5.325 s", lines)
+        self.assertIn("Host write time 0.006 s", lines)
 
     def test_no_sample_and_older_engine_without_accounting(self):
         for card, state in ((None, "Waiting for card counters"),

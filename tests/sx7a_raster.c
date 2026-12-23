@@ -1,13 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Synthetic vertex inputs and tile memory. No firmware or panel needed. */
+/* Synthetic Mali-400 batches for the specialized renderer in
+ * hardware/lumo-raster.h and the parts it draws with: vertex programs and
+ * element streams, the pairing of geometry and pixel jobs, texture formats
+ * and mip levels, blending, depth and stencil, and the shader expressions
+ * that hardware/lumo-fragment.h decodes. Page tables, command lists and
+ * shaders live in a small RAM of the test. No firmware or panel needed. */
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define LUMO_SX7B_DRAW 1
 #define LUMO_SX7A_488 1
-#include "../hardware/lumo-raster.h"
+#include "../hardware/lumo-commands.h"
+#include "../hardware/lumo-writeback.h"
 
 enum { ROOT = 4096, TABLE = 8192, TEX = 12288 };
 static uint32_t ram[24576 / 4];
@@ -33,14 +40,11 @@ static bool write_word(void *opaque, uint32_t p, uint32_t color, unsigned count)
     return true;
 }
 
-static unsigned span_count;
-
 static bool write_span(void *opaque, uint32_t p, const uint32_t *src, unsigned count)
 {
     assert(opaque == ram && p >= TEX && p + count * 4 <= sizeof(ram));
     assert(!(p & 3) && count && count <= TILE_PIXELS && (p & 4095) + 4 * count <= 4096);
     memcpy(ram + p / 4, src, 4 * count);
-    ++span_count;
     return true;
 }
 
@@ -102,6 +106,9 @@ static void vertex(void)
     set(op, 69, 1, 1);
     assert(!sx7_vertex(&program, attributes, varying));
     set(op, 69, 1, 0);
+    set(op, 71, 3, 5);                                  /* no such unit */
+    assert(!sx7_vertex(&program, attributes, varying));
+    set(op, 71, 3, 0);
     program.rows = 0;
     assert(!sx7_vertex(&program, attributes, varying));
     assert(sx7_half(0x3c00) == 1 && sx7_half(0xc000) == -2);
@@ -232,6 +239,45 @@ static void quad(void)
     }
     assert(render(0xff0000ff));
     assert(pass.pixels[127] == 0xff80007f);
+}
+
+/* The write-back unit needs to know which tiles a draw can reach: the
+ * bounds of each triangle within the scissor, unless it is culled. */
+static void touched_tiles(void)
+{
+    pass = (SX7Pass){.width = 60, .height = 40, .directory = ROOT, .remaining = 12};
+    memset(pass.touched, 1, 13);
+    raster.count = 3;
+    for (unsigned n = 0; n < 3; ++n) {
+        SX7Draw *d = &raster.draws[n];
+        *d = (SX7Draw){.fragment = SX7_FS_SOLID, .indices = {0, 1, 2, 0, 2, 3}, .clip = {0, 0, 60, 40},
+            .cull = n == 2 ? 3 : 0};
+        for (unsigned i = 0; i < 4; ++i) {
+            d->vertices[i].position = (SX7Vec){{i == 1 || i == 2 ? 32 : 17, i >= 2 ? 16 : 1, 0, 1}};
+        }
+    }
+    SX7Draw *d = &raster.draws[1];                      /* one large triangle */
+    d->clip = (SX7Scissor){40, 20, 50, 33};
+    memcpy(d->indices, (const uint16_t[]){0, 1, 2, 0, 0, 0}, sizeof(d->indices));
+    d->vertices[0].position = (SX7Vec){{-90, -90, 0, 1}};
+    d->vertices[1].position = (SX7Vec){{300, -90, 0, 1}};
+    d->vertices[2].position = (SX7Vec){{300, 300, 0, 1}};
+    raster.draws[2].vertices[0].position.c[0] = 0;      /* culled */
+    assert(render(0));
+    /* The grid has twelve tiles. The byte behind it stays. */
+    const uint8_t expected[13] = {0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1};
+    assert(!memcmp(pass.touched, expected, sizeof(expected)));
+    /* Triangles beyond each side of the scissor reach nothing. */
+    static const float places[4][2] = {{2, 20}, {48, 20}, {24, 2}, {24, 36}};
+    raster.count = 4;
+    for (unsigned n = 0; n < 4; ++n) {
+        d = &raster.draws[n];
+        *d = (SX7Draw){.fragment = SX7_FS_SOLID, .indices = {0, 1, 2}, .clip = {20, 16, 40, 30}};
+        for (unsigned i = 0; i < 3; ++i) {
+            d->vertices[i].position = (SX7Vec){{places[n][0] + 4 * (i == 1), places[n][1] + 4 * (i == 2), 0, 1}};
+        }
+    }
+    assert(render(0) && !memchr(pass.touched, 1, 12));
 }
 
 static void compare_triangles(void)
@@ -1259,11 +1305,11 @@ static void mipmaps(bool tiled)
     set(desc, 44, 8, 0);
     set(desc, 52, 8, 160);
     set(desc, 86, 13, 1024);
-    for (unsigned i = 0; i < SX7_LEVELS; ++i) {
+    for (unsigned i = 0; i < SX7_LEVEL_ADDRESSES; ++i) {
         mip_address(desc, i, 0x14000000 + 0x406080u * i);
     }
     assert(sx7_texture(&mem, ROOT, TEX, &d->texture));
-    for (unsigned i = 1; i < SX7_LEVELS; ++i) {
+    for (unsigned i = 1; i < SX7_LEVEL_ADDRESSES; ++i) {
         assert(d->texture.mip[i - 1] == 0x14000000 + 0x406080u * i);
     }
     set(desc, 52, 8, 161);
@@ -1281,6 +1327,7 @@ static void element_stream(void)
     ram[TABLE / 4 + 3] = 0x5000 | 7;
     ram[TABLE / 4 + 4] = TEX | 7;
     uint16_t *out = raster.elements;
+    const SX7Ranges three = {{{0, 3, 0}}, 1, 3}, four = {{{0, 4, 0}}, 1, 4};
     for (unsigned bytes = 1; bytes <= 4; bytes *= 2) {
         unsigned start = bytes == 1 ? 40 : bytes == 2 ? 256 : 0x123456;
         uint32_t values[] = {start + 1, start, start + 3, start + 2};
@@ -1288,22 +1335,35 @@ static void element_stream(void)
             unsigned offset = j ? TEX + bytes * (j - 1) : 0x6000 - bytes;
             memcpy((uint8_t *)ram + offset, values + j, bytes);
         }
-        assert(sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, 4, out));
+        assert(sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, &four, out));
         for (unsigned j = 0; j < 4; ++j) {
             assert(out[j] == values[j] - start);
         }
-        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start + 1, 4, 4, out));
-        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, 3, out));
+        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start + 1, 4, &four, out));
+        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, &three, out));
         ram[TABLE / 4 + 4] = TEX | 1; /* second page lacks read permission */
-        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, 4, out));
+        assert(!sx7_elements(&mem, ROOT, 0x4000 - bytes, bytes, start, 4, &four, out));
         ram[TABLE / 4 + 4] = TEX | 7;
     }
-    assert(!sx7_elements(&mem, ROOT, 0x3fff, 2, 0, 4, 4, out));
-    assert(!sx7_elements(&mem, ROOT, 0x3ffe, 4, 0, 4, 4, out));
-    assert(!sx7_elements(&mem, ROOT, 0xfffffffc, 4, 0, 4, 4, out));
-    assert(!sx7_elements(&mem, ROOT, 0, 0, 0, 4, 3, out));
-    assert(!sx7_elements(&mem, ROOT, 0, 0, 0, SX7_ELEMENT_LIMIT + 1, 4, out));
-    assert(!sx7_elements(&mem, ROOT, 0, 0, 0, 3, SX7_VERTEX_LIMIT + 1, out));
+    assert(!sx7_elements(&mem, ROOT, 0x3fff, 2, 0, 4, &four, out));
+    assert(!sx7_elements(&mem, ROOT, 0x3ffe, 4, 0, 4, &four, out));
+    assert(!sx7_elements(&mem, ROOT, 0xfffffffc, 4, 0, 4, &four, out));
+    assert(!sx7_elements(&mem, ROOT, 0, 0, 0, 4, &three, out));
+    assert(!sx7_elements(&mem, ROOT, 0, 0, 0, SX7_ELEMENT_LIMIT + 1, &four, out));
+
+    /* Three ranges with gaps. An index finds its place in any order. Its
+     * neighbors on both sides of a range have no vertex. */
+    const SX7Ranges split = {{{0, 2, 0}, {10, 1, 2}, {300, 3, 3}}, 3, 6};
+    const uint16_t order[] = {402, 100, 110, 400, 101, 401};
+    const uint16_t want[] = {5, 0, 2, 3, 1, 4};
+    memcpy(ram + TEX / 4, order, sizeof(order));
+    assert(sx7_elements(&mem, ROOT, 0x4000, 2, 100, 6, &split, out));
+    assert(!memcmp(out, want, sizeof(want)));
+    const uint16_t gaps[] = {99, 102, 109, 111, 399, 403, 65535};
+    for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+        ram[TEX / 4] = gaps[i];
+        assert(!sx7_elements(&mem, ROOT, 0x4000, 2, 100, 1, &split, out));
+    }
 }
 
 /* Compare every triangle in the packed draw stream with its original
@@ -1439,6 +1499,24 @@ static void draw_pass(void)
     set(fs, 105, 4, 15);
     set(fs, 111, 5, 31);
     check_square(gp, pp, TARGET, false);
+    /* The stock driver can emit render state and a setup for a draw it
+     * abandons, render state first, before the setup of the real draw.
+     * Abandoned or unused state must not change the result. */
+    enum { ABANDONED = TEX + 2560 };
+    const uint32_t abandoned[] = {
+        512, 0x1000010b, 0, 0x1000010c, 0, 0x10000109, 1, 0x30000000, LISTS, 0x28000001,
+        0, 0x10000107, 0x41800000, 0x10000108, 0, 0x10000105, 0x41800000, 0x10000106,
+        STATE, 0x80000000 | (POS >> 4), 512, 0x1000010b, 0, 0x1000010a, INDICES, 0x10000101,
+        POS, 0x10000100, 0x2600, 0x1000010b, STATE, 0x80000000 | (POS >> 4),
+        (11u << 15) | 2, 0x70000001 | (12 << 13), POS, 0x10000100,
+        INDICES, 0x10000101, 0x06000000, 0x00240000, 512, 0x1000010b, 0, 0x50000000
+    };
+    memcpy(ram + ABANDONED / 4, abandoned, sizeof(abandoned));
+    uint32_t again[] = {VS, VS + sizeof(vs), ABANDONED, ABANDONED + sizeof(abandoned), LIST, LIST + 512};
+    check_square(again, pp, TARGET, false);
+    /* A draw that uses the unknown setup value still fails. */
+    ram[ABANDONED / 4 + 28] = 512;
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, again));
     uint32_t *cmd = ram + PLBU / 4;
     /* The PP writes a second, tiled Z24/S8 surface. An overlapping
      * destination must fail before either surface changes. */
@@ -1552,8 +1630,8 @@ static void draw_pass(void)
     ram[JUMP / 4] = VS;
     assert(sx7_primitives(&mem, &pass, &raster, ROOT, gp));
     gp[0] = VS;
-    set(fs, 111, 5, 0);
-    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp));
+    set(fs, 111, 5, 24); /* not an accumulator operation */
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp) && raster.stage == SX7_STAGE_SHADER);
     set(fs, 111, 5, 31);
     ram[INDICES / 4] = 4;
     assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp));
@@ -1615,169 +1693,6 @@ static void interpolated_edges(void)
     }
 }
 
-static void packed_tiles(void)
-{
-    /* Each source row can start at a different alignment. Reconstruct
-     * texel indices from individual bits, independent of the spread table. */
-    uint32_t src[32 * 16 + 4], dst[TILE_PIXELS + 5];
-    for (unsigned i = 0; i < sizeof(src) / sizeof(*src); ++i) {
-        src[i] = i * 977277u + 0x39020f61;
-    }
-    for (unsigned stride = 16; stride <= 32; ++stride) {
-        for (unsigned off = 1; off <= 4; ++off) {
-            for (unsigned swap = 0; swap <= 1; ++swap) {
-                memset(dst, 0x74, sizeof(dst));
-                sx7_pack_tile(dst + off, src + off, stride, swap);
-                assert(dst[off - 1] == 0x74747474 && dst[off + TILE_PIXELS] == 0x74747474);
-                for (unsigned y = 0; y < 16; ++y) {
-                    for (unsigned x = 0; x < 16; ++x) {
-                        unsigned j = 0;
-                        for (unsigned bit = 0; bit < 4; ++bit) {
-                            j |= (((x ^ y) >> bit) & 1u) << (2 * bit);
-                            j |= ((y >> bit) & 1u) << (2 * bit + 1);
-                        }
-                        uint32_t p = src[off + y * stride + x];
-                        assert(dst[off + j] == (swap ? sx7_swap_rb(p) : p));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* Put the first row across a page boundary, with the physical pages in
- * reverse order. Check all padding and the unused corners of edge tiles. */
-static void writeback(bool tiled, bool clear)
-{
-    enum { W = 19, H = 17, OUT = 0x4ff4, PAD = 0x44444444 };
-    uint32_t pp[256] = {[0] = TEX, [6] = 0xff010203, [7] = 0xff010203,
-        [8] = 0xff010203, [9] = 0xff010203, [10] = W - 1, [11] = H - 1, [64] = 2,
-        [65] = OUT, [66] = 3, [68] = tiled ? 2 : 0, [69] = tiled ? 2 : 12, [70] = 4};
-    memset(ram, 0, sizeof(ram));
-    memset(ram + 0x4000 / 4, 0x44, 8192);
-    ram[ROOT / 4] = TABLE | 1;
-    ram[TABLE / 4 + 3] = TEX | 3;
-    ram[TABLE / 4 + 4] = 0x5005;
-    ram[TABLE / 4 + 5] = 0x4003;
-    pass = (SX7Pass){.directory = ROOT, .width = W, .height = H, .columns = 2, .rows = 2,
-        .stride = 2, .blocks = 4, .remaining = 4, .pixels = clear ? NULL : raster.pixels};
-    for (unsigned i = 0; i < W * H; ++i) {
-        raster.pixels[i] = 0x80000000u | i;
-    }
-    uint32_t expected[2048];
-    memset(expected, 0x44, sizeof(expected));
-    span_count = 0;
-    for (unsigned i = 0; i < 4; ++i) {
-        uint32_t *cmd = ram + TEX / 4;
-        pass.lists[i] = 0x10000 + 32 * i;
-        cmd[1] = 0xb8000000 | ((i / 2) << 8) | (i % 2);
-        cmd[2] = 0xe0000002 | (pass.lists[i] >> 3);
-        cmd[3] = 0xb0000000;
-        cmd[5] = 0xbc000000;
-        if (!i) {
-            assert(!clear_tiles(&mem, &pass, ROOT, pp));
-            assert(ram[0x5ff4 / 4] == PAD && !span_count);
-            ram[TABLE / 4 + 5] = 0x4005;
-            pp[69] = UINT32_MAX;
-            assert(!clear_tiles(&mem, &pass, ROOT, pp));
-            pp[69] = tiled ? 2 : 9;
-            if (!tiled) {
-                assert(!clear_tiles(&mem, &pass, ROOT, pp));
-                pp[69] = 12;
-            }
-        } else {
-            pp[68] = tiled ? 0 : 2;
-            pp[69] = tiled ? 12 : 2;
-            assert(!clear_tiles(&mem, &pass, ROOT, pp));
-            pp[68] = tiled ? 2 : 0;
-            pp[69] = tiled ? 2 : 12;
-        }
-        assert(clear_tiles(&mem, &pass, ROOT, pp));
-        assert(pass.remaining == 3 - i);
-        for (unsigned y = 0; y < H; ++y) {
-            for (unsigned x = 0; x < W; ++x) {
-                if (y / 16 * 2 + x / 16 != i) {
-                    continue;
-                }
-                unsigned k = tiled ? i * 256 + sx7_texel(x, y) : 24 * y + x;
-                unsigned p = ((OUT + k * 4) ^ 4096) - 0x4000;
-                expected[p / 4] = clear ? 0xff030201 : sx7_swap_rb(raster.pixels[y * W + x]);
-            }
-        }
-        assert(!memcmp(expected, ram + 0x4000 / 4, sizeof(expected)));
-    }
-    assert(span_count == (clear ? 0 : tiled ? 2 : 35));
-}
-
-static unsigned target_missing, target_requests;
-
-static uint32_t *target_page(void *opaque, uint32_t address)
-{
-    assert(opaque == ram && (address == 0x4000 || address == 0x5000));
-    ++target_requests;
-    return address == target_missing ? NULL : ram + address / 4;
-}
-
-static void linear_pages(void)
-{
-    enum { W = 35, H = 17, OUT = 0x4fc0, PITCH = 192 };
-    uint32_t pp[256] = {[0] = TEX, [10] = W - 1, [11] = H - 1,
-        [64] = 2, [65] = OUT, [66] = 3, [69] = PITCH / 8};
-    uint32_t expected[2048];
-    SX7Memory direct = mem;
-    direct.target = target_page;
-    ram[ROOT / 4] = TABLE | 1;
-    ram[TABLE / 4 + 3] = TEX | 3;
-    ram[TABLE / 4 + 4] = 0x5005;
-    for (unsigned i = 0; i < W * H; ++i) {
-        raster.pixels[i] = i * 381737u + 77;
-    }
-    for (unsigned swap = 0; swap < 2; ++swap) {
-        pass = (SX7Pass){.directory = ROOT, .width = W, .height = H, .columns = 3, .rows = 2,
-            .stride = 3, .blocks = 6, .remaining = 6, .pixels = raster.pixels};
-        pp[70] = 4 * swap;
-        memset(expected, 0x35, sizeof(expected));
-        memcpy(ram + 0x4000 / 4, expected, sizeof(expected));
-        for (unsigned core = 0; core < 2; ++core) {
-            uint32_t *p = ram + TEX / 4;
-            for (unsigned i = core; i < 6; i += 2) {
-                pass.lists[i] = 0x10000 + 32 * i;
-                *p++ = 0;
-                *p++ = 0xb8000000 | ((i / 3) << 8) | (i % 3);
-                *p++ = 0xe0000002 | (pass.lists[i] >> 3);
-                *p++ = 0xb0000000;
-            }
-            *p++ = 0;
-            *p = 0xbc000000;
-            /* Reject a read-only last page or a missing physical
-             * mapping before any earlier page can be changed. Repeat
-             * for each PP to exclude stale translations. */
-            ram[TABLE / 4 + 5] = 0x4003;
-            target_requests = 0;
-            assert(!clear_tiles(&direct, &pass, ROOT, pp));
-            assert(target_requests == 1);
-            ram[TABLE / 4 + 5] = 0x4005;
-            target_missing = 0x4000;
-            assert(!clear_tiles(&direct, &pass, ROOT, pp));
-            assert(!memcmp(expected, ram + 0x4000 / 4, sizeof(expected)));
-            target_missing = span_count = 0;
-            assert(clear_tiles(&direct, &pass, ROOT, pp));
-            assert(target_requests == 5 && pass.remaining == (1 - core) * 3);
-            for (unsigned y = 0; y < H; ++y) {
-                for (unsigned x = 0; x < W; ++x) {
-                    if ((3 * (y / 16) + x / 16) % 2 == core) {
-                        unsigned physical = (OUT + y * PITCH + 4 * x) ^ 4096;
-                        uint32_t v = raster.pixels[y * W + x];
-                        expected[(physical - 0x4000) / 4] = swap ? sx7_swap_rb(v) : v;
-                    }
-                }
-            }
-            assert(!memcmp(expected, ram + 0x4000 / 4, sizeof(expected)));
-            assert(span_count == (core ? 1u : 16u)); /* Only the short right edge. */
-        }
-    }
-}
-
 static void overlapping_jobs(void)
 {
     static SX7Batch queue[SX7_PENDING];
@@ -1789,14 +1704,24 @@ static void overlapping_jobs(void)
     ram[TEX / 4 + 1] = 0xb8000001;
     for (unsigned i = 0; i < SX7_PENDING; ++i) {
         ram[(TEX + 256) / 4] = 0x4000 + i * 1024;
+        assert(sx7_batch_room(queue));
         SX7Batch *batch = sx7_batch(&mem, queue, ROOT, gp, false);
         assert(batch == &queue[i]);
         SX7Pass *p = &batch->pass;
+        batch->order = 10 + i;
         p->directory = ROOT;
         p->rows = 1;
         p->columns = p->blocks = p->stride = p->remaining = 2;
         p->lists[0] = ram[(TEX + 256) / 4];
         p->lists[1] = p->lists[0] + 512;
+    }
+    assert(!sx7_batch_room(queue));
+    /* The block table is in the first buffer of the primitive list. The
+     * list itself can end in another one at a lower address. */
+    const uint32_t ends[] = {TEX + 168, TEX + 160, TEX + 128, 8};
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t moved[] = {0, 0, TEX + 128, ends[i]};
+        assert(sx7_batch(&mem, queue, ROOT, moved, false) == (i == 0 || i == 3 ? &queue[SX7_PENDING - 1] : NULL));
     }
     ram[(TEX + 256) / 4] = 0x8000;
     assert(!sx7_batch(&mem, queue, ROOT, gp, false));
@@ -1812,14 +1737,26 @@ static void overlapping_jobs(void)
     ram[TEX / 4 + 1] = 0xb8000002;
     assert(!sx7_batch(&mem, queue, ROOT, pp, true));
     ram[TEX / 4 + 1] = 0xb8000001;
+    /* If an abandoned pass used the same memory, the newer one counts. */
     queue[0].pass.lists[1] = queue[SX7_PENDING - 1].pass.lists[1];
-    assert(!sx7_batch(&mem, queue, ROOT, pp, true));
+    assert(sx7_batch(&mem, queue, ROOT, pp, true) == &queue[SX7_PENDING - 1]);
+    queue[0].order = 20;
+    assert(sx7_batch(&mem, queue, ROOT, pp, true) == queue);
     queue[1].pass.remaining = 0;
-    assert(sx7_batch(&mem, queue, ROOT, gp, false) == &queue[1]);
+    assert(sx7_batch_room(queue) && sx7_batch(&mem, queue, ROOT, gp, false) == &queue[1]);
     ram[(TEX + 256) / 4] = queue[2].pass.lists[0];
     assert(sx7_batch(&mem, queue, ROOT, gp, false) == &queue[2]);
+    /* An application that ended during a frame leaves a part of it. */
     queue[2].pass.remaining = 1;
-    assert(!sx7_batch(&mem, queue, ROOT, gp, false));
+    assert(sx7_batch(&mem, queue, ROOT, gp, false) == &queue[2]);
+    /* Another application can use the same addresses. */
+    queue[2].pass.directory = TABLE;
+    assert(sx7_batch(&mem, queue, ROOT, gp, false) == &queue[1]);
+    queue[1].pass.remaining = 2;
+    sx7_batch_forget(queue);
+    for (unsigned i = 0; i < SX7_PENDING; ++i) {
+        assert(!queue[i].pass.remaining == (i == 1));
+    }
 }
 
 #include "sx7a_fragments.h"
@@ -1851,15 +1788,11 @@ int main(void)
     topology();
     draw_pass();
     interpolated_edges();
-    packed_tiles();
-    writeback(false, false);
-    writeback(true, false);
-    writeback(false, true);
-    writeback(true, true);
-    linear_pages();
     overlapping_jobs();
+    touched_tiles();
     pp_arithmetic();
     pp_chain();
+    pp_branch();
     pp_sampling();
     for (SX7Fragment type = SX7_FS_SOLID; type < SX7_FS_PROGRAM; type++) {
         pp_equivalence(type);

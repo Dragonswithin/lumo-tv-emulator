@@ -64,7 +64,8 @@ static void pace_controller(SX7Link *link, uint64_t ticks)
     /* A deliberately paused setup screen must not accumulate a long
      * catch-up run when the main processors resume. Only this host clock
      * origin moves. No instructions, simulated ticks or IR edges elapse. */
-    if (__atomic_load_n(&link->hold_clock, __ATOMIC_ACQUIRE)) {
+    bool held = __atomic_load_n(&link->hold_clock, __ATOMIC_ACQUIRE);
+    if (held) {
         const struct timespec interval = {0, 10000000};
         __atomic_store_n(&link->clock_held, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&link->hold_clock, __ATOMIC_ACQUIRE)) {
@@ -78,9 +79,14 @@ static void pace_controller(SX7Link *link, uint64_t ticks)
         uint64_t resumed = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
         origin += resumed - stamp;
         stamp = resumed;
+    }
+    uint64_t due = origin + sx7a_controller_ns(ticks, divisor);
+    uint64_t previous = due + __atomic_load_n(&link->sync.lost, __ATOMIC_RELAXED);
+    uint64_t deadline = sx7a_pace_deadline(&link->sync, stamp, due, divisor);
+    SX7C52Power::pace(link, stamp, previous, divisor);
+    if (held) {
         __atomic_store_n(&link->clock_held, 0u, __ATOMIC_RELEASE);
     }
-    uint64_t deadline = origin + sx7a_controller_ns(ticks, divisor);
     if (stamp < deadline) {
         now.tv_sec = deadline / 1000000000;
         now.tv_nsec = deadline % 1000000000;
@@ -156,6 +162,7 @@ static void controller_cycle(cl_51core *cpu)
     /* The mailbox exports the low 32 bits. A long interactive session
      * must not clear XRAM when that observational counter wraps. */
     static uint64_t count;
+    static uint32_t instructions;
 #else
     static uint32_t count;
 #endif
@@ -177,6 +184,11 @@ static void controller_cycle(cl_51core *cpu)
     }
     count++;
 #ifdef LUMO_SX7A_488
+    /* In IDLE one hook call represents a peripheral cycle. Keep the
+     * batching counters moving without reporting a CPU instruction. */
+    if (cpu->state == stGO) {
+        ++instructions;
+    }
     static uint8_t *port = open_panel_port();
     const SX7C52Pins &io = sx7a_pins(cpu);
     if (count == 1 || !(count & 1023)) {
@@ -229,8 +241,8 @@ static void controller_cycle(cl_51core *cpu)
 #endif
         }
 #ifdef LUMO_SX7A_488
-        if (sx7a_watchdog_request(control ^ pins, packet)) {
-            power.record(link, SX7C52Power::WATCHDOG, cpu->ticks->get_ticks());
+        if (sx7a_watchdog_command(control ^ pins, packet)) {
+            power.record(link, SX7C52Power::WATCHDOG, cpu->ticks->get_ticks(), packet[5]);
         }
 #endif
         pins = control;
@@ -274,7 +286,11 @@ static void controller_cycle(cl_51core *cpu)
         if (rising & 0x80) {
             __atomic_add_fetch(&link->interrupts, 1, __ATOMIC_RELEASE);
         }
+#ifdef LUMO_SX7A_488
+        __atomic_store_n(&link->instructions, instructions, __ATOMIC_RELEASE);
+#else
         __atomic_store_n(&link->instructions, count, __ATOMIC_RELEASE);
+#endif
     }
 }
 #endif

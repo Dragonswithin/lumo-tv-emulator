@@ -4,9 +4,10 @@
  * Each virtual adapter gets its own /24: Ethernet 10.0.2.0, Wi-Fi 10.0.3.0
  * (selected by assigning `subnet`). The router is .2, the resolver .3 and
  * the single DHCP lease .15. outbound() accepts only ARP, DHCP from the
- * guest to the router, DNS to the resolver and TCP/UDP to public IPv4
- * addresses; every other frame is dropped before it reaches libslirp.
- * tests/sx7a_network.c checks this policy without opening sockets.
+ * guest to the router, DNS to the resolver, ping requests to those two and
+ * TCP, UDP and ping requests to public IPv4 addresses. Every other frame is
+ * dropped before it reaches libslirp.
+ * tests/sx7a_router.c checks this policy without opening sockets.
  */
 #ifndef LUMO_ROUTER_POLICY_H
 #define LUMO_ROUTER_POLICY_H
@@ -39,7 +40,7 @@ static bool public_address(uint32_t a)
         && (a & 0xfffe0000) != 0xc6120000 && a >> 8 != 0xc63364 && a >> 8 != 0xcb0071;
 }
 
-static bool outbound(const SX7Packet *frame)
+static inline bool outbound(const SX7Packet *frame)
 {
     const uint8_t *ip = frame->bytes + 14;
     if (frame->size < 42 || frame->size > SX7_MTU) {
@@ -51,15 +52,20 @@ static bool outbound(const SX7Packet *frame)
     }
     if (be16(frame->bytes + 12) != 0x0800 || ip[0] != 0x45
             || be16(ip + 2) > frame->size - 14 || be16(ip + 2) < 28
-            || (be16(ip + 6) & 0x3fff) || (ip[9] != 6 && ip[9] != 17)) {
+            || (be16(ip + 6) & 0x3fff) || (ip[9] != 1 && ip[9] != 6 && ip[9] != 17)) {
         return false;
     }
     unsigned length = be16(ip + 2) - 20;
+    uint32_t src = be32(ip + 12), dst = be32(ip + 16);
+    if (ip[9] == 1) {
+        /* Echo requests. The stock TV's connection test pings a time server. */
+        return ip[20] == 8 && !ip[21] && src == GUEST
+            && (dst == ROUTER || dst == RESOLVER || public_address(dst));
+    }
     if (ip[9] == 17 ? be16(ip + 24) != length :
             (length < 20 || ip[32] >> 4 < 5 || (ip[32] >> 4) * 4u > length)) {
         return false;
     }
-    uint32_t src = be32(ip + 12), dst = be32(ip + 16);
     uint16_t port = be16(ip + 22);
     if ((dst == 0xffffffff || dst == ROUTER) && ip[9] == 17
             && port == 67 && be16(ip + 20) == 68) {

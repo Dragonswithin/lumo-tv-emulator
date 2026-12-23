@@ -19,18 +19,6 @@
 #define PANEL_ENABLE 0x19a00130u
 #define PANEL_TIMING 0x19a00808u
 
-typedef struct {
-    uint8_t *registers, *video;
-    int64_t frame;
-    SX7Capture capture;
-} SX7Media;
-
-static uint32_t sx7_panel_flags(uint8_t *regs)
-{
-    (void)regs;
-    return 0;
-}
-
 static uint32_t sx7_get(uint8_t *cells, uint32_t addr, unsigned size)
 {
     uint32_t word = 0;
@@ -41,6 +29,21 @@ static uint32_t sx7_get(uint8_t *cells, uint32_t addr, unsigned size)
 static void sx7_put(uint8_t *cells, uint32_t addr, unsigned size, uint32_t word)
 {
     memcpy(cells + (addr & 0xfffffff), &word, size);
+}
+
+#include "../hardware/lumo-feed.h"
+
+typedef struct {
+    uint8_t *registers, *video;
+    SX7Scan panel, processor;
+    SX7Capture capture;
+    SX7Feed feed;
+} SX7Media;
+
+static uint32_t sx7_panel_flags(uint8_t *regs)
+{
+    (void)regs;
+    return 0;
 }
 
 #include "../hardware/lumo-panel.h"
@@ -330,5 +333,5 @@ void bench_tick(Bench *b, int64_t now, unsigned port, unsigned level, unsigned m
     if (!f->accepted) {
         ++f->blank_requests;
     }
-    sx7a_video_tick(f, video);
+    sx7a_video_tick(f, video, m->registers);
 }

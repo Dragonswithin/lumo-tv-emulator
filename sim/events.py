@@ -1,7 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Summarize observable board changes without recording the guest console or IR keys."""
 
-from . import sx7a_cables as cables, sx7b_display as planes
+from . import sx7_controller, sx7a_cables as cables, sx7b_display as planes
+
+
+def timestamp(board):
+    """Time of observation. The C52 can lag the scaled host session clock."""
+    if board.driver:
+        return f"{board.elapsed_ns / 1e9:.1f}s"
+    ticks = sx7_controller.clock_ticks(board.link)
+    return f"C52 {ticks / sx7_controller.CLOCK_HZ:.3f}s" if ticks else "Start"
 
 
 class Changes:
@@ -12,6 +20,7 @@ class Changes:
         self.missing = set()
         self.controller = None
         self.counts = (0, 0, 0)
+        self.last_boot = None
 
     def controller_events(self, link, data):
         """Count transitions even when a stop and release fit between UI polls."""
@@ -26,6 +35,8 @@ class Changes:
             message = f"Main board · stops +{delta[0]} · releases +{delta[1]}"
             if delta[0] and (trace := data.get("power_trace")) and trace.signal:
                 message += f" · last stop · {trace.edge}"
+                if delta[0] == 1 and trace.startup_reset:
+                    message += " · before 25 s request · see Startup timing → Last boot"
             messages.append(message)
         if delta[2]:
             messages.append(f"Watchdog request · +{delta[2]} · total {now[2]}")
@@ -46,6 +57,14 @@ class Changes:
     def sample(self, board, data):
         messages = []
         current = {}
+        if not board.driver and self.last_boot is not board.last_boot:
+            # Even an entire reset between polls must re-arm the first
+            # flip, card access and receiver reports. Cables and the
+            # standby processor survive a main board restart.
+            self.last_boot = board.last_boot
+            self.previous = {k: v for k, v in self.previous.items()
+                             if k in ("mcu", "standby", "blank", "light") or isinstance(k, tuple)}
+            self.missing.clear()
 
         def observe(key, value, on, off=None):
             current[key] = value
@@ -67,6 +86,8 @@ class Changes:
                 self.missing.clear()
             messages.extend(self.controller_events(board.link, data))
             timing = data["timing"]
+            if raster := timing.raster:
+                observe("raster", raster, f"Display timing · {raster.active} · total {raster.total}")
             observe("mixer", bool(timing.boundaries), "Mixer clock active")
             observe("panel", bool(timing.panel.boundaries), "Panel clock active")
             panel = data["panel"]

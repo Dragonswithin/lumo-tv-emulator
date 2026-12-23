@@ -15,12 +15,15 @@ static void sx7a_ddc_sample(RAM *ram, SX7Link *link, unsigned p0, unsigned p1, b
     unsigned hpd = ((p1 >> 3) & 1) | ((p0 & 7) << 1);
     unsigned enable = ram->get(0xfb04) & 15;
     unsigned old = __atomic_load_n(&link->hdmi, __ATOMIC_RELAXED);
-    unsigned changed = enable ^ ((old >> 4) & 15);
     unsigned valid = (old >> 8) & enable;
-    if (changed || refresh) {
+    /* Firmware can finish a table after enabling its DDC bank. Retry
+     * only incomplete banks at the pin polling interval. Periodically
+     * recheck valid ones too in case a live table was replaced. */
+    unsigned sample = (enable ^ ((old >> 4) & 15)) | (refresh ? enable : enable & ~valid);
+    if (sample) {
         for (unsigned i = 0; i < 4; ++i) {
             unsigned mask = 1u << i;
-            if (!(changed & mask) && !(refresh && (enable & mask))) {
+            if (!(sample & mask)) {
                 continue;
             }
             SX7Edid caps = {};

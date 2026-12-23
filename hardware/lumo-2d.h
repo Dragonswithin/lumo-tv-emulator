@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Bounded SX7 2D hardware for the linear ARGB operations seen during boot.
- * The guest reserves this pool for graphics. Base addresses use 16-byte units
- * and strides are in pixels. Blend factors are provisional, not a color reference. */
+/* Bounded SX7 2D hardware for the linear ARGB operations of the stock software.
+ * blit() checks and runs one command from its registers. A command that the
+ * model does not know returns false and draws nothing.
+ *
+ * The guest reserves the SURFACE range for graphics. On SX7A the engine also
+ * reaches the AV processor's frame memory, where the stock photo viewer keeps
+ * its pictures. The pool argument maps guest memory from SURFACE_ORIGIN to
+ * SURFACE_END. Base addresses use 16-byte units and strides are in pixels.
+ * Blend factors are provisional, not a color reference. */
 #ifndef LUMO_2D_H
 #define LUMO_2D_H
 
@@ -17,36 +23,52 @@
 #ifdef LUMO_SX7A_488
 #define SURFACE_BASE 0x25700000u
 #define SURFACE_MIB 226u
+/* VFB1 in the stock memory map. It holds no scanout page. */
+#define SX7A_FRAMES_BASE 0x12300000u
+#define SX7A_FRAMES_END 0x1f100000u
+#define SURFACE_ORIGIN SX7A_FRAMES_BASE
 #else
 #define SURFACE_BASE 0x1f500000u
 #define SURFACE_MIB 224u
+#define SURFACE_ORIGIN SURFACE_BASE
 #endif
 #define SX7B_PAGE_BYTES (1920u * 1080u * 4u)
 /* The last page holds the display CPU and Linux driver's shared startup messages. */
 #define SURFACE_END (SURFACE_BASE + SURFACE_MIB * 1024u * 1024u - 4096u)
-#define SURFACE_OFFSET SURFACE_BASE
+#define SURFACE_OFFSET SURFACE_ORIGIN
 #else
 #define SURFACE_BASE 0xa6700000u
 #define SURFACE_END  0xb0600000u
+#define SURFACE_ORIGIN SURFACE_BASE
 #define SURFACE_OFFSET (1536 * MiB + (SURFACE_BASE - 0x80000000u))
 #endif
 #define BLIT_BASE 0xf6001000u
+/* Command bits for the source 1 clamp window and scaler. */
+#define SX7A_2D_CLAMP 0x04000000u
+#define SX7A_2D_SCALE 0x00100000u
 
 static uint32_t *rectangle(uint8_t *pool, uint32_t address, uint32_t pitch, uint32_t origin,
                            uint32_t width, uint32_t height)
 {
     uint32_t x = origin >> 16, y = origin & 0xffff;
     uint64_t base = (uint64_t)address << 4;
-    if (base < SURFACE_BASE || base >= SURFACE_END || !pitch || pitch > 4096 ||
-        !width || width > 2048 || !height || height > 1200 || x + width > pitch || y + height > 4096) {
+    if (!pitch || pitch > 4096 || !width || !height || x + width > pitch || y + height > 4096) {
         return NULL;
     }
-    uint64_t pos = (base - SURFACE_BASE) + ((uint64_t)y * pitch + x) * 4;
-    uint64_t end = pos + ((uint64_t)(height - 1) * pitch + width) * 4;
+    uint64_t start = base + ((uint64_t)y * pitch + x) * 4;
+    uint64_t end = start + ((uint64_t)(height - 1) * pitch + width) * 4;
+#ifdef LUMO_SX7A_488
+    if (base >= SX7A_FRAMES_BASE && base < SX7A_FRAMES_END) {
+        return end > SX7A_FRAMES_END ? NULL : (uint32_t *)(pool + (start - SURFACE_ORIGIN));
+    }
+#endif
+    if (base < SURFACE_BASE || end > SURFACE_END || width > 2048 || height > 1200) {
+        return NULL;
+    }
 #ifdef LUMO_SX7B_DRAW
     uint64_t page = base - SURFACE_BASE;
     if (page < 2u * SX7B_PAGE_BYTES) {
-        if ((page && page != SX7B_PAGE_BYTES) || pitch != 1920 || end > page + SX7B_PAGE_BYTES) {
+        if ((page && page != SX7B_PAGE_BYTES) || pitch != 1920 || end > base + SX7B_PAGE_BYTES) {
             return NULL;
         }
     } else {
@@ -67,10 +89,7 @@ static uint32_t *rectangle(uint8_t *pool, uint32_t address, uint32_t pitch, uint
         }
     }
 #endif
-    if (end > SURFACE_END - SURFACE_BASE) {
-        return NULL;
-    }
-    return (uint32_t *)(pool + pos);
+    return (uint32_t *)(pool + (start - SURFACE_ORIGIN));
 }
 
 /* Compare two validated rectangles in bytes. Only walk the sorted row
@@ -373,12 +392,13 @@ static void sx7a_filter_row(uint32_t *dst, const uint32_t *top, const uint32_t *
 
 /* A padded image can supply an interior crop. Check its full stride through
  * the last sampled row. A scaled draw indexes from the allocation origin,
- * while an unscaled draw needs a pointer to the crop's first pixel. */
+ * while an unscaled draw needs a pointer to the crop's first pixel. Frame
+ * memory below the graphics pool only needs the bounds of the crop. */
 static const uint32_t *sx7a_image(uint8_t *pool, const uint32_t *r, unsigned origin,
                                   unsigned w, unsigned h)
 {
     unsigned sp = r[0xac / 4], address = r[0xa8 / 4];
-    if (sp == 1920) {
+    if (sp == 1920 || address < SURFACE_BASE >> 4) {
         return rectangle(pool, address, sp, origin, w, h);
     }
     unsigned sx = origin >> 16, sy = origin & 0xffff;
@@ -389,16 +409,22 @@ static const uint32_t *sx7a_image(uint8_t *pool, const uint32_t *r, unsigned ori
     return src ? src + sy * sp + sx : NULL;
 }
 
+/* The driver sets the clamp window to the source rectangle, clamped to its
+ * edge. It adds log2 of the source size in bits 31-28 and 15-12 of the
+ * second word, which only wrapping needs. The scale word holds the source
+ * height less one, the filter enable in bit 14 and log2 of the ratio plus
+ * seven from bit 16. The guest also loads four filter taps for each of 128
+ * phases. Reductions use the same bilinear samples as enlargements here. */
 static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigned w, unsigned h,
-                       unsigned opacity)
+                       unsigned opacity, bool blend)
 {
     uint32_t lo = r[0xa0 / 4], hi = r[0xa4 / 4], flags = r[0xc0 / 4];
     unsigned x0 = (lo >> 16) & 4095u, y0 = lo & 4095u;
     unsigned x1 = (hi >> 16) & 4095u, y1 = hi & 4095u;
     unsigned dx = r[0xc4 / 4], dy = r[0xc8 / 4], phase = r[0xcc / 4];
     unsigned origin = r[0x3c / 4], sp = r[0xac / 4], dp = r[0x6c / 4];
-    if ((lo & 0xf000f000u) != 0x40000000u || (hi & 0xf000f000u) != 0x70006000u ||
-        x0 > x1 || y0 > y1 || (flags & 0xfff0ffffu) != (0x4000u | y1) ||
+    if ((lo & 0xf000f000u) != 0x40000000u ||
+        x0 > x1 || y0 > y1 || (flags & 0xfff0f000u) != 0x4000u ||
         !(flags >> 16) || (flags >> 16) > 11 || !dx || !dy || ((dx | dy) >> 24) ||
         (phase & 0x000f000fu) || (origin & 0xf000f000u) ||
         (r[0xb0 / 4] & 0xffffff00u) != 0x80e4e400u) {
@@ -415,6 +441,10 @@ static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigne
         const uint32_t *top = src + (y >> 16) * sp;
         const uint32_t *bottom = (y >> 16) < y1 ? top + sp : top;
         uint64_t sx = (origin & 0xffff0000u) | (phase >> 16);
+        if (!blend) {
+            sx7a_filter_row(dest + row * dp, top, bottom, w, x0, x1, sx, dx, y & 65535u);
+            continue;
+        }
         uint32_t filtered[256];
         for (unsigned col = 0; col < w;) {
             unsigned n = w - col < 256 ? w - col : 256;
@@ -443,7 +473,7 @@ static const uint8_t *sx7a_mask(uint8_t *pool, uint32_t address, uint32_t pitch,
     if (end > SURFACE_END) {
         return NULL;
     }
-    return pool + (start - SURFACE_BASE);
+    return pool + (start - SURFACE_ORIGIN);
 }
 
 /* The sliding menu uses signed 13-bit destinations and inclusive clips.
@@ -513,6 +543,15 @@ static bool blit(uint8_t *pool, const uint32_t *r)
     uint32_t x = pos >> 16, y = pos & 0xffff;
     uint32_t lo = r[0x60 / 4], hi = r[0x64 / 4];
     uint32_t dp = r[0x6c / 4];
+#ifdef LUMO_SX7A_488
+    /* A fill samples no image. The driver keeps one command word per
+     * context, so a fill can carry the flags of an earlier scaled copy. */
+    const uint32_t stretch = SX7A_2D_CLAMP | SX7A_2D_SCALE;
+    bool scale = (cmd & 7) != 2 && (cmd & stretch) == stretch;
+    if (scale || (cmd & 7) == 2) {
+        cmd &= ~stretch;
+    }
+#endif
     bool simple = cmd == 0x80000002 && mode == 0x5000 && r[0x70 / 4] == 0x80000000;
     if (!simple && (r[0x28 / 4] != 0xcc000000 || r[0x70 / 4] != 0x84e4e400)) {
         return false;
@@ -531,8 +570,9 @@ static bool blit(uint8_t *pool, const uint32_t *r)
         mode &= ~0x80u;
     }
     mix |= cmd == 0xa8000071 && (mode == 0x89890700 || mode == 0x89192000);
-    bool scale = cmd == 0xac100071 && mode == 0x89890700;
-    mix |= scale;
+    if (scale && !copy && (!mix || mode != 0x89890700)) {
+        return false;
+    }
 #endif
     if (!fill && !copy && !mix && !constant) {
         return false;
@@ -564,7 +604,7 @@ static bool blit(uint8_t *pool, const uint32_t *r)
     }
 #ifdef LUMO_SX7A_488
     if (scale) {
-        return sx7a_scale(pool, r, dest, w, h, opacity);
+        return sx7a_scale(pool, r, dest, w, h, opacity, mix);
     }
 #endif
     uint32_t sp = r[0xac / 4];

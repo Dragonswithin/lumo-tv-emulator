@@ -27,7 +27,7 @@ int main(void)
     sx7b_observation_page = (uint8_t *)video;
     uint32_t *p = mix_irq_words();
     uint32_t *rx = mix_irq_receivers();
-    assert(rx == &video[0x6b00 / 4] && RXI_WORDS == 12);
+    assert(rx == &video[0x6b00 / 4] && RXI_TIMERS == 12 && RXI_WORDS == 16);
     rx[-1] = rx[RXI_WORDS] = 41;
     assert(p == &video[0x6280 / 4] && MIX_WORDS == 32);
     p[-1] = p[MIX_WORDS] = 17;
@@ -50,9 +50,19 @@ int main(void)
     video[PANEL_CLEARED / 4] = 43;
     video[SX7A_RX_CLOCK / 4] = 0x18010;
     video[SX7A_RX_READ / 4] = 0x28010;
+    uint32_t *timers = video + SX7B_TIMER_BASE / 4;
+    timers[0] = SX7B_TIMER_HIGH - 1; /* wrap during mask */
+    sx7b_timer_line(29, 2, 1);
+    sx7b_timer_ack(29, 2);
     now = 8246123456;
     sx7a_mixer_enable(116, false);
     assert(!p[MIX_INTERVAL_READY]);
+    assert(rx[RXI_TIMERS] == SX7B_TIMER_HIGH - 1 && !rx[RXI_TIMERS + 1]);
+    sx7b_timer_ack(29, 0);
+    sx7b_timer_line(29, 2, 0);
+    sx7b_timer_ack(29, 2);
+    sx7b_timer_ack(29, 2);
+    sx7b_timer_line(29, 8, 1);
     video[BLEND_BOUNDARIES / 4] = 1;
     video[BLEND_SKIPPED / 4] = 4;
     video[BLEND_PENDING / 4] = 1;
@@ -81,6 +91,7 @@ int main(void)
     sx7a_mixer_ack(116, 3);
     video[BLEND_BOUNDARIES / 4] = 90;
     video[SX7A_HDMI5_CLOCK / 4] = 0;
+    sx7b_timer_ack(29, 3); /* too late for the first interval */
     sx7a_mixer_enable(116, false);
     sx7a_mixer_rise(false, false, true, 2);
     sx7a_mixer_enable(116, true);
@@ -98,6 +109,10 @@ int main(void)
     assert(p[MIX_OFF_PANEL_LATCHED] == 3 && p[MIX_OFF_PANEL_CLEARED] == 6);
     assert(p[MIX_LOCKS_BEFORE] == 1 && p[MIX_LOCKS_AFTER] == (1 | 16 | 32 | 64));
     assert(rx[RXI_VERSION] == SX7A_RXI_V1 && rx[RXI_PULSES] == 2);
+    assert(rx[RXI_TIMERS] == (SX7B_TIMER_HIGH | 1));
+    assert(rx[RXI_TIMERS + 1] == SX7B_TIMER_HIGH);
+    assert(rx[RXI_TIMERS + 2] == (SX7B_TIMER_HIGH | 2));
+    assert(rx[RXI_TIMERS + 3] == SX7B_TIMER_HIGH);
     const uint32_t locked[] = {1, 0, 0, 1, 2}, sampled[] = {1, 0, 0, 0, 1};
     for (unsigned i = 0; i < 5; ++i) {
         assert(rx[RXI_LOCKS + i] == locked[i] && rx[RXI_READS + i] == sampled[i]);
@@ -108,6 +123,9 @@ int main(void)
     /* A short interval at virtual time zero is distinct from missing data. */
     for (int i = 0; i < MIX_WORDS; ++i) {
         p[i] = 0;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        timers[i] = 0;
     }
     now = 0;
     sx7a_mixer_enable(116, true);

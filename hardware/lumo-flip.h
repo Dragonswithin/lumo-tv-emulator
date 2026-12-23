@@ -44,9 +44,10 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
     }
     unsigned width = SX7_TARGET_X, height = SX7_TARGET_Y;
 #ifdef LUMO_SX7A_488
-    /* The direct path uses the shared overlay for both modes. DirectFB
-     * initially requests 1080p. Recovery scales the same pages to 4K. */
-    if (osd == SX7B_OVERLAY && sx7_get(bus, osd, 4) >> 16 == 3840) {
+    /* The driver scales a 1080p page to the mixer's active picture on
+     * both planes of the shared block. That is 1080p or 2160p, whichever
+     * the current input uses. Recovery always asks for 2160p. */
+    if (osd - SX7B_OVERLAY < 0x1000 && sx7_get(bus, osd, 4) >> 16 == 3840) {
         width = 3840;
         height = 2160;
     }
@@ -65,8 +66,8 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
          * between the two primary pages and the reserved logo area.
          * Both rectangle copies and both address fields must agree. */
         uint32_t page = base & 0x0fffffffu;
-        uint32_t x = secondary ? 0x07800100 : 0x07800000;
-        uint32_t y = secondary ? 0x0438000c : 0x04380000;
+        uint32_t x = width << 16 | (secondary ? 0x100 : 0);
+        uint32_t y = height << 16 | (secondary ? 12 : 0);
         if ((base & 0xf0000003u) != 0xc0000000u ||
             page < SX7_SECOND_SLOT + SX7_PAGE_UNITS ||
             page + SX7_PAGE_UNITS > 0x3300000u ||

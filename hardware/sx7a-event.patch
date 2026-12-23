@@ -1,0 +1,29 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-21.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -482,7 +482,11 @@
+     CPU_FOREACH(cs) {
+         ARMCPU *target_cpu = ARM_CPU(cs);
+-        target_cpu->env.event_register = true;
+-        if (!qemu_cpu_is_self(cs)) {
++
++        /* SEV sets a one-bit event. Pair with the atomic exchange in
++         * WFE. A second SEV before consumption needs no extra host
++         * wakeup. Keep the first remote notification under the BQL. */
++        bool pending = qatomic_xchg(&target_cpu->env.event_register, true);
++        if (!pending && !qemu_cpu_is_self(cs)) {
+             qemu_cpu_kick(cs);
+         }
+     }
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -158,5 +158,6 @@
+      * A wake-up event should only wake us if we are halted on a WFE
+      */
+-    if (cpu->env.halt_reason == HALT_WFE && cpu->env.event_register) {
++    if (cpu->env.halt_reason == HALT_WFE &&
++        qatomic_read(&cpu->env.event_register)) {
+         return true;
+     }

@@ -24,6 +24,13 @@ enum {
     SX7A_EDID_Y444_10 = 4096,
     SX7A_EDID_Y420_10 = 8192,
     SX7A_EDID_HDR_TYPE1 = 16384,
+    /* On rejection, the high half names the first failed check.
+     * Do not export bytes from a partial or malformed table. */
+    SX7A_EDID_HEADER_ERROR = 1u << 16,
+    SX7A_EDID_LAYOUT_ERROR = 2u << 16,
+    SX7A_EDID_BASE_CHECKSUM = 3u << 16,
+    SX7A_EDID_CTA_CHECKSUM = 4u << 16,
+    SX7A_EDID_BLOCK_ERROR = 5u << 16,
 };
 
 typedef struct {
@@ -109,8 +116,12 @@ static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
 {
     memset(out, 0, sizeof(*out));
     out->flags = SX7A_EDID_WRITTEN;
-    if (memcmp(e, "\0\xff\xff\xff\xff\xff\xff\0", 8) || e[126] != 1 ||
-        e[128] != 2 || e[129] != 3 || e[130] < 4 || e[130] > 127) {
+    if (memcmp(e, "\0\xff\xff\xff\xff\xff\xff\0", 8)) {
+        out->flags |= SX7A_EDID_HEADER_ERROR;
+        return out->flags;
+    }
+    if (e[126] != 1 || e[128] != 2 || e[129] != 3 || e[130] < 4 || e[130] > 127) {
+        out->flags |= SX7A_EDID_LAYOUT_ERROR;
         return out->flags;
     }
     for (unsigned base = 0; base < 256; base += 128) {
@@ -119,6 +130,7 @@ static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
             sum += e[base + i];
         }
         if (sum) {
+            out->flags |= base ? SX7A_EDID_CTA_CHECKSUM : SX7A_EDID_BASE_CHECKSUM;
             return out->flags;
         }
     }
@@ -126,6 +138,7 @@ static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
     for (unsigned pos = 132; pos < end;) {
         pos += 1 + (e[pos] & 31);
         if (pos > end) {
+            out->flags |= SX7A_EDID_BLOCK_ERROR;
             return out->flags;
         }
     }

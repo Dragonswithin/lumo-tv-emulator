@@ -189,8 +189,8 @@ class Source(QFrame):
         self.offer.setToolTip("\n".join(details))
         mode = self.audio.currentData()
         enabled = self.audio.isEnabled()
-        tip = ("HDMI 5 models the converter’s rate status only. The TV sees 44 kHz for 44.1 kHz."
-               if self.port == 4 else "Silent stereo PCM. Only formats in the active EDID start a stream.")
+        tip = ("The converter reports whole kHz. The TV sees 44 kHz for 44.1 kHz."
+               if self.port == 4 else "Stereo PCM with a test tone. Only formats in the active EDID start a stream.")
         self.audio.setToolTip(tip if enabled else "Connect a source to enable audio.")
         self.sound.setVisible(enabled and bool(mode))
         if not enabled or not mode:

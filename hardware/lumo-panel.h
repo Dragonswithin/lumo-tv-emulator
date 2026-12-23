@@ -1,7 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Display-core interrupts with latched status and acknowledge strobes.
- * The video processors and panel have one provisional output clock.
- * Cable presence is independent of clock recovery and video lock. */
+/* Frame edges and interrupts of the display processor: its two picture
+ * processors, the panel and, on the M60-D1, the capture input.
+ *
+ * lumo-media.c calls panel_tick() on its timer. On the M60-D1 it also calls
+ * sx7a_panel_access() and sx7a_capture_access() before an access to a
+ * register that an edge already due would change. Every call holds the
+ * device lock and uses virtual nanoseconds. A status bit stays set until the
+ * firmware writes its clear strobe, and panel_pending() turns the bits into
+ * inputs of the interrupt controller.
+ *
+ * With a progressive HDMI 1-4 input, processor A follows the source and the
+ * panel runs at a period of its own, both from the rasters and the PLL
+ * settings that the firmware programs. Every other case, and the SX7B board,
+ * uses one 60 Hz clock. A plugged cable, a steady clock and a locked picture
+ * are separate states (lumo-receiver.h). */
 #ifndef LUMO_SX7_PANEL_H
 #define LUMO_SX7_PANEL_H
 
@@ -57,6 +69,16 @@ static inline void sx7a_monitor_hpd(SX7Media *s, uint8_t command)
     }
 }
 
+/* Post the latest field of decoded video, if that is the input. */
+static bool sx7a_feed_post(SX7Media *s, int64_t now)
+{
+    if (!sx7a_feed_tick(&s->feed, s->registers, now)) {
+        return false;
+    }
+    sx7a_capture_post(s, s->feed.last);
+    return true;
+}
+
 static void receiver_tick(SX7Media *s, int64_t now)
 {
     uint8_t pins = sx7_get(s->registers, SX7A_RX_SENSE, 1);
@@ -98,38 +120,154 @@ static void detn_tick(SX7Media *s)
 }
 #endif
 
-static bool panel_frame(SX7Media *s, int64_t now)
+static void proc_tick(SX7Media *s, uint32_t base)
 {
-    if (now < s->frame) {
+    uint32_t mask = sx7_get(s->registers, base + PROC_ENABLE, 4) >> 8;
+    if ((mask & 0x0b) && sx7_get(s->registers, base + 4, 4)) {
+        uint8_t saved = sx7_get(s->registers, base + PROC_STATUS, 1);
+        sx7_put(s->registers, base + PROC_STATUS, 1, saved | (mask & 0x0b));
+    }
+}
+
+#ifdef LUMO_SX7A_488
+#define PANEL_PLL_FAMILY 0x1500e87bu
+#define PANEL_PLL_SELECT 0x1500e892u
+#define PANEL_RASTER 0x19a00800u
+
+/* Group 215 uses a 300 MHz reference for processor A and selects
+ * a 148.5 MHz panel reference for these progressive inputs. Keep
+ * the provisional 60 Hz clock for other setups, including interlaced
+ * video, the boot logo and a missing input. */
+static bool sx7a_scan_program(SX7Media *s, uint64_t *proc, uint64_t *panel)
+{
+    uint32_t source = s->capture.rx.stable;
+    unsigned vic = source & 255;
+    /* FrcSetMPSource 6 selects the separate HDMI 5 converter. A main
+     * receiver can remain locked in the background. Its capture edges
+     * continue, but its input period no longer drives the output PLL. */
+    if (sx7_get(s->video, SX7A_FRC_SOURCE, 4) == 6 ||
+        !((vic >= 1 && vic <= 4) || (vic >= 16 && vic <= 19) ||
+          (vic >= 31 && vic <= 34) || vic == 137 || vic == 144) || /* DMT 09, 10 */
+        !s->capture.rx.edges || !sx7_get(s->registers, PROC_A + 4, 4)) {
         return false;
     }
-#ifdef LUMO_SX7A_488
-    int64_t due = s->frame;
+    uint32_t a = sx7_get(s->registers, PROC_A + 8, 4);
+    uint32_t p = sx7_get(s->registers, PANEL_TIMING, 4);
+    unsigned rows = (a >> 16) + 1;
+    unsigned lines = (p >> 16) + 1;
+    if ((a & 65535) != 2199 || rows < 2200 || rows > 6300 ||
+        (p & 65535) != 2207 || lines < 1080 || lines > 1450 ||
+        (sx7_get(s->registers, PANEL_PLL_FAMILY, 1) & 127) != 98 ||
+        (sx7_get(s->registers, PANEL_PLL_SELECT, 1) & 24) != 16) {
+        return false;
+    }
+    /* Ratios are programmed as N-1. The film modes can request two
+     * panel outputs per processor frame. The totals determine the
+     * actual period, including the guest's single-line adjustments. */
+    uint32_t from = sx7_get(s->registers, PROC_A + 0x14, 4) >> 8;
+    uint32_t to = sx7_get(s->registers, PANEL_RASTER + 0x14, 4) >> 8;
+    if ((from & 65535) || (to & 0xfeff)) {
+        return false;
+    }
+    *proc = 2200ULL * rows * 990;
+    *panel = 2208ULL * lines * 2000;
+    return true;
+}
+
+/* The processor's output interrupt is also the panel PLL's input.
+ * The +0x70 registers count whole local lines in an upstream interval.
+ * Derive these counts from the two rational periods before rounding to
+ * ns, so e.g. a fractional source does not gain or lose a line. */
+static void sx7a_proc_frame(SX7Media *s, int64_t edge, uint64_t previous)
+{
+    uint32_t stamp = sx7a_video_stamp(edge);
+    if (previous) {
+        uint32_t word = s->capture.rx.stable;
+        uint64_t pixels = sx7a_period(SX7A_MODE(word));
+        uint32_t captured = pixels * 300000000u / (2200ULL * sx7a_pixel_hz(word));
+        uint32_t processed = previous / (2208u * 2000u);
+        sx7_put(s->registers, PROC_A + 0x70, 4, captured);
+        sx7_put(s->registers, PANEL_RASTER + 0x70, 4, processed);
+    }
+    sx7_put(s->registers, PROC_A + 0x68, 4, stamp);
+    sx7_put(s->registers, PROC_A + 0x6c, 4, stamp);
+    sx7_put(s->registers, PANEL_RASTER + 0x64, 4, stamp);
+    proc_tick(s, PROC_A);
+}
+
+/* Next scan rate in millihertz. The guarded raster range fits in
+ * 16 bits. A zero high half indicates the shared 60 Hz clock. */
+static uint32_t sx7a_scan_rate(uint64_t period)
+{
+    return period ? (UINT64_C(297000000000000) + period / 2) / period : 0;
+}
 #endif
+
+enum { PANEL_EDGE = 1, PROC_EDGE = 2 };
+
+static unsigned panel_frame(SX7Media *s, int64_t now)
+{
+    unsigned posted = 0;
+#ifdef LUMO_SX7A_488
+    if (now < s->panel.next && (!s->processor.period || now < s->processor.next)) {
+        return 0;
+    }
+    uint32_t flags = sx7_panel_flags(s->registers);
+    uint64_t proc = 0, panel = SX7A_SCAN_60;
+    bool running = flags && sx7a_scan_program(s, &proc, &panel);
+    int64_t old = s->panel.period ? s->panel.last : -1;
+    uint64_t missed = 0;
+    int64_t boundary = sx7a_scan_edge(&s->panel, now, panel, &missed);
+    if (boundary < 0 && !s->processor.period) {
+        return 0;
+    }
+    if (running) {
+        if (!s->processor.period) {
+            /* Start on a capture boundary. If the most recent edge
+             * already predates a shared stamp, wait for the next. */
+            const SX7Receiver *rx = &s->capture.rx;
+            s->processor.next = rx->last > old ? rx->last : rx->next;
+            s->processor.period = proc;
+        }
+        uint64_t previous = s->processor.period;
+        uint64_t skipped;
+        int64_t edge = sx7a_scan_edge(&s->processor, now, proc, &skipped);
+        if (edge >= 0) {
+            sx7a_proc_frame(s, edge, skipped ? proc : previous);
+            posted = PROC_EDGE;
+        }
+    } else if (s->processor.period) {
+        s->processor = (SX7Scan){0};
+        sx7_put(s->registers, PROC_A + 0x70, 4, 0);
+        sx7_put(s->registers, PANEL_RASTER + 0x70, 4, 0);
+    }
+    if (!flags || boundary < 0) {
+        return posted;
+    }
+    if (!running) {
+        sx7a_proc_frame(s, boundary, 0);
+    }
+    detn_tick(s);
+    panel_add(s, PANEL_FRAMES, 1);
+    if (missed) {
+        panel_add(s, PANEL_SKIPPED, missed);
+    }
+    sx7_put(s->video, PANEL_TIME_MS, 4, boundary / 1000000);
+    sx7_put(s->video, PANEL_RATES, 4, (sx7a_scan_rate(s->processor.period) << 16) |
+            sx7a_scan_rate(s->panel.period));
+    uint32_t stamp = sx7a_video_stamp(boundary);
+    sx7_put(s->registers, PANEL_RASTER + 0x68, 4, stamp);
+    sx7_put(s->registers, PANEL_RASTER + 0x6c, 4, stamp);
+#else
+    if (now < s->frame) {
+        return 0;
+    }
     s->frame = sx7_next_frame(now);
     uint32_t flags = sx7_panel_flags(s->registers);
     if (!flags) {
-        return false;
+        return 0;
     }
-#ifdef LUMO_SX7A_488
-    detn_tick(s);
-    /* Display firmware compares capture and output timestamps to trim
-     * vertical timing. Use the display timer's 100 MHz domain pending
-     * independent clock measurements. The panel consumes PROC A. */
-    /* Latch the boundary itself. The host may poll hundreds of
-     * microseconds late, introducing jitter into the driver's trim. */
-    int64_t boundary = sx7a_frame_edge(now, 0);
-    uint32_t stamp = (uint64_t)boundary / 10;
-    panel_add(s, PANEL_FRAMES, 1);
-    if (due > 0 && boundary > due) {
-        panel_add(s, PANEL_SKIPPED, sx7a_frames_skipped(due, now));
-    }
-    sx7_put(s->video, PANEL_TIME_MS, 4, boundary / 1000000);
-    sx7_put(s->registers, PROC_A + 0x68, 4, stamp);
-    sx7_put(s->registers, PROC_A + 0x6c, 4, stamp);
-    sx7_put(s->registers, 0x19a00864, 4, stamp);
-    sx7_put(s->registers, 0x19a00868, 4, stamp);
-    sx7_put(s->registers, 0x19a0086c, 4, stamp);
+    proc_tick(s, PROC_A);
 #endif
     uint32_t status = sx7_get(s->registers, PANEL_STATUS, 4);
 #ifdef LUMO_SX7A_488
@@ -138,20 +276,14 @@ static bool panel_frame(SX7Media *s, int64_t now)
     }
 #endif
     sx7_put(s->registers, PANEL_STATUS, 4, status | (flags << 8));
-    for (unsigned i = 0; i < 2; i++) {
-        uint32_t base = i ? PROC_B : PROC_A;
-        uint32_t mask = sx7_get(s->registers, base + PROC_ENABLE, 4) >> 8;
-        if ((mask & 0x0b) && sx7_get(s->registers, base + 4, 4)) {
-            uint8_t saved = sx7_get(s->registers, base + PROC_STATUS, 1);
-            sx7_put(s->registers, base + PROC_STATUS, 1, saved | (mask & 0x0b));
-        }
-    }
-    return true;
+    proc_tick(s, PROC_B);
+    return posted | PANEL_EDGE;
 }
 
 static void panel_tick(SX7Media *s, int64_t now)
 {
 #ifdef LUMO_SX7A_488
+    sx7a_feed_post(s, now);
     receiver_tick(s, now);
 #endif
     panel_frame(s, now);
@@ -166,9 +298,11 @@ static bool sx7a_panel_register(uint32_t reg, uint32_t intc)
     reg &= ~3u;
     if (reg - (intc + 0x100) < 8 || reg - (intc + 0x120) < 8 ||
         reg == PANEL_CONTROL || reg == PANEL_ENABLE || reg == PANEL_STATUS ||
-        reg == PANEL_TIMING || reg - 0x19a00864u < 12 ||
+        reg == PANEL_TIMING || reg == PANEL_RASTER + 0x14 ||
+        reg - (PANEL_RASTER + 0x64) < 16 ||
+        reg == (PANEL_PLL_FAMILY & ~3u) || reg == (PANEL_PLL_SELECT & ~3u) ||
         reg == DETN_CONTROL || reg == DETN_TIMING || reg == DETN_STATUS ||
-        reg == PROC_A + 0x68 || reg == PROC_A + 0x6c) {
+        reg == PROC_A + 8 || reg == PROC_A + 0x14 || reg - (PROC_A + 0x64) < 16) {
         return true;
     }
     /* Both processor banks have the same mask and status registers. */
@@ -178,22 +312,24 @@ static bool sx7a_panel_register(uint32_t reg, uint32_t intc)
 
 static bool sx7a_panel_access(SX7Media *s, int64_t now)
 {
-    if (!panel_frame(s, now)) {
-        return false;
+    unsigned edges = panel_frame(s, now);
+    if (edges & PANEL_EDGE) {
+        panel_add(s, PANEL_MMIO, 1);
     }
-    panel_add(s, PANEL_MMIO, 1);
-    return true;
+    return edges != 0;
 }
 
 /* HDMI 1-4 use the display processor's receiver. The same interrupt
  * controller also handles output, but input edges follow the cable
- * clock. A new capture mask must not enable an edge in the past. */
+ * clock, or the decoder's field clock (lumo-feed.h). A new capture mask
+ * must not enable an edge in the past. */
 static bool sx7a_capture_register(uint32_t reg, uint32_t intc)
 {
     reg &= ~3u;
     return reg - (intc + 0x100) < 8 || reg - (intc + 0x120) < 8 ||
            reg == SX7A_CAP_ENABLE || reg == SX7A_CAP_CLEAR || reg == SX7A_CAP_STATUS ||
-           reg == PROC_A + 0x64 || reg - SX7A_RX_MODE < 16 || reg == (SX7A_RX_SELECT & ~3u) ||
+           reg == PROC_A + 0x64 || reg == PROC_A + 0x70 ||
+           reg - SX7A_RX_MODE < 16 || reg == (SX7A_RX_SELECT & ~3u) ||
            reg - (SX7A_RX_N & ~3u) <= 4 || reg == (SX7A_RX_FREQ & ~3u) ||
            reg == (SX7A_RX_FS & ~3u) ||
            reg - (SX7A_RX_PACKET & ~3u) <= SX7A_RX_DATA + 16 - (SX7A_RX_PACKET & ~3u) ||
@@ -203,8 +339,9 @@ static bool sx7a_capture_register(uint32_t reg, uint32_t intc)
 static bool sx7a_capture_access(SX7Media *s, int64_t now)
 {
     const SX7Receiver *rx = &s->capture.rx;
+    bool field = s->feed.next && now >= s->feed.next && sx7a_feed_post(s, now);
     if (!(rx->stable && now >= rx->next) && !(rx->acquire && now >= rx->acquire)) {
-        return false;
+        return field;
     }
     uint32_t before = rx->sampled_edges;
     uint32_t pins = sx7_get(s->video, SX7A_CABLES, 4);
@@ -212,10 +349,18 @@ static bool sx7a_capture_access(SX7Media *s, int64_t now)
      * pending initialization command until the normal peripheral poll. */
     sx7a_receiver(s, sx7a_switch_lines(pins), now);
     if (!rx->stable || rx->sampled_edges == before) {
-        return false;
+        return field;
     }
     panel_add(s, CAPTURE_MMIO, 1);
     return true;
+}
+
+static inline int64_t sx7a_panel_deadline(const SX7Media *s, int64_t now, int64_t wake)
+{
+    wake = sx7a_earlier(now, wake, sx7a_receiver_deadline(&s->capture.rx));
+    wake = sx7a_earlier(now, wake, s->feed.next);
+    wake = sx7a_earlier(now, wake, s->panel.next);
+    return sx7a_earlier(now, wake, s->processor.next);
 }
 #endif
 

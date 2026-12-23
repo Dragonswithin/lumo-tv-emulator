@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* AV-core side of the SX7A stream decoder (AVD), an Amphion Malone VPU
+ * with its own processor. This header owns the decoder's control,
+ * doorbell and interrupt registers as the AV firmware sees them, and the
+ * host-only words shared with the separate decoder process
+ * (hardware/avd-engine.c). It never touches rings, streams or pictures.
+ *
+ * Boot: firmware sets CONTROL.RUN, then writes the physical address of
+ * its shared interface block to MAILBOX. The first such write after RUN
+ * starts the engine. Later MAILBOX writes only carry per-stream stop
+ * bits. Clearing RUN stops the engine until the next boot.
+ *
+ * Both event words are free-running counters with one writer each. The
+ * CPU thread holds the device lock for every call here. An interrupt is
+ * pending while EVENTS differs from the value sampled at the last
+ * acknowledge, so an event posted during the acknowledge raises again.
+ *
+ * Without a decoder process nothing answers and the firmware's own boot
+ * timeout applies. Register meanings come from the stock firmware's use
+ * and the mainline Linux Amphion driver, not from a measured part. */
+#ifndef LUMO_AVD_H
+#define LUMO_AVD_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define AVD_CONTROL  0x110ff000u
+#define AVD_RUN      0x00000002u
+#define AVD_MAILBOX  0x112dc050u
+#define AVD_DOORBELL 0x112fd414u
+#define AVD_RING     0x5e000000u
+#define AVD_ACK      0x112fd418u
+#define AVD_ACK_BITS 0x3e000000u
+#define AVD_IRQ      19u
+
+/* Word indexes at AVD_PAGE in the 1 MiB sx7video file. The core writes
+ * EPOCH, BASE, COMMANDS and the four SCAN words: the frame that the
+ * scan-out engine (hardware/lumo-mpegdisp.h) reads for the main picture.
+ * SCAN is odd during an update. The engine writes READY and EVENTS. The
+ * HEVC and VP9 decoders have the words from 12 on (hardware/lumo-vdsp.h,
+ * hardware/lumo-g2.h). */
+#define AVD_PAGE 0x8000u
+#define AVD_V1   0x31445641u
+enum {
+    AVD_READY, AVD_EPOCH, AVD_BASE, AVD_COMMANDS, AVD_EVENTS,
+    AVD_SCAN = 8, AVD_SCAN_LUMA, AVD_SCAN_CHROMA, AVD_SCAN_BLANK,
+};
+
+typedef struct {
+    uint32_t *words;
+    uint32_t seen;
+} SX7Avd;
+
+/* COMMANDS is also the futex word. The engine samples it before looking
+ * for work, so a doorbell between that look and its wait returns at once. */
+static inline void avd_wake(uint32_t *words)
+{
+    __atomic_add_fetch(words + AVD_COMMANDS, 1, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, words + AVD_COMMANDS, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+
+static inline bool avd_pending(const SX7Avd *d)
+{
+    return d->words && __atomic_load_n(d->words + AVD_EVENTS, __ATOMIC_ACQUIRE) != d->seen;
+}
+
+/* Tell the decoder process which frame is on screen, only when it changes. */
+static inline void avd_scan(SX7Avd *d, uint32_t luma, uint32_t chroma, bool blank)
+{
+    uint32_t *w = d->words;
+    if (!w || (w[AVD_SCAN_LUMA] == luma && w[AVD_SCAN_CHROMA] == chroma && w[AVD_SCAN_BLANK] == blank)) {
+        return;
+    }
+    __atomic_add_fetch(w + AVD_SCAN, 1, __ATOMIC_SEQ_CST);
+    w[AVD_SCAN_LUMA] = luma;
+    w[AVD_SCAN_CHROMA] = chroma;
+    w[AVD_SCAN_BLANK] = blank;
+    __atomic_add_fetch(w + AVD_SCAN, 1, __ATOMIC_SEQ_CST);
+    avd_wake(d->words);
+}
+
+static inline void avd_stop(SX7Avd *d)
+{
+    if (!d->words) {
+        return;
+    }
+    d->seen = __atomic_load_n(d->words + AVD_EVENTS, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(d->words + AVD_BASE, __ATOMIC_RELAXED)) {
+        __atomic_store_n(d->words + AVD_BASE, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(d->words + AVD_EPOCH, 1, __ATOMIC_SEQ_CST);
+        avd_wake(d->words);
+    }
+}
+
+/* Handle one complete 32-bit AV CPU store. control is the current value
+ * of AVD_CONTROL. Returns true when the interrupt input may have fallen. */
+static inline bool avd_write(SX7Avd *d, uint32_t control, uint32_t reg, uint32_t value)
+{
+    if (!d->words) {
+        return false;
+    }
+    switch (reg) {
+    case AVD_CONTROL:
+        if (!(value & AVD_RUN)) {
+            avd_stop(d);
+            return true;
+        }
+        return false;
+    case AVD_MAILBOX:
+        if ((control & AVD_RUN) && value && !(value & 0xfff) &&
+            !__atomic_load_n(d->words + AVD_BASE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(d->words + AVD_BASE, value, __ATOMIC_RELEASE);
+            __atomic_add_fetch(d->words + AVD_EPOCH, 1, __ATOMIC_SEQ_CST);
+            avd_wake(d->words);
+        }
+        return false;
+    case AVD_DOORBELL:
+        if ((value & AVD_RING) == AVD_RING) {
+            avd_wake(d->words);
+        }
+        return false;
+    case AVD_ACK:
+        if ((value & AVD_ACK_BITS) == AVD_ACK_BITS) {
+            d->seen = __atomic_load_n(d->words + AVD_EVENTS, __ATOMIC_ACQUIRE);
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+#endif

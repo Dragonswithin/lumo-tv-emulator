@@ -8,15 +8,15 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Component | What is modeled | Limits |
 | --- | --- | --- |
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
-| Media processors | Separate MIPS display and AV processors, shared RAM, register windows and release conditions | Incomplete decoder and media pipeline. No protected playback. |
+| Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, and PCM sound in and out | Several older codecs, compressed sound and broadcast input are missing. No protected playback. |
 | Controller | C52 code uploaded by the guest, keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
-| Graphics | 2D operations, parts of the Utgard graphics pipeline, plane flips and timing | Supported shader, texture and blend cases are limited. A chart does not exercise the entire GPU. |
-| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets and silent stereo PCM status | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
-| HDMI 5 | Separate converter and status path | Reports sampled rates in whole kHz. No bit-depth readback. |
-| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The meter scales a register. No stock audio playback. |
+| Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
+| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
+| HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
+| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
 | Other connectors | Component, composite, line audio and optical cable state | No analog waveforms or optical streams. |
-| USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. Insertion and reads do not establish update acceptance or playback. |
-| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth, pairing or phone control. |
+| USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
+| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
 
 ## Reading the bench
 
@@ -38,10 +38,21 @@ the receiver and other devices.
 Use the **Board monitor** selector to inspect one group at a time. Pausing
 a guest keeps the readings available. After the first main board power
 loss, switch between **Live** and **Last boot**. The latter holds the
-readings just before the emulator cleared the main board. The time is
-in simulated seconds from the start of the session. The event list stays
-live. A wake or cold boot preserves this report until the next power loss.
+readings just before the emulator cleared the main board. **C52 stop**
+shows the controller time when it asserted reset or cut the supply.
+It is unavailable if that stop cannot be matched to the saved boot.
+**Scaled host** shows when the desktop observed the stop on its
+session clock. The clock excludes pauses and applies each boot's
+speed setting to elapsed host time. It can run well ahead of the
+controller under load. A wake or cold boot preserves this report
+until the next power loss.
 The app keeps only one report in memory and discards it at session end.
+
+**Recent events** stays live. In CPU mode each line uses the C52
+time when the desktop observed the change, rounded to milliseconds.
+Several changes can appear in one poll. **Start** marks observations
+before the first controller tick. A cold boot restarts that clock.
+The hardware bench uses its own elapsed time.
 
 To check light reads, attach **JSA1130** in **Overview** on the bench
 before launching a guest. The slider supplies a raw value from 0 to
@@ -59,19 +70,90 @@ No physical calibration or automatic brightness curve is assumed.
 | Overview | Controller clock, power supervision, selected USB drive reads and plane flips in CPU mode. Adjust an attached sensor here. |
 | Standby controller | C52 upload size, release state, clock, instruction and ADC counts, main board power events and mailbox signals. |
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
-| Display timing | Mixer and panel boundaries, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
+| Startup timing | First primary and full overlay frames, valid EDIDs, receiver locks, timing reads and routes on the ARM and C52 clocks. Includes the controller's watchdog requests for this boot. |
+| Display timing | Mixer and panel boundaries, programmed processor and panel rates, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
-| HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes silent PCM format and read status on HDMI 1–4. |
+| HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes PCM format and read status on HDMI 1–4. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
 | I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
 | Network | Virtual adapter state and frame counters when an uplink is configured. |
 | Model limits | Analog and optical plug states and the limits of the signal and boot checks. |
 
+**Startup timing** records the first serviced ARM mixer boundary with each
+condition present. The full overlay entry excludes the small logo.
+**EDID** marks the first valid profile with DDC enabled on the same
+main receiver channel, or a valid converter profile on HDMI 5. It can
+appear without a cable. On a warm restart a profile can already be
+present at the first mixer boundary. Older engines can omit these rows.
+A lock requires the current virtual source and cable. A read must match
+that lock. A route also requires the corresponding converter path and
+active input. A solid video fill or graphics can still cover a route.
+Each row stays fixed until the main processors restart, including across
+input changes. Multiple events can first appear on the same edge.
+Activity between edges can go unobserved.
+
+The ARM column uses the virtual time at that boundary. The C52 column
+uses the controller's most recent batch of simulated instructions.
+A dash means no published tick. Compare times within each column.
+The ARM starts over on a main board restart. The C52 keeps its clock.
+**Last boot** retains the stopped board's rows and request times even
+if the controller released reset before the next display poll. The C52
+keeps request times for only the latest stop. If two or more stops occur
+before the host saves the board, **Last boot** keeps the frame timings
+and flags the missing watchdog times in both controller and startup views.
+
+The controller compares its simulated ticks with monotonic host time
+at each pacing checkpoint. The following readings exclude deliberate
+pauses and use **guest seconds**, truncated to whole milliseconds.
+
+- **C52 lag** is the lateness of the current batch before any adjustment.
+  An early batch reports zero and waits until its deadline.
+- **Peak lag** is the largest single reading during this main boot.
+- **Board delay** adds up the time the board deferred to keep the
+  processors together under load. It can grow even when the most recent
+  lag is small. Multiply by the speed divisor for the extra host time.
+  At half speed, 1 s of board delay adds 2 s of host time.
+
+After a restart, **Last boot** retains the preceding peak and total.
+The live readings start over. Older engines can omit some or all of
+these readings.
+
+If the delay grows by seconds, compare a fresh copy at a slower guest speed.
+The [four-CPU trials](STARTUP.md#limited-host-cpu-time) illustrate why.
+The [shared clock](STARTUP.md#keeping-the-processors-together) limits
+how far the main processors run ahead of the C52. A delay by itself
+cannot identify a watchdog expiry. An overloaded ARM can still miss
+the next request even when the C52 reports zero lag.
+
+**ARM private timer** counts IRQ 29 acknowledgments per core since the
+main processors started. **In mask** shows how many arrived between the
+first disable and re-enable of mixer IRQ 116. The counts wrap at 2³¹ and
+exclude the timer pin level. A dash means the interval is incomplete
+or the processor build lacks this measurement. Counts can advance while
+the mixer interrupt is disabled. They cannot establish how much work
+an application completed or whether a quiet core is idle or stalled.
+
 The display and application processors have independent clock origins.
-The mask, flip and unmask times all use the ARM clock. The flip time has
-millisecond resolution. **Unmask to ack** uses nanosecond samples from the
+**Active area** and **Mixer total** sample the four timing words at
+`0xf9080034` through `0xf9080040` in the host register mirror. Two reads
+must agree and the totals must exceed the active dimensions. **Panel
+total** reads a separate pair at `0x19a00808` on the display processor.
+The firmware adds one to both 16-bit fields, horizontal first. The
+viewer omits zero fields and checks the totals twice. **PLL base**
+shows the stable [software PLL setting](STARTUP.md#video-timestamps) when
+recognized. It can change before either raster. **Processor A** and
+**Panel clock** show the [scheduled rates](STARTUP.md#display-processor-and-panel-clocks)
+at the last serviced panel boundary. These are model settings, rounded
+to 0.001 Hz. The mixer retains a provisional 60 Hz clock. **Model
+clock** denotes the shared fallback or an older engine. Capture and
+display use the same [400 MHz timestamp scale](STARTUP.md#video-timestamps).
+The mask, flip and unmask times all use the ARM clock. **Display timing**
+shows the first flip in whole milliseconds. **Startup timing** samples
+the distributor at the flip, including within the unmask millisecond.
+A negative **From unmask** places the flip before re-enable.
+**Unmask to ack** uses nanosecond samples from the
 ARM clock, displayed in microseconds. **New IRQ rises** counts rising edges
 between the first unmask and its first CPU acknowledgment. A zero means
 the CPU acknowledged the line before another rise. It does not identify
@@ -109,14 +191,22 @@ a stalled one.
 
 Mailbox counts cover ARM request and acknowledgment transitions and
 C52 reply and interrupt pulses. They exclude the message contents.
-**Watchdog req.** counts application watchdog requests delivered to
-the C52. A request alone cannot establish that the C52 accepted it or
-explain a later power loss.
+**Watchdog req.** counts 25-second application watchdog requests delivered
+to the C52. **Other intervals** records the count, first and latest
+interval and delivery time for other durations on that same command.
+For example, **40 s to 25 s** measures elapsed C52 time between the last
+40-second request and the first 25-second request in that boot. If the
+controller stopped the board before any 25-second request, the last
+interval can instead be compared with the stop. These gaps measure
+delivery times. They cannot establish acceptance, expiry or the reason
+for a reset.
 
 **Stop signal** gives the first falling edge of supply or reset release
 while the main processors were running. Both can fall in the same
-controller instruction. The controller must see both high for 200,000
-consecutive instructions to report a restart. The timestamps are in C52
+controller instruction. The model waits for 200,000 consecutive samples
+with both lines high before reporting a restart. It samples once per
+instruction or once per peripheral cycle in [IDLE](STARTUP.md#c52-idle-and-wake).
+The timestamps are in C52
 seconds at 138,240,000 ticks per second. **Request to stop** uses only a
 request from that power interval. The request counter is cumulative over
 standby. **Stopped boot** retains the count and first request time from
@@ -130,6 +220,16 @@ Neither simulates a measured AC discharge curve.
 **Storage** samples the ARM engine over its private monitor about once
 per host second. Counts start over on each main processor launch. Standby
 keeps the last sample, which can miss the final transfers before shutdown.
+**Host read time** and **Host write time** sum QEMU's elapsed times for
+the card operations. They include host scheduling and filesystem delays.
+The guest clock divisor does not scale these totals. The counters exclude
+the [SD bus copies](STARTUP.md#full-sector-emmc-transfers) and cannot establish
+the latency of the TV's flash or the duration of a startup stage.
+The M60-D1 build can serve a buffered 512-byte sector read from the
+host page cache using [`RWF_NOWAIT`](../hardware/sx7a-sector.patch).
+Only a complete read from an unlinked writable regular file qualifies.
+A miss, short read or unsupported flag uses QEMU's normal worker path.
+Writes, direct I/O and read-only USB media keep their existing backend paths.
 The reset ROM's first twelve sectors are outside the counts. An eMMC
 operation can transfer one sector or a whole buffered page. The totals
 exclude RPMB transactions and say nothing about the contents of the card
@@ -188,6 +288,11 @@ inbound mailboxes. Reads count full words with a pending command.
 Clears count writes by that processor that drop the pending bit.
 Polling by the hardware model is excluded.
 
+On the M60-D1 each core also runs a scheduler from its own CP0 Compare
+timer: input 0 on the display core and input 1 on the AV core. The
+[media clocks](STARTUP.md#media-core-clocks) set how fast those timers
+run. The AV core's 4 ms driver timer uses input 28.
+
 The three AV ports share a bank of 16-bit registers. **Writes** store
 a value, **queries** request a register and **replies** count reads
 that consume a pending answer. **Replaced** counts new queries before
@@ -222,8 +327,8 @@ and panel share the same transmitter queue.
 **Hardware → Board** also keeps the most recent 64 changes in this session.
 The timeline covers processor starts, power changes, graphics, card and USB activity,
 light samples, amplifier mute and shutdown changes, rejected amplifier
-transfers and HDMI activity. Times record when the emulator observed
-the change in simulated seconds. A start records a processor launch, without
+transfers and HDMI activity. CPU session timestamps follow the
+[controller clock](#reading-the-bench). A start records a processor launch, without
 assuming that a driver or guest service loaded. The timeline excludes file
 paths, remote input and guest console text. Scroll up to read earlier events
 across tab changes. Scroll to the bottom to follow new events again.
@@ -246,15 +351,38 @@ pixels while the full overlay is opaque black. This describes buffer contents
 even when the overlay is hidden. **Overlay clear** means every alpha byte is zero. **Overlay
 off** means no secondary slot is latched. The 1∶1 source view skips graphics.
 
-The desktop draws the source, primary and then overlay. The saved profile
-488 driver sets local OSD1 bit 2 at `0xf9540840` and global bit 25 at
-`0xf9541800` to show plane 1. It clears them in reverse order to hide it.
+On the converter path the desktop draws the source, the overlay and then
+the primary. In this mode the 488 driver turns plane 2's blending off
+inside the chip and sends the plane to the panel converter on its own
+link. The converter adds it to the finished main picture, which already
+contains the input and plane 1. The stock media player relies on that
+order. It puts a photo on plane 1 and its menu on plane 2. On the direct
+path both planes share the main mixer and the overlay stays on top.
+
+The driver scales a 1080p page on plane 0 or 1 to the active picture of
+the main mixer. An overlay therefore targets 1920 × 1080 or 3840 × 2160,
+depending on the input, from the same origin. The [plane checks](../tests/sx7b_flip.c)
+cover both sizes and the [desktop checks](../tests/desktop_check.py) both orders.
+
+The saved profile 488 driver's `prolx_show_plane` sets local OSD1 bit 2
+at `0xf9540840` and global bit 25 at `0xf9541800` to show plane 1. It
+clears them in reverse order to hide it.
 The emulator reads their mirrors at `0x09540840` and `0x09541800`.
-For the full-size converter overlay, **gate on** means both bits are set.
-After observing that state, **gate off** hides the layer when both clear,
-even without a buffer switch. Initial zeros (**unknown**) and inconsistent
-bits (**mixed**) leave the overlay visible. This rule leaves the startup
-logo and direct path unchanged. Black pixels keep their original alpha.
+`prolx_is_plane_open` reads the same global word for both planes.
+Bit 26 represents the converter primary. Its local enable is bit 2
+at `0xf9500040`.
+
+For a full-size converter overlay, **gate on** means both secondary
+bits are set. When both clear, **gate off** hides the secondary page
+if it was previously enabled or if a valid primary is latched with
+both primary enables set. This also works when the first secondary
+submission arrives with its gates closed. The viewer checks the controls
+before and after capturing both pages. If they change, it holds the
+previous graphics. The video source and cover can still change.
+Initial zeros without evidence of either active plane
+(**unknown**) and conflicting secondary bits (**mixed**) keep the layer
+visible. The startup logo and direct path keep their existing behavior.
+Black pixels retain their alpha.
 
 **Overlay writes** counts writes by the ARM, display and AV processors
 that touch the byte containing either gate, including repeated values.
@@ -272,20 +400,38 @@ and 2 to the direct primary, secondary and converter primary respectively.
 and local bit 2 at offset `+0x40`. Source select comes from bits 2–1 at
 `+0x2c`. The inside alpha enable is bit 10 at `+0x28`. The shared outside
 alpha enable at `0xf9560034` uses bit 12 plus the source selector. Plane 2
-can use another blender, so its reading omits the outside enable.
+uses a separate path when the group 215 module loads with `post_blend=1`.
+**Post alpha** shows that path's enable at `0xf9a0015c` bit 2.
+
+**Color key** and **Post key** report the request read by
+`prolx_get_colorkey` with this module setting. The source selector
+chooses the register, independently of the plane ID.
+
+| Source selector | Modeled request in the host mirror |
+| --- | --- |
+| 0 | `0x09560034` bit 24 |
+| 1 | `0x09560034` bit 30 |
+| 2 | `0x09a0015c` bit 1 with post blending |
+| 3 | `0x09560270` bit 3 |
+
+**Local bit** is bit 0 of the plane's `+0x2c` word. The setter clears
+it on enable and sets it on disable. Both the request and the local
+bit can be zero at initialization. The viewer never uses these fields
+to turn a color transparent. Other drivers can select different paths.
 
 An opacity byte at `+0x64` can survive disabling the override. The report
 uses it only while bit 25 at `+0x34` is set. These are driver requests
 observed in the register mirror. The stock library's request to put an
-OSD on top has no matching handler in the inspected driver dispatch.
-There is no verified priority or global blend equation for the viewer.
-It retains the existing draw order and pixel alpha.
+OSD on top has no matching handler in the inspected driver dispatch, so
+software cannot change the order above. No global blend equation has been
+verified. The viewer uses pixel alpha.
 
-The saved HDMI 5 comparison showed transparent and opaque black pixels
-at the same secondary address, descriptor and switch count. It lacked
-the global word. The control sequence is a driver-based inference.
-That comparison cannot establish whether the overlay should have been
-hidden or whether the stock mixer changed priority or opacity.
+**Converter OSD requests** records the most recent plane request and
+the ARM times of the last on and off requests (`0x0413`). It also shows
+the source selector from recognized `0x050f` requests and counts
+separate blanking requests (`0x0418`). These commands go to the panel
+converter. They do not drive the two SX7 graphics enables in the viewer.
+Older engines can omit these counters.
 
 To compare input history, keep the same source format and compare a first
 visit to HDMI 5 with a return via HDMI 1. The observer requires two agreeing
@@ -328,13 +474,20 @@ display. PQ and HLG transfer declarations and static metadata type 1 are
 independent sink flags. None of these checks generates a deep-color
 waveform or measures HDR output.
 
+Under **Ports**, switch from **Test pattern** to **Moving pattern**
+to check video beneath the graphics without changing the HDMI timing.
 The separate Lumo TV firmware lab offers **Motion** on each generated
-source. Its moving target shows one black mark per socket number.
+source. The moving target shows one black mark per socket number.
 The converter follows the selected receiver's vertical sync count,
 advancing once per progressive frame or pair of interlaced fields.
 It can skip to the latest picture if a tick is late. The source returns
 to the original bars when motion is turned off. Static charts remain
-the default for the bench, demo and firmware lab.
+the default for the bench, demo and firmware lab. The desktop keeps
+the last complete picture during a write. On a new lock it reads the
+whole raster. Within a lock it updates just the rows swept by the
+target, preserving the 1∶1 pan position. A board restart clears
+the old picture and keeps the motion setting. Desktop redraws can skip
+frames. Use the receiver counters to measure the input rate.
 
 In the host-only `sx7pattern` memory file, the first two 32-bit words
 identify a continuous lock and the routed source. The next word is an
@@ -346,11 +499,59 @@ keeps the same lock. Run `make check` for both receiver paths, stale
 reports and incomplete copies. Rebuild the engines before using this
 control in the firmware lab.
 
+Before lock, **HDMI capture** shows the selected input, 5 V sense,
+hot plug, DDC enable and EDID availability for a connected HDMI 1–4
+source. The last three conditions must all hold on the same switch
+channel before the test source starts its clock. HDMI 5 reports its
+converter's EDID separately. A 5 V test plug never supplies a clock.
+
+**Failed check** identifies the first reason the model rejected an EDID.
+The reader checks the base header, the expected two-block layout, both
+checksums and the CTA block lengths. Only the reason and accepted
+capabilities leave the virtual device. A missing report, a table being
+copied or an older engine may leave the reason blank.
+
+When a DDC bank is enabled before its table is complete, the C52
+model now retries that bank on the next pin sample (every 4,096
+controller steps). Previously a corrected table could wait for the
+full refresh every 1,048,576 steps. Valid banks retain that refresh
+interval. A [controller check](../tests/sx7a_c52.cpp) changes one
+checksum with DDC and hot plug high. Only that bank regains its
+valid bit, without borrowing another input's modes.
+
+In one prepared group 215 run with experimental panel timing, HDMI 1
+was selected at 21.644 controller seconds. All four hot-plug pins were
+high and all four DDC channels enabled. Only HDMI 2–5 had valid EDIDs.
+The guest drew **No Signal - HDMI-1** and never acquired a clock across
+four source changes. At 102.864 seconds the application had issued 16
+watchdog requests. A repeat on the same build had four valid main
+profiles at 7.942 seconds and displayed the chart at all five settings.
+The first run localizes the missing input to a condition before lock.
+The reason the profile was missing is still unknown.
+
+A later comparison used the [combined changes](STARTUP.md#startup-with-the-combined-changes),
+the same prepared HDMI 1 checkpoint and a temporary C52 write counter.
+Six starts at normal speed and six at half speed produced valid EDIDs
+on all four main channels. HDMI 1 had 257 writes to 256 distinct bytes
+in every start. All occurred before DDC enable, over 4–5 ms on the C52
+clock. At normal speed the first enable was at 11.394–13.335 s. At
+half speed it was at 6.707–7.982 s on five starts and at 33.276 s on
+the sixth. This short test ended after profile validation. The delay
+preceded the profile writes, and the missing profile did not recur.
+
 **Recent events** records each new timing read separately from the
 picture becoming active. The guest can read both inputs, select one
 and still leave a solid color over it. In that case **HDMI capture**
 shows **Selected · timing read**, the current cover and **No HDMI
 picture**. The other input can stay locked and available for sampling.
+
+**Model requires a fresh clear** explains why HDMI 1–4 can still have
+no picture with a clear cover. The last clear can predate the current
+lock. After a loss, the [main receiver path](../hardware/lumo-video.h)
+requires a new clear command while the current timing is sampled.
+Compare **Cover count** in **Panel output** before and after a retune.
+HDMI 5 can follow a new complete timing read with the cover left clear.
+These are emulator rules. The status line does not change the picture.
 
 On HDMI 5 the converter's input read counts only after the guest has
 consumed the complete timing reply. The header and payload may arrive
@@ -389,6 +590,22 @@ The EDID line is independent. A forced signal can pass the virtual circuit
 even when its EDID omits that format. A passing result does not establish
 firmware acceptance, physical panel support, HDR or protected playback.
 
+### HDMI-CEC wire
+
+The stock controller program runs CEC in software on port 0 pin 7. It
+drives the wire low, releases the pin by clearing bit 7 of SFR `0xd2`
+and samples it. To find other devices it polls each address in turn. A
+device answers its own address by holding the released wire low.
+
+No CEC device is modeled, so a released wire reads high and no poll is
+answered. The TV then behaves as if nothing on HDMI supports CEC.
+Earlier builds returned the level the program had last driven. Every
+poll looked answered, so the TV found a device at each address from 1
+to 14 and kept asking all of them for their physical address. The
+[controller check](../tests/sx7a_c52.cpp) covers the latch, enable and
+wire levels. How the other port 0 pins read while released is not known.
+They keep the simulator's rule of latch and pin.
+
 ## Stereo test
 
 On the bench or while the CPU demo shows the diamond, open **Hardware →
@@ -400,10 +617,10 @@ stereo test**, mute, pause, standby or changing the source stops playback.
 Unmuting or resuming leaves playback off.
 
 The test needs a routed picture, a valid audio reading and an active
-amplifier. The HDMI generator itself carries silence. The tones come
-from the bench driver or the original AV test program. Local cards
-cannot use this output.
-The test does not emulate the stock audio decoder, DSP or speakers.
+amplifier. Its tones come from the bench driver or the original AV test
+program, not from the HDMI input. A local card uses **Session > TV
+sound** instead and gets the same two tones over [HDMI](#hdmi-sound).
+The test does not cover the stock audio decoder, DSP or speakers.
 
 In the CPU demo the display processor sends the selected channel and
 format to AV mailbox 0. The AV core handles interrupt 4 and builds
@@ -490,6 +707,44 @@ Overlap checks use the sampled rows
 of copies, glyphs and scaled images. Disjoint row padding is safe to share.
 True overlaps, unsupported formats and out-of-range images still fail.
 
+The stock photo viewer decodes into the AV processor's frame memory and
+scales from there to a graphics page, so the engine also accepts surfaces
+in that range. The command word decides whether the scaler and the clamp
+window apply. The driver leaves old values in their registers before a
+plain copy. Scaled copies use the model's bilinear filter instead of the
+four-tap coefficients that the driver uploads. Fine detail in a photo can
+therefore differ from the TV.
+
+### Locks and wake-ups between processors
+
+The ARM, display and AV processors share 28 hardware locks for their
+messages, in two banks of 14 words at `0x15024068` and `0x1001404c`.
+Reading a free lock returns a one and claims it in the same step. Writing
+a one releases it. The addresses come from a table that the stock message
+driver and both MIPS programs carry. [lumo-locks.h](../hardware/lumo-locks.h)
+models them.
+
+Each ARM core runs on a host thread of its own, which the host can stop at
+any time. On the TV all four cores run at the same pace, and some stock
+code relies on that. To wake a task on another core, the kernel interrupts
+that core and only then releases its last lock. On the TV the lock is free
+long before the task runs. In the Fusion module that task soon frees the
+memory with the lock in it. In the emulator the first core could fall so
+far behind that its release hit the next lock at the same address. A core
+later waited for that one forever with its interrupts masked. The heartbeat
+to the standby controller stopped, and the controller reset the board 25
+seconds later.
+
+So a core that interrupts another one while its own interrupts are masked
+now gets to unmask them before the other core enters its interrupt
+handler. [lumo-wakeup.h](../hardware/lumo-wakeup.h) waits for it, up to
+50 ms of host time.
+
+The generated HDMI guest measures both rules. It counts how often a woken
+core overtakes the release in 2,048 wake-ups, and it reads every free lock
+twice. The [wake-up](../tests/sx7a_wakeup.c) and [lock](../tests/sx7a_locks.c)
+tests cover the details without a guest.
+
 ### Antialiased solid fills
 
 The software GPU can reuse edge coverage across an axis-aligned rectangle
@@ -500,7 +755,180 @@ draw through the triangle renderer. Each row still blends against its
 own destination pixels. The raster checks compare both paths with both
 diagonals, fractional edges, clipping and color masks.
 
+### Branches and abandoned draws in the SmartCast interface
+
+After the online SmartCast update to 5.20.0-2319.16408, the setup
+screens draw with the Mali GPU instead of only the 2D engine. These model
+limits rejected such jobs and left the screen black. They are fixed.
+
+- **Pixel program branches.** One unpremultiply program skips its
+  divide with a forward conditional branch when alpha is zero. The
+  [pixel decoder](../hardware/lumo-fragment.h) now evaluates both paths.
+  At the branch target, every register the skipped bundles changed
+  becomes a per-pixel select on the branch condition. The branch reads
+  the values its own bundle wrote, as Mesa's Lima scheduler assumes.
+  Values follow IEEE arithmetic, so a skipped `1/0` becomes infinity
+  rather than failing the pixel. Programs this fast path declines go to
+  the [general interpreter](#general-pixel-programs-and-primitives).
+- **Abandoned draw state.** The stock driver can write the state of a
+  draw and then leave the draw out, for example a screen reload that a
+  later clear makes pointless. The
+  [command parser](../hardware/lumo-commands.h) uses the last value of
+  each word before a draw and ignores what no draw uses. An unknown setup
+  value fails only if a draw uses it.
+
+The [raster checks](../tests/sx7a_raster.c) cover these fixes with
+synthetic programs and command lists. No stock shader or command data is
+included.
+
+### Tile write-back
+
+A finished tile leaves the GPU through up to three write-back units.
+[lumo-writeback.h](../hardware/lumo-writeback.h) handles the settings that
+the stock driver uses, and the [write-back
+checks](../tests/sx7a_writeback.c) cover each of them:
+
+- **Color and depth.** The driver numbers its outputs without gaps. A
+  target without a color image has its depth output in the first unit.
+- **Untouched tiles.** Flag bit 0 leaves a tile alone that no draw of the
+  job reached. `glCopyTexSubImage2D` uses it to change part of a texture.
+  An earlier version ignored the bit and overwrote the rest of the
+  texture. That was one cause of YouTube's black first page.
+- **Bounding box.** Flag bit 1 limits the output to the box in frame words
+  10 and 11, for a linear image whose size is not a multiple of 16.
+- **Averaging.** Setting `0x1100` averages 2 x 2 pixels into one. The driver
+  builds the next level of a texture pyramid this way.
+- **Component order.** Flag bit 2 exchanges red and blue.
+
+A frame that is interrupted continues from saved images. The driver draws
+the saved color as a texture, and the saved depth and stencil as a texture
+of raw Z24/S8 words with a state that sends the words to the depth and
+stencil buffer. The model copies those words unchanged. Xumo Play depends
+on this. The driver's reload program also leaves the texture coordinate in
+a register that nothing reads. The model refused that at first, and the app
+went black after its start screen.
+
+### General pixel programs and primitives
+
+SmartCast Home draws masked, antialiased artwork with a program that
+samples two textures. The fast path rejected it, Chromium's GPU process
+crashed after the second failure and Home stayed black. Two additions
+now run such programs. Field meanings follow Mesa's Lima driver.
+
+- **Pixel interpreter.** [lumo-pixel-decode.h](../hardware/lumo-pixel-decode.h)
+  checks a program and [lumo-pixel.h](../hardware/lumo-pixel.h) runs it
+  on 2 x 2 quads: loops, discard, spilled
+  temporaries, up to eight samplers, indirect uniforms, derivatives and
+  destination reads. It is slower, so the fast path still gets the first
+  look. The [pixel checks](../tests/sx7a_pixel.c) compare both paths over
+  2,000 generated programs.
+- **Early exits.** The first field of a flow operation tells a jump from an
+  exit. The stock compiler ends a pixel early with the color it has, for
+  example a transparent one, and it discards on a comparison or on a
+  register component below zero. Mesa only discards unconditionally. The
+  model took these forms for jumps to the same place, which never end. A
+  discard that tests several components at once and function calls are
+  refused.
+- **Scaled sums.** The adder can scale its result by 2, 4, 8, ⅛, ¼ or ½,
+  as the multiplier can. Mesa never uses that and does not list it. The
+  stock compiler folds such a factor into the sum. Apple TV's start screen
+  dithers with it.
+- **Moves in the store unit.** The unit that spills temporaries can also
+  copy a register, or one component of it, into another register. The
+  stock compiler does that when a bundle's other units are taken. Mesa
+  does not list it. Angel's start page needs it. Copies with an indexed
+  destination are refused.
+- **Perspective and points.** [lumo-general.h](../hardware/lumo-general.h)
+  rasterizes draws whose vertices have a `w` other than one, and supplies
+  point coordinates. [lumo-commands.h](../hardware/lumo-commands.h) turns
+  points and lines into triangles and accepts triangle strips and fans,
+  line loops and strips, depth range (`0x1000010e`, `0x1000010f`), line
+  and point size (`0x1000010d`, `0x10000102`) and rectangles that the
+  driver makes itself (mode 15). Those reload a saved image or clear the
+  scissor box. The [primitive checks](../tests/sx7a_primitives.c) cover
+  them.
+- **Long jobs.** A job can hold 4,096 pairs of triangles. The hardware has
+  no such limit. The former 512 stopped YouTube's home page, which draws
+  its text with 520 pairs in one job, and the TV later reset itself.
+- **Chained lists.** The driver writes the vertex commands and the
+  primitive commands of a job into two lists of 8 KiB buffers. A full
+  buffer ends with a jump to the next one, which can lie anywhere and can
+  begin in the middle of a draw. Both lists are read command by command
+  ([lumo-vertex-job.h](../hardware/lumo-vertex-job.h)), so a jump may come
+  between any two. Before, only the vertex list could jump, and only
+  between draws. About 86 draws were enough to lose a whole frame, and
+  Apple TV never got past its logo. The [list checks](../tests/sx7a_lists.c)
+  try a jump at every place.
+- **Large targets.** Passes and textures can have up to 4096 x 4096 pixels,
+  the limit of the tile grid. A texture descriptor has room for eleven
+  image addresses, and the driver keeps mipmaps 11 and 12 in the 2 KiB
+  behind mipmap 10. The former limit of 2048 x 1152 for a pass stopped
+  Pluto TV and WatchFree+ On Demand. The [size
+  checks](../tests/sx7a_large.c) cover both.
+- **Infinite values.** Vertices, colors, uniforms and texture coordinates
+  may be infinite or not a number. The hardware does not check them, and
+  neither does the model. A triangle with such a corner covers no pixel. In
+  a color or a coordinate, a value that is not a number counts as zero, which
+  is an assumption. iHeart's player draws its progress bar for live radio, a
+  stream without a length, at places that are not numbers. The model refused
+  that job, and the app stayed black from then on. A vertex program that
+  reads a constant nobody supplied is still refused. The [value
+  checks](../tests/sx7a_nonfinite.c) cover these rules.
+- **Jobs beside the processor.** On the M60-D1 a worker thread runs the
+  jobs ([lumo-gpu-jobs.h](../hardware/lumo-gpu-jobs.h)), so the ARM, the
+  controller and the timers go on while a picture is drawn. A job works on a
+  copy of its registers. The core's status shows it as active, and the
+  interrupt comes when it is done. A reset waits for a job that is running and
+  drops one that has not begun. Up to four passes can wait between
+  their geometry and their pixels. If the driver never draws the oldest, a new
+  one replaces it after a second. Before, the ARM stood still for up to 771 ms
+  per picture. The controller waits only 52 ms of TV time for the ARM to take a
+  message, and its next message overwrites the last. Key presses got lost that
+  way. The [job checks](../tests/sx7a_gpu.c) play the driver's part. The SX7B
+  board draws at once, as before.
+- **Work limit.** One pass may cost at most 537 million units. A unit is a
+  pixel of a draw's bounds, and a longer program counts several times. Xumo
+  Play's guide needs 70 million units and 1.2 host seconds for one picture,
+  which the first limit of 67 million refused. Programs in the interpreter
+  may take 67 million steps per pass. These limits protect the host and do
+  not exist in hardware.
+- **Vertex ranges.** When the indices of a draw leave out eight or more
+  vertices, the driver runs its vertex program in several ranges, at most
+  256. An index that falls between two ranges rejects the job.
+
+Two stock compositor programs settled what a masked varying load does.
+A two-component load with only `y` enabled delivers the second component,
+so the value stays in place instead of moving to the first enabled one.
+The point coordinate source also returns the fragment's `w` in its last
+component. Before this, the mask on the focus ring and the application
+row was sampled along a diagonal: the ring became a single vertical line
+and the first tiles faded out.
+
+Cube maps, arctangent, multisampling, polygon offset, depth written by a
+program, depth textures and vertex program branches are still rejected. So
+are meshes of more than 700 vertices when the driver culls parts of them
+and draws the rest as several index ranges. The board monitor counts
+rejections. Programs over 65,536 steps per quad stop.
+
+For stock measurements, see the [initial wait for IRQ 116](STARTUP.md#irq-116-during-startup),
+[400 MHz video timestamps](STARTUP.md#video-timestamps) and
+[programmed processor and panel clocks](STARTUP.md#display-processor-and-panel-clocks).
+The ARM mixer remains at a provisional 60 Hz. The display processor
+and panel run at independent rates for [PC timings near 60 Hz](STARTUP.md#pc-timings-near-60-hz)
+and the observed [480p and 576p](STARTUP.md#standard-definition-input-changes),
+720p and 1080p main inputs. At 24 Hz input the guest programs two
+panel frames per processor frame.
+
 ### Local boot observations
+
+For the M60-D1, check the boot state before interpreting a blank screen.
+
+| Observation | What to check next |
+| --- | --- |
+| Reset after a 40 s request and before a 25 s request | Check **Startup timing → Last boot** for the first flip and the gap to reset. Compare [fresh copies at different speeds](STARTUP.md#matched-starts-with-an-empty-factory-filesystem). |
+| Repeated 25 s requests but no language page | The application reached its watchdog loop. With the stock local API configuration, a fresh install waits for a service that needs the [certificate the emulator cannot produce](#local-api-certificate-not-emulated). With the external listener removed, a [fresh install reaches the language page](STARTUP.md#fresh-installation-to-the-language-wizard). |
+| HDMI 1–4 has no clock | Compare EDID, hot plug and DDC on the [selected switch channel](#hdmi-checks). The guest may publish the profile several seconds after its first primary flip. |
+| HDMI is routed but hidden | Check panel blanking and the video cover first. Then check the [graphics enables](#comparing-hdmi-5-layers). On an [initialized card](STARTUP.md#stock-hdmi-and-menu-comparison) a closed secondary page retained black pixels across input changes. |
 
 These runs used the public engines and desktop, a disposable card
 and the M60-D1 panel converter. Unless stated otherwise the clock ran
@@ -536,7 +964,7 @@ left-justified audio and completed oscillator trim. The amplifier briefly
 left shutdown. At the last reading before standby both channels were
 soft-muted and shutdown was asserted. All 33 amplifier data writes had
 completed with no rejected transfers. This run showed control activity
-only. The stock audio stream remains unimplemented.
+only. The emulator had no audio stream at that time.
 
 At normal speed with no HDMI source, the controller dropped main power
 after 67 host seconds, before the first application watchdog request.
@@ -560,6 +988,276 @@ The initial disk state and service configuration differed. These runs
 cannot isolate the cause of the stock startup delay. Neither image is
 distributed. Use `make check-boot` for the reproducible CPU and scanout
 check with generated graphics.
+
+### Video decoding and scan-out
+
+The stock video HAL (`libhalvideo`) drives decoding through remote calls
+to the AV MIPS firmware. That firmware feeds one of three decoders and
+shows the finished frames through two scan-out engines. Most formats go to
+an Amphion Malone decoder, which has its own processor and is called the
+stream decoder below. [HEVC](#hevc-decoder) and [VP9](#vp9-decoder) each
+have a decoder of their own. Offsets come from the stock firmware's
+accesses. Names follow the mainline Linux drivers for the Amphion and
+Hantro parts.
+
+| Part | Model | Limits |
+| --- | --- | --- |
+| Transport processor (TSP) start, commands and memory DMA | [lumo-tsp.h](../hardware/lumo-tsp.h) in the ARM machine | Sorts the video and audio packets of a `.ts` file into their rings. Its microcode does not run: no broadcast channels, section filters, recording or descrambling |
+| Stream decoder: boot, doorbell and interrupt 19 | [lumo-avd.h](../hardware/lumo-avd.h) in the AV core | Behavior inferred from the firmware |
+| Stream decoder: command and message rings, stream tables | [avd-engine.c](../hardware/avd-engine.c), a separate sandboxed process | One worker thread. Decode time and bus load are not modeled |
+| Stream decoder: frame stores | [avd-stores.h](../hardware/avd-stores.h) in the decoder process | |
+| HEVC decoder: run control and interrupt 33 | [lumo-vdsp.h](../hardware/lumo-vdsp.h) in the AV core | Behavior inferred from the firmware |
+| HEVC decoder: task databases, queues and frame regions | [avd-vdsp.h](../hardware/avd-vdsp.h) in the decoder process | No HDR metadata, error reports or input from the hardware demultiplexer's own queues |
+| VP9 decoder: start, result, identity and interrupt 30 | [lumo-g2.h](../hardware/lumo-g2.h) in the AV core | The largest picture size is inferred |
+| VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
+| Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
+| Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. Field polarity is an assumption |
+| Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No delay lines, FIFO errors or compressed S/PDIF |
+| HDMI sound: format detection and capture stream 0 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) in the AV core | Always a 48 kHz test tone in 16-bit PCM. No compressed sound, which uses stream 1, and no analog inputs |
+| Speaker sound on the computer | [lumo-sound.h](../hardware/lumo-sound.h), read by [sound.py](../sim/sound.py) | Off until **Session > TV sound** is selected. Needs Qt Multimedia. Follows the stock volume but none of the TV's other sound processing. A slowed board plays slower and lower |
+| Picture in the window | [avd-present.h](../hardware/avd-present.h), read by [decoder.py](../sim/decoder.py) and placed by [sx7a_window.py](../sim/sx7a_window.py) | Drawn in the guest's window under its graphics. No scaler filters, de-interlacer or picture settings |
+| Capture events for decoded video | [lumo-feed.h](../hardware/lumo-feed.h) in the display core | Vertical timing only. The source selector values are inferred |
+| Fixed and movable memory windows of the media cores | [lumo-window.h](../hardware/lumo-window.h) | The movable window's reset value is inferred |
+
+Every elementary-stream buffer comes from the demultiplexer driver, even
+for applications and USB files that do their own demultiplexing. The
+driver first loads microcode into the transport processor at
+`0xf5090000` and waits for its ready word. Without an answer the driver
+stops its setup and refuses each buffer request (`sf_Dmx_OpenCBuf Demux
+Error`), so the stock player ran with no video data. The stream buffer
+descriptors are static data in the loaded image, which the driver, the
+player and the AV firmware then share as plain memory.
+
+The stream decoder has its own view of the bus. It reads those descriptors
+through a window whose origin the firmware's `Fusion_MCX_GetDescAddr`
+gives as `0x15080000`, and it addresses RAM linearly where the AV core
+has I/O above 256 MiB. It also divides the frame memory itself: the
+firmware names a region, the decoder answers with the number of frame
+stores, and `Video_Core_ChkSupport` refuses the stream unless that number
+is at least four more than its reference frames.
+
+Each decode command names the pictures that it accepts: 1 for an I picture,
+4 for an I or P picture and 3 for any. The decoder passes over the others.
+After a flush the firmware asks for them in that order, so a live channel
+that goes on in the middle of a group starts with its next I picture. The
+decoder keeps the stream's parameter sets across a flush. The fast playback
+modes use the value 5, which the model takes for any picture. That is an
+assumption.
+
+A stream can change its picture size, as live channels do for their
+advertisements. The decoder then shows the last frames of the old size,
+sends its sequence, resolution and picture events (2, 11 and 3) and waits.
+The firmware compares the sizes in whole macroblocks, attaches memory again
+and expects the waiting picture without another command. Two mistakes here
+stop the channel without an error message. While a decode request runs, the
+firmware's driver attaches memory only after event 11. And a request that
+ends before the memory is attached is not followed by another one.
+
+The firmware still shows some old frames at that time, often in the same
+memory. The decoder leaves their bytes alone until the firmware releases
+them. A release names a frame by its store number and its address, because
+the number can already belong to a new frame. A picture that cannot be
+decoded gives its store back.
+
+The decoder process is optional. It needs a C compiler and FFmpeg's
+development files. Without them a stream open fails in
+`Thal_Video_Open(0)`, as it did before this model. About 30 seconds after
+a failed Home video the application heartbeat to the standby controller
+stopped and the controller reset the board. HEVC is no better off: the
+firmware waits for that decoder's first answer without a time limit. A VP9
+file is refused, but the player then hung when it was closed.
+
+A decoded picture reaches the screen only after a chain of steps in the
+stock software. Each one depended on something the emulator had left out:
+
+1. The AV firmware writes a record of size and format for every frame
+   into RAM above 256 MiB. It selects that memory window through
+   `0x100140f8`. With the register at zero the records went to the wrong
+   place, and the display firmware never saw a signal.
+2. The display firmware reports the picture size to Android. The browser
+   then opens a transparent hole in its page and asks for a video window.
+3. The scaler registers hold that window. The desktop app reads it from
+   `0x0930305c`, `0x09560250`, `0x095603a4` and `0x095603ac` (offsets on
+   the media bus) and draws the picture there. The field meanings come
+   from comparing them with the windows that the browser logs. A source
+   wider than 1,920 columns takes two paths through the scaler, and each
+   path reads 16 columns beyond the middle.
+4. The capture block raises its vertical events for each decoded field,
+   as it does for HDMI. The firmware sets the limits of its panel frame
+   lock from those events alone. Without them the limits stayed zero. A
+   second trailer then sent the display core into a loop with a step of
+   zero, and the standby controller reset the board about 20 seconds
+   later.
+
+On a slowed board the scaler registers can follow the picture by a few
+guest seconds, so a trailer can appear full size before it moves into its
+window.
+
+The [decoder tests](../tests/test_decoder.py) play the firmware's part
+with synthetic streams, bare and in PES packets. Pictures that are coded as
+two fields have [tests of their own](../tests/test_fields.py). The
+[HEVC](../tests/test_hevc.py) and [VP9](../tests/test_vp9.py) tests do the
+same for the other two decoders and compare every sample of every frame.
+The
+[transport processor checks](../tests/sx7a_tsp.c) follow the driver's
+start, stop and restart order and send synthetic packets through both DMA
+ports. The generated HDMI guest sends one more through the whole board, up
+to interrupt 74. The [scan-out checks](../tests/sx7a_mpegdisp.c)
+cover rates from 23.976 to 60 Hz. The [audio checks](../tests/sx7a_audio.c)
+cover 8 to 192 kHz, repeated bursts, the error word and the read pointer
+the firmware uses as its audio clock.
+
+#### HEVC decoder
+
+HEVC has a signal processor of its own, which the firmware's log calls
+VDsp. The AV firmware loads its program into RAM, leaves pointers in the
+processor's memory at `0x11034000` and starts it with bit 0 of
+`0x11008018`. All other traffic goes through shared memory. A database for
+each of two tasks holds the queues for the bitstream, for time stamps, for
+marks in the stream and for finished pictures. An interface block holds a
+command word and the frame memory. The processor answers in a message ring
+and raises interrupt 33. Commands have no doorbell, so the model looks for
+them while the processor runs. The chip's own program is never executed.
+
+Stock playback of synthetic files showed how the hardware must behave
+where the firmware's code leaves it open:
+
+- **Frames are plain rows.** The firmware crops 128 columns by adding 128
+  bytes to a plane's address, or 160 for ten-bit video, so four ten-bit
+  samples take five bytes. That the first of them has the lowest bits is an
+  assumption.
+- **The pitch is not given.** The low half of a region's stride word is the
+  unit that the pitch is rounded up to, usually 128 bytes.
+- **Time stamps stay in 45 kHz.** A picture descriptor repeats the value
+  from the queue. The firmware halves it for the display, whose time stamps
+  count at 22.5 kHz. For a stream without a frame rate it also estimates
+  the rate from the halved values. With 90 kHz in the descriptor every HEVC
+  file played at half speed while its sound kept time.
+- **The queues lie in the second bank of RAM,** at `0x80000000`. The media
+  cores reach it and the rest of RAM above 256 MiB through fixed windows.
+  Until the model had those, opening an HEVC file stopped the AV core with
+  an unmapped address, and the standby controller reset the board.
+- **The decoder reads PES headers.** The transport processor passes on
+  whole packets. For a `.ts` file the firmware sets up the decoder exactly
+  as for a bare stream and queues no time stamps. A packet's start code
+  cannot occur in an HEVC stream, so the decoder can tell the two apart.
+  Without the time stamps from the headers the picture ran, but the stock
+  player gave up after 20 seconds because the time had not moved.
+
+#### VP9 decoder
+
+VP9 goes to a Hantro G2 at `0x11010000`, which has no processor. The AV
+firmware parses the frame headers, sets up the registers for each frame
+and starts the block, which answers through its state register and
+interrupt 30. Register numbers and fields match the mainline Linux
+`hantro` driver for older versions of the part.
+
+The registers name the compressed tiles but not the headers in front of
+them, and libavcodec needs both. The firmware keeps a frame in one piece
+while the block works on it. The model therefore searches the memory
+before the tiles for headers that end exactly there, and prefers those
+that agree with the size, filter and quantizer in the registers
+([avd-vp9.h](../hardware/avd-vp9.h)). The real block never reads them. It
+writes hidden frames to display memory like any others, because the
+firmware shows them later without its help.
+
+The identity words describe a G2 with VP9 and a largest picture of
+3840 × 2160. The size is that of the firmware's own frame memory, not a
+measured property of the chip.
+
+### HDMI sound
+
+HDMI sound passes through a separate audio processor before the AV core
+sees any of it. The display core's receiver status looked complete without
+that part, yet every HDMI input stayed silent in the stock software.
+
+1. The audio processor finds out what the source sends. The AV firmware
+   polls the answer in register `0x800a`, which it reaches through the
+   ports at `0x11004000`. Bit 7 means locked, bit 6 valid and bit 5 a
+   compressed burst, whose type is in bits 4:0. The output block repeats
+   the byte at `0x11002010`.
+2. Until it sees a lock, the firmware opens the input for compressed sound
+   and waits in its AC-3 decoder. When the byte says PCM it tells the ARM
+   side, which closes that path and opens a PCM one.
+3. Register `0x0130` of the audio processor selects what goes on to the
+   AV core, with one byte per channel. The firmware writes `0x1617` for
+   the receiver of HDMI 1 to 4 and `0x3839` for HDMI 5, whose converter
+   delivers S/PDIF. It leaves the register empty for the component input.
+   The samples arrive through capture stream 0 of the audio bridge.
+   Compressed sound would use stream 1.
+4. The firmware's PCM decoder takes 48 kHz for granted, whatever the
+   source reports. The audio processor must therefore resample. That is an
+   inference.
+
+[lumo-audio-in.h](../hardware/lumo-audio-in.h) models these steps for the
+charts' own sound, 400 Hz on the left and 600 Hz on the right at −18 dBFS.
+Choose a format under **Hardware → Ports → Audio** to turn it on. The tone
+stays at 48 kHz with 16 bits while the receiver reports the chosen format.
+
+The same audio processor holds the TV's volume. The remote changes its
+register `0x0050` in steps of a quarter decibel and leaves the TAS5707
+alone, which only handles **Mute**. **Session > TV sound** applies both.
+Its equalizer, surround and leveling stages are not modeled.
+
+### Device identities
+
+Some stock services need per-device credentials that a public
+installation does not contain and the emulator cannot create. HomeKit
+cannot open its accessory certificate at `/protected/mfi/mficert.bin.enc`,
+and its service restarts every few seconds. Google Cast cloud
+registration receives HTTP 403. Neither prevents the rest of the
+interface from running.
+
+### Local API certificate: not emulated
+
+The stock group 215 startup depends on one operation this emulator
+cannot reproduce. Stock runs that need a working local API therefore
+use a documented change to the guest's files on the disposable card.
+That change is a workaround, not emulation.
+
+**What the stock software does.** The launcher waits for the local
+`rest` service. Its `lighttpd` server, configured by
+`/system/bin/scpl/lighttpd/lighttpd.conf`, opens a loopback listener on
+`127.0.0.1:7346` and an HTTPS listener on port 7345. Before the HTTPS
+listener can start, a vendor helper (`libteesecuressl.so` and
+`libarmorgate.so`) asks the Armor secure task to turn the shipped
+3,072-byte `scpl-server.pem` input into the server's certificate. The
+secure task reads the SoC fuse port and submits the work to the SX7A
+**Turing** unit at `0xf1044000`. A certificate error also stops the
+loopback listener, so the launcher never sees the API.
+
+**What the emulator supplies.** The fuse port answers with blank data,
+so the core no longer waits there. The [Turing model](../hardware/lumo-turing.h)
+records the access sequence and timing only. An optional experiment
+can end the polling wait. Neither path writes transformed bytes. The
+helper still reports success and OpenSSL finds no PEM start line.
+
+**Why it cannot be emulated.** No public programming reference for the
+Turing unit has been found, and no public test vector with an expected
+output exists. The working TV presents a certificate pinned to that set.
+The transform therefore probably depends on per-device keys in fuses or
+secure storage. Reading those from the physical TV is outside the
+project's safety rules, and they could not be distributed. A model that
+invented output would not be the stock operation.
+
+**The guest change.** The private stock harness's internal-listener trial
+(`sim/sx7a_setup.py`, `local_only`, in the separate stock checkout)
+comments out the whole external `$SERVER["socket"] == ":7345"` block in
+that configuration file. The file keeps its length and block alignment.
+It runs only on an anonymous disposable copy, and the original block is
+restored and verified afterward. The loopback listener, FastCGI
+backend, stock binaries, launch scripts and certificate files are
+unchanged. Without the HTTPS listener the server never asks for the
+certificate, so neither the Turing wait nor the parse happens.
+With this change a fresh installation reached the [language page at
+normal speed](STARTUP.md#fresh-installation-to-the-language-wizard).
+
+**What is lost.** A TV running this way offers no HTTPS local API on
+port 7345, so phones on the LAN cannot pair with or control it. No
+measurement here covers that path. Treat results from the changed card
+as **stock with the external listener removed**. Never report them as an
+unmodified stock run. An unmodified control still fails at the
+certificate and is the baseline for that failure.
 
 ### Fresh installation comparisons
 
@@ -624,7 +1322,8 @@ signal status reads and 20 placeholder replies. The available status
 contained 48 kHz. There is no confirmation of a guest read of that rate.
 Both runs ended with the amplifier shut down and both channels muted.
 The sensor returned the selected value on both runs. Both also logged
-[unanswered starts at i2c-1 address `0x4c`](#unanswered-address-0x4c).
+unanswered starts at i2c-1 address `0x4c`, the
+[HDMI 1 retimer](#hdmi-1-retimer) that later builds model.
 No physical sensor, port or panel behavior was measured.
 
 **UHD comparison.** With the same shortcuts and sensor at divisor 2, both
@@ -654,8 +1353,8 @@ not establish what caused the change or which layer was visible on a TV.
 
 The run ended after 129.747 C52 seconds and five shortcuts, before the
 final return to HDMI 5. Both receiver counters indicated 60 Hz. Unanswered
-write-direction STARTs included 136 at i2c-1 address `0x44` and 12 at
-`0x4c`. The second address appeared with and without the optional sensor.
+write-direction STARTs included 136 at i2c-1 address `0x44`, the missing
+sensor, and 12 at `0x4c`, the HDMI 1 retimer.
 
 **Ambient light, no sources.** A fresh divisor 2 converter run started
 at 2,748 raw counts. After the 10th, 25th and 40th complete sensor sample
@@ -694,60 +1393,32 @@ CPU acknowledged the line 11.983 µs after unmask, before another rise.
 This observation cannot establish a continuous absence of lock or
 explain why the guest masked the line.
 
-### Unanswered address 0x4c
+### HDMI 1 retimer
 
-The public group 215 build of 11.0.120.1-1 includes a possible match.
-The `PS8409_Initialize` function in `/system/bin/plfApp` accepts address bytes
-`0x98` and `0x99`. Its read and write helpers shift the selected byte
-right by one, giving the same seven-bit address `0x4c`. The bus table
-includes `i2c-0` and `i2c-1`. The same driver has a function for
-checking HDMI clock stability.
+The stock application drives a Parade PS8409 between the HDMI 1 socket and
+the receiver. It sits at address `0x4c` on i2c-1, next to the amplifier.
+The `8409_mon` thread of `plfApp` starts when HDMI 1 is selected. While the
+receiver has no stable picture it reads register `0x90` every half second.
+Bit 2 there means that the chip sees a steady clock.
 
-For a closer comparison, each offscreen run started with a fresh
-converter card, divisor 2 and the JSA1130 fixed at 2,748. The same
-HDMI 1, HDMI 5, Menu, Exit, HDMI 1 and HDMI 5 sequence began after
-three application watchdog requests. The transmitter count measures
-commands sent, without implying the stock app processed them.
-The charts supplied 1080p60 RGB and silent 48 kHz, 24-bit PCM.
+That answer drives the TV's own recovery. Every fourth one in a row puts
+the chip in standby for 100 ms. The twelfth pulls hot plug low for half a
+second, as if the cable had been unplugged.
 
-| Connected source | C52 end | Watchdog requests | Commands sent | Receiver timing sampled | i2c-1 `0x4c` W/R starts |
-| --- | ---: | ---: | ---: | --- | ---: |
-| None | 151.873 s | 22 | 6 | Neither | 0/0 |
-| HDMI 1 chart | 151.867 s | 21 | 6 | Main only | 15/0 |
-| HDMI 5 chart, first attempt | Reset at 72.629 s | 0 | 0 | Neither | 0/0 |
-| HDMI 5 chart, repeat | 151.838 s | 16 | 6 | Converter only | 0/0 |
-| HDMI 1, 5 V only | 151.710 s | 14 | 6 | Neither | 44/0 |
+Earlier builds had nothing at this address. Each selection of HDMI 1 left a
+burst of unanswered requests and I²C errors in the guest log, and the
+recovery could not run. [lumo-retimer.h](../hardware/lumo-retimer.h) now
+answers. The clock bit follows whether the connected source is sending,
+which the receiver model reports before its own lock. With it the stock
+software opens the chip, logs no error and leaves no unanswered address on
+any I²C master.
 
-With only HDMI 1 connected, six attempts appeared at 51.637–56.320 C52
-seconds and nine more at 91.776–95.782 s. The transmitter counted HDMI 1
-at 51.184 and 91.398 s. Several attempts appeared while the main receiver
-reported no clock. Those are host samples of the controller clock and
-counter changes. The early reset on the first HDMI 5 run prevented the
-comparison sequence from starting. On the repeat, the guest consumed
-six complete HDMI 5 timing replies and no complete signal status reply.
-
-The HDMI 1 test plug supplied cable power without a video clock or
-audio. The counter increased by 23 between 87.712 and 98.858 s, then
-by 21 between 130.575 and 140.651 s. The two HDMI 1 transmissions were
-at 86.955 and 127.015 s. No active HDMI picture was observed in any
-of these runs. In this sample, attempts occurred with HDMI 1 powered
-even without a timing read. HDMI 5 alone did not reproduce them.
-
-In the later per-pulse build, the HDMI 1 chart was present from launch.
-At 109.533 C52 seconds the guest had made nine application watchdog
-requests. There had been no remote transmission, matching receiver
-timing read or unanswered I²C START. The transmitter counted HDMI 1
-at 110.366 s. The first unanswered START appeared at 111.273 s and
-the first matching main timing read at 114.228 s. These observations
-associate the requests with selection in this run. They do not establish
-which component initiated them.
-
-The [I²C model](../hardware/lumo-i2c.h) records a START with no responder
-and returns a negative acknowledgment. A write-direction START could
-also begin a register read that never reaches its read phase. These
-counters cannot identify the calling driver. The address match alone
-does not establish that the M60-D1 uses this part. There is no emulated
-responder at this address.
+| Aspect | Basis |
+| --- | --- |
+| The chip is fitted | The stock software's board table. No board photo or bus read confirms it |
+| Address, bus, registers `0x02` and `0x90` | The stock driver's own transfers |
+| Other registers | Not known. Each reads back its last write and starts at zero |
+| Standby | Clears the clock bit. The model does not interrupt the picture |
 
 ## Adding a TV model
 
@@ -781,5 +1452,5 @@ backend leaves the current bench intact.
 - [Device models and CPU integration](../hardware/)
 - [Hardware bench driver](../native/bench.c)
 - [CPU startup, release and power transitions](../sim/machine.py)
-- [Virtual inputs and the Qt desktop](../sim/desktop.py)
+- [Qt desktop](../sim/desktop.py) and its [virtual inputs](../sim/sx7a_inputs.py)
 - [Synthetic fixtures](../tests/)

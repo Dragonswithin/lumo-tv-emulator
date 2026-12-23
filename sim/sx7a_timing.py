@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read host observations of the SX7A mixer, ARM interrupt path and panel."""
+"""Read when the board's frames and interrupts happened.
+
+The device models count the frames of the ARM's mixer, its interrupt, the
+receivers and the panel in the host-only sx7video file, and note when each
+part of a boot first worked. `read` returns one immutable sample of that.
+Given the register file too, it adds the rasters and the panel clock that
+the guest programmed. Reports that a model is just changing, or that an
+older engine does not write, are left out. sim/machine.py takes the
+samples and sim/board_monitor.py turns them into text.
+"""
 
 from dataclasses import dataclass, replace
 import os
@@ -7,13 +16,84 @@ import struct
 
 
 # These little-endian counters are separate from guest register space.
-# lumo-blend.h, lumo-panel.h and lumo-mixer-irq.h maintain the three groups.
+# See lumo-blend.h, lumo-panel.h, lumo-mixer-irq.h and lumo-startup.h.
 OFFSET = 0x6200
 REPORT = struct.Struct("<53I")
 INTERVAL = struct.Struct("<10I4s")
 STAMP_OFFSET = 44 * 4  # start of first mask and unmask timestamps
+PRIVATE_AT = 0x1000  # lumo-timers.h
+PRIVATE = struct.Struct("<4I")
+HIGH = 1 << 31
 RECEIVERS_AT = 0x6b00
 RECEIVERS = struct.Struct("<4s11I")
+STARTUP_AT = 0x6b40
+STARTUP = struct.Struct("<4sIQQ")
+STARTUP_LABELS = ("Primary flip", "Full overlay") + tuple(
+    f"HDMI {port} {what}" for what in ("lock", "read", "route", "EDID") for port in range(1, 6))
+
+# Host mirror of the four words used by blend_tick at TIMING_BASE + 0x34.
+RASTER_AT = 0x09080034
+RASTER = struct.Struct("<4I")
+PANEL_TIMING_AT = 0x09a00808
+PANEL_TIMING = struct.Struct("<2H")
+PLL_AT = 0x0500e87b
+PLL = struct.Struct("B22xB")  # Display 0x1500e87b and 0x1500e892
+
+
+@dataclass(frozen=True)
+class Raster:
+    total_x: int
+    total_y: int
+    width: int
+    height: int
+
+    @property
+    def active(self):
+        return f"{self.width} × {self.height}"
+
+    @property
+    def total(self):
+        return f"{self.total_x} × {self.total_y}"
+
+
+def raster(bus):
+    """Graphics raster. The display processor has separate panel totals."""
+    raw = os.pread(bus, RASTER.size, RASTER_AT)
+    if len(raw) == RASTER.size and raw == os.pread(bus, RASTER.size, RASTER_AT):
+        mode = Raster(*RASTER.unpack(raw))
+        if 0 < mode.width < mode.total_x and 0 < mode.height < mode.total_y:
+            return mode
+    return None
+
+
+def _panel_settings(bus):
+    """The group 215 software PLL adds one to each timing field. The
+    reference clock can switch before the totals. Check each independently."""
+    raw = os.pread(bus, PANEL_TIMING.size, PANEL_TIMING_AT)
+    pll = os.pread(bus, PLL.size, PLL_AT)
+    totals = base = None
+    if len(raw) == PANEL_TIMING.size and raw == os.pread(bus, PANEL_TIMING.size, PANEL_TIMING_AT):
+        x, y = PANEL_TIMING.unpack(raw)
+        if x and y:
+            totals = (x + 1, y + 1)
+    if len(pll) == PLL.size and pll == os.pread(bus, PLL.size, PLL_AT):
+        family, control = PLL.unpack(pll)
+        if family & 0x7f == 98:
+            base = (594_000_000, 297_000_000, 148_500_000, 148_500_000)[(control >> 3) & 3]
+    return totals, base
+
+
+@dataclass(frozen=True)
+class FirstFrame:
+    """One serviced mixer edge and the most recent published controller tick."""
+    index: int
+    phase: int  # relative to the first explicit IRQ mask, before/during/after
+    arm_ns: int
+    c52_ticks: int
+
+    @property
+    def label(self):
+        return STARTUP_LABELS[self.index]
 
 
 @dataclass(frozen=True)
@@ -61,6 +141,12 @@ class Panel:
     pending: int
     cleared: int
     capture_mmio: int
+    totals: tuple[int, int] | None = None
+    pll_base_hz: int | None = None
+    # Next programmed periods as sampled on a panel edge. Older engines
+    # leave word 31 zero. A zero high half means the shared clock.
+    processor_millihz: int = 0
+    panel_millihz: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,6 +164,7 @@ class MaskInterval:
     duration_ns: int
     # Per input, IRQ rises with a lock and with a matching timing read.
     receivers: tuple[tuple[int, int], ...] | None = None
+    private_acks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,14 +182,38 @@ class Report:
     panel: Panel
     irq: Interrupt
     interval: MaskInterval | None = None
+    startup: tuple[FirstFrame, ...] = ()
+    raster: Raster | None = None
+    private_acks: tuple[int, ...] = ()
+
+    @property
+    def primary(self):
+        # Published rows are in slot order. Slot zero can be absent.
+        if self.startup and self.startup[0].index == 0:
+            return self.startup[0]
+        return None
 
     @property
     def first_flip_while_masked(self):
-        """Only report the first measured disable interval, with a 1 ms clock."""
+        """Prefer the distributor state at the flip. Older engines use a 1 ms clock."""
+        if self.primary:
+            return self.primary.phase == 1
         irq = self.irq
         return bool(irq.disables and irq.disabled_pulses and irq.disable_ms < self.first_ms
                     and (self.first_ms < irq.resume_ms or
                          (not irq.resume_ms and not irq.enabled and irq.disables == 1)))
+
+
+def _private_acks(video, *, masked=False):
+    """Live bit 31 is a pin level. The first mask uses it as a publication flag."""
+    at = RECEIVERS_AT + RECEIVERS.size if masked else PRIVATE_AT
+    raw = os.pread(video, PRIVATE.size, at)
+    if len(raw) != PRIVATE.size:
+        return ()
+    words = PRIVATE.unpack(raw)
+    if masked and not all(n & HIGH for n in words):
+        return ()
+    return tuple(n & (HIGH - 1) for n in words)
 
 
 def _receivers(video, pulses):
@@ -118,7 +229,24 @@ def _receivers(video, pulses):
     return result
 
 
-def read(video):
+def _first_frames(video):
+    """Each slot is written once per main boot. Skip a torn publication."""
+    size = STARTUP.size * len(STARTUP_LABELS)
+    raw = os.pread(video, size, STARTUP_AT)
+    if len(raw) != size or b"FST1" not in raw:
+        return ()
+    again = os.pread(video, size, STARTUP_AT)
+    frames = []
+    for index, row in enumerate(STARTUP.iter_unpack(raw)):
+        tag, phase, ns, ticks = row
+        at = index * STARTUP.size
+        if (tag == b"FST1" and phase <= 2 and len(again) >= at + STARTUP.size
+                and STARTUP.unpack_from(again, at) == row):
+            frames.append(FirstFrame(index, phase, ns, ticks))
+    return tuple(frames)
+
+
+def read(video, bus=None):
     data = os.pread(video, REPORT.size + INTERVAL.size, OFFSET)
     if len(data) < REPORT.size:
         raise ValueError("Incomplete display timing counters")
@@ -143,6 +271,10 @@ def read(video):
         ms = (irq.resume_ms - irq.disable_ms) & 0xffffffff
         elapsed = ms * 1_000_000 + irq.resume_subms_ns - subms
         if irq.disables and elapsed >= 0:
-            interval = MaskInterval(*counts, elapsed, _receivers(video, irq.disabled_pulses))
+            interval = MaskInterval(*counts, elapsed, _receivers(video, irq.disabled_pulses),
+                                    _private_acks(video, masked=True))
+    settings = _panel_settings(bus) if bus is not None else (None, None)
     return Report(*values[:4], values[4:12], values[12:20], *values[20:24],
-                  Panel(*values[24:31]), irq, interval)
+                  Panel(*values[24:31], *settings, values[31] >> 16, values[31] & 65535),
+                  irq, interval, _first_frames(video) if stable else (),
+                  raster(bus) if bus is not None else None, _private_acks(video) if stable else ())

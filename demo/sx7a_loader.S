@@ -121,6 +121,23 @@ ready:
     mvneq   r1, r1
     cmpeq   r1, r6
     bne     failed
+#if DEMO_STORAGE
+    /* The storage test owns three scratch ranges on its generated card.
+     * Copy 17 sectors across two SDMA boundaries, then make the same
+     * transfer in half-sector FIFO chunks. Keep all three RAM copies. */
+.macro transfer ram, size, cmd, sector, mode
+    ldr     r0, =\ram
+    str     r0, [r8]
+    ldr     r0, =(((17 * 512 / \size) << 16) | \size)
+    str     r0, [r8, #4]
+    request \cmd, 0x3a, \sector, \mode
+.endm
+    transfer 0x40000, 512, 18, 32, 0x37
+    transfer 0x40000, 512, 25, 64, 0x27
+    transfer 0x50000, 256, 18, 64, 0x37
+    transfer 0x50000, 256, 25, 96, 0x27
+    transfer 0x60000, 512, 18, 96, 0x37
+#endif
     str     r6, [r9, #12]
     mov     r0, #6
     str     r0, [r9]

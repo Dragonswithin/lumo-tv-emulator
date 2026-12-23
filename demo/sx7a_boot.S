@@ -1,6 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Second stage of the Lumo TV Emulator boot check. Loaded by
  * sx7a_loader.S from the synthetic card into the first DRAM bank.
+ *
+ * CPU 0 starts the controller, waits for both media cores
+ * (sx7a_boot_media.S), draws the first page with the 2D engine and the GPU
+ * and sets up the amplifier and the light sensor. Then it serves remote
+ * keys, volume and the HDMI inputs, one step per frame. The other CPUs report
+ * and park. CPU 0 polls for its interrupts after WFI. Only
+ * sx7a_boot_events.S takes them through a vector table.
+ *
+ * Reports go to low RAM from RESULTS on, where tests/boot_check.py reads
+ * them. sim/demo.py sets the options: DEMO_MIXER adds the HDMI checks,
+ * DEMO_USB_READ a read from a USB drive, and DEMO_ETHERNET runs only the
+ * network adapter test.
  */
 .syntax unified
 .arm
@@ -73,6 +85,8 @@
 .endm
 
 #include "sx7a_boot_gpu.S"
+#include "sx7a_boot_tsp.S"
+#include "sx7a_boot_events.S"
 
 /* A local branch with an explicit return address keeps the ROM free
  * of ARM call relocations, even with an assembler that emits veneers. */
@@ -138,11 +152,20 @@ boot:
     /* Standalone ARM test. The normal demo never enables the MAC. */
 #include "sx7a_boot_ethernet.S"
 #endif
+#ifdef DEMO_MIXER
+    event_clear
+#endif
     /* Each secondary independently identifies itself and parks. */
     ldr     r0, =0xf502415c
     set 0, (BOOT + (secondary - boot))
     ldr     r0, =RESULTS
     set 0, 1
+
+#ifdef DEMO_MIXER
+    lock_check
+    event_first
+    ldr     r0, =RESULTS
+#endif
 
     /* Read both 488 EHCI controllers from the guest at power-on. Keep
      * CAPLENGTH and PORTSC1 in the synthetic report before any hotplug. */
@@ -189,6 +212,22 @@ controller_running:
 
     /* Wait for both MIPS cores before the first switch. */
     ldr     r0, =RESULTS
+#ifdef DEMO_MIXER
+    /* The display core waits in RAM with no peripheral interrupts
+     * enabled. Publish work after several device polls, with no IRQ. */
+1:  ldr     r1, [r0, #0x24c]
+    cmp     r1, #1
+    bne     1b
+    ldr     r1, =0xf5027004
+    ldr     r2, [r1]
+    ldr     r3, =600000              /* 3 ms at 5 ns per tick */
+1:  ldr     r4, [r1]
+    sub     r4, r2, r4
+    cmp     r4, r3
+    blo     1b
+    set     0x248, 0x5241
+    dsb     sy
+#endif
 1:  ldr     r1, [r0, #16]
     cmp     r1, #0x44
     ldreq   r2, [r0, #20]
@@ -220,6 +259,52 @@ controller_running:
     ldr     r0, =GIC_CPU
     set 4, 0xf0
     set 0, 1
+#ifdef DEMO_MIXER
+    /* A peripheral mask is distinct from an interrupt distributor
+     * mask. Stop the 10 ms timer while pending, then expose IRQ 57
+     * at CPU 0. Keep its report separate from the mixer results. */
+    ldr     r0, =GIC_DIST
+    mov     r1, #1
+    strb    r1, [r0, #0x839]
+    mov     r1, #0x40
+    strb    r1, [r0, #0x439]
+    set 0x104, (1 << 25)
+    ldr     r0, =0xf5027000
+    set 0x1c, 2
+    set 0x0c, 2000000
+    set 0x14, 3
+1:  ldr     r2, [r0, #0x18]
+    tst     r2, #2
+    beq     1b
+    set 0x14, 0
+    ldr     r3, =0x10140
+    str     r2, [r3]
+    ldr     r4, =GIC_CPU
+    ldr     r2, [r4, #0x18]     /* highest pending ID while masked */
+    str     r2, [r3, #4]
+    set 0x1c, 0
+    dsb sy
+    ldr     r2, [r4, #0x0c]     /* CPU acknowledgment after unmask */
+    str     r2, [r3, #8]
+    set 0x18, 2
+    cmp     r2, #57
+    streq   r2, [r4, #0x10]     /* EOI */
+    dsb sy
+    ldr     r2, [r0, #0x18]
+    str     r2, [r3, #12]
+    ldr     r2, [r4, #0x18]
+    str     r2, [r3, #16]
+    /* Bracket a high-half counter read with two whole reads. */
+    ldr     r2, [r0, #4]
+    str     r2, [r3, #20]
+    ldrh    r2, [r0, #6]
+    str     r2, [r3, #24]
+    ldr     r2, [r0, #4]
+    str     r2, [r3, #28]
+    ldr     r0, =GIC_DIST
+    set 0x184, (1 << 25)
+    transport_packet
+#endif
     ldr     r0, =MIX_CTRL
     set 0, 0xc00
     /* Show plane 1 before the small startup surface is latched. */
@@ -614,6 +699,9 @@ secondary:
     mov     r2, #1
     ldr     r0, =RESULTS
     str     r2, [r0, r1, lsl #2]
+#ifdef DEMO_MIXER
+    event_peer
+#endif
 finished:
     dsb sy
 1:  wfi
@@ -621,6 +709,8 @@ finished:
 .ltorg
 
 #ifdef DEMO_MIXER
+event_vectors
+
 /* Only the synthetic HDMI check uses these commands. A visible black
  * surface, a cleared surface and an explicitly hidden black surface
  * must give distinct observations without changing the latched address. */
@@ -723,6 +813,32 @@ restore_logo:
 .endm
 
 controller:
+#ifdef DEMO_MIXER
+    /* Timer 1 overflows first, with its interrupt masked. Timer 0
+     * must wake the idle C52 and vector before the next instruction. */
+    jump52 idle_test
+    .space 8
+    .byte 0xc2,0x8c            /* 000b Timer 0 vector, CLR TR0 */
+    .byte 0xc2,0x8e            /* CLR TR1 */
+    .byte 0x75,0x20,0x55       /* Handler reached */
+    .byte 0x32                 /* RETI */
+idle_test:
+    .byte 0x75,0x20,0x00       /* Clear handler marker */
+    .byte 0x75,0x89,0x11       /* Two 16-bit timers */
+    .byte 0x75,0x8c,0x00,0x75,0x8a,0x00  /* Timer 0 from 0 */
+    .byte 0x75,0x8d,0xff,0x75,0x8b,0x00  /* Timer 1 from 0xff00 */
+    .byte 0x75,0xa8,0x82       /* EA and ET0 only */
+    .byte 0x75,0x88,0x50       /* TR0 and TR1 */
+    .byte 0x43,0x87,0x01       /* ORL PCON,#IDL */
+    .byte 0xe5,0x20            /* First resumed instruction reads the marker */
+    .byte 0x90,0xf8,0x0a,0xf0  /* Report marker and pending TF1 */
+    .byte 0xa3,0xe5,0x88,0xf0
+    /* Both low bytes wrapped on the wake edge. One entry cycle
+     * precedes CLR TR0 and one more cycle precedes CLR TR1. */
+    .byte 0xa3,0xe5,0x8a,0xf0  /* TL0 */
+    .byte 0xa3,0xe5,0x8b,0xf0  /* TL1 */
+    .byte 0x75,0xa8,0,0x75,0x88,0
+#endif
     .byte 0xd2,0xb7            /* SETB P3.7 (main supply) */
     .byte 0x75,0xcf,0x40       /* Release reset */
     /* Present a synthetic sink on the four main inputs. Keep the

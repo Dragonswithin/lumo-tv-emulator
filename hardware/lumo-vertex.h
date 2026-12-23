@@ -1,7 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Interpreter for the straight-line Mali-400 vertex programs used by the SX7A
- * compositor. The instruction layout follows Mesa Lima's ir/gp/codegen.h.
- * Inputs are decoded GPU attributes and constants. No ARM code runs here. */
+/* Interpreter for the straight-line Mali-400 vertex programs of the SX7A's
+ * compositor and apps. The instruction layout follows Mesa Lima's
+ * ir/gp/codegen.h. Inputs are decoded GPU attributes and constants. No ARM
+ * code runs here.
+ *
+ * Arithmetic follows IEEE single precision. A result may be infinite or not
+ * a number, because an app's own data can contain such values and the
+ * hardware does not check them. The rasterizers decide what they mean:
+ * lumo-draw.h leaves out a triangle with such a corner. The interpreter
+ * refuses a program with an unknown field, a branch, an address out of range
+ * or a constant that neither the job nor the program itself has written. */
 #ifndef LUMO_VERTEX_H
 #define LUMO_VERTEX_H
 
@@ -55,9 +63,29 @@ static float sx7_half(uint16_t bits)
     return sx7_float(sign | ((e + 112u) << 23) | (f << 13));
 }
 
+/* A value that is not a number yields the lower bound, so the result can
+ * always become an integer. The pixel processor's minimum and maximum, which
+ * keep the numeric operand, give the same. */
 static float sx7_clampf(float x, float lo, float hi)
 {
-    return x < lo ? lo : x > hi ? hi : x;
+    return x > lo ? x < hi ? x : hi : lo;
+}
+
+/* One bit for each operand selector that a unit of the bundle reads.
+ * Selector 21 turns a unit off. The pass unit's clamp takes its bounds from
+ * the first two components of the constant row, selectors 12 and 13. */
+static uint32_t sx7_vertex_operands(const uint32_t *code)
+{
+    static const uint8_t pairs[4] = {0, 10, 22, 32};    /* multipliers, adders */
+    unsigned pass = sx7_field(code, 111, 5);
+    uint32_t used = 1u << pass | 1u << sx7_field(code, 106, 5);
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned a = sx7_field(code, pairs[i], 5);
+        if (a != 21) {
+            used |= 1u << a | 1u << sx7_field(code, pairs[i] + 5, 5);
+        }
+    }
+    return pass != 21 && sx7_field(code, 103, 3) == 6 ? used | 3u << 12 : used;
 }
 
 /* The two multipliers, two accumulators, pass and complex units read the
@@ -87,9 +115,18 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
         const SX7Vec *bank = sx7_field(code, 62, 1) ? attributes : regs;
         memcpy(s, bank[sx7_field(code, 58, 4)].c, sizeof(SX7Vec));
         memcpy(s + 4, regs[sx7_field(code, 63, 4)].c, sizeof(SX7Vec));
+        uint32_t missing = 0;
         for (unsigned n = 0; n < 4; n++) {
-            s[12 + n] = ((unsigned)row < SX7_GP_UNIFORMS && (written[row] & (1u << n))) ? local[row].c[n]
-                        : (unsigned)row < shader->rows ? shader->uniforms[row].c[n] : NAN;
+            if ((unsigned)row < SX7_GP_UNIFORMS && (written[row] & (1u << n))) {
+                s[12 + n] = local[row].c[n];
+            } else if ((unsigned)row < shader->rows) {
+                s[12 + n] = shader->uniforms[row].c[n];
+            } else {
+                missing |= 1u << (12 + n);
+            }
+        }
+        if (missing && (missing & sx7_vertex_operands(code))) {
+            return false;
         }
 
         float result[8] = {0};
@@ -173,7 +210,7 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
             if (unit == 7) {
                 continue;
             }
-            if (unit == 5 || !isfinite(result[unit])) {
+            if (unit == 5) {
                 return false;
             }
             if (sx7_field(code, 67 + i / 2, 1)) {
