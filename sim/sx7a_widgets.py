@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Desktop controls and independent video and OSD planes for the 488 board."""
+"""Desktop controls and independent video and OSD planes for the 488 board.
+
+`Panel` draws the TV's picture for the window. `Panel.capture` returns the
+same picture alone for an assistant, and `Panel.pictures` counts its changes.
+"""
 
 import itertools
 import math
@@ -34,6 +38,7 @@ GLYPHS = {
     "hold": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/>',
     "expand": '<path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>',
     "collapse": '<path d="M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6"/>',
+    "assistant": '<path d="M11 4l1.9 5.1L18 11l-5.1 1.9L11 18l-1.9-5.1L4 11l5.1-1.9ZM18.5 15.5v5M16 18h5"/>',
 }
 
 
@@ -156,7 +161,13 @@ class Panel(QWidget):
         self.color = None
         self.slate = None
         self.screen_off = False
+        self.pictures = 0
         self.message("Ready to start", f"{model.title}    ·    {model.board}")
+
+    def changed(self):
+        """Count what a viewer could notice, unlike a repaint for a resize or a drag."""
+        self.pictures += 1
+        self.update()
 
     def message(self, title, detail):
         self.set_pattern(None)
@@ -165,19 +176,20 @@ class Panel(QWidget):
         self.color = None
         self.slate = title, detail
         self.screen_off = False
-        self.update()
+        self.changed()
 
     def blank(self, off):
         if self.screen_off != off:
             self.screen_off = off
-            self.update()
+            self.changed()
 
     def set_cover(self, color):
         if self.color != color:
             self.color = color
-            self.update()
+            self.changed()
 
     def set_pattern(self, data, mode=None):
+        self.changed()
         if data is None:
             self.pattern = QImage()
             self.inspect(False)
@@ -193,13 +205,13 @@ class Panel(QWidget):
         square until place() has the guest's own window."""
         self.pattern = QImage(data, width, height, width * 4, QImage.Format_RGB32).copy()
         self.aspect = width / height
-        self.update()
+        self.changed()
 
     def place(self, window):
         """Set the guest's scaler window (sim/sx7a_window.py). None restores the aspect fit."""
         if self.placed != window:
             self.placed = window
-            self.update()
+            self.changed()
 
     def update_target(self, data, mode):
         """Replace complete rows without interrupting a native-view drag."""
@@ -208,7 +220,7 @@ class Panel(QWidget):
                 or self.pattern.bytesPerLine() != mode.image_width * 4 or len(data) != size):
             raise ValueError("Unexpected target dimensions")
         self.pattern.bits()[offset:offset + size] = data
-        self.update()
+        self.changed()
 
     def inspect(self, active):
         self.native = active and not self.pattern.isNull()
@@ -280,7 +292,7 @@ class Panel(QWidget):
         self.color = color
         self.image = self.layer(pixels)
         self.overlay = self.layer(overlay, secondary=True)
-        self.update()
+        self.changed()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -292,36 +304,47 @@ class Panel(QWidget):
                 p.fillRect(self.rect(), Qt.black)
                 return
             p.fillRect(self.rect(), QColor("#05080c") if self.slate else Qt.black)
-            w = min(self.width(), self.height() * 16 / 9)
-            h = w * 9 / 16
-            rect = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
             if self.slate:
                 self.draw_slate(p)
-                return
-            if self.color:
-                p.fillRect(rect, QColor(self.color))
-            elif not self.pattern.isNull():
-                if self.native:
-                    p.drawImage(self.source_rect(), self.pattern)
-                    return
-                # The panel scaler and overscan are independent of the
-                # guest's 1920 x 1080 graphics canvas. Until the guest
-                # programs the scaler, use a reference aspect fit.
-                source = QRectF(self.pattern.rect())
-                if self.placed:
-                    (left, top, wide, high), (x, y, pw, ph) = self.placed
-                    source = QRectF(left * source.width(), top * source.height(),
-                                    wide * source.width(), high * source.height())
-                    target = QRectF(rect.x() + x * w, rect.y() + y * h, pw * w, ph * h)
-                else:
-                    pw = min(w, h * self.aspect)
-                    ph = pw / self.aspect
-                    target = QRectF((self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph)
-                p.setRenderHint(QPainter.SmoothPixmapTransform)
-                p.drawImage(target, self.pattern, source)
-            order = (self.draw_primary, self.draw_overlay)
-            for draw in order if self.direct else reversed(order):
-                draw(p, rect)
+            elif self.native and not self.color and not self.pattern.isNull():
+                p.drawImage(self.source_rect(), self.pattern)
+            else:
+                self.draw_picture(p, self.width(), self.height())
+
+    def capture(self, width):
+        """The TV's own 16:9 picture, regardless of the window's size and the 1:1 view."""
+        image = QImage(width, round(width * 9 / 16), QImage.Format_RGB32)
+        image.fill(Qt.black)
+        with QPainter(image) as p:
+            self.draw_picture(p, image.width(), image.height())
+        return image
+
+    def draw_picture(self, p, width, height):
+        """Compose the source and both graphics layers in the largest 16:9 area of this size."""
+        w = min(width, height * 16 / 9)
+        h = w * 9 / 16
+        rect = QRectF((width - w) / 2, (height - h) / 2, w, h)
+        if self.color:
+            p.fillRect(rect, QColor(self.color))
+        elif not self.pattern.isNull():
+            # The panel scaler and overscan are independent of the
+            # guest's 1920 x 1080 graphics canvas. Until the guest
+            # programs the scaler, use a reference aspect fit.
+            source = QRectF(self.pattern.rect())
+            if self.placed:
+                (left, top, wide, high), (x, y, pw, ph) = self.placed
+                source = QRectF(left * source.width(), top * source.height(),
+                                wide * source.width(), high * source.height())
+                target = QRectF(rect.x() + x * w, rect.y() + y * h, pw * w, ph * h)
+            else:
+                pw = min(w, h * self.aspect)
+                ph = pw / self.aspect
+                target = QRectF((width - pw) / 2, (height - ph) / 2, pw, ph)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(target, self.pattern, source)
+        order = (self.draw_primary, self.draw_overlay)
+        for draw in order if self.direct else reversed(order):
+            draw(p, rect)
 
     def draw_primary(self, p, rect):
         if not self.image.isNull():

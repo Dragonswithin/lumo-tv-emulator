@@ -159,16 +159,19 @@ class Source(QFrame):
         self.hide()
 
     def edit(self):
-        current = self.modes[self.word]
         candidates = [s for s in self.modes.values() if s.mode.resolution == self.size.currentData()]
+        self.select(self.nearest(candidates, self.timing.currentData(), self.color.currentData()).word)
+        self.changed.emit()
+
+    def nearest(self, candidates, timing, color):
+        """The candidate closest to the selected signal, with this timing and color if possible."""
+        current = self.modes[self.word]
 
         def rank(s):
-            return ((s.word & 511) != self.timing.currentData(),
-                    abs(s.hz - current.hz), s.mode.aspect != current.mode.aspect,
-                    s.color != self.color.currentData(), s.mode.code)
+            return ((s.word & 511) != timing, abs(s.hz - current.hz), s.mode.aspect != current.mode.aspect,
+                    s.color != color, s.mode.code)
 
-        self.select(min(candidates, key=rank).word)
-        self.changed.emit()
+        return min(candidates, key=rank)
 
     def report(self, caps, audio=None):
         text = self.modes[self.word].offer(caps)

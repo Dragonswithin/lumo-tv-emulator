@@ -113,23 +113,29 @@ the physical TV does.
    pace while its processors wait for a core, so
    [SmartCast's deadlines pass](STARTUP.md#effects-of-the-slower-clock)
    before the work is done. Look into slowing that clock by itself then.
-10. **Agent access over MCP.** Let an AI agent use the emulator as a
-    person does, through one local MCP server on stdio. Not started. The
-    model is the pattern of the Craft desktop applications, where a
-    command such as `photocraft-cli mcp` serves the same commands as the
-    window and either runs headless or joins the open window.
-    - One command list behind the window, a command line and the server:
-      remote keys, front keys, cables and test sources, USB devices, light
-      level, standby, cold boot, speed and card saves.
-    - Observations that need no screenshot: power state, layers, board
-      monitor topics, rejection counters and network state. Add a capture
-      of the guest's own 1920 x 1080 picture and a wait for a condition,
-      such as standby or a new frame. Fixed delays proved unreliable in
+10. **Agent access over MCP.** An AI assistant can use the emulator as a
+    person does, through [one local MCP server](BUILD.md#ai-assistants-and-scripts)
+    on stdio. The window, a command line and the server share one command
+    list. The server joins the open window or runs a session of its own.
+    Every command and its refusals are tested on the hardware bench or
+    with stand-in processors. The ones that change something are compared
+    with the window's controls. No running guest has been used yet. It is
+    needed to check
+    - captures of stock graphics and video layers.
+    - waits for a new or a still picture. Fixed delays proved unreliable in
       scripted stock runs.
-    - Off until the user turns it on, with no network listener. Folders
-      for reading cards and for writing captures are granted at launch.
-      The network choice and the card stay under the user's control.
-    - It controls the emulator only, never a physical TV. Stock log text,
-      card contents and device identifiers are not returned by default.
-    - Use the standard library or ask before adding an MCP dependency.
-      Test each command without a guest first.
+    - what the firmware does with keys, typed text and held buttons.
+    - standby, wake and cold boot with the C52 and QEMU.
+    - connecting and removing USB drives in a running TV.
+    - saving a complete card, with its progress and a cancel.
+    - `mcp --demo` and `mcp --card`, including the removal of the working
+      card.
+    - the response time and host load at half speed.
+
+    These limits stay. Access is off until the user turns it on. That choice
+    is kept, and only the window's menu changes it. There is no network
+    listener. The user names the card and grants the folder
+    for new files. The network choice stays under the user's control. The
+    tools reach the emulator only, never a physical TV. Stock log text, card
+    contents and device identifiers are not returned. Ask before adding an
+    MCP dependency.

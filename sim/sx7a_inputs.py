@@ -5,6 +5,8 @@
 one running board, and shows what sim/board_monitor.py makes of its
 readings. sim/desktop.py owns the panel and calls `update_state` with a
 fresh `Machine.observe()`, so nothing here reads the board on its own.
+`connect_port`, `connect_usb` and `readings` also serve an assistant's
+commands (sim/command_changes.py and sim/command_reads.py).
 `EventHistory` keeps the last 64 changes that sim/events.py reports. All
 of it belongs to the Qt thread.
 """
@@ -195,13 +197,19 @@ class Inputs(QFrame):
                 control.addItem(name, kind)
             control.setCurrentIndex(control.findData(self.board.usb.selected[i]))
 
+    def connect_usb(self, index, choice):
+        """Plug a drive in and show what is connected then, also after a refusal."""
+        try:
+            self.board.usb.set_port(index, choice)
+            self.usb_note.clear()
+        finally:
+            self.refresh_usb()
+
     def set_usb(self, index):
         try:
-            self.board.usb.set_port(index, self.usb_controls[index].currentData())
-            self.usb_note.clear()
+            self.connect_usb(index, self.usb_controls[index].currentData())
         except (ValueError, OSError, RuntimeError) as exc:
             self.usb_note.setText(str(exc))
-        self.refresh_usb()
 
     def change_port(self):
         self.stereo.stop()
@@ -246,14 +254,28 @@ class Inputs(QFrame):
             self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
 
     def change_plug(self):
-        i = self.port.currentIndex()
-        kind = self.plug.currentData()
+        self.plug_in(self.port.currentIndex(), self.plug.currentData())
+        self.refresh()
+
+    def plug_in(self, i, kind):
+        """Connect one entry of the Attached device list. Patterns use the port's own signal."""
         if i < 5:
             self.board.monitor.motion(i, kind == 3)
         device = self.source(i).word if i < 5 and kind in (2, 3) else kind
         if self.board.cables.devices[i] != device:
             self.set_device(i, device)
-        self.refresh()
+
+    def connect_port(self, i, kind, *, word=None, audio=None):
+        """Set a port that these controls need not show, with a signal and tone for an HDMI pattern."""
+        if word is not None:
+            self.source(i).select(word)
+        self.plug_in(i, kind)
+        if audio is not None:
+            tones = self.source(i).audio
+            tones.setCurrentIndex(tones.findData(audio))
+            self.audio(i)
+        if i == self.port.currentIndex():
+            self.change_port()
 
     def set_device(self, i, device):
         self.stereo.stop()
@@ -299,15 +321,17 @@ class Inputs(QFrame):
             self.period.setVisible(last is not None)
             review = last is not None and self.previous.isChecked()
             self.ambient.setVisible(topic == "overview" and not review)
-            if review:
-                rate = speed_label(last.divisor)
-                stop = (f"C52 stop      {last.stop_seconds:,.3f} s"
-                        if last.stop_seconds is not None else "C52 stop time unavailable")
-                lines = [stop, f"Scaled host   {last.seconds:,.1f} s  ·  {rate}", "", *last.topics[topic]]
-            else:
-                usb = () if self.board.driver else self.board.usb.selected
-                lines = board_monitor.describe(topic, self.observations, usb)
-            self.probes.setText("\n".join(lines))
+            self.probes.setText("\n".join(self.readings(topic, last if review else None)))
+
+    def readings(self, topic, last=None):
+        """The board monitor's lines for one topic, live or from a BootReport."""
+        if last is None:
+            usb = () if self.board.driver else self.board.usb.selected
+            return board_monitor.describe(topic, self.observations, usb)
+        rate = speed_label(last.divisor)
+        stop = (f"C52 stop      {last.stop_seconds:,.3f} s"
+                if last.stop_seconds is not None else "C52 stop time unavailable")
+        return [stop, f"Scaled host   {last.seconds:,.1f} s  ·  {rate}", "", *last.topics[topic]]
 
     def record(self, *changes):
         stamp = events.timestamp(self.board)

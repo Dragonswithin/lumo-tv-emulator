@@ -34,6 +34,95 @@ not set a system file association or automatically start a guest.
 the bench library. The web remote saves layout preferences under
 `LumoTV/EmulatorPublic` in Qt's per-user settings.
 
+### AI assistants and scripts
+
+An AI assistant on the same PC can use the app through a local
+[Model Context Protocol](https://modelcontextprotocol.io/) server. Its
+client starts `desktop/lumo-tv-emulator mcp` and stops it again. The server
+uses only Python's standard library, talks on standard input and output and
+opens no network port. The [README](../README.md#use-it-with-an-ai-assistant)
+describes the first connection.
+
+Without further options the server joins the open window. **AI access** at
+the top of the window decides what an assistant may do there. It is **Off**
+until you change it. **Read only** allows the first four tools, and
+**Read and control** allows all of them. The app keeps the choice for later
+starts. A session that a client starts for itself does not use it.
+
+| Tool | What it does |
+| --- | --- |
+| `emulator_status` | Reports the state, speed, network state, input, light, cables and USB devices. |
+| `emulator_read_board` | Reads up to four board monitor topics, live or from the last boot. Picture layers, rejection counters and recent events are topics too. |
+| `emulator_capture` | Returns the TV's own 1920 × 1080 picture without the window around it. |
+| `emulator_wait` | Waits up to 120 seconds for standby, power on, a new picture, a still picture or an HDMI source. |
+| `emulator_press_keys` | Presses up to ten remote keys or types text. |
+| `emulator_hold_buttons` | Holds buttons on the TV itself, also together. |
+| `emulator_connect` | Connects or removes cables, test patterns and USB drives. |
+| `emulator_set_light` | Sets the raw level of the light sensor. |
+| `emulator_power` | Switches to standby, wakes the TV or cold boots it, at another speed if you like. |
+| `emulator_save` | Saves the picture or the working card as a new file. |
+
+The last six change something. They call the methods behind the window's
+own controls, so both have the same effect. **Recent events** lists them as
+"AI · …" without key names or typed text. One of them runs at a time.
+
+- Opening firmware, choosing the network, pausing and ending the session
+  have no tool. They stay with the user.
+- Files go only into the folder given with `--save-folder` when the app or
+  the server starts. Existing files are never replaced.
+- On a card, holding **Input** for five seconds or longer needs
+  `confirm_reset`, because TV firmware reads that as a setup command.
+- Answers contain no guest console text, card contents, network addresses
+  or device identifiers. A picture shows whatever the TV shows.
+
+A refused command changes nothing unless its message says so. It returns
+one of these codes and a sentence on what to do.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_input`, `unknown_tool` | The request has a wrong or unknown value or name. |
+| `not_ready` | The TV, the window or the granted access does not allow it yet. |
+| `forbidden` | The user has to agree first. |
+| `busy` | Another change, a dialog or a check is in the way. |
+| `changed` | Another TV session is open since the last `emulator_status`. |
+| `failed` | It was tried and did not work. |
+
+While access is on, the window listens on the Unix socket
+`$XDG_RUNTIME_DIR/lumo-tv-emulator/PID.sock`, which only the same user can
+open. Up to four assistants can be connected. Turning access off or closing
+the window disconnects them and removes the socket. If several windows allow
+access, choose one with `mcp --window PID` and its process ID. With
+`mcp --read-only` the server offers only the first four tools, whatever the
+window allows.
+
+Some clients stop waiting for a tool after about a minute. Raise their time
+limit before you use longer waits or let an assistant save a card. A cancelled
+save leaves no file.
+
+The server can also run a TV of its own without a window. It accepts the
+options for speed, network, light and a USB update of a normal start. The TV
+ends with its client and discards an unsaved working card.
+
+```sh
+desktop/lumo-tv-emulator mcp --bench
+desktop/lumo-tv-emulator mcp --demo
+desktop/lumo-tv-emulator mcp --card path/to/card.img --save-folder path/to/results
+```
+
+Scripts can use the same commands in the open window with `call`. It prints
+the answer as JSON. `--output` keeps a capture in a new file. Without a name,
+`call` lists the commands and their inputs.
+
+```sh
+desktop/lumo-tv-emulator call emulator_status
+desktop/lumo-tv-emulator call emulator_connect '{"port": "hdmi5", "device": "moving-pattern"}'
+desktop/lumo-tv-emulator call --output picture.png emulator_capture
+```
+
+All commands are tested on the hardware bench or with stand-in processors.
+None has been used with a running guest yet. The [roadmap](ROADMAP.md#remaining-work-in-order)
+lists what is left to check.
+
 ## Linux hardware preview
 
 The preview lets someone run the bench without a compiler or source
@@ -111,7 +200,9 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   card handling and controller uploads. No guest image is used. With FFmpeg
   installed it also plays synthetic streams through the video decoders. These
   tests need libx264, libx265 and libvpx, and skip the formats whose encoder
-  is missing.
+  is missing. With PySide6 it also opens the bench on Qt's offscreen platform
+  and compares the [commands for assistants](#ai-assistants-and-scripts) with
+  the window's controls. No window appears on your desktop.
 - `tools/check-models.sh tests/sx7a_panel.c` builds and runs one C fixture.
   Omit the filename to include all C and C++ fixtures. A C++11 compiler
   is required for the latter. Models shared by both boards run once as the

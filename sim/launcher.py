@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The local firmware library and the transition between one bench and one guest."""
+"""The local firmware library and the transition between one bench and one guest.
+
+`Session` owns the open window, its board and the user's switch for AI
+access (sim/access_menu.py), which stays the same when the board changes.
+"""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -9,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QF
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
 from . import backends, engines, firmware, library, light, machine, network, profile, sx7a_cables as cables
+from .access_menu import AccessControl
 from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle, speed_label
 
@@ -469,8 +474,10 @@ class CardDialog(QDialog):
 class Session:
     """Own the active board. Switching modes always closes the old processes and disks."""
 
-    def __init__(self, lifetime, board, programs=None):
+    def __init__(self, lifetime, board, programs=None, *, save_folder=None):
         self._programs = programs
+        self.window = None
+        self.access = AccessControl(self, save_folder)
         self.window = self._window(board)
         lifetime.callback(self._shutdown)
 
@@ -481,10 +488,10 @@ class Session:
     def _window(self, board):
         backend = backends.for_model(board.model)
         if board.driver:
-            window = Window(board, load_card=self.open_card)
+            window = Window(board, load_card=self.open_card, access=self.access.button())
             window.model.activated.connect(self.change_model)
             return window
-        return Window(board, save_card=self.save_card,
+        return Window(board, save_card=self.save_card, access=self.access.button(),
                       end_session=self.end_session if backend.bench.library.is_file() else None)
 
     def change_model(self, index):
@@ -502,6 +509,8 @@ class Session:
             QMessageBox.warning(old, "Could not switch TV", str(exc))
 
     def _shutdown(self):
+        # Commands can still hold a button here. They let go while the board exists.
+        self.access.close()
         self.window.board.stack.close()
 
     def _replace(self, board):
@@ -556,6 +565,23 @@ class Session:
         target = Path(path)
         if not target.suffix:
             target = target.with_suffix(".img.gz" if "*.img.gz" in selected else ".img")
+        try:
+            self.write_card(target)
+        except InterruptedError:
+            return
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(window, "Could not save card", str(exc))
+            return
+        card_saved(window, target)
+
+    def write_card(self, target, observe=None):
+        """Write the standby card to a new file while the window shows the progress.
+
+        observe gets the bytes done and in total. InterruptedError when the
+        user or observe cancels. Nothing is left of an unfinished file.
+        """
+        window = self.window
+        guest = window.board
         meter = QProgressDialog("Saving a private card copy…", "Cancel", 0, 100, window)
         meter.setWindowTitle("Save card")
         meter.setWindowModality(Qt.WindowModal)
@@ -564,6 +590,8 @@ class Session:
         meter.setMinimumDuration(200)
 
         def report(done, total):
+            if observe:
+                observe(done, total)
             percent = done * 100 // total
             if percent != meter.value():
                 meter.setValue(percent)
@@ -574,18 +602,11 @@ class Session:
         window.timer.stop()
         try:
             guest.save_card(target, progress=report)
-        except InterruptedError:
-            return
-        except (OSError, ValueError) as exc:
-            meter.hide()
-            QMessageBox.warning(window, "Could not save card", str(exc))
-            return
         finally:
             meter.hide()
             meter.deleteLater()
             if window.isVisible() and not guest.error:
                 window.timer.start()
-        card_saved(window, target)
 
     def end_session(self):
         guest = self.window.board

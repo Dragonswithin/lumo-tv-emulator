@@ -171,6 +171,41 @@ for a session. Use only trusted, nonpersonal test images.
 See the [hardware coverage and limitations](docs/HARDWARE.md) and
 [optional engine build](docs/BUILD.md#cpu-engines).
 
+## Use it with an AI assistant
+
+An AI assistant on the same PC can work in your open window. It can read
+what the virtual TV does, look at its picture, press keys, change cables
+and wait for the result, while you watch or work beside it.
+
+1. Choose **AI access** at the top of the window, then **Read only** or
+   **Read and control**. The button shows when an assistant is connected.
+   It starts as **Off**, and the app keeps your choice for later starts.
+2. Choose **Connect an assistant…** in the same menu. It shows the command
+   for this installation, settings for other clients and a connection test.
+   In the checkout folder, these are the commands for Claude Code and Codex.
+
+   ```sh
+   claude mcp add --scope user lumo-tv-emulator -- "$PWD/desktop/lumo-tv-emulator" mcp
+   codex mcp add lumo-tv-emulator -- "$PWD/desktop/lumo-tv-emulator" mcp
+   ```
+
+3. Start a new session in your assistant and say what you want, such as
+   "Connect the moving pattern to HDMI 5, select it and show me the picture."
+
+`lumo-tv-emulator mcp` is a [Model Context Protocol](https://modelcontextprotocol.io/)
+server on standard input and output. Your assistant's client starts it and
+stops it. It opens no network port and needs no extra packages. The TV
+keeps running when the assistant leaves.
+
+An assistant controls this emulator only, never a physical TV. It has no
+tool to open firmware, choose the network or end your session, and it never
+replaces a file. To let it save pictures or cards, start the app with
+`--save-folder DIR`. It can then add new files to that one folder. A picture
+shows whatever the TV shows, including private data on your card.
+
+This works on the hardware bench. It has not been tried with a running
+guest yet. See [all tools, scripts and sessions without a window](docs/BUILD.md#ai-assistants-and-scripts).
+
 ## Contributing
 
 Use synthetic fixtures. Keep private images, account data, device captures,

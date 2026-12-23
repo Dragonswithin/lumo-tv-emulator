@@ -107,6 +107,10 @@ QPushButton#toggle:pressed { background: #4dc8ac; }
 QPushButton#toggle[stopping="true"] { background: #332427; color: #ffa895; border-color: #674343; }
 QPushButton#toggle[stopping="true"]:hover { background: #4d3132; }
 QPushButton#toggle:disabled { color: #9b8484; border-color: #493435; }
+QPushButton#access { font-size: 12px; min-height: 32px; padding: 0 10px; color: #b3c2d0; }
+QPushButton#access[short="true"] { padding: 0 6px; }
+QPushButton#access[on="true"] { color: #8ce8ca; border-color: #37685f; }
+QPushButton#access[connected="true"] { color: #aaffe8; background: #1b3936; border-color: #62d5b3; }
 QPushButton#tab { font-size: 12px; font-weight: 550; color: #a5b5c6; padding: 0px 1px; min-height: 31px; border: none; border-radius: 7px; background: transparent; }
 QPushButton#tab:hover, QPushButton#expand:hover { background: #1d2936; }
 QPushButton#tab:checked { color: #eafff9; background-color: #273644; }

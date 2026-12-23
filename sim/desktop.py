@@ -3,7 +3,8 @@
 
 `Window` polls one board on a timer, composes its layers for the panel
 and forwards remote and front keys. The virtual ports and board readings
-beside the picture are in sim/sx7a_inputs.py.
+beside the picture are in sim/sx7a_inputs.py. The control for AI access in
+the header belongs to sim/access_menu.py, which outlives a window.
 """
 
 from pathlib import Path
@@ -53,9 +54,10 @@ def application():
 class Window(QMainWindow):
     BOTH_PANELS = 1150
 
-    def __init__(self, board, *, load_card=None, end_session=None, save_card=None):
+    def __init__(self, board, *, load_card=None, end_session=None, save_card=None, access=None):
         super().__init__()
         self.board = board
+        self.access = access
         self.current = self.publication = self.frame = None
         self.mixer = sx7a_mixer.History()
         self.mixer_boot = None
@@ -77,7 +79,6 @@ class Window(QMainWindow):
         self.model.setCurrentIndex(self.model.findData(board.model.code))
         self.model.setToolTip(board.model.board)
         self.model.setEnabled(board.driver)
-        self.model.setFixedWidth(170)
         header.addWidget(self.model)
         self.mode = label(mode_label(board), "state")
         restyle(self.mode, "on", True)
@@ -127,6 +128,8 @@ class Window(QMainWindow):
         header.addStretch()
         header.addWidget(self.mode)
         header.addSpacing(4)
+        if access:
+            header.addWidget(access)
         views = frame("tabs")
         group = layout(views, True, margins=(3, 3, 3, 3), gap=3)
         self.show_ports = button("Hardware", "ports", role="view")
@@ -195,7 +198,11 @@ class Window(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = event.size().width()
-        self.brand.setVisible(width >= 940)
+        narrow = width < 940
+        self.brand.setVisible(not narrow)
+        self.model.setFixedWidth(146 if narrow else 170)
+        if self.access:
+            self.access.compact(narrow)
         if width < self.BOTH_PANELS and self.show_remote.isChecked():
             (self.show_remote if self.sweep else self.show_ports).setChecked(False)
 
@@ -234,15 +241,22 @@ class Window(QMainWindow):
 
     def restart(self, divisor=None):
         try:
-            self.board.cold_boot(clock_divisor=divisor)
+            self.cold_start(divisor)
         except ValueError as exc:
             QMessageBox.warning(self, "Cold boot unavailable", str(exc))
+
+    def cold_start(self, divisor=None):
+        """Restart every processor. False when that stopped the emulation.
+        ValueError leaves the TV in standby as it was."""
+        try:
+            self.board.cold_boot(clock_divisor=divisor)
         except (OSError, RuntimeError) as exc:
             self.fail(exc)
-        else:
-            self.mode.setText(mode_label(self.board))
-            self.inputs.record(f"Cold boot · {speed_label(self.board.clock_divisor)}")
-            self.tick()
+            return False
+        self.mode.setText(mode_label(self.board))
+        self.inputs.record(f"Cold boot · {speed_label(self.board.clock_divisor)}")
+        self.tick()
+        return True
 
     def toggle_pause(self):
         board = self.board

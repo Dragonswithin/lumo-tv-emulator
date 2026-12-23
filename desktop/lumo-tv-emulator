@@ -9,8 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sim.__main__ import main
 
 # Files from a desktop launch are offered for review. Never boot them
-# just because someone dropped them on the application icon.
-if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+# just because someone dropped them on the application icon. A dropped file
+# has a full path, so it is never mistaken for one of the two commands.
+if len(sys.argv) > 1 and not sys.argv[1].startswith("-") and sys.argv[1] not in ("mcp", "call"):
     sys.argv.insert(1, "--firmware")
 
 raise SystemExit(main())

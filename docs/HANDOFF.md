@@ -144,7 +144,9 @@ Two rules cost time to learn.
 
 The scripted driver for these runs, with key presses, waits, screenshots
 and a reader for the guest's log, was private and is deleted. The
-[command list](ROADMAP.md) planned for agent access would replace it.
+[commands for assistants and scripts](BUILD.md#ai-assistants-and-scripts)
+cover the key presses, waits and screenshots. They return no log text, and
+no stock guest has run with them yet.
 A guest needs about 10 GiB of memory. Run one at a time.
 
 ## Last checks
