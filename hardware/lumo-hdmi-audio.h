@@ -3,7 +3,7 @@
  * This part of the display core models the receiver's status, packet RAM
  * and audio clock recovery. Its report in SX7A_AUDIO_REPORT tells the AV
  * core that sound arrives. hardware/lumo-audio-in.h makes the samples.
- * See tests/sx7a_panel.c for timing and readback examples. */
+ * See tests/sx7a_capture.c for timing and readback examples. */
 #ifndef LUMO_HDMI_AUDIO_H
 #define LUMO_HDMI_AUDIO_H
 

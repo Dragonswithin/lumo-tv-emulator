@@ -499,8 +499,9 @@ acknowledgments and waits for format release after unplugging. For
 an audible check see [Stereo test](HARDWARE.md#stereo-test).
 
 The HDMI check switches between generated 800 × 600, 1024 × 768,
-640 × 480, 720 × 480, widescreen 576p50 and 1080p24. The MIPS guest
-selects fixed output totals from the incoming AVI video code. The
+640 × 480, 720 × 480, widescreen 576p50, 2160p60, 1080p120 and 1080p24.
+The MIPS guest selects fixed output totals from the incoming AVI video
+code, and for 2160p60 and 1080p120 another panel clock. The
 first two PC inputs both have code zero, so it distinguishes them by
 their measured horizontal and vertical totals. The 640 and 720 pixel
 wide inputs both round to 59.94 Hz. At 25.175 and 27 MHz the test
@@ -512,7 +513,9 @@ timestamp to the panel input and records the two upstream line counts.
 The test checks the guest timestamps for each pair of rasters.
 At 24 Hz it compares the processor and panel intervals with 300 MHz
 divided by 2,200 × 5,682 and 148.5 MHz divided by 2,208 × 1,401,
-respectively. It keeps HDMI 1 locked at 24 Hz while selecting a 50 Hz
+respectively. It counts both [mixer interrupts](STARTUP.md#mixer-interrupt-rates)
+at 120 Hz, during the film and again after the **Info** key gave the menu
+layer its own raster of 59.947 Hz. It keeps HDMI 1 locked at 24 Hz while selecting a 50 Hz
 source on HDMI 5. The output must leave the 48 Hz film clock, clear
 both line counters and use the [provisional HDMI 5 clock](STARTUP.md#hdmi-5-and-the-background-receiver).
 Selecting HDMI 1 again restores both line counts and the 48 Hz output.

@@ -346,12 +346,12 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
         controls.plug.setCurrentIndex(2)
         wait(lambda: window.current == (1, word), "main receiver timing change")
 
-    def check_scan(code, rows, lines, counts):
+    def check_scan(code, rows, lines, counts, columns=2208, clock=148_500_000):
         mode = signals.TIMINGS[code]
         word = signals.Signal(mode).word
         retune(word)
         proc_hz = 300_000_000 / (2200 * rows)
-        panel_hz = 148_500_000 / (2208 * lines)
+        panel_hz = clock / (columns * lines)
 
         def synced():
             proc_out, panel_in, *measured = scan()
@@ -368,6 +368,24 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
         check_video_stamps(output, machine.read32(board.ram, 0x10044), panel_hz)
         return word
 
+    # IRQ 116 carries the menu layer's raster and the picture's, which runs
+    # at the panel's rate. Each must keep its own rate, and the guest must
+    # clear every one of them.
+    def mixer_rates(hz):
+        start = timing.read(board.video)
+        now = wait(lambda: (r := timing.read(board.video)).raised[3] >= start.raised[3] + 96 and r,
+                   "96 frames of the picture mixer")
+        seconds = (now.ms - start.ms) / 1000
+        # A late host callback merges frames, and a late guest finds a
+        # source still pending from the frame before.
+        missed, pending = now.skipped - start.skipped, now.pending - start.pending
+        for source, rate in zip((2, 3), hz, strict=True):
+            frames = now.raised[source] - start.raised[source]
+            clears = now.cleared[source] - start.cleared[source]
+            assert -5 - 2 * missed < frames - rate * seconds < 2, (source, frames, seconds, start, now)
+            assert -1 <= frames - clears <= 1 + pending, (source, start, now)
+        return now
+
     # DMT modes share AVI code zero. VICs 1 and 2 have the same rounded
     # frequency but a one-line difference at the processor input.
     check_scan(137, 2261, 1115, (2260, 1115))
@@ -377,7 +395,24 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
     check_scan(2, 2275, 1122, (2275, 1122))
     check_scan(18, 2727, 1345, (2727, 1344))
     print("PASS  480p59.94 and widescreen 576p50 processor and panel clocks", flush=True)
+    check_scan(97, 2273, 2250, (2272, 2250), 4400, 594_000_000)
+    check_scan(63, 1136, 1121, (1136, 1120), clock=297_000_000)
+    mixer_rates((119.993, 119.993))
+    print("PASS  2160p60 and 1080p120 processor and panel clocks and mixer interrupts at 120 Hz", flush=True)
     film = check_scan(32, 5682, 1401, (5681, 2802))
+
+    # The Info key gives the menu layer a raster of its own.
+    clock = mixer_rates((48.005, 48.005))
+    assert (clock.picture_millihz, clock.menu_millihz) == (48005, 0), clock
+    press("info", b"\x04\xfb\x1b\xe4")
+    wait(lambda: timing.read(board.video).menu_millihz == 59947, "raster of the menu layer")
+    pulses = clock.pulses
+    clock = mixer_rates((59.947, 48.005))
+    assert clock.picture_millihz == 48005 and clock.pulses - pulses > 2 * 96, clock
+    press("exit", b"\x04\xfb\x49\xb6")
+    wait(lambda: not timing.read(board.video).menu_millihz, "menu layer on the picture's frames")
+    mixer_rates((48.005, 48.005))
+    print("PASS  Mixer interrupts at 48 Hz for the film and 59.947 Hz for the menu layer", flush=True)
 
     # Keep the 24 Hz capture running while the converter shows 50 Hz.
     # The provisional HDMI 5 output must not inherit the film clock.

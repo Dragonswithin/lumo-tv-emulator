@@ -716,14 +716,14 @@ event_vectors
  * must give distinct observations without changing the latched address. */
 .equ TEST_OVERLAY, 0x2a000000
 overlay_keys:
-    cmp     r10, #0x84
-    bne     startup_loop
     ldr     r1, [r0, #0x34]     /* complete four-byte IR frame at C52 */
     ldr     r2, =RESULTS
     ldr     r3, [r2, #240]
     cmp     r1, r3
     beq     startup_loop
     str     r1, [r2, #240]
+    cmp     r10, #0x84
+    bne     raster_keys
     ldr     r0, =OSD
     ldr     r3, [r0, #0x20]
     ldr     r2, =0xb04ffb04     /* Menu */
@@ -770,6 +770,33 @@ hide_overlay:
     set     0, (4 << 24)
     ldr     r0, =STARTUP
     set     0x40, 0
+    b       startup_loop
+
+/* On the main inputs Info gives the menu block a raster of its own, 1126
+ * lines of 2200 pixels at 148.5 MHz, and Exit takes it away again. Its clock
+ * bits share a byte with those of the panel. Both ways the two mixer sources
+ * keep their single interrupt, and frame_irq clears whatever is pending. */
+.equ MENU_CLOCK, 0xf500e892
+raster_keys:
+    ldr     r0, =OSD_SHOW
+    ldr     r3, [r0]
+    ldr     r2, =0xe41bfb04     /* Info */
+    cmp     r1, r2
+    beq     menu_raster
+    ldr     r2, =0xb649fb04     /* Exit */
+    cmp     r1, r2
+    biceq   r3, r3, #0xc00000
+    streq   r3, [r0]
+    b       startup_loop
+menu_raster:
+    ldr     r2, =MENU_CLOCK
+    ldrb    r1, [r2]
+    orr     r1, r1, #6
+    strb    r1, [r2]
+    set     0x74, 1125          /* last line */
+    set     0x78, 2199          /* last pixel */
+    orr     r3, r3, #0xc00000
+    str     r3, [r0]
     b       startup_loop
 
 restore_logo:

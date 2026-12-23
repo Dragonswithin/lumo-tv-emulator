@@ -2,7 +2,8 @@
 /* Exercise the flip and IRQ paths together, with and without panel timing.
  * Synthetic register banks keep the converter, overlay and mixer apart.
  * tools/check-models.sh builds it for the SX7B board (LUMO_SX7B_DRAW) and
- * for the M60-D1 board (adding LUMO_SX7A_488). */
+ * for the M60-D1 board (adding LUMO_SX7A_488). Only that one can give the
+ * menu block a raster of its own, which then switches its page alone. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,8 +12,15 @@
 #include "../hardware/lumo-clock.h"
 
 typedef struct {
-    uint8_t registers[4 * 4096], video[0x7000];
+    _Alignas(8) uint8_t video[0x7000];
+    uint8_t registers[5 * 4096];
+#ifdef LUMO_SX7A_488
+    SX7Scan picture, menu;
+#define NEXT_FRAME chip.picture.next
+#else
     int64_t vblank;
+#define NEXT_FRAME chip.vblank
+#endif
     unsigned irq[160];
     struct { struct TestLink { uint64_t clock_ticks; } *link; } controller;
 } SX7;
@@ -32,6 +40,7 @@ static uint8_t *cell(uint8_t *bank, uint32_t addr, unsigned size)
     case 0xf9500: return bank + 4096 + (addr & 4095);
     case 0xf9540: return bank + 8192 + (addr & 4095);
     case 0xf9541: return bank + 12288 + (addr & 4095);
+    case 0xf500e: return bank + 16384 + (addr & 4095);
     default: assert(0);
     }
 }
@@ -69,7 +78,7 @@ enum { QEMU_CLOCK_VIRTUAL };
 static int64_t qemu_clock_get_ns(unsigned clk)
 {
     assert(clk == QEMU_CLOCK_VIRTUAL);
-    return chip.vblank;
+    return chip.picture.next;
 }
 
 static void qemu_irq_pulse(unsigned irq)
@@ -78,6 +87,11 @@ static void qemu_irq_pulse(unsigned irq)
     edges++;
 }
 #else
+static int64_t sx7_next_frame(int64_t now)
+{
+    return now + 16666666 - now % 16666666;
+}
+
 static bool high;
 static void qemu_set_irq(unsigned irq, bool level)
 {
@@ -190,6 +204,92 @@ static void startup(void)
     assert(!sx7_get(v, SX7A_STARTUP_AT(SX7A_FIRST_LOCK), 4));
     chip.controller.link = NULL;
 }
+
+/* Request a full page, or the logo on the overlay plane. */
+static void request(uint32_t osd, uint32_t page)
+{
+    uint8_t *r = chip.registers;
+    bool logo = page == (SX7_LOGO_SLOT & 0x0fffffffu);
+    sx7_put(r, osd, 4, logo ? 0x03c006a0 : SX7_TARGET_X << 16);
+    sx7_put(r, osd + 4, 4, logo ? 0x021c0336 : SX7_TARGET_Y << 16);
+    sx7_put(r, osd + 8, 4, 0xc0000000 | page);
+    sx7_put(r, osd + 0x10, 4, logo ? 0x00780078 : 0x01e001e0);
+    sx7_put(r, osd + 0x30, 4, logo ? 0x01e0010e : 0x07800438);
+    sx7_put(r, osd + 0x58, 4, page);
+    sx7_put(r, osd + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
+}
+
+static bool waiting(uint32_t osd)
+{
+    return sx7_get(chip.registers, osd + 0x20, 4) & SX7B_REQUEST;
+}
+
+/* The menu block switches its page at the edges of its own raster, and the
+ * picture's edges switch the planes of the shared block. */
+static void menu_pages(void)
+{
+    const uint32_t logo = SX7B_OVERLAY + 0x800, plane = SX7_LOGO_SLOT & 0x0fffffffu;
+    const int64_t menu = 700000000, picture = 705000000;
+    uint8_t *r = chip.registers, *v = chip.video;
+    memset(&chip.picture, 0, sizeof(chip.picture));
+    memset(v, 0, sizeof(chip.video));
+    sx7_put(r, BLEND_STATUS, 1, 0);
+    sx7_put(r, BLEND_MASK, 4, 0xc00);
+    sx7_put(r, MENU_GLOBAL, 4, MENU_ENABLE);
+    sx7_put(r, MENU_LINES, 4, 1125);
+    sx7_put(r, MENU_PIXELS, 4, 2199);
+    sx7_put(r, MENU_CLOCK, 1, 6);
+    request(SX7_PRIMARY, SX7_FIRST_SLOT);
+    request(logo, plane);
+    blend_tick(&chip, 0);
+    assert(waiting(SX7_PRIMARY) && !waiting(logo) && chip.menu.next == 16681482);
+    assert(!(sx7_get(v, 0, 4) & 3) && (sx7_get(v, 4, 4) & 3) == 3);
+
+    chip.menu.next = menu;
+    chip.picture.next = picture;
+    sx7_put(r, BLEND_STATUS, 1, 0);
+    request(logo, plane);
+    unsigned before = edges, shown = sx7_get(v, 0, 4);
+    blend_tick(&chip, menu);
+    assert(edges == before + 1 && sx7_get(r, BLEND_STATUS, 1) == 4);
+    assert(!waiting(SX7_PRIMARY) && waiting(logo));
+    assert(sx7_get(v, 0, 4) == ((shown + 4) | 1));
+    request(SX7_PRIMARY, SX7_SECOND_SLOT);
+    blend_tick(&chip, picture);
+    assert(edges == before + 2 && sx7_get(r, BLEND_STATUS, 1) == 12);
+    assert(waiting(SX7_PRIMARY) && !waiting(logo));
+    assert(sx7_get(v, 0, 4) == ((shown + 4) | 1));
+
+    /* A page in the menu block keeps the picture running even before the
+     * display processor has written its timing. */
+    uint32_t height = sx7_get(r, TIMING_BASE + 0x40, 4);
+    sx7_put(r, TIMING_BASE + 0x40, 4, 0);
+    sx7_put(r, logo + 0x20, 4, 0);
+    before = sx7_get(v, BLEND_BOUNDARIES, 4);
+    chip.menu.next = INT64_MAX;
+    blend_tick(&chip, chip.picture.next);
+    assert(sx7_get(v, BLEND_BOUNDARIES, 4) == before + 1);
+
+    /* The direct path empties the block and shows the page in the shared
+     * one. The menu's source goes on, without a page to switch. */
+    sx7_put(r, SX7_PRIMARY + 0x20, 4, 0);
+    request(SX7B_OVERLAY, SX7_SECOND_SLOT);
+    chip.menu.next = chip.picture.next - 1;
+    before = edges;
+    blend_tick(&chip, chip.menu.next);
+    assert(edges == before + 1 && waiting(SX7B_OVERLAY));
+    blend_tick(&chip, chip.picture.next);
+    assert(edges == before + 2 && !waiting(SX7B_OVERLAY));
+    assert((sx7_get(v, 0, 4) & 3) == 2);
+
+    /* With no page and no timing only the menu's own raster runs. */
+    sx7_put(r, SX7B_OVERLAY + 0x20, 4, 0);
+    before = edges;
+    blend_tick(&chip, chip.picture.next);
+    assert(edges == before && !(sx7_get(v, 0, 4) & 3));
+    sx7_put(r, TIMING_BASE + 0x40, 4, height);
+    sx7_put(r, MENU_GLOBAL, 4, 0);
+}
 #endif
 
 int main(void)
@@ -211,7 +311,7 @@ int main(void)
     blend_tick(&chip, 0);
     assert(!edges && sx7_get(r, plane + 0x20, 4) == 0x800117);
     sx7_put(r, plane + 0x58, 4, page);
-    blend_tick(&chip, chip.vblank);
+    blend_tick(&chip, NEXT_FRAME);
 #ifdef LUMO_SX7B_DRAW
     assert(edges == 1 && sx7_get(r, plane + 0x20, 4) == 0x800017);
     assert(sx7_get(chip.video, 0, 4) == 5);
@@ -231,7 +331,7 @@ int main(void)
 #ifdef LUMO_SX7A_488
     sx7a_mixer_access(&chip, plane + 0x20);
 #else
-    blend_tick(&chip, chip.vblank);
+    blend_tick(&chip, NEXT_FRAME);
 #endif
     assert(edges == before + 1 && sx7_get(r, BLEND_STATUS, 1) == 8);
 #ifdef LUMO_SX7B_DRAW
@@ -241,7 +341,7 @@ int main(void)
     assert(sx7_get(chip.video, BLEND_FIRST_MS, 4) == 16);
     assert(sx7_get(chip.video, BLEND_FIRST_MASK, 4) == 8);
     assert(sx7_get(chip.video, BLEND_MMIO, 4) == 1);
-    first(SX7A_FIRST_PRIMARY, 0, sx7_next_frame(0), 0);
+    first(SX7A_FIRST_PRIMARY, 0, 16666667, 0);
     /* The registers are byte addressable. An unrelated lane in the
      * global word cannot trigger a transition. Repeated writes count
      * as accesses, never as multiple show requests. */
@@ -271,6 +371,7 @@ int main(void)
     gate_write(GATES_DISPLAY, 0x19541803, 1, 0);
     assert(sx7_get(chip.video, GATES_AV + 36, 4) == 1);
     assert(sx7_get(chip.video, GATES_DISPLAY + 28, 4) == 1);
+    menu_pages();
     startup();
 #endif
     return 0;

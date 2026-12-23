@@ -532,14 +532,22 @@ compare_test:
     jr      $31
     nop
 
-    /* Fixed 2200 and 2208 column outputs. The two raster totals
-     * use lines minus one. Only film doubles the frame rate. */
+    /* The processor has 2200 columns. The panel has 2208 at 148.5 MHz,
+     * or at 297 MHz for 1080p120, and 4400 at 594 MHz for 2160p60. The
+     * two raster totals use lines minus one. Only film doubles the frame
+     * rate. The handler is done with $26 and $27 here. */
 raster:
     lui     $12, 0xb930
     sw      $zero, 4($12)
+    addiu   $26, $zero, 2207
+    addiu   $27, $zero, 16
     addiu   $11, $24, -32
     beqz    $11, film
     move    $15, $zero
+    addiu   $11, $24, -63
+    beqz    $11, fast
+    addiu   $11, $24, -97
+    beqz    $11, uhd
     /* The four captured bytes are H then V, high byte first. */
     lui     $11, 0x7402
     ori     $11, $11, 0x2004       /* 1056 x 628 */
@@ -569,13 +577,27 @@ sd480:
     lui     $13, 2274              /* 640 or 720 x 480 at 59.94 */
     b       totals
     lui     $14, 1121
+fast:
+    addiu   $27, $zero, 8
+    lui     $13, 1135              /* 1080p120 */
+    b       totals
+    lui     $14, 1120
+uhd:
+    move    $27, $zero
+    addiu   $26, $zero, 4399
+    lui     $13, 2272              /* 2160p60 */
+    b       totals
+    lui     $14, 2249
 film:
     lui     $15, 1
     lui     $13, 5681              /* 1080p24 */
     lui     $14, 1400
 totals:
     ori     $13, $13, 2199
-    ori     $14, $14, 2207
+    or      $14, $14, $26
+    lui     $11, 0xb500
+    ori     $11, $11, 0xe800
+    sb      $27, 0x92($11)
     sw      $13, 8($12)
     sw      $15, 0x814($16)
     sw      $14, 0x808($16)

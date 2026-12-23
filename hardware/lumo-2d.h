@@ -611,13 +611,10 @@ static bool blit(uint8_t *pool, const uint32_t *r)
     const uint32_t *source = NULL;
     if (!constant) {
 #ifdef LUMO_SX7A_488
-        if (mode == 0x89890700) {
-            source = sx7a_image(pool, r, r[0x3c / 4], w, h);
-        } else
+        source = sx7a_image(pool, r, r[0x3c / 4], w, h);
+#else
+        source = rectangle(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h);
 #endif
-        {
-            source = rectangle(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h);
-        }
         if (!source || (r[0xb0 / 4] & 0xffffff00) != 0x80e4e400 ||
             blit_overlap(source, sp * 4, w * 4, h, dest, dp * 4, w * 4, h)) {
             return false;

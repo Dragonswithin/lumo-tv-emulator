@@ -76,7 +76,11 @@ typedef struct {
     uint8_t *ram, *pool; /* start of RAM, and of the 2D engine's surfaces */
     bool unhandled_2d;
     int64_t i2c_due[4];
+#ifdef LUMO_SX7A_488
+    SX7Scan picture, menu; /* the two rasters behind interrupt 116 */
+#else
     int64_t vblank;
+#endif
     uint32_t mode, reload, pending, masked;
     CharFrontend uart;
     Fifo8 rx;
@@ -156,7 +160,8 @@ static void mail_tick(void *opaque)
     blend_tick(s, now);
 #ifdef LUMO_SX7A_488
     int64_t wake = sx7a_after_ns(now, SX7A_POLL_NS);
-    wake = sx7a_earlier(now, wake, s->vblank);
+    wake = sx7a_earlier(now, wake, s->picture.next);
+    wake = sx7a_earlier(now, wake, s->menu.next);
     if (wake > now) {
         timer_mod(s->mailbox, sx7a_i2c_deadline(s, now, wake));
     }

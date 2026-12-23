@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* When each part of an M60-D1 boot first worked, for the board monitor.
  *
- * lumo-blend.h calls sx7a_startup_frame() at every frame of the ARM's mixer,
- * under the device lock. It looks at the reports of the other models: the
- * first graphics pages, and for each HDMI port a readable EDID, a locked
- * source, the firmware's first reading of it and its route to the panel. A
- * time is that of the frame at which the state was seen.
+ * lumo-blend.h calls sx7a_startup_frame() at every frame of both rasters of
+ * the ARM's mixer, under the device lock. It looks at the reports of the
+ * other models: the first graphics pages, and for each HDMI port a readable
+ * EDID, a locked source, the firmware's first reading of it and its route to
+ * the panel. A time is that of the frame at which the state was seen.
  *
  * Every event has one slot, written once per boot: whether it came before,
  * during or after the first mask of the mixer's interrupt, the virtual time
@@ -29,7 +29,8 @@ enum {
     SX7A_FIRST_COUNT = SX7A_FIRST_EDID + 5
 };
 _Static_assert(SX7A_STARTUP_AT(SX7A_FIRST_COUNT) <= SX7A_REFERENCE, "Startup times overlap clock");
-_Static_assert(SX7A_REFERENCE + sizeof(SX7ClockPace) <= 0x7000u, "Clock overlaps I2C counters");
+_Static_assert(SX7A_REFERENCE + sizeof(SX7ClockPace) <= PANEL_PERIOD, "Clock overlaps the panel period");
+_Static_assert(PANEL_RATES + 8u <= 0x7000u, "Panel rates overlap I2C counters");
 
 /* The GIC and mixer run under the ARM process's device lock. Sample
  * distributor state directly, even for a flip in the unmask millisecond.

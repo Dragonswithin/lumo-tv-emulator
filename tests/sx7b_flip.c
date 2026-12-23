@@ -69,7 +69,7 @@ int main(void)
     const uint32_t first_page = 0x1f50000, second_page = 0x1fce900, logo = 0x2cc0001;
 #endif
     SX7 device = {regs, report};
-    assert(!sx7b_refresh(&device));
+    assert(!sx7b_refresh(&device, true));
     const uint32_t fields[] = {0, 4, 8, 0x10, 0x20, 0x30, 0x58};
     for (unsigned i = 0; i < 2; ++i) {
         uint32_t offset = i * 0x800;
@@ -78,7 +78,7 @@ int main(void)
             uint32_t at = PLANE(offset) + fields[j];
             uint32_t broken = sx7_get(regs, at, 4) ^ 0x10000;
             sx7_put(regs, at, 4, broken);
-            assert(!sx7b_refresh(&device));
+            assert(!sx7b_refresh(&device, true));
             assert(sx7_get(regs, at, 4) == broken);
             assert(sx7_get(report, 4 * i, 4) == 0);
         }
@@ -86,27 +86,27 @@ int main(void)
     }
     prepare(0, first_page);
     prepare(0x800, logo);
-    assert(sx7b_refresh(&device));
+    assert(sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 5 && sx7_get(report, 4, 4) == 7);
     assert(sx7_get(regs, SX7_PRIMARY + 0x20, 4) == 0x800017);
     assert(sx7_get(regs, SX7B_OVERLAY + 0x820, 4) == 0x800017);
     for (unsigned i = 0; i < 60; ++i) {
-        assert(sx7b_refresh(&device));
+        assert(sx7b_refresh(&device, true));
     }
     assert(sx7_get(report, 0, 4) == 5 && sx7_get(report, 4, 4) == 7);
     prepare(0, second_page);
     sx7_put(regs, SX7_PRIMARY + 0x20, 4, 0x800017);
-    assert(sx7b_refresh(&device));
+    assert(sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 4);
     prepare(0, second_page);
-    assert(sx7b_refresh(&device));
+    assert(sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 10 && sx7_get(report, 4, 4) == 7);
     prepare(0, second_page);
-    assert(sx7b_refresh(&device));
+    assert(sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 14);
     prepare(0, 0x2d4ff00);
     memset(cell(regs, SX7B_OVERLAY + 0x800, 4), 0, 0x800);
-    assert(!sx7b_refresh(&device));
+    assert(!sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 12 && sx7_get(report, 4, 4) == 4);
     /* After the logo, plane two is reprogrammed as a separate 1080p surface. */
     prepare(0, 0x26a7b30);
@@ -114,7 +114,7 @@ int main(void)
     memset(cell(regs, SX7_PRIMARY, 4), 0, 0x5c);
 #ifdef LUMO_SX7A_488
     /* A comparison-board address must not be accepted on the installed board. */
-    assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 4);
+    assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 4);
     uint32_t second = SX7B_OVERLAY + 0x800;
     sx7_put(regs, second, 4, 0x07800100);
     sx7_put(regs, second + 4, 4, 0x0438000c);
@@ -128,39 +128,39 @@ int main(void)
         uint32_t at = second + plane_fields[i];
         uint32_t value = sx7_get(regs, at, 4);
         sx7_put(regs, at, 4, value ^ 1);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 4);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 4);
         assert(sx7_get(regs, at, 4) == (value ^ 1));
         sx7_put(regs, at, 4, value);
     }
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 9);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 9);
     assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == 0x2adf38c0);
     assert(sx7_get(regs, second + 0x20, 4) == SX7B_FORMAT);
     /* Both addresses must describe the new page before acknowledging. */
     sx7_put(regs, second + 8, 4, 0xc2bdc594);
     sx7_put(regs, second + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
-    assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 8);
+    assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 8);
     assert(sx7_get(regs, second + 0x20, 4) == (SX7B_FORMAT | SX7B_REQUEST));
     sx7_put(regs, second + 0x58, 4, 0x02bdc594);
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 13);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 13);
     assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == 0x2bdc5940);
     assert(sx7_get(regs, second + 0x20, 4) == SX7B_FORMAT);
     /* A later start shifted the full-size surface. Both addresses changing
      * alone must not select the relocated frame before the next request. */
     sx7_put(regs, second + 8, 4, 0xc2bde554);
     sx7_put(regs, second + 0x58, 4, 0x02bde554);
-    assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 12);
+    assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 12);
     assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
     sx7_put(regs, second + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 17);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 17);
     assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == 0x2bde5540);
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 17);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 17);
     const uint32_t invalid[] = {0xc2bdc595, 0x82bde554, 0xc2570000, 0xc266d1fc,
                                 0xc3300000 - SX7_PAGE_UNITS + 4, 0xcffffffe};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         sx7_put(regs, second + 8, 4, invalid[i]);
         sx7_put(regs, second + 0x58, 4, invalid[i] & 0x0fffffff);
         sx7_put(regs, second + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 16);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 16);
         assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
         assert(sx7_get(regs, second + 0x20, 4) & SX7B_REQUEST);
     }
@@ -177,10 +177,10 @@ int main(void)
         uint32_t at = second + larger[i];
         uint32_t value = sx7_get(regs, at, 4);
         sx7_put(regs, at, 4, i & 1 ? 0x0438000c : 0x07800100);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 16);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 16);
         sx7_put(regs, at, 4, value);
     }
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 21);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 21);
     assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == 0x28e4f7c0);
     assert(sx7_get(regs, second + 0x20, 4) == SX7B_FORMAT);
     memset(cell(regs, second, 4), 0, 0x5c);
@@ -188,21 +188,21 @@ int main(void)
     prepare(0, first_page);
     memcpy(cell(regs, SX7B_OVERLAY, 4), cell(regs, SX7_PRIMARY, 4), 0x5c);
     sx7_put(regs, SX7_PRIMARY + 0x20, 4, SX7B_REQUEST);
-    assert(sx7b_refresh(&device) && sx7_get(report, 0, 4) == 17);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 17);
     assert(sx7_get(regs, SX7B_OVERLAY + 0x20, 4) == SX7B_FORMAT);
     sx7_put(regs, SX7B_OVERLAY + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
     sx7_put(regs, SX7B_OVERLAY, 4, 0x0f00010e);
-    assert(!sx7b_refresh(&device));
+    assert(!sx7b_refresh(&device, true));
     assert(sx7_get(report, 0, 4) == 16);
     sx7_put(regs, SX7B_OVERLAY + 4, 4, 0x0870000c);
     for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         uint32_t at = SX7B_OVERLAY + fields[i];
         uint32_t value = sx7_get(regs, at, 4);
         sx7_put(regs, at, 4, value ^ 0x10000);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 0, 4) == 16);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 16);
         sx7_put(regs, at, 4, value);
     }
-    assert(sx7b_refresh(&device) && sx7_get(report, 0, 4) == 21);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 21);
     assert(sx7_get(regs, SX7B_OVERLAY + 0x20, 4) == SX7B_FORMAT);
     assert(sx7_get(regs, SX7_PRIMARY + 0x20, 4) == SX7B_REQUEST);
 
@@ -218,30 +218,30 @@ int main(void)
         uint32_t at = SX7_PRIMARY + plane_fields[i];
         uint32_t value = sx7_get(regs, at, 4);
         sx7_put(regs, at, 4, value ^ 1);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 0, 4) == 0);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 0);
         assert(sx7_get(report, SX7A_LATCHED_PRIMARY, 4) == 0);
         sx7_put(regs, at, 4, value);
     }
-    assert(sx7b_refresh(&device) && sx7_get(report, 0, 4) == 7);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 7);
     assert(sx7_get(report, SX7A_LATCHED_PRIMARY, 4) == 0x29e41440);
     assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
     sx7_put(regs, SX7_PRIMARY + 8, 4, 0xc2a62a48);
     sx7_put(regs, SX7_PRIMARY + 0x58, 4, 0x02a62a48);
-    assert(!sx7b_refresh(&device) && sx7_get(report, 0, 4) == 4);
+    assert(!sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 4);
     assert(!sx7_get(report, SX7A_LATCHED_PRIMARY, 4));
     sx7_put(regs, SX7_PRIMARY + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
-    assert(sx7b_refresh(&device) && sx7_get(report, 0, 4) == 11);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 11);
     assert(sx7_get(report, SX7A_LATCHED_PRIMARY, 4) == 0x2a62a480);
     assert(sx7_get(regs, SX7_PRIMARY + 0x20, 4) == SX7B_FORMAT);
     const uint32_t invalid_primary[] = {0x29e4145, 0x3300000 - SX7_PAGE_UNITS + 4,
                                 second_page + SX7_PAGE_UNITS - 4};
     for (unsigned i = 0; i < sizeof(invalid_primary) / sizeof(invalid_primary[0]); ++i) {
         prepare(0, invalid_primary[i]);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 0, 4) == 8);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 8);
         assert(!sx7_get(report, SX7A_LATCHED_PRIMARY, 4));
     }
     prepare(0, first_page);
-    assert(sx7b_refresh(&device) && sx7_get(report, 0, 4) == 13);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 13);
     assert(!sx7_get(report, SX7A_LATCHED_PRIMARY, 4));
 #else
     uint32_t second = SX7B_OVERLAY + 0x800;
@@ -249,15 +249,15 @@ int main(void)
         uint32_t at = second + fields[i];
         uint32_t original = sx7_get(regs, at, 4);
         sx7_put(regs, at, 4, original ^ 0x10000);
-        assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 4);
+        assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 4);
         sx7_put(regs, at, 4, original);
     }
-    assert(sx7b_refresh(&device) && sx7_get(report, 4, 4) == 9);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 9);
     assert(sx7_get(regs, second + 0x20, 4) == 0x800017);
     sx7_put(regs, second + 8, 4, 0xc26a7b31);
     sx7_put(regs, second + 0x58, 4, 0x26a7b31);
     sx7_put(regs, second + 0x20, 4, 0x800117);
-    assert(!sx7b_refresh(&device) && sx7_get(report, 4, 4) == 8);
+    assert(!sx7b_refresh(&device, true) && sx7_get(report, 4, 4) == 8);
 #endif
     return 0;
 }

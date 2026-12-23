@@ -87,12 +87,20 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
     return base == SX7_FIRST_SLOT ? 1 : base == SX7_SECOND_SLOT ? 2 : 0;
 }
 
+#ifdef LUMO_SX7A_488
+/* Is the primary page in the separate menu block? The direct path leaves
+ * that block without a format and shows the page in the shared one. */
+static bool sx7a_menu_page(uint8_t *bus)
+{
+    return sx7_get(bus, SX7_PRIMARY + 0x20, 4) & ~SX7B_REQUEST;
+}
+#endif
+
 static bool sx7b_latch(uint8_t *bus, uint8_t *video, bool secondary)
 {
     uint32_t osd = secondary ? SX7B_OVERLAY + 0x800 : SX7_PRIMARY;
 #ifdef LUMO_SX7A_488
-    /* The direct path leaves the converter OSD disabled (format unset). */
-    if (!secondary && !(sx7_get(bus, osd + 0x20, 4) & ~SX7B_REQUEST)) {
+    if (!secondary && !sx7a_menu_page(bus)) {
         osd = SX7B_OVERLAY;
     }
 #endif
@@ -135,11 +143,16 @@ static bool sx7b_latch(uint8_t *bus, uint8_t *video, bool secondary)
     return true;
 }
 
-static bool sx7b_refresh(SX7 *s)
+/* A frame of the picture mixer. Returns whether anything is on screen, which
+ * is how the model tells that the mixer runs. Without `primary` the menu
+ * block switches that page on a raster of its own (lumo-blend.h), and only
+ * its last result counts here. */
+static bool sx7b_refresh(SX7 *s, bool primary)
 {
-    bool primary = sx7b_latch(s->registers, s->video, false);
+    bool page = primary ? sx7b_latch(s->registers, s->video, false)
+                        : (sx7_get(s->video, 0, 4) & 3) != 0;
     bool secondary = sx7b_latch(s->registers, s->video, true);
-    return primary || secondary || sx7_panel_flags(s->registers);
+    return page || secondary || sx7_panel_flags(s->registers);
 }
 
 #endif

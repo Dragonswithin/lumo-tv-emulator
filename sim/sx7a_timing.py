@@ -3,7 +3,9 @@
 
 The device models count the frames of the ARM's mixer, its interrupt, the
 receivers and the panel in the host-only sx7video file, and note when each
-part of a boot first worked. `read` returns one immutable sample of that.
+part of a boot first worked. The mixer's frames are those of the picture.
+Its menu layer can run on a raster of its own, and then shares only the
+interrupt. `read` returns one immutable sample of all this.
 Given the register file too, it adds the rasters and the panel clock that
 the guest programmed. Reports that a model is just changing, or that an
 older engine does not write, are left out. sim/machine.py takes the
@@ -38,6 +40,8 @@ PANEL_TIMING_AT = 0x09a00808
 PANEL_TIMING = struct.Struct("<2H")
 PLL_AT = 0x0500e87b
 PLL = struct.Struct("B22xB")  # Display 0x1500e87b and 0x1500e892
+RATES_AT = 0x6f18  # BLEND_RATES and PANEL_RATES in lumo-frame-stats.h
+RATES = struct.Struct("<4I")  # picture, menu layer, processor A, panel
 
 
 @dataclass(frozen=True)
@@ -143,8 +147,9 @@ class Panel:
     capture_mmio: int
     totals: tuple[int, int] | None = None
     pll_base_hz: int | None = None
-    # Next programmed periods as sampled on a panel edge. Older engines
-    # leave word 31 zero. A zero high half means the shared clock.
+    # Next programmed periods as sampled on a panel edge. Zero before the
+    # first one. A zero processor rate beside a panel rate means that both
+    # share the 60 Hz clock.
     processor_millihz: int = 0
     panel_millihz: int = 0
 
@@ -185,6 +190,10 @@ class Report:
     startup: tuple[FirstFrame, ...] = ()
     raster: Raster | None = None
     private_acks: tuple[int, ...] = ()
+    # Rates of the mixer's rasters. Zero before the first frame, and for a
+    # menu layer that shares the picture's frames.
+    picture_millihz: int = 0
+    menu_millihz: int = 0
 
     @property
     def primary(self):
@@ -214,6 +223,11 @@ def _private_acks(video, *, masked=False):
     if masked and not all(n & HIGH for n in words):
         return ()
     return tuple(n & (HIGH - 1) for n in words)
+
+
+def _rates(video):
+    raw = os.pread(video, RATES.size, RATES_AT)
+    return RATES.unpack(raw) if len(raw) == RATES.size else (0, 0, 0, 0)
 
 
 def _receivers(video, pulses):
@@ -274,7 +288,9 @@ def read(video, bus=None):
             interval = MaskInterval(*counts, elapsed, _receivers(video, irq.disabled_pulses),
                                     _private_acks(video, masked=True))
     settings = _panel_settings(bus) if bus is not None else (None, None)
+    picture, menu, processor, panel = _rates(video)
     return Report(*values[:4], values[4:12], values[12:20], *values[20:24],
-                  Panel(*values[24:31], *settings, values[31] >> 16, values[31] & 65535),
+                  Panel(*values[24:31], *settings, processor, panel),
                   irq, interval, _first_frames(video) if stable else (),
-                  raster(bus) if bus is not None else None, _private_acks(video) if stable else ())
+                  raster(bus) if bus is not None else None, _private_acks(video) if stable else (),
+                  picture, menu)

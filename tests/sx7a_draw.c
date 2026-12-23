@@ -312,6 +312,55 @@ static void photo(uint8_t *pool, uint32_t *work)
     assert(rectangle(pool, FRAMES, 4096, 0, 4096, 4096) && thumb[0] == first);
 }
 
+/* The media player fills a narrow column with copies of one background image.
+ * Its rows are padded far beyond the copied width and the last copy is cut
+ * off. The padding depends on the image, not on the crop or the operation. */
+static void background(uint8_t *pool, uint32_t *work, uint32_t *image)
+{
+    uint32_t r[64] = {
+        [0x24/4] = 0xa0000051, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80800000,
+        [0x60/4] = XY(20, 5), [0x64/4] = XY(28, 94),
+        [0x68/4] = WORK, [0x6c/4] = 1920, [0x70/4] = 0x84e4e400,
+        [0xa8/4] = IMAGE, [0xac/4] = 48, [0xb0/4] = 0x80e4e400,
+        [0xd8/4] = WORK, [0xdc/4] = 1920, [0xe0/4] = 0x80e4e400,
+    };
+    for (unsigned i = 0; i < 48 * 40; ++i) {
+        image[i] = 0xff000000 | i;
+    }
+    for (unsigned y = 5; y < 95; y += 40) {
+        r[0x34/4] = r[0x38/4] = XY(20, y);
+        r[0x40/4] = XY(8, y + 40 > 95 ? 94 - y : 39);
+        assert(blit(pool, r));
+    }
+    for (unsigned y = 0; y < 100; ++y) {
+        for (unsigned x = 0; x < 40; ++x) {
+            bool drawn = x >= 20 && x < 29 && y >= 5 && y < 95;
+            assert(work[y * 1920 + x] == (drawn ? 0xff000000 | ((y - 5) % 40 * 48 + x - 20) : 0));
+        }
+    }
+    /* A crop inside the image, by copying and by both kinds of blending. */
+    static const uint32_t ops[][2] = {
+        {0xa0000051, 0x80800000}, {0xa8000071, 0x89890400}, {0xa8000071, 0x89890700},
+    };
+    r[0x34/4] = r[0x38/4] = XY(20, 5);
+    r[0x40/4] = XY(8, 9);
+    for (unsigned i = 0; i < 3; ++i) {
+        r[0x24/4] = ops[i][0];
+        r[0x2c/4] = ops[i][1];
+        r[0x3c/4] = XY(39, 30);
+        work[5 * 1920 + 20] = work[14 * 1920 + 28] = 0;
+        assert(blit(pool, r));
+        assert(work[5 * 1920 + 20] == image[30 * 48 + 39] && work[14 * 1920 + 28] == image[39 * 48 + 47]);
+        r[0x3c/4] = XY(40, 30); /* one column past the padding */
+        assert(!blit(pool, r));
+    }
+    r[0x3c/4] = 0;
+    r[0xac/4] = 47;
+    assert(!blit(pool, r)); /* the driver pads rows to 16 pixels */
+    memset(work, 0, 100 * 1920 * sizeof(*work));
+    memset(image, 0, 48 * 40 * sizeof(*image));
+}
+
 int main(void)
 {
     row_intersections();
@@ -337,6 +386,7 @@ int main(void)
     copy[0x38/4] = XY(1, 1);
     assert(!blit(pool, copy) && work[1921] == 2);
     memset(work, 0, 1924 * sizeof(*work));
+    background(pool, work, image);
     uint32_t r[64] = {
         [0x24/4] = 0xa0000052, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80805000,
         [0x40/4] = XY(1919, 413), [0x64/4] = XY(1919, 1079),

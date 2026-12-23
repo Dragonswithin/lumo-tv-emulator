@@ -71,7 +71,7 @@ No physical calibration or automatic brightness curve is assumed.
 | Standby controller | C52 upload size, release state, clock, instruction and ADC counts, main board power events and mailbox signals. |
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Startup timing | First primary and full overlay frames, valid EDIDs, receiver locks, timing reads and routes on the ARM and C52 clocks. Includes the controller's watchdog requests for this boot. |
-| Display timing | Mixer and panel boundaries, programmed processor and panel rates, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
+| Display timing | Mixer and panel boundaries, rates of the processor, the panel and both mixer parts, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
@@ -146,8 +146,12 @@ shows the stable [software PLL setting](STARTUP.md#video-timestamps) when
 recognized. It can change before either raster. **Processor A** and
 **Panel clock** show the [scheduled rates](STARTUP.md#display-processor-and-panel-clocks)
 at the last serviced panel boundary. These are model settings, rounded
-to 0.001 Hz. The mixer retains a provisional 60 Hz clock. **Model
-clock** denotes the shared fallback or an older engine. Capture and
+to 0.001 Hz. A panel clock marked **provisional** is the shared 60 Hz
+fallback or an older engine. **Picture mixer** and **Menu layer** give
+the current rates of the [two mixer interrupts](STARTUP.md#mixer-interrupt-rates).
+The picture mixer follows the panel. The menu layer has a raster of its
+own and shows no rate while that raster is off. **Mixer edges** and
+**Mixer skipped** count frames of the picture mixer. Capture and
 display use the same [400 MHz timestamp scale](STARTUP.md#video-timestamps).
 The mask, flip and unmask times all use the ARM clock. **Display timing**
 shows the first flip in whole milliseconds. **Startup timing** samples
@@ -653,7 +657,8 @@ to 1. The separate **Mute** button preserves the volume setting.
 ## Startup and scanout
 
 The CPU demo exercises the mixer's two frame sources and their shared
-interrupt. The test program reads the status of IRQ 116 at the ARM
+interrupt. The **Info** key gives the menu layer a [raster of its own](STARTUP.md#mixer-interrupt-rates),
+and **Exit** puts it back on the picture's frames. The test program reads the status of IRQ 116 at the ARM
 distributor and CPU interface. Its first primary flip completes while the
 line is masked. The distributor reports a pending edge, the CPU interface
 reports no eligible interrupt, and unmasking makes the interrupt available
@@ -701,8 +706,9 @@ They cannot confirm that an OS service started.
 
 The 488 2D model clips signed, unscaled straight-ARGB menu images and A8
 glyphs together with their source coordinates. It validates the complete
-source even for a fully hidden draw. The scaler accepts an interior
-crop of a padded image and clamps filter taps at the crop edges.
+source even for a fully hidden draw. Copies, blends and the scaler
+accept an interior crop of a padded image. The scaler clamps its filter
+taps at the crop edges.
 Overlap checks use the sampled rows
 of copies, glyphs and scaled images. Disjoint row padding is safe to share.
 True overlaps, unsupported formats and out-of-range images still fail.
@@ -913,11 +919,13 @@ rejections. Programs over 65,536 steps per quad stop.
 For stock measurements, see the [initial wait for IRQ 116](STARTUP.md#irq-116-during-startup),
 [400 MHz video timestamps](STARTUP.md#video-timestamps) and
 [programmed processor and panel clocks](STARTUP.md#display-processor-and-panel-clocks).
-The ARM mixer remains at a provisional 60 Hz. The display processor
-and panel run at independent rates for [PC timings near 60 Hz](STARTUP.md#pc-timings-near-60-hz)
-and the observed [480p and 576p](STARTUP.md#standard-definition-input-changes),
-720p and 1080p main inputs. At 24 Hz input the guest programs two
-panel frames per processor frame.
+The display processor and panel run at independent rates for progressive
+pictures from HDMI 1–4 and from the [video decoder](STARTUP.md#decoded-video-2160p-and-120-hz).
+At 24 to 30 Hz the guest programs two panel frames per picture. The
+picture mixer on the ARM side follows the panel, and the menu layer has
+[a clock of its own](STARTUP.md#mixer-interrupt-rates). Interlaced inputs,
+PC timings at 70 to 75 Hz, HDMI 5 and a panel without a picture use a
+provisional 60 Hz clock.
 
 ### Local boot observations
 

@@ -304,11 +304,14 @@ def _display(frame):
     if frame.panel.pll_base_hz:
         settings.append(f"PLL base       {frame.panel.pll_base_hz / 1_000_000:g} MHz")
     if frame.panel.processor_millihz and frame.panel.panel_millihz:
-        settings.extend(["Mixer clock    60 Hz · provisional",
-                         f"Processor A    {frame.panel.processor_millihz / 1000:.3f} Hz",
+        settings.extend([f"Processor A    {frame.panel.processor_millihz / 1000:.3f} Hz",
                          f"Panel clock    {frame.panel.panel_millihz / 1000:.3f} Hz"])
     elif settings or frame.panel.panel_millihz:
-        settings.append("Model clock    60 Hz · provisional")
+        settings.append("Panel clock    60 Hz · provisional")
+    if frame.picture_millihz:
+        settings.append(f"Picture mixer  {frame.picture_millihz / 1000:.3f} Hz")
+    if frame.menu_millihz:
+        settings.append(f"Menu layer     {frame.menu_millihz / 1000:.3f} Hz")
     if settings:
         lines[:0] = [*settings, ""]
     for bit, (up, down) in enumerate(zip(frame.raised, frame.cleared, strict=True)):

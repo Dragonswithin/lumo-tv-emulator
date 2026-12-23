@@ -52,9 +52,10 @@ to look.
 | Converter and light sensor | `hardware/lumo-frcx.h` | [Ambient light](STARTUP.md#ambient-light) |
 | Internet uplink | `native/router-policy.h` | [Network choice](BUILD.md#network-uplink) |
 | Timing and startup | `hardware/lumo-{clock,panel,arm-timer,media-timer,startup}.h`, `hardware/sx7*.patch`, `sim/sx7a_timing.py` | [Startup](STARTUP.md#startup-reliability) |
+| Mixer and panel rates | `hardware/lumo-{blend,panel,feed}.h` | [Mixer interrupts](STARTUP.md#mixer-interrupt-rates), [films, 2160p and 120 Hz](STARTUP.md#decoded-video-2160p-and-120-hz), [film start](STARTUP.md#phase-step-when-a-film-starts) |
 | Layers | `sim/sx7a_mixer.py`, `hardware/lumo-blend.h` | [HDMI 5 layers](HARDWARE.md#comparing-hdmi-5-layers) |
 
-Two rules cost time to learn.
+Three rules cost time to learn.
 
 - **Never make black pixels transparent.** A closed overlay keeps opaque
   black at the same address. Only its enable bits tell whether it is shown.
@@ -62,6 +63,10 @@ Two rules cost time to learn.
   speed looked like a stock defect. The decoder model reported its time
   stamps in the wrong unit. Compare with the physical TV's log, or read
   what the driver expects, before writing a problem off.
+- **Compare how a state begins, not only its average.** During films the
+  panel was 0.04 Hz off. The TV's recording showed no settling at all, which
+  led to a [frame length](STARTUP.md#phase-step-when-a-film-starts) that the
+  model refused.
 
 ## Open, in this order
 
@@ -81,13 +86,12 @@ Two rules cost time to learn.
    missed the minimum by 14 to 21 lines. [The measurements](STARTUP.md#interlaced-line-limits)
    are kept. Watch the low halves of processor A `+0x34` and `+0x38` when the
    mode changes, and do not force the minimum.
-6. **HDMI 5 output clock, ARM mixer rate.** Both still use provisional
-   rates. The physical TV once handled about
-   [180 interrupts a second](STARTUP.md#irq-116-during-startup) on the
-   mixer's shared line, the emulated one handles 60. The picture mode was
-   not noted then. Counting that line again on the TV, with a known 60 Hz
-   input, a 120 Hz input and on Home, would show what the two sources follow.
-   It only reads `/proc/interrupts`.
+6. **Display clocks that are still provisional.** Interlaced inputs, PC
+   timings at 70 to 75 Hz, HDMI 5 and a panel without a picture run at
+   exactly 60 Hz. The TV was [measured](STARTUP.md#mixer-interrupt-rates)
+   with one source on HDMI 5, 1080p at 120 Hz, and on Home. A second source
+   there, for example at 50 Hz, would show whether that output is fixed. It
+   takes a read of `/proc/interrupts` and `/proc/timer_list`, nothing else.
 7. **Bluetooth.** Test it with Lumo TV. The stock software leaves it
    [switched off](STARTUP.md#phones-cast-and-bluetooth), so a stock run
    proves nothing about it.
@@ -151,21 +155,26 @@ A guest needs about 10 GiB of memory. Run one at a time.
 
 ## Last checks
 
-Run on December 22, 2026. No source file changed afterwards.
+Run on December 22, 2026, when the change to the display clocks was
+complete. Afterwards one long test was split in two and one comment in a
+model changed. Both parts pass, and the rebuilt engines are identical.
 
 | Check | Result |
 | --- | --- |
-| `make check`, `make check-hdmi`, `make check-uhd` | Pass, 334 tests and all model programs |
+| `make engines` for both boards | Pass |
+| `make check`, `make check-hdmi`, `make check-uhd` | Pass, 335 tests and all model programs |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
+| 52 model programs with address and undefined-behavior checks | Pass |
 | `git diff --check` and the links between documents | Clean |
 
-`make engines` and the 51 model programs with address and
-undefined-behavior checks ran earlier that day, after the last change to a
-hardware model or a patch. They passed too.
+For this change the stock image only ran for the clocks, at half speed: a
+film from USB, HDMI 1 at 2160p and at 1080p with 100 and 120 Hz, and Home
+with its trailers. During a trailer the panel settles at 47.952 Hz. The TV
+was measured at 47.953 Hz.
 
-The last walk through the stock features took 100 minutes at half speed
-without a reset, a freeze or a rejected draw. Other programs kept the host
-busy, so SmartCast's launcher sometimes
+The last walk through all stock features came before it. It took 100 minutes
+at half speed without a reset, a freeze or a rejected draw. Other programs
+kept the host busy, so SmartCast's launcher sometimes
 [missed its deadlines](STARTUP.md#effects-of-the-slower-clock). Two short
 runs at quarter speed followed, for the sound of a USB file and for live
 channel 624. The first one also showed what the AirPlay package does when it

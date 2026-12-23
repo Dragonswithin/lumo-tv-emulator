@@ -21,7 +21,7 @@ for file; do
     # Each entry is one build of the test. Models shared by both boards run
     # once as the SX7B board and once with the M60-D1 profile 488 define.
     case "$file" in
-        tests/sx7a_panel.c|tests/sx7a_vsync.c) builds=("-DLUMO_SX7A_488") ;;
+        tests/sx7a_capture.c|tests/sx7a_panel.c|tests/sx7a_vsync.c) builds=("-DLUMO_SX7A_488") ;;
         tests/sx7a_media.c|tests/sx7b_flip.c|tests/sx7b_lamp.cpp|tests/sx7b_tiles.c) builds=("" "-DLUMO_SX7A_488") ;;
         tests/sx7_mixer.c|tests/sx7a_gpu.c) builds=("-DLUMO_SX7B_DRAW" "-DLUMO_SX7B_DRAW -DLUMO_SX7A_488") ;;
         *) builds=("") ;;

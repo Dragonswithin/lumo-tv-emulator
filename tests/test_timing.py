@@ -89,7 +89,7 @@ class TimingTest(unittest.TestCase):
                 lines = board_monitor.describe("display", dict(timing=frame), ())
                 self.assertIn("Active area    " + frame.raster.active, lines)
                 self.assertIn("Mixer total    " + frame.raster.total, lines)
-                self.assertIn("Model clock    60 Hz · provisional", lines)
+                self.assertIn("Panel clock    60 Hz · provisional", lines)
             else:
                 self.assertIsNone(frame.raster)
 
@@ -108,7 +108,7 @@ class TimingTest(unittest.TestCase):
             self.assertIn("Active area    3840 × 2160", lines)
             self.assertIn("Mixer total    4640 × 2200", lines)
             self.assertIn("Panel total    2208 × 1121", lines)
-            self.assertIn("Model clock    60 Hz · provisional", lines)
+            self.assertIn("Panel clock    60 Hz · provisional", lines)
         # Drop only the field that changed, or an unrecognized frequency family.
         os.pwrite(bus, bytes([28]), timing.PLL_AT)
         self.assertEqual(timing._panel_settings(bus), ((2208, 1121), None))
@@ -126,17 +126,35 @@ class TimingTest(unittest.TestCase):
             frame = timing.read(self.video)
             return board_monitor.describe("display", dict(timing=frame), ())
 
-        at = timing.OFFSET + 31 * 4
+        def rates(processor, panel):
+            os.pwrite(self.video, timing.RATES.pack(0, 0, processor, panel), timing.RATES_AT)
+
         self.assertEqual(timing.read(self.video).panel.panel_millihz, 0)
         self.assertFalse(any("clock" in row for row in display()))
-        os.pwrite(self.video, struct.pack("<HH", 48005, 23999), at)
-        lines = display()
-        self.assertIn("Processor A    23.999 Hz", lines)
-        self.assertIn("Panel clock    48.005 Hz", lines)
-        self.assertIn("Mixer clock    60 Hz · provisional", lines)
-        os.pwrite(self.video, struct.pack("<HH", 60000, 0), at)
-        self.assertIn("Model clock    60 Hz · provisional", display())
+        for processor, panel in ((23999, 48005), (120000, 120072)):
+            rates(processor, panel)
+            lines = display()
+            self.assertIn(f"Processor A    {processor / 1000:.3f} Hz", lines)
+            self.assertIn(f"Panel clock    {panel / 1000:.3f} Hz", lines)
+        rates(0, 60000)
+        self.assertIn("Panel clock    60 Hz · provisional", display())
         self.assertFalse(any("Processor A" in row for row in display()))
+
+    def test_mixer_rasters_have_rates_of_their_own(self):
+        def rates(picture, menu):
+            os.pwrite(self.video, timing.RATES.pack(picture, menu, 0, 0), timing.RATES_AT)
+            frame = timing.read(self.video)
+            self.assertEqual((frame.picture_millihz, frame.menu_millihz), (picture, menu))
+            lines = board_monitor.describe("display", dict(timing=frame), ())
+            return [row for row in lines if row.startswith(("Picture mixer", "Menu layer"))]
+
+        self.assertEqual(rates(0, 0), [])
+        # Without its own raster the menu layer uses the picture's frames.
+        self.assertEqual(rates(60000, 0), ["Picture mixer  60.000 Hz"])
+        self.assertEqual(rates(48005, 59947), ["Picture mixer  48.005 Hz", "Menu layer     59.947 Hz"])
+        short = self.enterContext(media.trial_disk("sx7video", timing.RATES_AT + 4))
+        os.pwrite(short, os.pread(self.video, timing.RATES_AT, 0), 0)
+        self.assertEqual(timing.read(short).picture_millihz, 0)
 
     def test_first_frames_keep_arm_and_controller_times_separate(self):
         at = timing.STARTUP_AT
@@ -213,7 +231,7 @@ class TimingTest(unittest.TestCase):
         stable = os.pread(self.video, size, timing.OFFSET)
         partial = bytearray(stable)
         struct.pack_into("<I", partial, 48 * 4, 0)
-        with patch.object(os, "pread", side_effect=(partial, stable[timing.STAMP_OFFSET:])):
+        with patch.object(os, "pread", side_effect=(partial, stable[timing.STAMP_OFFSET:], b"")):
             frame = timing.read(self.video)
         self.assertIsNone(frame.irq.unmask_to_ack_ns)
         self.assertFalse(any("Unmask to ack" in line for line in

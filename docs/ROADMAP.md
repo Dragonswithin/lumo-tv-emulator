@@ -31,12 +31,12 @@ the physical TV does.
    The physical shared IRQ rate alone cannot determine source phase.
    [Video timestamps](STARTUP.md#video-timestamps) use the display
    processor's 400 MHz scale. The [two programmed clocks](STARTUP.md#display-processor-and-panel-clocks)
-   follow vertical trim on [four PC timings](STARTUP.md#pc-timings-near-60-hz)
-   and the observed [480p and 576p](STARTUP.md#standard-definition-input-changes),
-   720p and 1080p main paths, including two panel frames per
-   24 Hz processor frame. On [interlaced inputs](STARTUP.md#interlaced-line-limits)
+   follow the guest's vertical trim for progressive inputs and
+   [decoded video](STARTUP.md#decoded-video-2160p-and-120-hz), including two
+   panel frames per picture of a film. Both [mixer interrupts](STARTUP.md#mixer-interrupt-rates)
+   run at the rates measured on a TV. On [interlaced inputs](STARTUP.md#interlaced-line-limits)
    the same estimate fell below the guest's programmed minimum.
-   The ARM mixer, boot display, interlaced inputs and other modes
+   The boot display, interlaced inputs and [PC timings at 70 to 75 Hz](STARTUP.md#pc-timings-near-60-hz)
    still use a provisional 60 Hz cadence.
    [HDMI 5](STARTUP.md#hdmi-5-and-the-background-receiver) no longer
    uses the main receiver's clock. Establish the output rate through

@@ -8,8 +8,8 @@
  * slows everything by the same factor. The sandbox gives it to all four.
  *
  * The rest is arithmetic for the device models: the 400 MHz video time
- * stamp, the 60 Hz frame edges and rasters with another period (SX7Scan).
- * Edges are rounded from the exact period each time, so a long run does not
+ * stamp and the frame edges of a raster with any period (SX7Scan). Edges
+ * are rounded from the exact period each time, so a long run does not
  * drift. The callers own all state. */
 #ifndef LUMO_CLOCK_H
 #define LUMO_CLOCK_H
@@ -132,6 +132,14 @@ static inline uint32_t sx7a_video_stamp(int64_t ns)
 #define SX7A_SCAN_UNITS 297u
 #define SX7A_SCAN_60 UINT64_C(4950000000)
 
+/* Selectors 0 to 3 of the video PLL give 594, 297, 148.5 and 148.5 MHz.
+ * The duration of one pixel, in the unit above. */
+static inline unsigned sx7a_pixel_units(unsigned selector)
+{
+    static const uint16_t units[] = {500, 1000, 2000, 2000};
+    return units[selector & 3];
+}
+
 typedef struct {
     int64_t last, next;
     uint64_t period;
@@ -160,35 +168,10 @@ static inline int64_t sx7a_scan_edge(SX7Scan *scan, int64_t now, uint64_t period
     return edge;
 }
 
-/* Provisional 60 Hz ARM mixer output. Three frames are exactly 50 ms.
- * Round each edge up to the first nanosecond at or after it. Bound the
- * arithmetic within a triplet so a late host tick cannot shift the
- * phase or schedule a burst of interrupts at the end of a long pause. */
-static inline int64_t sx7a_frame_edge(int64_t now, unsigned next)
+/* Rate of a raster in thousandths of a hertz, for the board monitor. */
+static inline uint32_t sx7a_scan_rate(uint64_t period)
 {
-    const int64_t group = 50000000;
-    int64_t offset = now % group;
-    int64_t index = offset * 3 / group + next;
-    int64_t start = now - offset;
-    int64_t delta = (index * group + 2) / 3;
-    return start > INT64_MAX - delta ? INT64_MAX : start + delta;
-}
-
-static inline int64_t sx7_next_frame(int64_t now)
-{
-    return sx7a_frame_edge(now, 1);
-}
-
-/* Count elapsed output periods without replaying them. The most recent
- * edge is serviced now. A zero deadline belongs to the first poll. */
-static inline uint64_t sx7a_frame_index(int64_t now)
-{
-    return (uint64_t)(now / 50000000) * 3 + now % 50000000 * 3 / 50000000;
-}
-
-static inline uint64_t sx7a_frames_skipped(int64_t due, int64_t now)
-{
-    return due > 0 && now > due ? sx7a_frame_index(now) - sx7a_frame_index(due) : 0;
+    return period ? (UINT64_C(297000000000000) + period / 2) / period : 0;
 }
 
 #endif

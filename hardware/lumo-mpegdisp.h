@@ -21,8 +21,9 @@
  * The AV core forwards channel 0's first frame address at each field
  * through avd_scan (hardware/lumo-avd.h). The other three address slots
  * name the three frames before it, which the scaler can use for motion
- * processing. They are not used here. The display core counts channel 0's
- * fields as well (hardware/lumo-feed.h), to time its capture input. */
+ * processing. They are not used here. The display core reads channel 0's
+ * raster as well, to time its capture input (hardware/lumo-feed.h) and the
+ * picture that the panel follows (hardware/lumo-panel.h). */
 #ifndef LUMO_MPEGDISP_H
 #define LUMO_MPEGDISP_H
 
@@ -56,8 +57,9 @@ static inline uint32_t mpd_polarity(unsigned channel)
     return MPD_PORT + 0xe8 + 12 * channel;
 }
 
-/* Nanoseconds per field, or zero for a stopped or unusable raster. */
-static inline int64_t mpd_period(uint8_t *bus, unsigned channel)
+/* The raster of a running channel: the pixels of a frame, blanking
+ * included, and the pixel clock. False if it is stopped or unusable. */
+static inline bool mpd_raster(uint8_t *bus, unsigned channel, uint64_t *pixels, uint32_t *hz)
 {
     uint32_t base = MPD_PORT + channel * MPD_STRIDE;
     uint32_t columns = sx7_get(bus, base + MPD_COLUMNS, 4);
@@ -66,11 +68,27 @@ static inline int64_t mpd_period(uint8_t *bus, unsigned channel)
     uint32_t shift = sx7_get(bus, base + MPD_SHIFT, 4);
     if (!(sx7_get(bus, base + MPD_START, 4) & MPD_RUN) || !columns || columns > 0xffff ||
         !rows || rows > 0xffff || family > 1 || shift > 2) {
+        return false;
+    }
+    *hz = (family ? 148500000u : 27000000u) >> shift;
+    *pixels = (uint64_t)columns * rows;
+    return true;
+}
+
+static inline bool mpd_interlaced(uint8_t *bus, unsigned channel)
+{
+    return sx7_get(bus, MPD_PORT + channel * MPD_STRIDE + MPD_INTERLACED, 4) & 1;
+}
+
+/* Nanoseconds per field, or zero for a stopped or unusable raster. */
+static inline int64_t mpd_period(uint8_t *bus, unsigned channel)
+{
+    uint64_t pixels;
+    uint32_t hz;
+    if (!mpd_raster(bus, channel, &pixels, &hz)) {
         return 0;
     }
-    uint64_t hz = (family ? 148500000u : 27000000u) >> shift;
-    uint64_t frame = (uint64_t)columns * rows * 1000000000u / hz;
-    return frame >> (sx7_get(bus, base + MPD_INTERLACED, 4) & 1);
+    return pixels * 1000000000u / hz >> mpd_interlaced(bus, channel);
 }
 
 /* Catch up with every field boundary at or before now. Returns true when
@@ -90,7 +108,7 @@ static inline bool mpd_tick(SX7MpegDisp *d, uint8_t *bus, int64_t now)
         int64_t fields = (now - d->next[channel]) / period + 1;
         d->next[channel] += fields * period;
         uint32_t field = sx7_get(bus, mpd_polarity(channel), 4);
-        if (!(sx7_get(bus, MPD_PORT + channel * MPD_STRIDE + MPD_INTERLACED, 4) & 1)) {
+        if (!mpd_interlaced(bus, channel)) {
             field &= ~MPD_FIELD;
         } else if (fields & 1) {
             field ^= MPD_FIELD;

@@ -19,7 +19,8 @@
 #define BLEND_FIRST_MASK 0x625cu
 
 /* Only the display processor writes this part of the host page. Its
- * clock starts independently of the application processor's mixer. */
+ * clock starts independently of the application processor's mixer, so
+ * the mixer can take over a rate from it but not a phase. */
 #define PANEL_FRAMES   0x6260u
 #define PANEL_SKIPPED  0x6264u
 #define PANEL_MMIO     0x6268u
@@ -27,7 +28,7 @@
 #define PANEL_LATCHED  0x6270u
 #define PANEL_CLEARED  0x6274u
 #define CAPTURE_MMIO   0x6278u
-#define PANEL_RATES    0x627cu
+/* 0x627c is not used. */
 
 /* The GIC owns these words. The ARM mixer samples the distributor
  * state when the first page switch completes, before raising IRQ 116. */
@@ -49,5 +50,15 @@ _Static_assert(SX7A_GIC_MIXER + 4u * MIX_WORDS <= 0x6300u,
 
 #define SX7A_MASK_RX      0x6b00u
 #define SX7A_STARTUP_BASE 0x6b40u
+
+/* Behind the processors' common clock (lumo-clock.h). The panel gives the
+ * ARM mixer its period as a native 64-bit count of SX7Scan units. The rates
+ * are for the board monitor, in thousandths of a hertz. The mixer reports
+ * the picture and the menu layer, which is zero while it has no raster of
+ * its own. The display processor reports processor A and the panel. Zero
+ * for processor A means that both share the 60 Hz clock. */
+#define PANEL_PERIOD 0x6f10u
+#define BLEND_RATES  0x6f18u
+#define PANEL_RATES  0x6f20u
 
 #endif

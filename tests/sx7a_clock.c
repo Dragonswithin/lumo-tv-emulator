@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Checks the time arithmetic of hardware/lumo-clock.h.
  *
- * Covers the 400 MHz video timestamp, the 60 Hz frame edges, output rasters
- * whose rate changes while frames are due, the horizon with which the
- * controller holds back the other processors, and the common divisor that
- * slows every clock. Long runs must not drift or overflow, and an unknown
- * divisor must end the process. */
+ * Covers the 400 MHz video timestamp, output rasters whose rate changes
+ * while frames are due, the horizon with which the controller holds back the
+ * other processors, and the common divisor that slows every clock. Long runs
+ * must not drift or overflow, and an unknown divisor must end the process. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <sys/wait.h>
@@ -69,6 +68,12 @@ static void check_raster(void)
     assert(sx7a_scan_edge(&scan, INT64_MAX, SX7A_SCAN_60, &missed) > latest);
     assert(scan.next == INT64_MAX);
     assert(sx7a_scan_edge(&scan, INT64_MAX, SX7A_SCAN_60, &missed) < 0);
+    /* Full HD at 120 Hz, 4K at 60 Hz and the menu layer's own raster. */
+    assert(sx7a_scan_rate(2200ULL * 1125 * sx7a_pixel_units(1)) == 120000);
+    assert(sx7a_scan_rate(4400ULL * 2250 * sx7a_pixel_units(0)) == 60000);
+    assert(sx7a_scan_rate(2200ULL * 1126 * sx7a_pixel_units(2)) == 59947);
+    assert(sx7a_pixel_units(3) == 2000 && sx7a_pixel_units(4) == 500);
+    assert(sx7a_scan_rate(SX7A_SCAN_60) == 60000 && !sx7a_scan_rate(0));
 }
 
 static void check_pace(unsigned divisor)
@@ -126,31 +131,14 @@ int main(void)
     assert(sx7a_video_stamp(wrap) == 0);
     assert(sx7a_video_stamp(wrap + 3) == 1);
     assert(sx7a_video_stamp(INT64_MAX) == (uint32_t)((__uint128_t)INT64_MAX * 400000000 / ns));
-    assert(sx7a_frame_edge(0, 0) == 0);
-    assert(sx7_next_frame(0) == 16666667);
-    assert(sx7_next_frame(16666667) == 33333334);
-    assert(sx7_next_frame(33333334) == 50000000);
     for (int64_t day = 0; day <= 30; ++day) {
         int64_t begin = day * 86400 * ns;
         for (int64_t frame = 1; frame <= 60; ++frame) {
             int64_t edge = begin + (frame * ns + 59) / 60;
             uint32_t ticks = sx7a_video_stamp(edge) - sx7a_video_stamp(begin);
             assert(ticks == frame * 400000000 / 60);
-            /* A 200 µs late clock poll and skipped ticks do not drift. */
-            assert(sx7_next_frame(edge - 1) == edge);
-            assert(sx7a_frame_edge(edge, 0) == edge);
-            assert(sx7a_frame_edge(edge + 200000, 0) == edge);
-            assert(sx7_next_frame(edge) == sx7_next_frame(edge + 200000));
-            assert(sx7a_frames_skipped(edge, edge + 200000) == 0);
-            assert(sx7a_frames_skipped(edge, sx7_next_frame(edge) - 1) == 0);
-            assert(sx7a_frames_skipped(edge, sx7_next_frame(edge)) == 1);
-            assert(sx7a_frames_skipped(edge, edge + ns) == 60);
         }
     }
-    assert(sx7_next_frame(INT64_MAX - 1) == INT64_MAX);
-    assert(!sx7a_frames_skipped(0, ns));
-    assert(!sx7a_frames_skipped(ns, ns - 1));
-    assert(sx7a_frames_skipped(ns, INT64_MAX) == (uint64_t)((__int128_t)INT64_MAX * 60 / ns) - 60);
     const char *name = "LUMO_SX7A_DIVISOR";
     assert(unsetenv(name) == 0 && sx7a_clock_divisor() == 1);
     assert(sx7a_host_wait_ns(200000, 1) == 200000);

@@ -19,6 +19,7 @@ checkpoint.
 | Can the guest draw over HDMI 5 and return to video? | [Input switches, menus and Screen Off](#stock-hdmi-and-menu-comparison) |
 | When does Menu become visible? | [First and repeated presses](#menu-response-on-hdmi-5) |
 | Did the guest enable the mixer interrupt? | [IRQ 116 and the initial display wait](#irq-116-during-startup) |
+| Do the display's interrupts run at the TV's rates? | [Mixer interrupt rates](#mixer-interrupt-rates) |
 | Does film timing reach the display processor? | [Input timestamps](#video-timestamps) and [independent output clocks](#display-processor-and-panel-clocks) |
 | Can a locked input still have no picture? | [Standard definition input changes](#standard-definition-input-changes) |
 | How soon does the emulator deliver a scheduled edge? | [Timer, display and I²C deadlines](#device-deadlines) |
@@ -201,8 +202,9 @@ the TV off and on brought the setup page back.
 
 ### Emulator errors these runs exposed
 
-Each of these stopped a feature, or filled the guest's log with errors
-that the physical TV does not have. All are fixed.
+Each of these stopped a feature, filled the guest's log with errors that
+the physical TV does not have, or differed from a measurement on the TV.
+All are fixed.
 
 | What the guest showed | What the emulator lacked |
 | --- | --- |
@@ -224,6 +226,9 @@ that the physical TV does not have. All are fixed.
 | I²C errors on each switch to HDMI 1 | [The HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer) |
 | A live channel froze at its first advertisement, or after it skipped ahead | The decoder's [resolution event](HARDWARE.md#video-decoding-and-scan-out) and requests for certain kinds of pictures |
 | The connection test found no time server | The virtual router dropped [ping requests](BUILD.md#network-uplink) |
+| Films, 2160p and 100 or 120 Hz sources ran on a 60 Hz panel | [Decoded video as the panel's input, its other rasters](#decoded-video-2160p-and-120-hz) and the [long frame](#phase-step-when-a-film-starts) that starts a film |
+| The mixer interrupted 60 times a second, the TV 108 to 120 times | [A clock for each part of the mixer](#mixer-interrupt-rates) |
+| 180 of 12,874 copies of menu graphics failed in the USB player | [Copies from a padded image](HARDWARE.md#startup-and-scanout) |
 | Reset after up to an hour of use | The second bank of hardware locks, and the [wake-up order](HARDWARE.md#locks-and-wake-ups-between-processors) of two ARM cores |
 
 ## Startup reliability
@@ -635,12 +640,70 @@ would still leave the CPU waiting for the guest to unmask the line.
 In a later 20.000 s ARM interval at half speed, the initialized
 guest acknowledged 1,200 mixer interrupts and cleared each of the
 two sources 1,200 times. At normal speed, 1,243 pulses in 20.716 s
-gave 1,235 acknowledgments and 1,235 clears of each source.
-A saved HDMI 1 observation from one M60-D1 counted 5,379 Linux
-interrupts on this shared line in 29.97 s, about 179.5/s. It lacks
-simultaneous source masks and phase information. That count cannot
-establish a 180 Hz display clock or tell us when to separate the
-two virtual sources.
+gave 1,235 acknowledgments and 1,235 clears of each source. Both
+runs used an earlier model that raised the two sources together.
+
+### Mixer interrupt rates
+
+IRQ 116 serves two parts of the mixer. Source 3 belongs to the picture
+mixer. Source 2 belongs to the separate menu block at `0xf9500000`,
+which the stock driver uses on the M60-D1.
+
+**On the TV.** One M60-D1 was measured on December 22, 2026. The
+reading changed nothing but the selected input. A script on the TV read
+the kernel's count for this line about every 4.6 ms, with a kernel
+time stamp around each reading. Two repeating events were then fitted
+to the counts. The fits left at most 0.52% of the interrupts
+unexplained.
+
+| TV state | Observed for | Menu layer, source 2 | Picture mixer, source 3 |
+| --- | ---: | ---: | ---: |
+| HDMI 5, 1080p at 120 Hz | 118 s | 59.9467 Hz | 59.9977 Hz |
+| HDMI 1, reported as 3840 × 2160 at 60 Hz | 39 s, twice | 59.9467 Hz | 59.9400 Hz |
+| Home without a video | 7 s | 59.9465 Hz | 59.9973 Hz |
+| Home with a 24 Hz video | 42 s | 59.9467 Hz | 47.9529 Hz |
+
+The menu layer kept its own rate in every state. A raster of 2200 × 1126
+at 148.5 MHz gives 59.9467 Hz, and the stock driver programs those
+totals in the emulator. The picture mixer changed with the video and
+ran at twice the rate of a 23.976 Hz film. The two events drift past
+each other. When they nearly coincide the driver clears both on one
+visit, so a plain count is 0.3–0.4% lower than the sum of the rates.
+The kernel had counted 119.5 interrupts/s on average since that boot.
+
+An earlier reading, from December 18, had 5,379 interrupts in 29.97 s
+on HDMI 1, about 179.5/s. It did not record the input's format. The owner
+confirmed that the source was the device that later sent 1080p at 120 Hz
+to HDMI 5.
+
+**In the model.** [Each source has a clock of its own](../hardware/lumo-blend.h).
+The menu layer uses the totals at `0xf9541874` and `0xf9541878` with the
+pixel clock that bits 2–1 of `0xf500e892` select. The picture mixer uses
+the panel's current period. The clock for selector values other than
+the one the stock driver uses is assumed to follow the panel's selector
+at bits 4–3 of the same register. The phase between the two is not
+modeled.
+
+A half-speed boot of the stock image gave these rates. The acknowledged
+column counts IRQ 116 at the ARM distributor over 10 to 40 display
+seconds.
+
+| Picture on the emulator | Menu layer Hz | Picture mixer Hz | Acknowledged/s | TV in a similar state |
+| --- | ---: | ---: | ---: | ---: |
+| HDMI 1, 2160p at 59.94 Hz | 59.96 | 59.91 | 119.9 | 119.9 |
+| Home with a 23.976 Hz trailer, from its start | 59.91 | 48.01 | 107.9 | 107.95 |
+| Home with a 24 Hz trailer | 59.91 | 48.01 | 107.7 | Not measured |
+| USB film at 23.976 Hz | 59.93 | 47.98 | 107.7 | 107.95 |
+| HDMI 1, 1080p at 120 Hz | 59.99 | 119.98 | 179.7 | 179.5 on December 18 |
+| HDMI 1, 1080p at 100 Hz | 59.96 | 99.94 | 159.3 | Not measured |
+
+The earlier model raised both sources together, so the guest took 60
+interrupts/s in every state. The rates in the table are counts over a
+limited time, so their last digits vary between runs.
+
+At 1080p and 120 Hz the stock firmware programs a 120 Hz panel raster on
+HDMI 1. That gives the sum seen on December 18. HDMI 5 enters through the
+converter instead, and the picture mixer stays near 60 Hz.
 
 ### Video timestamps
 
@@ -749,15 +812,23 @@ private test moved both the processor output and panel input counters.
 The panel output counter continued to follow interrupt 35.
 
 The [M60-D1 model](../hardware/lumo-panel.h) uses the guest's two sets
-of totals for a locked main input at [PC timings near 60 Hz](#pc-timings-near-60-hz),
-480p (VIC 2 or 3), 576p (VIC 17 or 18), 720p (VIC 4 or 19) or
-1080p (VIC 16 or 31–34). It requires 2,200 processor columns,
-2,208 panel columns, the observed 148.5 MHz
-PLL selection and a supported frame ratio. The two bytes at bits
-8–23 of each raster's `+0x14` encode the input and output counts minus
-one. The guest can request one or two panel frames for each processor
-frame. The model schedules the programmed totals, including changes of
-a single line. The ratio alone does not determine the output rates.
+of totals for progressive pictures: a locked HDMI 1–4 input, except
+[PC timings at 70 to 75 Hz](#pc-timings-near-60-hz), or
+[decoded video](#decoded-video-2160p-and-120-hz). It requires 2,200
+processor columns, a supported frame ratio and one of the three panel
+settings that the stock firmware uses.
+
+| Panel columns | Pixel clock | Used by the firmware for |
+| ---: | ---: | --- |
+| 2,208 | 148.5 MHz | Inputs of up to 1080p at 60 Hz, and films from USB |
+| 2,208 | 297 MHz | 1080p at 100 and 120 Hz |
+| 4,400 | 594 MHz | 2160p inputs and the videos on SmartCast Home |
+
+The two bytes at bits 8–23 of each raster's `+0x14` encode the input and
+output counts minus one. The guest can request one or two panel frames
+for each processor frame. The model schedules the programmed totals,
+including changes of a single line. The ratio alone does not determine
+the output rates.
 
 Each `+0x70` reading estimates whole local lines per upstream period.
 The guest uses it with the input timestamp difference to trim the
@@ -768,10 +839,11 @@ Otherwise it waits for the next capture. The two clocks then run at
 their own programmed rates. A rate change leaves the pending deadline
 in place and takes effect from that edge. A late host callback counts
 any further elapsed frames at the new rate and posts one event for the
-latest edge. The ARM mixer, other input modes and the no-signal
+latest edge. The picture mixer on the ARM side [runs at the panel's
+rate](#mixer-interrupt-rates). Other input modes and the no-signal
 display retain the provisional 60 Hz clock. The model does not
-establish physical clock rates, phase alignment or how the panel
-converter repeats pictures.
+establish physical phase alignment or how the panel converter repeats
+pictures.
 
 An offscreen group 215 trial used the initialized HDMI 1 card at
 half speed. After 36 C52 seconds the source stepped through eight
@@ -833,6 +905,68 @@ field rate. The model retains the provisional shared clock for
 interlaced input. All eight chart visits matched in each run. A
 static image alone cannot establish field order or output cadence.
 
+### Decoded video, 2160p and 120 Hz
+
+A film from the video decoder reaches the display processor on the same
+capture input as HDMI. The display firmware then programs both rasters
+for the film's rate. Its raster on the decoder's side was 5486 × 1129 at
+148.5 MHz, 23.976 Hz. The model used to ignore that input. It fed back
+zero lines, so the guest's processor total wandered between 5,576 and
+8,160 rows and the panel stayed at 60 Hz. With the decoder's edges as
+capture the same USB film settled at 5,687 rows and 1,402–1,403 panel
+lines, 47.952 Hz.
+
+HDMI 1 then stepped through more formats in the same stock guest, at half
+speed. These are the rasters that the firmware programs first, before it
+trims them, and the limits it writes for the measured line counts.
+
+| Input | Panel raster | Clock | Panel frames per picture | Processor limits | Panel limits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p at 60 Hz | 2208 × 1121 | 148.5 MHz | 1 | 2,230–2,487 | 1,100–1,140 |
+| 1080p at 100 Hz | 2208 × 1339 | 297 MHz | 1 | 1,339–1,492 | 1,274–1,436 |
+| 1080p at 120 Hz | 2208 × 1111 | 297 MHz | 1 | 1,115–1,243 | 1,071–1,184 |
+| 2160p at 60 and 59.94 Hz | 4400 × 2234 | 594 MHz | 1 | 2,230–2,487 | 2,216–2,284 |
+| 2160p at 50 Hz | 4400 × 2683 | 594 MHz | 1 | 2,677–2,985 | 2,659–2,740 |
+| 2160p at 30 Hz | 4400 × 2234 | 594 MHz | 2 | 4,460–4,975 | 4,432–4,568 |
+| 2160p at 24 and 23.976 Hz | 4400 × 2796 | 594 MHz | 2 | 5,576–6,219 | 5,540–5,710 |
+
+The 4,096-pixel formats use the same rasters as their 3,840-pixel
+counterparts, and the PC timings at 100 and 120 Hz the same as 1080p.
+The model rejected the 4,400-column raster and the 297 MHz clock before,
+and kept those pictures at 60 Hz. The panel now ran within 0.01 Hz of the
+input, or of twice the input, on each of these formats. Every chart
+picture matched and no interrupt was skipped or merged.
+
+### Phase step when a film starts
+
+The display firmware places the processor's output at 15/16 of the input
+period. For a new input it gets there in one step. It writes a processor
+total of one to two normal frames, for a single frame, and then returns to
+the normal total. Its calculation allows for two frames at the old length
+before the long one. That fits a total that takes effect at the next frame,
+as it does in the model. All later corrections stay within three rows of the
+normal total at 60 Hz and within six during a film.
+
+The film's long frame can have 12,400 rows. The model refused more than
+6,300. It stopped the processor's clock, reported zero lines and started
+again at a capture edge. The guest answered with its lowest total, 5,576
+rows, and then had to creep into phase. Inputs at 50 and 60 Hz were not
+affected. The same USB film, at half speed:
+
+| Start of the film | Before | Now |
+| --- | ---: | ---: |
+| Long frame | Refused | 9,017 rows |
+| Phase error after it | Up to 5,111 rows | 3 rows |
+| In phase after the new raster | 22.5 s | About 0.5 s |
+| Panel until then | 47.99 Hz | 47.95 Hz |
+
+The recording of Home [on the TV](#mixer-interrupt-rates) began about 11 s
+after Home was selected. Its picture mixer already ran at 47.95 Hz in the
+first three seconds. On the emulated Home the processor was in phase at the
+first reading of two trailers. The panel followed within a few seconds and
+then ran at 48.000 Hz for the 24 Hz trailer and at 47.952 Hz for the
+23.976 Hz one.
+
 ### PC timings near 60 Hz
 
 The main HDMI receiver can distinguish the 25.175 and 25.2 MHz
@@ -860,8 +994,12 @@ All four visits on each build matched the 4∶3 chart and side bars.
 The largest difference is at 800 × 600. That input's measured
 frequency differs from 60 Hz by more than two whole frames over
 the sampling interval. At 1024 × 768 the interval is too short to
-resolve the difference by counting frames. Other PC timings remain
-on the provisional clock.
+resolve the difference by counting frames.
+
+At the five PC timings from 70 to 75 Hz the guest keeps the same range,
+although these inputs give 1,817 to 1,946 lines. Its rasters cannot
+follow them. The model keeps the provisional clock there. The two PC
+timings at 100 and 120 Hz have a [panel setting of their own](#decoded-video-2160p-and-120-hz).
 
 **Recheck on the current build.** A later half-speed boot of the
 prepared HDMI 1 card used the regular engines from the current tree.
@@ -1067,8 +1205,10 @@ settled at 1,110 without it. The following readings used a continuous
 With route 6 selected the [display model](../hardware/lumo-panel.h)
 now leaves the main receiver's capture clock running separately.
 It uses the provisional 60 Hz output clock throughout that route.
-The converter still reports its own input rate. The physical output
-rate on HDMI 5 remains unknown.
+The converter still reports its own input rate. On a TV with a 1080p
+source at 120 Hz on HDMI 5, the picture mixer [ran at 59.998 Hz](#mixer-interrupt-rates).
+That agrees with a fixed 60 Hz output on this route. No other source
+was measured there.
 
 In a repeat of the cable sequence, every HDMI 5 visit had zero
 upstream line counts on the main display processor and panel,
