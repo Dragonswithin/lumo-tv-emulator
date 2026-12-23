@@ -45,9 +45,12 @@ static inline int64_t sx7a_host_wait_ns(int64_t delay, unsigned divisor)
     return delay > INT64_MAX / divisor ? INT64_MAX : delay * divisor;
 }
 
-/* Estimated uCsim C52 ticks per second from the stock controller's own
- * 40-second timer. This is a simulator calibration, not a crystal marking. */
-#define SX7A_C52_HZ 138240000u
+/* uCsim ticks per second of the C52, twelve for each count of its timers.
+ * The stock program derives its 1 ms tick and its serial rate from a 24 MHz
+ * crystal, half of which reaches the timers. A TV confirms it: a CEC poll
+ * round of 2,000 ticks took 2.0019 s there. How long one instruction takes
+ * on the real controller is not known. */
+#define SX7A_C52_HZ 144000000u
 
 static inline uint64_t sx7a_controller_ns(uint64_t ticks, unsigned divisor)
 {
@@ -126,17 +129,25 @@ static inline uint32_t sx7a_video_stamp(int64_t ns)
     return (uint32_t)((uint64_t)ns * 2 / 5);
 }
 
-/* A 297th of a nanosecond represents a 300 MHz pixel, a 148.5 MHz
- * pixel and a full 60 Hz frame exactly. The deadline rounds up to the
- * first ns of the edge. Carry that rounding error across timing writes. */
-#define SX7A_SCAN_UNITS 297u
-#define SX7A_SCAN_60 UINT64_C(4950000000)
+/* Rasters are timed in units of 1/30591 ns. 30591 is 99 times 309, so a
+ * pixel at 309 MHz, one at 148.5 MHz and a full 60 Hz frame are all whole
+ * numbers. The deadline rounds up to the first ns of the edge. Carry that
+ * rounding error across timing writes. */
+#define SX7A_SCAN_UNITS 30591u
+#define SX7A_SCAN_60 UINT64_C(509850000000)
+
+/* Processor A's pixel clock, and one of its pixels in the unit above. The
+ * stock display firmware derives its line limits from 309 MHz. The raster it
+ * uses without an input, 2200 x 2341, then lasts as long as the frames
+ * measured on a TV (docs/STARTUP.md, "Display processor and panel clocks"). */
+#define SX7A_PROCESSOR_HZ 309000000u
+#define SX7A_PROCESSOR_UNITS 99000u
 
 /* Selectors 0 to 3 of the video PLL give 594, 297, 148.5 and 148.5 MHz.
  * The duration of one pixel, in the unit above. */
 static inline unsigned sx7a_pixel_units(unsigned selector)
 {
-    static const uint16_t units[] = {500, 1000, 2000, 2000};
+    static const uint32_t units[] = {51500, 103000, 206000, 206000};
     return units[selector & 3];
 }
 
@@ -171,7 +182,7 @@ static inline int64_t sx7a_scan_edge(SX7Scan *scan, int64_t now, uint64_t period
 /* Rate of a raster in thousandths of a hertz, for the board monitor. */
 static inline uint32_t sx7a_scan_rate(uint64_t period)
 {
-    return period ? (UINT64_C(297000000000000) + period / 2) / period : 0;
+    return period ? (SX7A_SCAN_UNITS * UINT64_C(1000000000000) + period / 2) / period : 0;
 }
 
 #endif

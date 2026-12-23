@@ -350,7 +350,7 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
         mode = signals.TIMINGS[code]
         word = signals.Signal(mode).word
         retune(word)
-        proc_hz = 300_000_000 / (2200 * rows)
+        proc_hz = 309_000_000 / (2200 * rows)
         panel_hz = clock / (columns * lines)
 
         def synced():
@@ -386,20 +386,20 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
             assert -1 <= frames - clears <= 1 + pending, (source, start, now)
         return now
 
-    # DMT modes share AVI code zero. VICs 1 and 2 have the same rounded
-    # frequency but a one-line difference at the processor input.
-    check_scan(137, 2261, 1115, (2260, 1115))
-    check_scan(144, 2273, 1121, (2272, 1121))
-    check_scan(1, 2275, 1122, (2274, 1122))
+    # DMT modes share AVI code zero. VICs 1 and 2 have different clocks but
+    # the same rate, and so the same line counts.
+    check_scan(137, 2329, 1115, (2328, 1115))
+    check_scan(144, 2341, 1121, (2340, 1120))
+    check_scan(1, 2344, 1122, (2343, 1122))
     print("PASS  800 × 600, 1024 × 768 and 640 × 480 processor and panel clocks", flush=True)
-    check_scan(2, 2275, 1122, (2275, 1122))
-    check_scan(18, 2727, 1345, (2727, 1344))
+    check_scan(2, 2344, 1122, (2343, 1122))
+    check_scan(18, 2809, 1345, (2809, 1345))
     print("PASS  480p59.94 and widescreen 576p50 processor and panel clocks", flush=True)
-    check_scan(97, 2273, 2250, (2272, 2250), 4400, 594_000_000)
-    check_scan(63, 1136, 1121, (1136, 1120), clock=297_000_000)
+    check_scan(97, 2341, 2250, (2340, 2250), 4400, 594_000_000)
+    check_scan(63, 1171, 1121, (1170, 1121), clock=297_000_000)
     mixer_rates((119.993, 119.993))
     print("PASS  2160p60 and 1080p120 processor and panel clocks and mixer interrupts at 120 Hz", flush=True)
-    film = check_scan(32, 5682, 1401, (5681, 2802))
+    film = check_scan(32, 5852, 1401, (5852, 2802))
 
     # The Info key gives the menu layer a raster of its own.
     clock = mixer_rates((48.005, 48.005))
@@ -414,27 +414,29 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
     mixer_rates((48.005, 48.005))
     print("PASS  Mixer interrupts at 48 Hz for the film and 59.947 Hz for the menu layer", flush=True)
 
-    # Keep the 24 Hz capture running while the converter shows 50 Hz.
-    # The provisional HDMI 5 output must not inherit the film clock.
+    # Keep the 24 Hz capture running while the converter shows 50 Hz. That
+    # picture joins behind the two rasters. This guest leaves them as they
+    # are on HDMI 5, so neither they nor the line counts may change.
     aux = signals.Signal(signals.TIMINGS[31]).word
     controls.port.setCurrentIndex(4)
     controls.source(4).select(aux)
     controls.plug.setCurrentIndex(2)
     select(4)
-    wait(lambda: window.current == (5, aux) and wire()["clock"][0] and scan()[2:] == (0, 0)
-         and timing.read(board.video).panel.panel_millihz == 60000, "HDMI 5 with film in the background")
-    output = machine.read32(board.ram, 0x10044)
-    wait(lambda: machine.read32(board.ram, 0x10044) != output, "independent converter clock")
-    check_video_stamps(output, machine.read32(board.ram, 0x10044), 60)
+    wait(lambda: window.current == (5, aux) and wire()["clock"][0], "HDMI 5 with film in the background")
+    output, start = machine.read32(board.ram, 0x10044), timing.read(board.video).panel
+    now = wait(lambda: (r := timing.read(board.video).panel).boundaries >= start.boundaries + 96 and r,
+               "96 panel frames on HDMI 5")
+    check_video_stamps(output, machine.read32(board.ram, 0x10044), 148_500_000 / (2208 * 1401))
+    assert now.panel_millihz == 48005 and scan()[2:] == (5852, 2802), (start, now, scan())
     controls.port.setCurrentIndex(0)
     select(0)
-    wait(lambda: window.current == (1, film) and scan()[2:] == (5681, 2802)
-         and timing.read(board.video).panel.panel_millihz == 48005, "restore film clock from HDMI 5")
+    wait(lambda: window.current == (1, film) and scan()[2:] == (5852, 2802)
+         and timing.read(board.video).panel.panel_millihz == 48005, "film from HDMI 5")
     controls.port.setCurrentIndex(4)
     controls.plug.setCurrentIndex(0)
     wait(lambda: wire()["released"][4], "release converter after timing comparison")
     controls.port.setCurrentIndex(0)
-    print("PASS  HDMI 5 clock independent of the locked HDMI 1 film source", flush=True)
+    print("PASS  Processor and panel clocks unchanged by the picture on HDMI 5", flush=True)
     retune(signals.DEFAULT)
     wait(lambda: timing.read(board.video).panel.panel_millihz == 60000, "shared clock restored")
     print("PASS  MIPS IRQ 27 processor timestamps, line counts and 24 to 48 Hz scanout", flush=True)

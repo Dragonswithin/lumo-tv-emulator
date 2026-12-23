@@ -95,7 +95,7 @@ else
     sed -i '1a#define LUMO_SX7B_BOARD 1' include/hw/misc/lumo-bus.h
 fi
 echo CONFIG_USB_HID=y >> configs/devices/arm-softmmu/sx7.mak
-for name in sx7b-page sx7b-keys sx7a-clock sx7b-timers sx7a-mixer-irq sx7a-usb sx7-execution; do
+for name in sx7b-page sx7b-keys sx7a-clock sx7b-timers sx7a-mixer-irq sx7a-arm-irqs sx7a-usb sx7-execution; do
     patch --silent -p1 -F0 -f < "/board/$name.patch"
 done
 # The WLAN control endpoint needs room for an 8 KiB BCDC response.

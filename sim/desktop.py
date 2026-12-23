@@ -364,6 +364,7 @@ class Window(QMainWindow):
     def fail(self, exc):
         self.timer.stop()
         self.inputs.stereo.stop()
+        self.inputs.recording.stop()
         self.keys.cancel()
         self.keys.update_contacts({}, False)
         self.remote.update_state(None)
@@ -560,6 +561,7 @@ class Window(QMainWindow):
     def closeEvent(self, e):
         self.timer.stop()
         self.inputs.stereo.stop()
+        self.inputs.recording.stop()
         if self.sound:
             self.sound.stop()
         self.keys.cancel()

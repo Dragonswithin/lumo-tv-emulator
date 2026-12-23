@@ -7,7 +7,8 @@ stock software sets in the TV's audio processor. Samples reads both. Player
 owns the host's audio device and follows the guest's sample rate and volume,
 the board's clock divisor and the amplifier's gain and mute. Switch ties a
 Player to the checkable action in the Session menu of sim/desktop.py, which
-polls it on the window timer and stops it with the board.
+polls it on the window timer and stops it with the board. sim/optical.py
+uses Samples and Switch to record the optical output.
 
 A slowed board plays slower and lower by the same factor. Sound is
 independent of the picture and is dropped, never queued, when either side
@@ -31,33 +32,37 @@ class Samples:
     PAGE, RING, FRAMES = 0x40000, 0x41000, 32768
     WIDTH = 4
 
-    def __init__(self, video):
-        self.video = video
+    def __init__(self, video, page=PAGE, ring=RING, most=FRAMES // 4):
+        self.video, self.page, self.ring, self.most = video, page, ring, most
         self.count = self.header()[1]
+        self.lost = 0  # frames that no call returned
 
     def header(self):
-        return self.HEADER.unpack(os.pread(self.video, self.HEADER.size, self.PAGE))
+        return self.HEADER.unpack(os.pread(self.video, self.HEADER.size, self.page))
 
     def gains(self):
         """Return the factor that the TV's volume applies to each channel."""
-        steps = self.GAINS.unpack(os.pread(self.video, self.GAINS.size, self.PAGE + self.HEADER.size))
+        steps = self.GAINS.unpack(os.pread(self.video, self.GAINS.size, self.page + self.HEADER.size))
         return tuple(10 ** (n / 80) if n > self.SILENT else 0 for n in steps)
 
     def read(self):
         """Return the rate and the frames played since the last call.
 
-        After a long gap, skip to the newest quarter of the ring. Return
-        no frames if the writer reached them during the copy.
+        After a long gap, skip to the newest frames that one call may
+        return. Return none if the writer reached them during the copy.
         """
         rate, count = self.header()
-        fresh = min((count - self.count) % 2**32, self.FRAMES // 4)
+        passed = (count - self.count) % 2**32
+        fresh = min(passed, self.most)
         self.count = count
         first = (count - fresh) % self.FRAMES
         part = min(fresh, self.FRAMES - first)
-        data = (os.pread(self.video, part * self.WIDTH, self.RING + first * self.WIDTH)
-                + os.pread(self.video, (fresh - part) * self.WIDTH, self.RING))
-        late = (self.header()[1] - count) % 2**32 > self.FRAMES - fresh
-        return rate, b"" if late else data
+        data = (os.pread(self.video, part * self.WIDTH, self.ring + first * self.WIDTH)
+                + os.pread(self.video, (fresh - part) * self.WIDTH, self.ring))
+        if (self.header()[1] - count) % 2**32 > self.FRAMES - fresh:
+            fresh, data = 0, b""
+        self.lost += passed - fresh
+        return rate, data
 
 
 def shape(data, gains, repeat):
@@ -137,23 +142,28 @@ class Player:
 class Switch:
     """The user's on/off action. An error turns it off and is reported once."""
 
+    TIP = "Play the TV's speaker output on this computer."
+
     def __init__(self, action, report):
         self.action, self.report = action, report
         self.player = None
         action.setCheckable(True)
-        action.setToolTip("Play the TV's speaker output on this computer.")
+        action.setToolTip(self.TIP)
 
     def poll(self, board, data):
         if not self.action.isChecked():
             self.stop()
             return
         try:
-            self.player = self.player or Player(board.video)
-            self.player.poll(data["sockets"]["amplifier"], board.clock_divisor)
+            self.run(board, data)
         except ImportError:
             self.fail("Install Qt Multimedia for PySide6 to hear the TV.")
         except RuntimeError as exc:
             self.fail(str(exc))
+
+    def run(self, board, data):
+        self.player = self.player or Player(board.video)
+        self.player.poll(data["sockets"]["amplifier"], board.clock_divisor)
 
     def fail(self, message):
         self.stop()

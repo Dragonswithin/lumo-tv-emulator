@@ -505,22 +505,24 @@ code, and for 2160p60 and 1080p120 another panel clock. The
 first two PC inputs both have code zero, so it distinguishes them by
 their measured horizontal and vertical totals. The 640 and 720 pixel
 wide inputs both round to 59.94 Hz. At 25.175 and 27 MHz the test
-expects 2,274 and 2,275 whole processor lines per input period,
-respectively. Both use 2,275 processor and 1,122 panel lines for
-output. The 576p test uses 2,727 and 1,345.
+expects 2,343 whole processor lines per input period and 1,122 panel lines
+per processor frame. Both use 2,344 processor and 1,122 panel lines for
+output. The 576p test uses 2,809 and 1,345.
 The display guest handles processor A interrupt 27, compares its output
 timestamp to the panel input and records the two upstream line counts.
 The test checks the guest timestamps for each pair of rasters.
-At 24 Hz it compares the processor and panel intervals with 300 MHz
-divided by 2,200 × 5,682 and 148.5 MHz divided by 2,208 × 1,401,
+At 24 Hz it compares the processor and panel intervals with 309 MHz
+divided by 2,200 × 5,852 and 148.5 MHz divided by 2,208 × 1,401,
 respectively. It counts both [mixer interrupts](STARTUP.md#mixer-interrupt-rates)
 at 120 Hz, during the film and again after the **Info** key gave the menu
 layer its own raster of 59.947 Hz. It keeps HDMI 1 locked at 24 Hz while selecting a 50 Hz
-source on HDMI 5. The output must leave the 48 Hz film clock, clear
-both line counters and use the [provisional HDMI 5 clock](STARTUP.md#hdmi-5-and-the-background-receiver).
-Selecting HDMI 1 again restores both line counts and the 48 Hz output.
-This exercises the [two programmed rasters](STARTUP.md#display-processor-and-panel-clocks)
-without a stock image.
+source on HDMI 5. That picture [joins behind both rasters](STARTUP.md#hdmi-5-and-the-background-receiver),
+and this guest leaves them alone, so the 48 Hz output and both line counts
+must not change. This exercises the
+[two programmed rasters](STARTUP.md#display-processor-and-panel-clocks)
+without a stock image. The rates that the stock display program reaches with
+interlaced, faster or missing inputs are in the
+[model test](../tests/sx7a_follow.c).
 
 ## Local guest
 

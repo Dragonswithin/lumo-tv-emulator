@@ -169,9 +169,13 @@ static void check_samples(void)
     aud_tick(&audio, bus, 10000000);
     assert(((uint32_t *)(page + SND_PAGE))[1] == 1);
     /* An output with no page or a ring outside low RAM copies nothing. */
-    snd_play(&(SX7Sound){ram, NULL}, 0, 64, 0, 4, 2, 2, 48000);
-    snd_play(&audio.sound, 0xffffff0, 64, 0, 4, 2, 2, 48000);
-    snd_play(&audio.sound, 0, 64, 0, 4, 0, 2, 48000);
+    SX7AudioRun run = {.ring = 64, .frames = 4, .rate = 48000, .channels = 2, .bytes = 2};
+    snd_play(&(SX7Sound){ram, NULL}, &run);
+    run.channels = 0;
+    snd_play(&audio.sound, &run);
+    run.channels = 2;
+    run.start = 0xffffff0;
+    snd_play(&audio.sound, &run);
     assert(((uint32_t *)(page + SND_PAGE))[1] == 1);
 
     /* Volume 85 of 100 with the left speaker trimmed by 1 dB, then the

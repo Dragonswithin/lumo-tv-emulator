@@ -108,7 +108,8 @@ static void media_reset(void *opaque)
     g2_reset(&s->g2);
     s->playback = (SX7MpegDisp){0};
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    s->audio = (SX7AudioOut){.last = now, .sound = {s->low_ram, s->video}};
+    s->audio = (SX7AudioOut){.last = now, .sound = {s->low_ram, s->video},
+                             .optical = {.ram = s->low_ram, .page = s->video, .processor = s->avbank}};
     s->audio_in = (SX7AudioIn){.last = now, .ram = s->low_ram, .processor = s->avbank};
     s->wait_pc = s->probe_delay = 0;
     s->after_irq = false;
@@ -224,6 +225,7 @@ static bool media_playback(SX7Media *s, int64_t now)
     raised |= ain_tick(&s->audio_in, &s->audio, s->registers, s->video ? ain_source(s->video) : 0, now);
     raised |= aud_tick(&s->audio, s->registers, now);
     snd_volume(&s->audio.sound, s->avbank);
+    aud_report(&s->audio, s->registers);
     if (field && s->playback.next[0] != field) {
         avd_scan(&s->avd, sx7_get(s->registers, MPD_PORT + MPD_LUMA, 4),
                  sx7_get(s->registers, MPD_PORT + MPD_CHROMA, 4),

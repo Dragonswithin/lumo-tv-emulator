@@ -243,6 +243,10 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=Fa
         assert clock.irq.cpu[0] >= 2 and clock.irq.cpu[1:] == (0, 0, 0), clock
         assert clock.irq.edge and clock.irq.enabled and not clock.irq.untargeted, clock
         assert clock.raised[2] and clock.raised[3] and clock.cleared[2] and clock.cleared[3], clock
+        # The count of all lines sees every acknowledgment of the mixer once.
+        lines = board_counters.arm_interrupts(board.video)
+        now = timing.read(board.video).irq.accepted
+        assert clock.irq.accepted <= lines.get(116, 0) <= now, (clock.irq.accepted, lines, now)
         assert frame_report()[4] & 0xc == 0xc
         wait(lambda: amplifier(0x30, 0), "TAS5707 trim and initial control readback")
         fine = os.pread(board.ram, 2, 0x100cc)

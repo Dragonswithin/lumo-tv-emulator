@@ -1,0 +1,17 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-22.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -382,4 +382,5 @@
+ #include "qemu/timer.h"
+ #include "hw/misc/lumo-mixer-irq.h"
++#include "hw/misc/lumo-arm-irqs.h"
+
+ /* Process a change in an external IRQ input.  */
+@@ -632,4 +633,5 @@
+     sx7b_timer_ack(irq, cpu);
+     sx7a_mixer_ack(irq, cpu);
++    arm_irq_count(irq);
+
+     if (s->revision == REV_11MPCORE) {

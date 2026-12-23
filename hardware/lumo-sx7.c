@@ -55,6 +55,7 @@ unsigned sx7a_turing_offset[4];
 #include "hw/misc/lumo-gmac.h"
 #include "hw/misc/lumo-light.h"
 #include "hw/misc/lumo-retimer.h"
+#include "hw/misc/lumo-slot.h"
 #include "hw/misc/lumo-tsp.h"
 #include "hw/misc/lumo-usb.h"
 #endif
@@ -102,6 +103,9 @@ typedef struct {
     struct arm_boot_info info;
 } SX7;
 
+#ifdef LUMO_SX7A_488
+#include "hw/misc/lumo-gpio.h"
+#endif
 #include "hw/misc/lumo-i2c.h"
 #include "hw/misc/lumo-blend.h"
 
@@ -384,6 +388,7 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     }
     value = i2c_write(s, reg, value);
 #ifdef LUMO_SX7A_488
+    value = gpio_write(s, reg, size, value);
     /* Even a single nine-clock transfer can finish before the next
      * mailbox poll. Never postpone an earlier mixer or bus deadline. */
     uint32_t off = reg - I2C_BASE;
@@ -493,7 +498,12 @@ static BlockBackend *sx7_storage(SX7 *s)
 {
     DeviceState *host = sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0xfb00a000, s->irq[62 - 32]);
     DriveInfo *image = drive_get(IF_SD, 0, 0);
+
+#ifdef LUMO_SX7A_488
+    sx7_silent_slot(0xfb00c000, s->irq[59 - 32]);
+#else
     sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0xfb00c000, s->irq[59 - 32]);
+#endif
     if (!image) {
         error_report("SX7 needs the emulated boot card");
         exit(1);

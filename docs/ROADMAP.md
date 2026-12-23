@@ -31,15 +31,16 @@ the physical TV does.
    The physical shared IRQ rate alone cannot determine source phase.
    [Video timestamps](STARTUP.md#video-timestamps) use the display
    processor's 400 MHz scale. The [two programmed clocks](STARTUP.md#display-processor-and-panel-clocks)
-   follow the guest's vertical trim for progressive inputs and
+   follow the guest's vertical trim for every input and for
    [decoded video](STARTUP.md#decoded-video-2160p-and-120-hz), including two
    panel frames per picture of a film. Both [mixer interrupts](STARTUP.md#mixer-interrupt-rates)
-   run at the rates measured on a TV. On [interlaced inputs](STARTUP.md#interlaced-line-limits)
-   the same estimate fell below the guest's programmed minimum.
-   The boot display, interlaced inputs and [PC timings at 70 to 75 Hz](STARTUP.md#pc-timings-near-60-hz)
-   still use a provisional 60 Hz cadence.
-   [HDMI 5](STARTUP.md#hdmi-5-and-the-background-receiver) no longer
-   uses the main receiver's clock. Establish the output rate through
+   run at the rates measured on a TV, also on
+   [HDMI 5](STARTUP.md#hdmi-5-and-the-background-receiver) and without an input.
+   The rates for [interlaced inputs](STARTUP.md#interlaced-line-limits) and
+   [PC timings at 70 to 75 Hz](STARTUP.md#pc-timings-near-60-hz) come from the
+   stock display program. Confirm them in a stock guest, and on a TV if a
+   source for HDMI 1–4 is at hand. The shared 60 Hz clock is left for the time
+   before the guest sets up the display. Establish the output rate through
    the converter and explain the [occasional missing HDMI 1 profile](HARDWARE.md#hdmi-checks).
    [Host waits](STARTUP.md#slower-guest-clocks-and-host-waits)
    now follow the guest speed setting. [Device deadlines](STARTUP.md#device-deadlines)
@@ -82,9 +83,11 @@ the physical TV does.
    mapped-memory tests for each operation.
 5. **Sound.** PCM from files, apps, live channels and all five HDMI
    inputs [reaches the speakers](HARDWARE.md#hdmi-sound) with the stock
-   volume and balance. Compressed sound, the optical output and the audio
-   processor's other effects are missing. The converter's reply for HDMI 5
-   gives only whole kHz.
+   volume and balance. The [optical output](HARDWARE.md#optical-output)
+   sends PCM or the AC-3, E-AC-3 and DTS bursts that the stock firmware
+   packs. Its assumptions still need a stock run and a real receiver.
+   Compressed sound from HDMI and the audio processor's other effects are
+   missing. The converter's reply for HDMI 5 gives only whole kHz.
 6. **USB and converter.** The stock player [plays files](STARTUP.md#usb-media)
    from a drive on EHCI0 or xHCI. The combined Broadcom radio stays on
    internal EHCI1. Physical socket order, installing an update and

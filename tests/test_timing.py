@@ -47,6 +47,25 @@ class TimingTest(unittest.TestCase):
         self.assertIn("Port 2   4 / 5 / 6", panel())
         self.assertIn("Replaced      11", panel())
 
+    def test_accepted_interrupts_of_every_arm_line(self):
+        def show():
+            return board_monitor.describe("arm", dict(arm_interrupts=board_counters.arm_interrupts(self.video),
+                                                      timing=timing.read(self.video)), ())
+
+        self.assertEqual(show(), ["Board time    0.700 s", "", "No interrupts accepted"])
+        # Neighbors in the page belong to other reports.
+        os.pwrite(self.video, struct.pack("<I", 7), 0x9000 - 4)
+        os.pwrite(self.video, struct.pack("<I", 7), 0x9000 + 4 * 192)
+        for line, count in ((2, 5), (116, 1234567), (191, 1)):
+            os.pwrite(self.video, struct.pack("<I", count), 0x9000 + 4 * line)
+        self.assertEqual(board_counters.arm_interrupts(self.video), {2: 5, 116: 1234567, 191: 1})
+        self.assertEqual(show()[2:], ["  2  Core signal 2                5",
+                                      "116  Mixer                1,234,567",
+                                      "191  Not modeled                  1"])
+        short = self.enterContext(media.trial_disk("sx7video", 0x9000 + 4 * 191))
+        with self.assertRaises(ValueError):
+            board_counters.arm_interrupts(short)
+
     def test_sources_are_not_cpu_interrupt_counts(self):
         report = timing.read(self.video)
         self.assertEqual(report.raised[2:4], (23, 31))

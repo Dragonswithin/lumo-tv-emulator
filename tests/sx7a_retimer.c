@@ -43,6 +43,14 @@ static void qemu_set_irq(unsigned index, bool asserted)
     (void)asserted;
 }
 
+/* No host here sets the converter's event mask (tests/sx7a_gpio.c does). */
+static void gpio_pulse(SX7 *s, unsigned pin)
+{
+    (void)s;
+    (void)pin;
+    assert(!"Unexpected event pulse");
+}
+
 #include "../hardware/lumo-i2c.h"
 
 static uint8_t *at(uint8_t *bus, uint32_t address, unsigned size)

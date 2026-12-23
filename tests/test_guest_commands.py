@@ -6,7 +6,8 @@ and card code. Only the processes are missing: nothing is executed, and this
 test plays the part of the always-on controller. So these checks cover the
 commands and the window, not what TV firmware does with a key. Power, speed,
 USB, long holds, saved cards and the last boot are compared with the
-window's own controls where there is one.
+window's own controls where there is one. The optical output's report and
+frames are made up here in place of the AV core.
 """
 
 import contextlib
@@ -24,8 +25,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
 
-from sim import board_monitor, commands, launcher, light, machine, profile, sx7_controller as controller
-from sim import sx7a_keypad as contacts, sx7a_remote as infrared
+from sim import board_monitor, commands, launcher, light, machine, optical, profile, sx7_controller as controller
+from sim import sx7a_cables as cables, sx7a_keypad as contacts, sx7a_remote as infrared
 from sim.commands import BUSY, FAILED, FORBIDDEN, INVALID, NOT_READY
 from tests.test_clock import Processor
 
@@ -258,6 +259,42 @@ class Devices(Playing):
         self.assertEqual(message["error"]["code"], FAILED)
         self.assertEqual(message["error"]["message"], "The TV's USB port did not take the change. Input/output error")
         self.assertEqual(self.window.inputs.usb_controls[0].currentData(), "sample")
+
+    def test_optical_output(self):
+        def send(frames):
+            os.pwrite(self.board.video, b"\x72\xf8\x1f\x4e" * frames, optical.RING)
+            os.pwrite(self.board.video, optical.LAYOUT.pack(48000, frames, 0, 0, 0x16, 0x8600, 0, 0, 0, 0x60260040, 0,
+                                                            48000, 1, 1, 14336, 1536, 0, 0), optical.PAGE)
+
+        self.ready()
+        inputs = self.window.inputs
+        inputs.port.setCurrentIndex(cables.OPTICAL)
+        send(10)
+        self.assertIn("Receiver      Disconnected",
+                      self.ask("emulator_read_board", topics=["optical"])["topics"]["optical"])
+        self.assertEqual((inputs.info.text(), inputs.recorder.isHidden()),
+                         ("Connect the receiver to see what the TV sends.", True))
+        self.ask("emulator_connect", port="optical-out", device="optical-receiver")
+        self.until(lambda: "Optical receiver" in inputs.history.toPlainText())
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.saves / "out.wav"), "")):
+            inputs.recorder.click()
+        self.until(lambda: inputs.recording.player)
+        send(490)
+        self.assertEqual(inputs.info.text(), "Receiving: AC-3 · 48 kHz\n448 kbit/s")
+        topics = self.ask("emulator_read_board", topics=["optical", "limits"])["topics"]
+        self.assertEqual(topics["optical"][:2], ["Receiver      Connected", "Signal        AC-3 · 48 kHz"])
+        self.assertIn("No analog stream", topics["limits"])
+        self.assertNotIn("Optical out", topics["limits"])
+        os.pwrite(self.board.video, struct.pack("<I", 0x30), optical.PAGE + 12)
+        self.until(lambda: inputs.info.text() == "No signal. Muted by the TV.")
+        self.ask("emulator_connect", port="optical-out", device="none")
+        self.until(lambda: not inputs.recorder.isChecked())
+        self.assertTrue(inputs.recorder.isHidden())
+        self.assertEqual((self.saves / "out.wav").stat().st_size, 44 + 480 * 4)
+        self.assertEqual([line.partition("s  ")[2] for line in inputs.history.toPlainText().splitlines()
+                          if "s  Optical" in line], [
+            "Optical out · Optical receiver", "Optical out · AC-3 · 48 kHz", "Optical output · recording to out.wav",
+            "Optical out · No signal", "Optical output · 0.0 s recorded in out.wav", "Optical out · Disconnected"])
 
     def test_the_sensor_stays_where_it_is(self):
         self.ready()

@@ -16,8 +16,8 @@
  *
  * The meaning of the route field is inferred: the stock firmware leaves 1
  * there for decoded video and 7 for HDMI 1. This file only times the
- * fields. The receiver (lumo-receiver.h) posts them, the panel
- * (lumo-panel.h) follows a progressive raster, and no pixels pass through
+ * fields. The receiver (lumo-receiver.h) posts them, the display processor
+ * (lumo-panel.h) measures how long they last, and no pixels pass through
  * here. */
 #ifndef LUMO_FEED_H
 #define LUMO_FEED_H

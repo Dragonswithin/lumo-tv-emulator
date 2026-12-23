@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The registers of the M60-D1's display processor as plain memory, for the
- * two tests of hardware/lumo-panel.h: sx7a_capture.c checks the picture that
- * comes in, sx7a_panel.c the frames that go out. An access outside the modeled
- * registers, or of an unexpected size, ends the test.
+ * tests of hardware/lumo-panel.h: sx7a_capture.c checks the picture that comes
+ * in, sx7a_panel.c the frames that go out and sx7a_follow.c the rate that the
+ * two settle at. An access outside the modeled registers, or of an unexpected
+ * size, ends the test.
  *
  * Each test uses only a part of the model, so functions may stay unused here.
  * A check that its own test never calls is still an error. */

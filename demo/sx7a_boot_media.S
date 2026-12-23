@@ -532,10 +532,10 @@ compare_test:
     jr      $31
     nop
 
-    /* The processor has 2200 columns. The panel has 2208 at 148.5 MHz,
-     * or at 297 MHz for 1080p120, and 4400 at 594 MHz for 2160p60. The
-     * two raster totals use lines minus one. Only film doubles the frame
-     * rate. The handler is done with $26 and $27 here. */
+    /* The processor has 2200 columns at 309 MHz. The panel has 2208 at
+     * 148.5 MHz, or at 297 MHz for 1080p120, and 4400 at 594 MHz for
+     * 2160p60. The two raster totals use lines minus one. Only film doubles
+     * the frame rate. The handler is done with $26 and $27 here. */
 raster:
     lui     $12, 0xb930
     sw      $zero, 4($12)
@@ -562,35 +562,35 @@ raster:
     sltiu   $11, $11, 2
     beqz    $11, raster_done       /* shared clock for the other tests */
     nop
-    lui     $13, 2726              /* 576p50 */
+    lui     $13, 2808              /* 576p50 */
     b       totals
     lui     $14, 1344
 svga:
-    lui     $13, 2260              /* 800 x 600, DMT 09 */
+    lui     $13, 2328              /* 800 x 600, DMT 09 */
     b       totals
     lui     $14, 1114
 xga:
-    lui     $13, 2272              /* 1024 x 768, DMT 10 */
+    lui     $13, 2340              /* 1024 x 768, DMT 10 */
     b       totals
     lui     $14, 1120
 sd480:
-    lui     $13, 2274              /* 640 or 720 x 480 at 59.94 */
+    lui     $13, 2343              /* 640 or 720 x 480 at 59.94 */
     b       totals
     lui     $14, 1121
 fast:
     addiu   $27, $zero, 8
-    lui     $13, 1135              /* 1080p120 */
+    lui     $13, 1170              /* 1080p120 */
     b       totals
     lui     $14, 1120
 uhd:
     move    $27, $zero
     addiu   $26, $zero, 4399
-    lui     $13, 2272              /* 2160p60 */
+    lui     $13, 2340              /* 2160p60 */
     b       totals
     lui     $14, 2249
 film:
     lui     $15, 1
-    lui     $13, 5681              /* 1080p24 */
+    lui     $13, 5851              /* 1080p24 */
     lui     $14, 1400
 totals:
     ori     $13, $13, 2199

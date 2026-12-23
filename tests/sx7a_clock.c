@@ -33,18 +33,27 @@ static void check_late_retune(uint64_t before, uint64_t after, int64_t delay)
 
 static void check_raster(void)
 {
-    const uint64_t film = 2200ULL * 5682 * 990;
+    /* A frame at 60 Hz and one pixel of every clock are whole numbers. */
+    const uint64_t second = SX7A_SCAN_UNITS * UINT64_C(1000000000);
+    const uint64_t pixel = sx7a_pixel_units(2);
+    assert(SX7A_SCAN_60 * 60 == second);
+    assert(SX7A_PROCESSOR_UNITS * (uint64_t)SX7A_PROCESSOR_HZ == second);
+    assert(pixel * 148500000 == second && sx7a_pixel_units(3) == pixel);
+    assert(sx7a_pixel_units(1) * UINT64_C(297000000) == second);
+    assert(sx7a_pixel_units(4) * UINT64_C(594000000) == second);
+
+    const uint64_t film = 2200ULL * 5852 * SX7A_PROCESSOR_UNITS;
     check_late_retune(film, SX7A_SCAN_60, 40000000);
     check_late_retune(SX7A_SCAN_60, film, 40000000);
-    check_late_retune(2208ULL * 1401 * 2000, SX7A_SCAN_60, 1087000000);
+    check_late_retune(2208 * 1401 * pixel, SX7A_SCAN_60, 1087000000);
     SX7Scan scan = {0};
     uint64_t missed;
     __uint128_t at = 0;
     for (unsigned n = 0; n < 100000; n++) {
-        int64_t due = (at + 296) / 297;
+        int64_t due = (at + SX7A_SCAN_UNITS - 1) / SX7A_SCAN_UNITS;
         assert(due == scan.next);
         uint64_t step = n % 3 == 0 ? SX7A_SCAN_60 : n % 3 == 1
-            ? 2208ULL * (1401 + (n % 2)) * 2000 : 2200ULL * (2272 + (n % 2)) * 990;
+            ? 2208 * (1401 + (n % 2)) * pixel : 2200ULL * (2340 + (n % 2)) * SX7A_PROCESSOR_UNITS;
         if (due) {
             assert(sx7a_scan_edge(&scan, due - 1, step, &missed) < 0);
         }
@@ -54,25 +63,27 @@ static void check_raster(void)
     }
     scan = (SX7Scan){0};
     assert(sx7a_scan_edge(&scan, 200000, SX7A_SCAN_60, &missed) == 0 && !missed);
-    assert(scan.next == 16666667 && scan.fraction == 99);
-    const uint64_t step = 2208ULL * 1345 * 2000;
+    assert(scan.next == 16666667 && scan.fraction == SX7A_SCAN_UNITS / 3);
+    const uint64_t step = 2208 * 1345 * pixel;
     assert(sx7a_scan_edge(&scan, 50000000, SX7A_SCAN_60, &missed) == 50000000 && missed == 2);
     scan = (SX7Scan){.next = 50000000};
     assert(sx7a_scan_edge(&scan, 50000000, step, &missed) == 50000000 && !missed);
-    assert(scan.next == 50000000 + (int64_t)((step + 296) / 297));
+    assert(scan.next == 50000000 + (int64_t)((step + SX7A_SCAN_UNITS - 1) / SX7A_SCAN_UNITS));
     const int64_t pause = INT64_MAX - 50000000;
-    uint64_t total = ((__uint128_t)(pause - 50000000) * 297 - step) / SX7A_SCAN_60;
-    int64_t latest = 50000000 + ((step + (__uint128_t)total * SX7A_SCAN_60 + 296) / 297);
+    uint64_t total = ((__uint128_t)(pause - 50000000) * SX7A_SCAN_UNITS - step) / SX7A_SCAN_60;
+    int64_t latest = 50000000 + ((step + (__uint128_t)total * SX7A_SCAN_60 + SX7A_SCAN_UNITS - 1)
+                                 / SX7A_SCAN_UNITS);
     assert(sx7a_scan_edge(&scan, pause, SX7A_SCAN_60, &missed) == latest);
     assert(missed == total);
     assert(sx7a_scan_edge(&scan, INT64_MAX, SX7A_SCAN_60, &missed) > latest);
     assert(scan.next == INT64_MAX);
     assert(sx7a_scan_edge(&scan, INT64_MAX, SX7A_SCAN_60, &missed) < 0);
-    /* Full HD at 120 Hz, 4K at 60 Hz and the menu layer's own raster. */
+    /* Full HD at 120 Hz, 4K at 60 Hz, the menu layer's own raster and
+     * processor A's raster without an input. */
     assert(sx7a_scan_rate(2200ULL * 1125 * sx7a_pixel_units(1)) == 120000);
     assert(sx7a_scan_rate(4400ULL * 2250 * sx7a_pixel_units(0)) == 60000);
     assert(sx7a_scan_rate(2200ULL * 1126 * sx7a_pixel_units(2)) == 59947);
-    assert(sx7a_pixel_units(3) == 2000 && sx7a_pixel_units(4) == 500);
+    assert(sx7a_scan_rate(2200ULL * 2341 * SX7A_PROCESSOR_UNITS) == 59998);
     assert(sx7a_scan_rate(SX7A_SCAN_60) == 60000 && !sx7a_scan_rate(0));
 }
 
@@ -157,9 +168,9 @@ int main(void)
         assert(sx7a_host_wait_ns(limit + 1, divisor) == INT64_MAX);
         assert(sx7a_host_wait_ns(INT64_MAX, divisor) == INT64_MAX);
         assert(sx7a_controller_ns(0, divisor) == 0);
-        assert(sx7a_controller_ns(138240, divisor) == 1000000 * divisor);
+        assert(sx7a_controller_ns(144000, divisor) == 1000000 * divisor);
         /* Multiplication overflows 64 bits even within an ordinary run. */
-        assert(sx7a_controller_ns(138240000ULL * 900, divisor) == 900000000000ULL * divisor);
+        assert(sx7a_controller_ns(144000000ULL * 900, divisor) == 900000000000ULL * divisor);
     }
     pid_t child = fork();
     assert(child >= 0);

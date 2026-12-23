@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read the device models' counters for the panel, media processors and I²C.
+"""Read the device models' counters for the panel, processors and I²C.
 
 The engines publish these in the shared `lumo-sx7video` and controller
 link files. Every function reads a copy and returns plain values. None
@@ -127,6 +127,18 @@ def media_activity(video):
             ports = tuple(tuple(values[i:i + 4]) for i in range(5, 17, 4)) if name == "av" else ()
             active[name] = MediaActivity(*values[:5], ports, values[17])
     return active
+
+
+# lumo-arm-irqs.h. One count is one interrupt that a core accepted.
+ARM_LINES = struct.Struct("<192I")
+
+
+def arm_interrupts(video):
+    """Accepted interrupts of the ARM cores as {line: count}, without idle lines."""
+    raw = os.pread(video, ARM_LINES.size, 0x9000)
+    if len(raw) != ARM_LINES.size:
+        raise ValueError("Incomplete ARM interrupt counters")
+    return {line: count for line, count in enumerate(ARM_LINES.unpack(raw)) if count}
 
 
 def missing_starts(video):

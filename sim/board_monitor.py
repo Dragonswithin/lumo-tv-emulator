@@ -4,18 +4,20 @@
 `describe` formats a topic from readings that were already taken, and
 `snapshot` keeps the formatted text of a boot that has ended. The readings
 come from sim/machine.py, sim/board_counters.py and the device modules.
-Nothing here polls a guest driver or keeps guest memory.
+sim/optical.py words its own topic. Nothing here polls a guest driver or
+keeps guest memory.
 """
 from typing import NamedTuple
 
-from . import pcm, sx7a_cables as cables, sx7a_signals as signals
+from . import optical, pcm, sx7a_cables as cables, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
-          "startup": "Startup timing", "display": "Display timing", "media": "Media processors",
+          "startup": "Startup timing", "display": "Display timing", "arm": "ARM interrupts",
+          "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
-          "amp": "Amplifier", "i2c": "I²C devices", "network": "Network",
+          "amp": "Amplifier", "optical": "Optical output", "i2c": "I²C devices", "network": "Network",
           "limits": "Model limits"}
 
 
@@ -208,6 +210,30 @@ def _media(active):
                     lines.append(f"Replaced      {replaced}")
         lines.append("")
     return lines
+
+
+# What the models raise on each line. The GPU's lines are its driver's jobs
+# and faults. The lines between cores are numbered like Linux's IPIs.
+ARM_LINES = {**{n: f"Core signal {n}" for n in range(16)}, 29: "Core timers",
+             32: "AV call", 33: "AV call ack", 34: "AV return", 35: "AV return ack",
+             36: "GPU pixel 0", 37: "GPU pixel 0 MMU", 38: "GPU pixel 1", 39: "GPU pixel 1 MMU",
+             40: "GPU geometry", 41: "GPU geometry MMU", 43: "GPU pixel 2", 92: "GPU pixel 2 MMU",
+             93: "GPU pixel 3", 94: "GPU pixel 3 MMU",
+             45: "Display call", 46: "Display call ack", 47: "Display return", 48: "Display return ack",
+             50: "EHCI 0", 51: "EHCI 1", 57: "Board timer", 59: "SD host 1", 61: "Ethernet",
+             62: "eMMC", 64: "Input pins", 74: "Stream DMA 0", 75: "Stream DMA 1",
+             80: "Controller event", 81: "Controller reply", 82: "I²C 0", 83: "I²C 1",
+             84: "I²C 2", 117: "I²C 3", 85: "UART 1", 86: "UART 2", 87: "UART 3", 116: "Mixer",
+             122: "xHCI"}
+
+
+def _arm(counts, seconds):
+    """Two readings give the rates that /proc/interrupts shows on a TV."""
+    lines = [f"Board time    {seconds:,.3f} s", ""]
+    if not counts:
+        return [*lines, "No interrupts accepted"]
+    return lines + [f"{line:>3}  {ARM_LINES.get(line, 'Not modeled'):<18}{count:>12,}"
+                    for line, count in sorted(counts.items())]
 
 
 def _time(ms):
@@ -628,13 +654,17 @@ def _network(net):
 
 def _limits(data):
     """Record the virtual plugs separately from unsupported signal paths."""
+    bench = "test" in data
     lines = ["Cable state only"]
     for name, label in cables.passive_plugs(data["sockets"]["cables"]):
-        lines.extend([name, f'  {label or "Disconnected"}'])
-    lines.extend(["", "Signal limits", "No analog or optical stream", "HDMI charts use 8-bit SDR",
-                  "No stock speaker output"])
-    if "test" not in data:
-        lines.extend(["", "Outside boot verification", "Transport demultiplexing",
+        if bench or name != cables.SOCKETS[cables.OPTICAL].name:
+            lines.extend([name, f'  {label or "Disconnected"}'])
+    lines.extend(["", "Signal limits", "HDMI charts use 8-bit SDR"])
+    if bench:
+        lines.extend(["No analog or optical stream", "No stock speaker output"])
+    else:
+        lines.extend(["No analog stream", "HDMI sound is always PCM", "No equalizer or surround",
+                      "", "Outside boot verification", "Transport demultiplexing",
                       "Converter flash programming", "DRM and secure-world behavior",
                       "Recovery on a physical TV"])
     return lines
@@ -651,6 +681,8 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         return _startup(data, stopped_divisor)
     if topic == "display":
         return _display(data["timing"])
+    if topic == "arm":
+        return _arm(data["arm_interrupts"], data["timing"].ms / 1000)
     if topic == "media":
         return _media(data["media"])
     if topic == "panel":
@@ -664,6 +696,10 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         if data.get("standby"):
             return ["Standby · amplifier off"]
         return _amplifier(data["sockets"]["amplifier"])
+    if topic == "optical":
+        if data.get("standby"):
+            return ["Standby · no optical signal"]
+        return optical.lines(data.get("optical"), data["sockets"]["cables"]["devices"][cables.OPTICAL])
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":

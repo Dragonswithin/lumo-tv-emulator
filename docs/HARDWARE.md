@@ -8,13 +8,13 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Component | What is modeled | Limits |
 | --- | --- | --- |
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
-| Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, and PCM sound in and out | Several older codecs, compressed sound and broadcast input are missing. No protected playback. |
+| Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs, compressed HDMI sound and broadcast input are missing. No protected playback. |
 | Controller | C52 code uploaded by the guest, keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
-| Other connectors | Component, composite, line audio and optical cable state | No analog waveforms or optical streams. |
+| Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
 | Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
 
@@ -72,14 +72,16 @@ No physical calibration or automatic brightness curve is assumed.
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Startup timing | First primary and full overlay frames, valid EDIDs, receiver locks, timing reads and routes on the ARM and C52 clocks. Includes the controller's watchdog requests for this boot. |
 | Display timing | Mixer and panel boundaries, rates of the processor, the panel and both mixer parts, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
+| ARM interrupts | How often the ARM cores accepted each interrupt line since the boot, with the board's time. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes PCM format and read status on HDMI 1–4. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
+| Optical output | What leaves the socket: format, rate and level. Also the AV core's bursts, the channel status and the audio processor's registers. |
 | I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
 | Network | Virtual adapter state and frame counters when an uplink is configured. |
-| Model limits | Analog and optical plug states and the limits of the signal and boot checks. |
+| Model limits | Plug states of the analog connectors, on the bench also of the optical one, and the limits of the signal and boot checks. |
 
 **Startup timing** records the first serviced ARM mixer boundary with each
 condition present. The full overlay entry excludes the small logo.
@@ -146,9 +148,11 @@ shows the stable [software PLL setting](STARTUP.md#video-timestamps) when
 recognized. It can change before either raster. **Processor A** and
 **Panel clock** show the [scheduled rates](STARTUP.md#display-processor-and-panel-clocks)
 at the last serviced panel boundary. These are model settings, rounded
-to 0.001 Hz. A panel clock marked **provisional** is the shared 60 Hz
-fallback or an older engine. **Picture mixer** and **Menu layer** give
-the current rates of the [two mixer interrupts](STARTUP.md#mixer-interrupt-rates).
+to 0.001 Hz. Both stay near 59.998 Hz on HDMI 5 and without an input. A
+panel clock marked **provisional** is the shared 60 Hz that runs until the
+guest has set up processor A, or an older engine. **Picture mixer** and
+**Menu layer** give the current rates of the
+[two mixer interrupts](STARTUP.md#mixer-interrupt-rates).
 The picture mixer follows the panel. The menu layer has a raster of its
 own and shows no rate while that raster is off. **Mixer edges** and
 **Mixer skipped** count frames of the picture mixer. Capture and
@@ -196,7 +200,8 @@ a stalled one.
 Mailbox counts cover ARM request and acknowledgment transitions and
 C52 reply and interrupt pulses. They exclude the message contents.
 **Watchdog req.** counts 25-second application watchdog requests delivered
-to the C52. **Other intervals** records the count, first and latest
+to the C52. A limit really ends [one to two seconds
+early](STARTUP.md#controller-clock). **Other intervals** records the count, first and latest
 interval and delivery time for other durations on that same command.
 For example, **40 s to 25 s** measures elapsed C52 time between the last
 40-second request and the first 25-second request in that boot. If the
@@ -211,7 +216,7 @@ controller instruction. The model waits for 200,000 consecutive samples
 with both lines high before reporting a restart. It samples once per
 instruction or once per peripheral cycle in [IDLE](STARTUP.md#c52-idle-and-wake).
 The timestamps are in C52
-seconds at 138,240,000 ticks per second. **Request to stop** uses only a
+seconds at [144,000,000 ticks per second](STARTUP.md#controller-clock). **Request to stop** uses only a
 request from that power interval. The request counter is cumulative over
 standby. **Stopped boot** retains the count and first request time from
 the most recent stop. **Running boot** starts over on release. A late
@@ -610,6 +615,21 @@ to 14 and kept asking all of them for their physical address. The
 wire levels. How the other port 0 pins read while released is not known.
 They keep the simulator's rule of latch and pin.
 
+### HDMI 5 cable events
+
+The panel converter reports changes through a wire of its own. It pulses
+input pin 0 of the SX7, which raises ARM interrupt 64. The guest selects the
+events with converter command `0x0125` and then fetches them with `0x0126`.
+The [converter model](../hardware/lumo-frcx.h) announces changes of the 5 V
+supply and of the signal on HDMI 5 through the [input
+pins](../hardware/lumo-gpio.h). The stock library also knows events for
+latency, a blue screen and the panel link. The model sends none of them.
+
+Without this wire the stock guest saw a new cable only when it next looked by
+itself, up to 15 s later. With it, a stock guest at half speed fetched the
+event about 30 ms after the cable was connected, and read the input's timing
+after about 0.55 s.
+
 ## Stereo test
 
 On the bench or while the CPU demo shows the diamond, open **Hardware →
@@ -919,13 +939,16 @@ rejections. Programs over 65,536 steps per quad stop.
 For stock measurements, see the [initial wait for IRQ 116](STARTUP.md#irq-116-during-startup),
 [400 MHz video timestamps](STARTUP.md#video-timestamps) and
 [programmed processor and panel clocks](STARTUP.md#display-processor-and-panel-clocks).
-The display processor and panel run at independent rates for progressive
-pictures from HDMI 1–4 and from the [video decoder](STARTUP.md#decoded-video-2160p-and-120-hz).
-At 24 to 30 Hz the guest programs two panel frames per picture. The
-picture mixer on the ARM side follows the panel, and the menu layer has
-[a clock of its own](STARTUP.md#mixer-interrupt-rates). Interlaced inputs,
-PC timings at 70 to 75 Hz, HDMI 5 and a panel without a picture use a
-provisional 60 Hz clock.
+The display processor and panel each run at the raster that the guest
+programs, and the guest trims both to the picture from HDMI 1–4 or from the
+[video decoder](STARTUP.md#decoded-video-2160p-and-120-hz). An interlaced
+picture gets one output frame per field. At 24 to 30 Hz the guest programs two
+panel frames per picture. Without an input, and on HDMI 5, both run at
+59.998 Hz like the TV. The guest cannot follow PC timings at 70 to 75 Hz and
+shows them at 60.023 Hz. The rates for interlaced and those PC inputs come
+from the stock display program and were not measured on a TV. The picture
+mixer on the ARM side follows the panel, and the menu layer has
+[a clock of its own](STARTUP.md#mixer-interrupt-rates).
 
 ### Local boot observations
 
@@ -1020,9 +1043,10 @@ Hantro parts.
 | VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
 | Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
 | Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. Field polarity is an assumption |
-| Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No delay lines, FIFO errors or compressed S/PDIF |
+| Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No delay lines or FIFO errors |
 | HDMI sound: format detection and capture stream 0 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) in the AV core | Always a 48 kHz test tone in 16-bit PCM. No compressed sound, which uses stream 1, and no analog inputs |
 | Speaker sound on the computer | [lumo-sound.h](../hardware/lumo-sound.h), read by [sound.py](../sim/sound.py) | Off until **Session > TV sound** is selected. Needs Qt Multimedia. Follows the stock volume but none of the TV's other sound processing. A slowed board plays slower and lower |
+| [Optical output](#optical-output) | [lumo-spdif.h](../hardware/lumo-spdif.h) in the AV core, read by [optical.py](../sim/optical.py) | Two of the socket's sources. Compressed sound is recorded, not decoded. No lip-sync delay |
 | Picture in the window | [avd-present.h](../hardware/avd-present.h), read by [decoder.py](../sim/decoder.py) and placed by [sx7a_window.py](../sim/sx7a_window.py) | Drawn in the guest's window under its graphics. No scaler filters, de-interlacer or picture settings |
 | Capture events for decoded video | [lumo-feed.h](../hardware/lumo-feed.h) in the display core | Vertical timing only. The source selector values are inferred |
 | Fixed and movable memory windows of the media cores | [lumo-window.h](../hardware/lumo-window.h) | The movable window's reset value is inferred |
@@ -1113,7 +1137,9 @@ ports. The generated HDMI guest sends one more through the whole board, up
 to interrupt 74. The [scan-out checks](../tests/sx7a_mpegdisp.c)
 cover rates from 23.976 to 60 Hz. The [audio checks](../tests/sx7a_audio.c)
 cover 8 to 192 kHz, repeated bursts, the error word and the read pointer
-the firmware uses as its audio clock.
+the firmware uses as its audio clock. The
+[optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
+socket through both transmitters.
 
 #### HEVC decoder
 
@@ -1207,6 +1233,66 @@ register `0x0050` in steps of a quarter decibel and leaves the TAS5707
 alone, which only handles **Mute**. **Session > TV sound** applies both.
 Its equalizer, surround and leveling stages are not modeled.
 
+### Optical output
+
+The audio processor connects one of several transmitters to the optical
+socket. The stock software uses two of them for the TV's own sound:
+
+| | PCM | Bitstream |
+| --- | --- | --- |
+| Transmitter, bits 11:8 of register `0x0003` | 3, the audio processor's own | 6, the AV core's S/PDIF output at `0x11002030` |
+| Source | Output 1 of the AV core, as for the speakers, with a volume of its own in `0x0059` and `0x005a` | Stream 3 of the audio bridge |
+| Channel status | `0x800c` and `0x800d` | `0x11002078`, with status bit 0 on top |
+
+The decompiled AV firmware and the TV's platform library show how they are
+used:
+
+- **Digital Audio Out** picks the path. `PCM` always means PCM. The other
+  choices send AC-3, E-AC-3 and DTS as a bitstream and the rest as PCM.
+  With the TV's speakers off, the software also turns on a transcoder, so
+  that three more codec types can leave as a bitstream.
+- The AV firmware packs the bitstream itself, one 16-bit word in the low
+  half of every four bytes. It does so whenever its decoder passes on
+  compressed frames, even while the socket sends PCM. A DTS frame that
+  fills its whole period goes out without a preamble.
+- The PCM volume counts in quarter decibels. The platform's default is the
+  maximum. Mute lowers it as far as it goes and also writes 1 to
+  `0xf500ee14`.
+- Sound from the tuner and from files is marked as a US broadcast. Sound
+  from HDMI keeps the category that it came with.
+
+The rest comes from standards. IEC 61937 defines the preamble `F872 4E1F`,
+the type and length words after it, and the distance between bursts: 1,536
+frames for AC-3, 512 or 1,024 for DTS, and 6,144 for E-AC-3, which runs at
+four times the sample rate. IEC 60958-3 defines the channel status.
+
+To see it, attach the **Optical receiver** under **Hardware → Ports →
+Optical out**. The page names the format and the frame rate on the wire,
+with the level of PCM or the bit rate of a bitstream. **Board → Optical
+output** has the details. **Record…** writes a WAV file with PCM at the
+volume of the optical path, or with the bursts unchanged. It plays at normal
+speed even if the board was slowed. FFmpeg finds AC-3 and DTS in such a
+file. E-AC-3 needs a hint:
+
+```sh
+ffmpeg -f spdif -i optical-out.wav decoded.wav
+```
+
+No stock run has used this model yet. These points are assumptions:
+
+| Assumption | What would settle it |
+| --- | --- |
+| Transmitters 3 and 6 are the ones named above. The numbers come from the names of the stock sound paths | With an AC-3 file and **Digital Audio Out** on **Auto**, the monitor shows transmitter 6 and a running AC-3 bitstream. On **PCM** it shows transmitter 3 |
+| The mute register darkens the socket | **Mute pin** turns on and off with the TV's mute |
+| Bit 7 of `0x800c` turns off the PCM transmitter alone | It matters only if **Control** loses bit 7 while a bitstream is sent |
+| PCM leaves at the rate of the AV core's output. The audio processor may resample it to a fixed rate | A real receiver on a TV that plays a 44.1 kHz file |
+
+The stock software sets bits 4 and 3 of `0x800c` for a bitstream only.
+What they do is not known. The delay for lip sync is not modeled, and
+neither is a second decoder that some programs mix into the PCM. The
+socket's other transmitters pass on compressed sound from HDMI. The monitor
+names them, but nothing is sent.
+
 ### Device identities
 
 Some stock services need per-device credentials that a public
@@ -1215,6 +1301,19 @@ cannot open its accessory certificate at `/protected/mfi/mficert.bin.enc`,
 and its service restarts every few seconds. Google Cast cloud
 registration receives HTTP 403. Neither prevents the rest of the
 interface from running.
+
+### Second SD host
+
+The M60-D1 has a second SD host at `0xfb00c000` on interrupt 59. The stock
+kernel probes it at every start. A TV's kernel counted 52 interrupts during
+that probe and none later. They fit a host that reports a card on which no
+command gets an answer: Linux then sends 13 commands at each of four clock
+rates. The [model](../hardware/lumo-slot.h) behaves that way. What the host is
+connected to on the board is not known.
+
+A stock guest counted 39 interrupts with a first version of this model, whose
+lowest clock allowed only three rates. The current version has not run in a
+stock guest.
 
 ### Local API certificate: not emulated
 

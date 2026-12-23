@@ -22,8 +22,8 @@
  * through avd_scan (hardware/lumo-avd.h). The other three address slots
  * name the three frames before it, which the scaler can use for motion
  * processing. They are not used here. The display core reads channel 0's
- * raster as well, to time its capture input (hardware/lumo-feed.h) and the
- * picture that the panel follows (hardware/lumo-panel.h). */
+ * raster as well, to time its capture input (hardware/lumo-feed.h) and to
+ * count the lines of that input (hardware/lumo-panel.h). */
 #ifndef LUMO_MPEGDISP_H
 #define LUMO_MPEGDISP_H
 

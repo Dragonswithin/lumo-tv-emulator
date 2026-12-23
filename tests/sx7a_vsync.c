@@ -234,8 +234,9 @@ static void run(int64_t from, int64_t until, unsigned *both)
 static void check_two_rasters(void)
 {
     const int64_t span = INT64_C(100000000000);
-    const uint64_t menu = 2200ULL * 1126 * 2000; /* 148.5 MHz, 59.9467 Hz */
-    const uint64_t rates[] = {2208ULL * 1402 * 2000, SX7A_SCAN_60}; /* 47.971 Hz */
+    const uint64_t pixel = sx7a_pixel_units(2); /* 148.5 MHz */
+    const uint64_t menu = 2200 * 1126 * pixel; /* 59.9467 Hz */
+    const uint64_t rates[] = {2208 * 1402 * pixel, SX7A_SCAN_60}; /* 47.971 Hz */
     for (unsigned i = 0; i < 2; ++i) {
         unsigned both = 0;
         start();
@@ -246,8 +247,8 @@ static void check_two_rasters(void)
         run(0, span, &both);
         /* The picture's first frame is at zero, the menu's one frame later.
          * An edge at the very end of the span is not served any more. */
-        uint32_t own = ((uint64_t)span * 297 - 1) / menu;
-        uint32_t frames = ((uint64_t)span * 297 - 1) / rates[i] + 1;
+        uint32_t own = ((uint64_t)span * SX7A_SCAN_UNITS - 1) / menu;
+        uint32_t frames = ((uint64_t)span * SX7A_SCAN_UNITS - 1) / rates[i] + 1;
         assert(own == 5994 && frames == (i ? 6000u : 4798u));
         assert(report(BLEND_SOURCES + 8) == own && report(BLEND_CLEARS + 8) == own);
         assert(report(BLEND_SOURCES + 12) == frames && report(BLEND_CLEARS + 12) == frames);
@@ -274,7 +275,7 @@ static void check_two_rasters(void)
     assert(edges == before + 4 && report(BLEND_PENDING) == 2);
     assert(report(BLEND_SKIPPED) == 59);
     assert(s.picture.next > late && s.menu.next > late);
-    assert(s.menu.next == at + (int64_t)((menu * 60 + 296) / 297));
+    assert(s.menu.next == at + (int64_t)((menu * 60 + SX7A_SCAN_UNITS - 1) / SX7A_SCAN_UNITS));
 }
 
 static void check_menu_setup(void)

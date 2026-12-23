@@ -12,6 +12,7 @@ import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from sim import sound
 
@@ -63,6 +64,18 @@ class Reader(unittest.TestCase):
         samples = sound.Samples(guest.fd)
         guest.play(20000)
         self.assertEqual(samples.read()[1], guest.expected(20000 - 8192, 8192))
+        self.assertEqual(samples.lost, 20000 - 8192)
+
+    def test_drops_frames_that_were_replaced_during_the_copy(self):
+        guest = Guest()
+        self.addCleanup(guest.file.close)
+        samples = sound.Samples(guest.fd)
+        for later, lost in ((32768 - 500, 0), (32768 - 499, 500)):
+            guest.play(500)
+            expected = guest.expected(guest.count - 500, 500)
+            with patch.object(samples, "header", side_effect=((48000, guest.count), (48000, guest.count + later))):
+                self.assertEqual(samples.read(), (48000, b"" if lost else expected))
+            self.assertEqual(samples.lost, lost)
 
     def test_shape_scales_channels_and_repeats_frames(self):
         data = array("h", [1000, -1000, 300, 301]).tobytes()

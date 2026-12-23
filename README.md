@@ -60,6 +60,8 @@ Qt Multimedia. HDMI 5 reports only the rate, so its test uses 16-bit
 samples. **Hardware → Board → Amplifier** shows gain, mute and shutdown
 settings. The emulator stays silent until you press Play or turn on
 **Session → TV sound**, which plays what the guest sends to its speakers.
+With a card, **Optical out** under **Hardware → Ports** shows the TV's
+[digital sound](docs/HARDWARE.md#optical-output) and can record it.
 
 **Hardware** and **Remote** can be open together. In a narrow window
 these buttons switch between panels, keeping the display in view.

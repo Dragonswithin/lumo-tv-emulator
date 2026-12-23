@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Check the frames of the M60-D1's display processor and panel.
  *
- * Covers their interrupts and time stamps, the two clocks that follow the
- * rasters of the stock firmware for HDMI and decoded video, and the shared
- * 60 Hz clock of every other case. The ARM's mixer and its IRQ 116 only take
- * the panel's period from here (sx7a_vsync.c). How a picture arrives is in
- * sx7a_capture.c. */
+ * Covers their interrupts and time stamps, the clocks of the two rasters that
+ * the stock firmware programs, and the line counts that it steers by with
+ * progressive HDMI and decoded video. sx7a_follow.c checks the rates that
+ * result, also for interlaced, faster and missing inputs. The ARM's mixer and
+ * its IRQ 116 only take the panel's period from here (sx7a_vsync.c). How a
+ * picture arrives is in sx7a_capture.c. */
 #include "sx7a_display.h"
 
 /* The exact period for the ARM's mixer, in the unit of SX7Scan. */
@@ -92,7 +93,7 @@ static void check_panel_deadlines(void)
     const unsigned regs[] = {
         PANEL_CONTROL, PANEL_ENABLE, PANEL_TIMING, PANEL_STATUS, 0x19a00864, 0x19a00868, 0x19a0086c,
         PROC_A + 0x68, PROC_A + 0x6c, PROC_A + PROC_ENABLE, PROC_A + PROC_CLEAR, PROC_A + PROC_STATUS,
-        PROC_A + 8, PROC_A + 0x14, PROC_A + 0x70, 0x19a00814, 0x19a00870,
+        PROC_A + 8, PROC_A + 0x70, 0x19a00870,
         0x1500e878, 0x1500e890, PROC_B + 4, PROC_B + PROC_ENABLE, PROC_B + PROC_CLEAR, PROC_B + PROC_STATUS, PROC_A + 4,
         DETN_TIMING, DETN_CONTROL, DETN_STATUS, intc + 0x100, intc + 0x104, intc + 0x120, intc + 0x124
     };
@@ -183,41 +184,49 @@ static void check_video_stamps(void)
     }
 }
 
-/* Profile 488 requests 2200 × 5682 at the 300 MHz processor and
- * 2208 × 1401 at the 148.5 MHz panel for this 24 Hz input. */
+static void set_totals(unsigned rows, unsigned lines, unsigned columns)
+{
+    sx7_put(cells, PROC_A + 8, 4, ((rows - 1) << 16) | 2199u);
+    sx7_put(cells, PANEL_TIMING, 4, ((lines - 1) << 16) | (columns - 1));
+}
+
+/* Whole lines of each raster in one period of what feeds it. */
+static bool counted(unsigned input, unsigned processor)
+{
+    return sx7_get(cells, PROC_A + 0x70, 4) == input &&
+           sx7_get(cells, PANEL_RASTER + 0x70, 4) == processor;
+}
+
+/* A 24 Hz input, with totals like those of profile 488. Processor A runs
+ * 2200 x 5852 at 309 MHz and the panel two frames of 2208 x 1401 at
+ * 148.5 MHz in that time. */
 static void check_independent_edges(void)
 {
     memset(cells, 0, sizeof(cells));
     memset(video, 0, sizeof(video));
     SX7Media m = { .registers = cells, .video = video };
     const uint64_t processor = 1ULL << 27;
-    const uint32_t a = (5681u << 16) | 2199u;
-    const uint32_t p = (1400u << 16) | 2207u;
     SX7Receiver *rx = &m.capture.rx;
     rx->stable = 0x8020;
     active = 1;
     pll[0] = 98;
     pll[1] = 16;
-    sx7_put(cells, PROC_A + 4, 4, 1);
-    sx7_put(cells, PROC_A + 8, 4, a);
+    set_totals(5852, 1401, 2208);
     sx7_put(cells, PROC_A + PROC_ENABLE, 4, 0x900);
-    sx7_put(cells, PANEL_TIMING, 4, p);
-    sx7_put(cells, PANEL_RASTER + 0x14, 4, 1u << 16);
     uint64_t proc, panel;
-    SX7Input in;
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));  /* no capture yet */
+    assert(!sx7a_scan_program(&m, &proc, &panel)); /* processor A is off */
+    sx7_put(cells, PROC_A + 4, 4, 1);
+    assert(sx7a_scan_program(&m, &proc, &panel));
+    assert(proc == UINT64_C(1274565600000) && panel == UINT64_C(637242048000));
     assert(sx7a_edge(rx, 0));
-    assert(sx7a_scan_program(&m, &in, &proc, &panel));
-    assert(proc == 12375396000ULL && panel == 6186816000ULL);
-    assert(!published() && panel_frame(&m, 0) && published() == panel);
-    assert(rates(23999, 48005));
-    assert(sx7_get(cells, PROC_A + 0x70, 4) == 5681);
-    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 2802);
+    assert(!published() && panel_frame(&m, 0) == (PANEL_EDGE | PROC_EDGE));
+    assert(rates(24001, 48005) && published() == panel);
+    assert(counted(5852, 2802));
     assert(panel_pending(&m) == (processor | PANEL_LINE));
     control(&m, PROC_A + PROC_CLEAR, 9);
     control(&m, PANEL_CONTROL, 1u << 24);
     assert(!panel_pending(&m));
-    assert(m.panel.next == 20831031 && m.processor.next == 41668000);
+    assert(m.panel.next == 20831031 && m.processor.next == 41664725);
 
     /* Twice as many panel frames. The intervening interrupt must leave
      * both the processor output and panel input stamps alone. */
@@ -225,16 +234,16 @@ static void check_independent_edges(void)
     assert(sx7a_panel_access(&m, 20831031));
     assert(panel_pending(&m) == PANEL_LINE);
     control(&m, PANEL_CONTROL, 1u << 24);
-    assert(sx7a_panel_access(&m, 41668000 - 1));
+    assert(sx7a_panel_access(&m, 41664725 - 1));
     assert(panel_pending(&m) == PANEL_LINE);
     assert(!sx7_get(cells, PROC_A + 0x68, 4) && !sx7_get(cells, PANEL_RASTER + 0x64, 4));
     uint32_t output = sx7a_video_stamp(41662061);
     assert(sx7_get(cells, PANEL_RASTER + 0x68, 4) == output);
     assert(sx7_get(cells, PANEL_RASTER + 0x6c, 4) == output);
     control(&m, PANEL_CONTROL, 1u << 24);
-    assert(sx7a_panel_access(&m, 41668000));
+    assert(sx7a_panel_access(&m, 41664725));
     assert(panel_pending(&m) == processor);
-    uint32_t stamp = sx7a_video_stamp(41668000);
+    uint32_t stamp = sx7a_video_stamp(41664725);
     assert(sx7_get(cells, PROC_A + 0x68, 4) == stamp);
     assert(sx7_get(cells, PROC_A + 0x6c, 4) == stamp);
     assert(sx7_get(cells, PANEL_RASTER + 0x64, 4) == stamp);
@@ -245,119 +254,44 @@ static void check_independent_edges(void)
     /* A changed panel period applies after the current deadline. Neither
      * this write nor a masked processor event moves the other clock. */
     int64_t due = m.panel.next;
-    sx7_put(cells, PANEL_TIMING, 4, p + 65536);
+    set_totals(5852, 1402, 2208);
     sx7_put(cells, PROC_A + PROC_ENABLE, 4, 0);
-    assert(!panel_frame(&m, due - 1) && panel_frame(&m, due));
-    assert(m.panel.next == 83338990 && m.processor.next == 83336000);
-    assert(published() == panel + 2208 * 2000);
+    assert(!panel_frame(&m, due - 1) && panel_frame(&m, due) == PANEL_EDGE);
+    assert(m.panel.next == 83338990 && m.processor.next == 83329450);
+    assert(published() == panel + 2208 * sx7a_pixel_units(2));
     control(&m, PANEL_CONTROL, 1u << 24);
-    assert(panel_frame(&m, m.processor.next));
+    assert(panel_frame(&m, m.processor.next) == PROC_EDGE);
     assert(!panel_pending(&m) && sx7_get(video, PANEL_FRAMES, 4) == 4);
-    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(83336000));
+    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(83329450));
 
-    /* Fallback on loss of signal. Preserve phase and stop publishing
-     * a measured input period. */
-    rx->stable = 0;
+    /* Without a raster for processor A the two share one 60 Hz clock. It
+     * keeps the panel's phase, and there is nothing to count. */
+    sx7_put(cells, PROC_A + 4, 4, 0);
     due = m.panel.next;
-    assert(panel_frame(&m, due));
+    assert(panel_frame(&m, due) == PANEL_EDGE);
     assert(!m.processor.period && m.panel.period == SX7A_SCAN_60);
-    assert(!sx7_get(cells, PROC_A + 0x70, 4) && !sx7_get(cells, PANEL_RASTER + 0x70, 4));
-    assert(rates(0, 60000) && published() == SX7A_SCAN_60);
+    assert(rates(0, 60000) && published() == SX7A_SCAN_60 && counted(0, 0));
     assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(due));
     assert(!panel_frame(&m, due + 16000000));
 
-    /* Acquire between shared frames. Phase the first processor output
-     * to capture, then run at its own slightly different frequency. */
-    *rx = (SX7Receiver){ .stable = 0x8020, .next = due + 2000000 };
-    assert(sx7a_edge(rx, m.panel.next));
-    assert(panel_frame(&m, m.panel.next) == (PANEL_EDGE | PROC_EDGE));
-    assert(m.processor.last == due + 2000000 && m.processor.next == rx->last + 41668000);
-    assert(m.processor.next > rx->next && m.processor.last < m.panel.last);
-    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(rx->last));
-
-    /* A capture already covered by a shared frame must not be posted
-     * again, even if the PLL becomes eligible on the next panel frame. */
-    pll[0] = 97;
+    /* With one they part again, at a frame that they still share. */
+    sx7_put(cells, PROC_A + 4, 4, 1);
     due = m.panel.next;
-    assert(panel_frame(&m, due) == PANEL_EDGE);
-    assert(!m.processor.period);
-    pll[0] = 98;
-    *rx = (SX7Receiver){ .stable = 0x8020, .next = due - 1 };
-    assert(sx7a_edge(rx, due));
-    assert(panel_frame(&m, m.panel.next) == PANEL_EDGE);
-    assert(m.processor.next == rx->next && m.processor.period == proc);
-    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(due));
-    assert(sx7a_edge(rx, m.processor.next));
-    assert(panel_frame(&m, rx->last) & PROC_EDGE);
-    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(rx->last));
+    assert(panel_frame(&m, due) == (PANEL_EDGE | PROC_EDGE));
+    assert(m.processor.last == due && m.panel.last == due);
+    assert(m.processor.next == due + 41664725 && m.panel.next == due + 20845899);
+    assert(rates(24001, 47971) && counted(5852, 2802));
 
-    rx->stable = 0x8010;
-    assert(sx7a_scan_program(&m, &in, &proc, &panel));
-    const uint32_t unsupported[] = {
-        0x8005, 0x8105, 0x8006, 0x8106, 0x8007, 0x8015, 0x8016, /* interlaced */
-        0x8086, 0x808a, 0x808b, 0x8091, 0x8092 /* 70 to 75 Hz */
-    };
-    for (unsigned i = 0; i < sizeof(unsupported) / sizeof(*unsupported); i++) {
-        rx->stable = unsupported[i];
-        assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    }
-    rx->stable = 0;
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    rx->stable = 0x8110;
-    pll[0] = 97;
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    pll[0] = 98;
-    pll[1] = 0;
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    pll[1] = 16;
-    const unsigned regs[] = {PROC_A + 4, PROC_A + 8, PROC_A + 0x14,
-                             PANEL_TIMING, PANEL_RASTER + 0x14};
-    for (unsigned i = 0; i < sizeof(regs) / sizeof(*regs); ++i) {
-        uint32_t old = sx7_get(cells, regs[i], 4);
-        sx7_put(cells, regs[i], 4, i == 0 ? 0 : old ^ (1u << 9));
-        assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-        sx7_put(cells, regs[i], 4, old);
-        assert(sx7a_scan_program(&m, &in, &proc, &panel));
-    }
-
-    /* The processor switches from the long film period to 2,273
-     * lines. After two more frames under the new setting, the panel's
-     * input measurement must describe the latest completed interval. */
-    sx7_put(cells, PROC_A + 8, 4, (2272u << 16) | 2199u);
+    /* The processor switches from the long film period to 2,341 lines. A
+     * late poll passes two frames of the new length. The panel's count must
+     * describe the latest one. */
+    set_totals(2341, 1402, 2208);
     due = m.processor.next;
     int64_t late = due + 40000000;
     assert(panel_frame(&m, late) == (PANEL_EDGE | PROC_EDGE));
-    assert(m.processor.last == due + 33337334);
-    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 1121);
+    assert(m.processor.last == due + 33334628);
+    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 1120);
     assert(!panel_frame(&m, late));
-
-    /* On the stock converter path the main HDMI receiver can keep
-     * capturing behind HDMI 5. These totals also pass the 1080p checks.
-     * An unused cable must not steer the display clock or line counters. */
-    sx7_put(video, SX7A_FRC_SOURCE, 4, 6);
-    sx7_put(cells, PROC_A + 8, 4, (2340u << 16) | 2199u);
-    sx7_put(cells, PANEL_TIMING, 4, (1136u << 16) | 2207u);
-    sx7_put(cells, PANEL_RASTER + 0x14, 4, 0);
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    due = m.panel.next;
-    assert(panel_frame(&m, due) == PANEL_EDGE);
-    assert(!m.processor.period && m.panel.period == SX7A_SCAN_60);
-    assert(!sx7_get(cells, PROC_A + 0x70, 4) && !sx7_get(cells, PANEL_RASTER + 0x70, 4));
-    assert(rates(0, 60000));
-    const uint32_t background[] = {0, 0x8020, 0x801f};
-    for (unsigned i = 0; i < sizeof(background) / sizeof(*background); ++i) {
-        rx->stable = background[i];
-        assert(panel_frame(&m, m.panel.next) == PANEL_EDGE);
-        assert(!m.processor.period && rates(0, 60000));
-    }
-    sx7_put(video, SX7A_FRC_SOURCE, 4, 5);
-    sx7_put(cells, PROC_A + 8, 4, (2726u << 16) | 2199u);
-    sx7_put(cells, PANEL_TIMING, 4, (1344u << 16) | 2207u);
-    *rx = (SX7Receiver){ .stable = 0x801f, .next = m.panel.next };
-    assert(sx7a_edge(rx, m.panel.next));
-    assert(panel_frame(&m, m.panel.next) == (PANEL_EDGE | PROC_EDGE));
-    assert(sx7_get(cells, PROC_A + 0x70, 4) == 2727);
-    assert(rates(50005, 50004));
 }
 
 /* The firmware moves a new film into phase in one step: a single processor
@@ -375,123 +309,115 @@ static void check_phase_step(void)
     pll[0] = 98;
     pll[1] = 16;
     sx7_put(cells, PROC_A + 4, 4, 1);
-    sx7_put(cells, PROC_A + 8, 4, (5681u << 16) | 2199u);
     sx7_put(cells, PROC_A + PROC_ENABLE, 4, 0x900);
-    sx7_put(cells, PANEL_TIMING, 4, (1400u << 16) | 2207u);
-    sx7_put(cells, PANEL_RASTER + 0x14, 4, 1u << 16);
+    set_totals(5852, 1401, 2208);
     assert(sx7a_edge(rx, 0) && panel_frame(&m, 0));
 
-    sx7_put(cells, PROC_A + 8, 4, (9181u << 16) | 2199u);
-    assert(m.processor.next == 41668000);
-    assert(panel_frame(&m, 41668000) & PROC_EDGE);
-    assert(m.processor.last == 41668000 && m.processor.next == 41668000 + 67334667);
-    sx7_put(cells, PROC_A + 8, 4, (5681u << 16) | 2199u);
+    set_totals(9182, 1401, 2208);
+    assert(m.processor.next == 41664725);
+    assert(panel_frame(&m, 41664725) & PROC_EDGE);
+    assert(m.processor.last == 41664725 && m.processor.next == 41664725 + 65373463);
+    set_totals(5852, 1401, 2208);
     unsigned frames = 0;
     while (m.panel.next < m.processor.next) {
         assert(panel_frame(&m, m.panel.next) == PANEL_EDGE);
-        assert(m.panel.period == 6186816000ULL && rates(14851, 48005));
-        assert(sx7_get(cells, PROC_A + 0x70, 4) == 5681);
+        assert(m.panel.period == UINT64_C(637242048000) && rates(15297, 48005));
+        assert(sx7_get(cells, PROC_A + 0x70, 4) == 5852);
         ++frames;
     }
     assert(frames == 3);
     assert(panel_frame(&m, m.processor.next) & PROC_EDGE);
-    assert(m.processor.next - m.processor.last == 41668000);
-    assert(sx7_get(cells, PROC_A + 0x70, 4) == 5681);
-    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 4528);
+    assert(m.processor.next - m.processor.last == 41664725);
+    assert(counted(5852, 4396));
 
-    /* Anything beyond that is no raster of the firmware's. */
-    const struct {
-        unsigned reg, columns, low, high;
-        uint8_t select;
+    /* Anything beyond that is no raster of the firmware's. Without one of
+     * its own the panel runs at 60 Hz, and processor A goes on. */
+    uint64_t proc, panel;
+    static const unsigned rows[] = {1080, 12600, 1079, 12601};
+    for (unsigned i = 0; i < 4; ++i) {
+        set_totals(rows[i], 1401, 2208);
+        assert(sx7a_scan_program(&m, &proc, &panel) == (i < 2));
+    }
+    set_totals(5852, 1401, 2208);
+    sx7_put(cells, PROC_A + 8, 4, (5851u << 16) | 2207u);
+    assert(!sx7a_scan_program(&m, &proc, &panel));
+    static const struct {
+        unsigned lines, columns, select;
+        bool valid;
     } limits[] = {
-        {PROC_A + 8, 2200, 1080, 12600, 16},
-        {PANEL_TIMING, 2208, 1080, 2900, 16},
-        {PANEL_TIMING, 4400, 2160, 5800, 0},
+        {1080, 2208, 16, true}, {2900, 2208, 16, true}, {1079, 2208, 16, false}, {2901, 2208, 16, false},
+        {2160, 4400, 0, true}, {5800, 4400, 0, true}, {2159, 4400, 0, false}, {5801, 4400, 0, false},
+        {1401, 2200, 16, false}, {1401, 4400, 16, false}, {2802, 2208, 0, false},
     };
     for (unsigned i = 0; i < sizeof(limits) / sizeof(*limits); ++i) {
-        uint64_t proc, panel;
-        SX7Input in;
-        uint32_t old = sx7_get(cells, limits[i].reg, 4);
+        set_totals(5852, limits[i].lines, limits[i].columns);
         pll[1] = limits[i].select;
-        for (unsigned j = 0; j < 4; ++j) {
-            unsigned total = (const unsigned[]){limits[i].low, limits[i].high,
-                                                limits[i].low - 1, limits[i].high + 1}[j];
-            sx7_put(cells, limits[i].reg, 4, ((total - 1) << 16) | (limits[i].columns - 1));
-            assert(sx7a_scan_program(&m, &in, &proc, &panel) == (j < 2));
-        }
-        sx7_put(cells, limits[i].reg, 4, old);
-        pll[1] = 16;
+        assert(sx7a_scan_program(&m, &proc, &panel) && proc == UINT64_C(1274565600000));
+        assert((panel != SX7A_SCAN_60) == limits[i].valid);
     }
 }
 
-/* The tested progressive PC, SD and 720p paths feed the same clocks as
- * 1080p. VIC 1 at 25.175 MHz falls just short of 2275 upstream lines,
- * while VIC 2 at 27 MHz reaches that count. Both round to 59.94 Hz.
- * 100 and 120 Hz double the panel's pixel clock, and 2160p has a raster
- * of its own. A raster with the clock of the other one is not a mode. */
+/* The tested progressive PC, SD, 1080p and 720p paths feed the same clocks.
+ * 100 and 120 Hz double the panel's pixel clock, and 2160p has a raster of
+ * its own. A raster with the clock of the other one is not a mode. */
 static void check_progressive_rates(void)
 {
     static const struct {
         uint32_t word, rows, lines, input_count, panel_count, output;
     } inputs[] = {
-        {0x8001, 2275, 1122, 2274, 1122, 0}, {0x8101, 2273, 1121, 2272, 1121, 0},
-        {0x8089, 2261, 1115, 2260, 1115, 0}, {0x8090, 2273, 1121, 2272, 1121, 0},
-        {0x8002, 2275, 1122, 2275, 1122, 0}, {0x8102, 2273, 1121, 2272, 1121, 0},
-        {0x8003, 2275, 1122, 2275, 1122, 0}, {0x8103, 2273, 1121, 2272, 1121, 0},
-        {0x8011, 2727, 1345, 2727, 1344, 0}, {0x8012, 2727, 1345, 2727, 1344, 0},
-        {0x8004, 2273, 1121, 2272, 1121, 0}, {0x8104, 2275, 1122, 2275, 1122, 0},
-        {0x8013, 2727, 1345, 2727, 1344, 0},
-        {0x803f, 1136, 1121, 1136, 1120, 1}, {0x813f, 1137, 1122, 1137, 1121, 1},
-        {0x8040, 1364, 1345, 1363, 1345, 1}, {0x80f0, 1364, 1345, 1363, 1345, 1},
-        {0x80f1, 1136, 1121, 1136, 1120, 1},
-        {0x8061, 2273, 2250, 2272, 2250, 2}, {0x8161, 2275, 2252, 2275, 2252, 2},
-        {0x8060, 2727, 2700, 2727, 2699, 2}, {0x8066, 2273, 2250, 2272, 2250, 2},
+        {0x8001, 2344, 1122, 2343, 1122, 0}, {0x8101, 2341, 1121, 2340, 1120, 0},
+        {0x8089, 2329, 1115, 2328, 1115, 0}, {0x8090, 2341, 1121, 2340, 1120, 0},
+        {0x8002, 2344, 1122, 2343, 1122, 0}, {0x8102, 2341, 1121, 2340, 1120, 0},
+        {0x8003, 2344, 1122, 2343, 1122, 0}, {0x8103, 2341, 1121, 2340, 1120, 0},
+        {0x8011, 2809, 1345, 2809, 1345, 0}, {0x8012, 2809, 1345, 2809, 1345, 0},
+        {0x8004, 2341, 1121, 2340, 1120, 0}, {0x8104, 2344, 1122, 2343, 1122, 0},
+        {0x8010, 2341, 1121, 2340, 1120, 0}, {0x8110, 2344, 1122, 2343, 1122, 0},
+        {0x801f, 2809, 1345, 2809, 1345, 0}, {0x8013, 2809, 1345, 2809, 1345, 0},
+        {0x803f, 1171, 1121, 1170, 1121, 1}, {0x813f, 1172, 1122, 1171, 1122, 1},
+        {0x8040, 1405, 1345, 1404, 1345, 1}, {0x80f0, 1405, 1345, 1404, 1345, 1},
+        {0x80f1, 1171, 1121, 1170, 1121, 1},
+        {0x8061, 2341, 2250, 2340, 2250, 2}, {0x8161, 2344, 2252, 2343, 2252, 2},
+        {0x8060, 2809, 2700, 2809, 2699, 2}, {0x8066, 2341, 2250, 2340, 2250, 2},
     };
+    /* The clocks in units of 500 kHz, so that they are whole numbers. */
     static const struct {
-        unsigned columns, select, units;
-    } outputs[] = {{2208, 16, 2000}, {2208, 8, 1000}, {4400, 0, 500}};
+        unsigned columns, select, clock;
+    } outputs[] = {{2208, 16, 297}, {2208, 8, 594}, {4400, 0, 1188}};
     memset(cells, 0, sizeof(cells));
     memset(video, 0, sizeof(video));
     active = 1;
     pll[0] = 98;
-    sx7_put(video, SX7A_FRC_SOURCE, 4, 5);
     sx7_put(cells, PROC_A + 4, 4, 1);
     for (unsigned i = 0; i < sizeof(inputs) / sizeof(*inputs); ++i) {
         SX7Media m = { .registers = cells, .video = video };
         m.capture.rx.stable = inputs[i].word;
         assert(sx7a_edge(&m.capture.rx, 0));
-        unsigned rows = inputs[i].rows, lines = inputs[i].lines, output = inputs[i].output;
-        unsigned columns = outputs[output].columns, units = outputs[output].units;
-        sx7_put(cells, PROC_A + 8, 4, ((rows - 1) << 16) | 2199);
-        sx7_put(cells, PANEL_TIMING, 4, ((lines - 1) << 16) | (columns - 1));
+        unsigned rows = inputs[i].rows, output = inputs[i].output;
+        unsigned columns = outputs[output].columns, clock = outputs[output].clock;
+        int64_t pixels = (int64_t)inputs[i].lines * columns;
+        set_totals(rows, inputs[i].lines, columns);
         for (unsigned select = 0; select < 32; select += 8) {
-            uint64_t proc, panel;
-            SX7Input in;
-            bool paired = output == 2 ? select == 0 : select != 0;
             pll[1] = select;
-            assert(sx7a_scan_program(&m, &in, &proc, &panel) == paired);
+            assert((sx7a_panel_line(&m) != 0) == (output == 2 ? select == 0 : select != 0));
         }
         pll[1] = outputs[output].select;
         assert(panel_frame(&m, 0) == (PANEL_EDGE | PROC_EDGE));
-        assert(sx7_get(cells, PROC_A + 0x70, 4) == inputs[i].input_count);
-        assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == inputs[i].panel_count);
-        assert(m.processor.next == (rows * 2200LL * 10 + 2) / 3);
-        assert(m.panel.next == ((int64_t)lines * columns * units + 296) / 297);
-        assert(published() == (uint64_t)lines * columns * units);
+        assert(counted(inputs[i].input_count, inputs[i].panel_count));
+        assert(m.processor.next == (rows * 2200LL * 1000 + 308) / 309);
+        assert(m.panel.next == (pixels * 2000 + clock - 1) / clock);
+        assert(published() == (uint64_t)pixels * sx7a_pixel_units(outputs[output].select >> 3));
     }
 }
 
 /* The firmware sets up decoded film like film over HDMI, with two panel
- * frames for each picture. The processor starts on a field, and both line
- * counts describe the decoder's raster, whatever a cable carries. */
+ * frames for each picture. Both line counts describe the decoder's raster,
+ * whatever a cable carries. */
 static void check_decoder_film(void)
 {
     memset(cells, 0, sizeof(cells));
     memset(video, 0, sizeof(video));
     memset(scanout, 0, sizeof(scanout));
     SX7Media m = { .registers = cells, .video = video };
-    SX7Input in;
-    uint64_t proc, panel;
     active = 1;
     pll[0] = 98;
     pll[1] = 16;
@@ -503,77 +429,49 @@ static void check_decoder_film(void)
     sx7_put(cells, SX7A_CAP_ROUTE, 4, 0x12110012);
     sx7_put(cells, SX7A_CAP_ENABLE, 4, 0x18380);
     sx7_put(cells, PROC_A + 4, 4, 1);
-    sx7_put(cells, PROC_A + 8, 4, (5681u << 16) | 2199u);
     sx7_put(cells, PROC_A + PROC_ENABLE, 4, 0x900);
-    sx7_put(cells, PANEL_TIMING, 4, (1400u << 16) | 2207u);
-    sx7_put(cells, PANEL_RASTER + 0x14, 4, 1u << 16);
+    set_totals(5852, 1401, 2208);
     /* A 60 Hz computer stays locked behind the film. */
     SX7Receiver *rx = &m.capture.rx;
     *rx = (SX7Receiver){ .stable = 0x8010, .next = 100 };
     assert(sx7a_edge(rx, 100));
 
-    /* The panel takes its rate at once. The first picture is still due. */
+    /* The picture's time stamp does not move processor A's frames. */
     sx7a_feed_post(&m, 2000);
-    assert(panel_frame(&m, 2000) == PANEL_EDGE);
-    assert(m.feed.next == 41668666 && m.processor.next == m.feed.next);
-    assert(m.panel.period == 6186816000ULL && published() == m.panel.period);
-    assert(!sx7_get(cells, PROC_A + 0x70, 4));
+    assert(panel_frame(&m, 2000) == (PANEL_EDGE | PROC_EDGE));
+    assert(rates(24001, 48005) && counted(5852, 2802));
+    assert(m.feed.next == 41668666 && m.processor.next == 41664725);
+    assert(panel_frame(&m, 41664725) & PROC_EDGE);
     assert(sx7a_feed_post(&m, m.feed.next));
-    assert(panel_frame(&m, m.feed.last) == (PANEL_EDGE | PROC_EDGE));
     assert(sx7_get(cells, PROC_A + 0x64, 4) == sx7a_video_stamp(41668666));
-    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(41668666));
-    assert(sx7_get(cells, PROC_A + 0x70, 4) == 5681);
-    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 2802);
-    assert(rates(23999, 48005));
-    assert(m.processor.next == 41668666 + 41668000);
+    assert(sx7_get(cells, PROC_A + 0x68, 4) == sx7a_video_stamp(41664725));
 
-    /* 2178 x 1129 pixels at 148.5 MHz last exactly 2,258 processor lines.
+    /* 2178 x 1100 pixels at 148.5 MHz last exactly 2,266 processor lines.
      * Counting from the field time in whole ns would lose the last one. */
     raster(MPD_COLUMNS, 2178);
-    raster(MPD_ROWS, 1129);
+    raster(MPD_ROWS, 1100);
     raster(MPD_SHIFT, 0);
     assert(panel_frame(&m, m.processor.next) & PROC_EDGE);
-    assert(sx7_get(cells, PROC_A + 0x70, 4) == 2258);
+    assert(counted(2266, 2802));
 
-    /* The 2160p output on the Home screen has half as long lines. Neither
-     * raster runs from the other's pixel clock. */
-    sx7_put(cells, PANEL_TIMING, 4, (2811u << 16) | 4399u);
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    pll[1] = 0;
-    assert(sx7a_scan_program(&m, &in, &proc, &panel) && panel == 6186400000ULL);
+    /* The 2160p output on the Home screen has half as long lines. Until its
+     * clock is selected the panel has no raster to count with. */
+    set_totals(5852, 2812, 4400);
     assert(panel_frame(&m, m.processor.next) & PROC_EDGE);
-    assert(sx7_get(cells, PANEL_RASTER + 0x70, 4) == 5625);
-    assert(rates(23999, 48009) && published() == panel);
-    pll[1] = 16;
-    sx7_put(cells, PANEL_TIMING, 4, (1400u << 16) | 2207u);
+    assert(counted(2266, 0) && published() == SX7A_SCAN_60);
+    pll[1] = 0;
+    assert(panel_frame(&m, m.processor.next) & PROC_EDGE);
+    assert(counted(2266, 5624) && rates(24001, 48009));
+    assert(published() == UINT64_C(637199200000));
 
-    /* Interlaced video, the HDMI 5 converter, a stopped decoder. */
-    assert(sx7a_scan_program(&m, &in, &proc, &panel));
-    raster(MPD_INTERLACED, 1);
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    assert(panel_frame(&m, m.panel.next) == PANEL_EDGE);
-    assert(!m.processor.period && published() == SX7A_SCAN_60);
-    assert(!sx7_get(cells, PROC_A + 0x70, 4) && !sx7_get(cells, PANEL_RASTER + 0x70, 4));
-    raster(MPD_INTERLACED, 0);
-    sx7_put(video, SX7A_FRC_SOURCE, 4, 6);
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-    sx7_put(video, SX7A_FRC_SOURCE, 4, 5);
-    assert(sx7a_scan_program(&m, &in, &proc, &panel) && in.hz == 148500000);
+    /* A stopped decoder has nothing to count. Without its fields the locked
+     * computer is the input again. */
     raster(MPD_START, 0);
-    assert(!sx7a_scan_program(&m, &in, &proc, &panel));
-
-    /* Without its fields the locked computer is the input again. */
+    assert(panel_frame(&m, m.processor.next) & PROC_EDGE);
+    assert(counted(0, 5624));
     sx7a_feed_post(&m, m.feed.next);
-    assert(!m.feed.next && sx7a_scan_program(&m, &in, &proc, &panel));
-    assert(in.last == rx->last && in.next == rx->next && in.pixels == 2200 * 1125);
-
-    /* A decoder that starts before the panel's first frame has no field
-     * in the past to start from. */
-    raster(MPD_START, MPD_RUN);
-    SX7Media fresh = { .registers = cells, .video = video };
-    sx7a_feed_post(&fresh, 0);
-    assert(panel_frame(&fresh, 0) == PANEL_EDGE);
-    assert(fresh.processor.next == 16558666 && fresh.feed.next == 16558666);
+    assert(!m.feed.next && panel_frame(&m, m.processor.next) & PROC_EDGE);
+    assert(counted(2340, 5624) && rates(24001, 48009));
 }
 
 int main(void)

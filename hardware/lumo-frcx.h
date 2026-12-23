@@ -6,10 +6,14 @@
  * stream from 0.
  *
  * This protocol endpoint runs no FRCX firmware
- * and drives no panel, interrupt line, SPI port or reset line,
+ * and drives no panel, SPI port or reset line,
  * and it reports its own boot as finished from the first transfer. It
  * answers the echo, boot status, activity counter, HDMI 5 voltage and
- * events, programmable EDID, input timing and parameter queries. The
+ * events, programmable EDID, input timing and parameter queries. It
+ * announces the events in the host's mask on an input pin of the SX7
+ * (lumo-i2c.h passes the pulse to lumo-gpio.h). Of the events that the
+ * stock library knows, it has HDMI 5 power and signal changes, not the
+ * latency, blue screen and panel link ones. The
  * unprotected source monitor follows the video source and screen cover.
  * Other replies are zero-filled at the requested size
  * or empty when the host expects none.
@@ -69,7 +73,9 @@
 #define FRCX_HDMI5_VOLTAGE 0x053fu
 #define FRCX_SET_EDID 0x0514u
 #define FRCX_GET_EDID 0x0515u
+#define FRCX_CALLBACK_MASK 0x0125u
 #define FRCX_CALLBACKS 0x0126u
+#define FRCX_PIN 0u /* SX7 input that carries the event pulse */
 #define FRCX_SIGNAL 1u
 #define FRCX_HOTPLUG 5u
 
@@ -118,6 +124,8 @@ typedef struct {
     uint64_t picture;
     bool cable_seen, cable_power, hdmi_on, screen_off;
     uint8_t tags[6], values[6], pending;
+    uint8_t announced; /* the host's mask, one bit per event tag */
+    bool interrupt;
     uint32_t delivered, sampled;
     uint32_t hdmi_status;
     unsigned status_left, timing_left;
@@ -130,13 +138,16 @@ typedef struct {
 /* The ARM display library samples the HDMI 5 power byte at startup.
  * Its 32-byte event reader walks six tags and the corresponding
  * little-endian words from the end towards the beginning. Keep the
- * most recent six edges so the final level always survives a burst. */
+ * most recent six edges so the final level always survives a burst.
+ * An event in the host's mask also asks for a pulse on the pin. Before
+ * the first mask, or outside it, the host only finds it when it asks. */
 static void frcx_event(SX7Frcx *f, uint8_t tag, uint8_t value)
 {
     memmove(f->tags + 1, f->tags, sizeof(f->tags) - 1);
     memmove(f->values + 1, f->values, sizeof(f->values) - 1);
     f->tags[0] = tag;
     f->values[0] = value;
+    f->interrupt |= (f->announced >> tag) & 1;
     if (f->pending < sizeof(f->tags)) {
         f->pending++;
     }
@@ -455,6 +466,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         sx7a_edid(&f->caps, f->edid + 4);
     } else if (command == FRCX_GET_EDID) {
         memcpy(data, f->edid, sizeof(f->edid));
+    } else if (command == FRCX_CALLBACK_MASK && size == 4) {
+        f->announced = parameters[0]; /* low byte of a little-endian word */
     } else if (command == FRCX_CALLBACKS) {
         for (unsigned i = 0; i < f->pending; ++i) {
             data[i] = f->tags[i];

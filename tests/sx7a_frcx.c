@@ -46,6 +46,14 @@ static void qemu_set_irq(unsigned index, bool asserted)
     lines[index] = asserted;
 }
 
+/* No host here sets the converter's event mask (tests/sx7a_gpio.c does). */
+static void gpio_pulse(SX7 *s, unsigned pin)
+{
+    (void)s;
+    (void)pin;
+    assert(!"Unexpected event pulse");
+}
+
 #include "../hardware/lumo-i2c.h"
 _Static_assert(SX7A_FRC_CAPS + sizeof(SX7DdcReport) == SX7A_RX_STEREO(0), "HDMI 5 EDID boundary");
 _Static_assert(LIGHT_DETACHED + 4 <= TAS_CONTROL && TAS_CONTROL + 4 <= TAS_CONFIG &&

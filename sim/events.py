@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Summarize observable board changes without recording the guest console or IR keys."""
 
-from . import sx7_controller, sx7a_cables as cables, sx7b_display as planes
+from . import optical, sx7_controller, sx7a_cables as cables, sx7b_display as planes
 
 
 def timestamp(board):
@@ -119,9 +119,15 @@ class Changes:
             if counts := amp.get("transfers"):
                 observe("amp_error", bool(counts.rejected), "Amplifier transfer rejected")
         wire = sockets["cables"]
+        socket = cables.SOCKETS[cables.OPTICAL].name
         for name, plug in cables.passive_plugs(wire):
-            message = f'{name} · {plug or "Disconnected"} · cable state only'
+            message = f'{name} · {plug or "Disconnected"}'
+            if board.driver or name != socket:
+                message += " · cable state only"
             observe(("socket", name), plug, message, message)
+            if name == socket and plug and not board.driver:
+                sent = optical.signal(data.get("optical"))
+                observe("optical", sent, f"{name} · {sent}", f"{name} · No signal")
         for path in ("receiver", "converter"):
             if (report := wire.get(path)) and report.get("sampled"):
                 port = report["port"]

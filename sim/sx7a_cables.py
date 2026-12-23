@@ -59,6 +59,7 @@ SOCKETS = (*HDMI,
            Socket("Audio in · L/R", ("Stereo RCA cable",), (1 << 7,)),
            Socket("Audio out · L/R", ("Line input",), (1 << 8,)),
            Socket("Optical out", ("Optical receiver",), (1 << 9,)))
+OPTICAL = len(SOCKETS) - 1
 CHOICES = {b"A" + bytes([port, device]): (port, device)
            for port, socket in enumerate(SOCKETS) for device in range(len(socket.devices) + 1)}
 CHOICES.update({struct.pack("<cBH", b"V", port, word): (port, word)

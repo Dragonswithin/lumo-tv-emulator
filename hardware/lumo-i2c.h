@@ -6,7 +6,8 @@
  * retimer (lumo-retimer.h) and an optional ambient light sensor
  * (lumo-light.h) on the same master. Each device decides whether a command
  * is acknowledged. No host bus is exposed. Unattached addresses receive a
- * NACK.
+ * NACK. The converter's event pulse leaves the bus: i2c_tick() hands it to
+ * gpio_pulse() (lumo-gpio.h), which the including file supplies.
  *
  * Ports are numbered by register block from 0xf502b000. The stock driver
  * registers them in another order: ports 0 to 3 are its i2c-3, i2c-0,
@@ -101,6 +102,10 @@ static void i2c_tick(SX7 *s, int64_t now)
     frcx_status_input(&s->frcx, sx7_get(s->video, SX7A_AUDIO_MODE(4), 4), edge);
     if (sx7_get(s->video, SX7A_HDMI5_STATUS, 4) != s->frcx.hdmi_status) {
         sx7_put(s->video, SX7A_HDMI5_STATUS, 4, s->frcx.hdmi_status);
+    }
+    if (s->frcx.interrupt) {
+        s->frcx.interrupt = false;
+        gpio_pulse(s, FRCX_PIN);
     }
     sx7a_video_tick(&s->frcx, s->video, s->registers);
 #endif

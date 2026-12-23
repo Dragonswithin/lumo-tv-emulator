@@ -33,7 +33,7 @@ KEY_MASK = KEY_POWER | KEY_INPUT | KEY_VOLUME_UP | KEY_VOLUME_DOWN
 POWER = struct.Struct("=II")
 POWER_EVENTS = TRAILER + 16
 CLOCK_TICKS = (POWER_EVENTS + POWER.size + 7) & ~7
-CLOCK_HZ = 138_240_000  # SX7A controller rate in hardware/lumo-clock.h
+CLOCK_HZ = 144_000_000  # SX7A controller rate in hardware/lumo-clock.h
 WATCHDOG_REQUESTS = CLOCK_TICKS + 8
 # Four 32-bit words (watchdog count, IR pair and HDMI), then four DDC reports.
 HOLD_CLOCK = WATCHDOG_REQUESTS + 16 + 4 * 64

@@ -14,7 +14,7 @@ import shutil
 import tempfile
 import time
 
-from . import board_counters, board_monitor, decoder, firmware, light, media, network, process, profile, qmp
+from . import board_counters, board_monitor, decoder, firmware, light, media, network, optical, process, profile, qmp
 from . import sx7_controller as controller, usb
 from . import sx7a_mixer, sx7a_timing as timing
 from .board import Board
@@ -374,7 +374,9 @@ class Machine(Board):
         data["standby"] = self.standby
         data["graphics"] = graphics_activity(self.video)
         data["timing"] = timing.read(self.video, self.bus)
+        data["arm_interrupts"] = board_counters.arm_interrupts(self.video)
         data["media"] = board_counters.media_activity(self.video)
+        data["optical"] = optical.read(self.video)
         data["panel"] = board_counters.panel_activity(self.video, self.link)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)
         data["gate_activity"] = sx7a_mixer.gate_activity(self.video)

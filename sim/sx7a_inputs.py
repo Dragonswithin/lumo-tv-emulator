@@ -4,7 +4,9 @@
 `Inputs` changes cables, test sources, USB drives and the light level of
 one running board, and shows what sim/board_monitor.py makes of its
 readings. sim/desktop.py owns the panel and calls `update_state` with a
-fresh `Machine.observe()`, so nothing here reads the board on its own.
+fresh `Machine.observe()`, so nothing here reads the board on its own. For
+the optical socket it shows the line of sim/optical.py and holds the button
+that records, which the window stops with the board like the stereo test.
 `connect_port`, `connect_usb` and `readings` also serve an assistant's
 commands (sim/command_changes.py and sim/command_reads.py).
 `EventHistory` keeps the last 64 changes that sim/events.py reports. All
@@ -12,10 +14,10 @@ of it belongs to the Qt thread.
 """
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QPlainTextEdit, QScrollArea, QSizePolicy, QSlider,
+from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QPlainTextEdit, QScrollArea, QSizePolicy, QSlider,
                                QStackedWidget, QWidget)
 
-from . import board_monitor, events, light, sx7a_cables as cables
+from . import board_monitor, events, light, optical, sx7a_cables as cables
 from .stereo import StereoTest
 from .sx7a_devices import Checks, Source
 from .sx7a_widgets import Choice, button, frame, label, layout, restyle, speed_label
@@ -105,6 +107,9 @@ class Inputs(QFrame):
         self.info = label("", "muted")
         self.info.setWordWrap(True)
         box.addWidget(self.info)
+        self.recorder = button("", "loud")
+        self.recording = optical.Recording(self.recorder, self.record, self.recording_file)
+        box.addWidget(self.recorder)
         self.usb_controls = []
         if not board.driver:
             box.addWidget(label("USB  ·  READ ONLY", "category"))
@@ -242,9 +247,14 @@ class Inputs(QFrame):
         self.info.setVisible(not show)
         self.sources.setVisible(pattern)
         self.route.setVisible(i < 5)
+        self.recorder.setVisible(self.receiving())
         restyle(self.plug, "connected", bool(self.plug.currentData()))
-        if i >= 5:
-            self.info.setText("Cable state only. Analog and optical waveforms are still unimplemented.")
+        if self.receiving():
+            self.info.setText(optical.summary(self.observations and self.observations["optical"]))
+        elif i == cables.OPTICAL and not self.board.driver:
+            self.info.setText("Connect the receiver to see what the TV sends.")
+        elif i >= 5:
+            self.info.setText("Cable state only. No signal passes through it.")
         elif self.plug.currentData() == 1:
             self.info.setText("5 V presence only. Select Test pattern for a video signal.")
         elif pattern:
@@ -252,6 +262,15 @@ class Inputs(QFrame):
                               "SDR chart with an optional test tone. Select the input to view it.")
         else:
             self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
+
+    def receiving(self):
+        """Whether the shown port is the optical socket with a receiver. The bench has no sound processors."""
+        i = self.port.currentIndex()
+        return i == cables.OPTICAL and not self.board.driver and bool(self.board.cables.devices[i])
+
+    def recording_file(self):
+        return QFileDialog.getSaveFileName(self, "Record the optical output", "optical-out.wav",
+                                           "WAV sound (*.wav)", options=QFileDialog.DontResolveSymlinks)[0]
 
     def change_plug(self):
         self.plug_in(self.port.currentIndex(), self.plug.currentData())
@@ -310,6 +329,9 @@ class Inputs(QFrame):
             note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
         self.readout.setText(note)
         self.observations = data
+        self.recording.poll(self.board, data)
+        if self.receiving():
+            self.info.setText(optical.summary(data["optical"]))
         self.show_probes()
         if changes := self.changes.sample(self.board, data):
             self.record(*changes)
