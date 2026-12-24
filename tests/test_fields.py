@@ -4,7 +4,8 @@
 Broadcasts use them, but FFmpeg's encoders cannot make any. So this file
 writes a small H.264 stream itself, with every macroblock stored as plain
 samples. The two fields of a frame have levels of their own. The decoder has
-to report them as one picture and to interleave their lines.
+to report them as one picture and to interleave their lines. On an interlaced
+scan it shows each field as a picture of its own.
 
 `test_decoder.Firmware` plays the firmware's part and needs the same tools.
 """
@@ -14,7 +15,7 @@ import shutil
 import unittest
 
 from sim import decoder
-from tests.test_decoder import HEIGHT, INTRA, RELEASE, WIDTH, Firmware
+from tests.test_decoder import HEIGHT, INTRA, PITCH, RELEASE, WIDTH, Firmware
 
 ROWS = HEIGHT + 31 & ~31  # a field has whole macroblocks too
 
@@ -124,6 +125,21 @@ class Fields(unittest.TestCase):
         self.assertEqual(fw.input()[1] - start, len(frames(1)))
         self.assertEqual(fw.get(0x1350, 16)[10], ROWS)
         self.check(*range(6))
+
+    def test_each_field_is_shown_as_a_picture(self):
+        """Without earlier fields the lines of the other field are rebuilt from this one."""
+        fw = self.fw
+        fw.feed(frames(3))
+        fw.open(1, end=True, rows=ROWS)
+        while len(fw.shown) < 2:
+            fw.picture()
+        luma = fw.shown[1][1]
+        for field, bottom in ((1, 0), (2, 1)):
+            _, width, height, pixels = fw.scan(luma + bottom * PITCH, field=(field, 0, 0, 0))
+            self.assertEqual((width, height), (WIDTH, HEIGHT))
+            self.assertEqual(pixels[:4] * (WIDTH * HEIGHT), pixels)
+            green = 1192 * (level(1, bottom) - 16) + 512 + 401 * 28 - 832 * 22
+            self.assertEqual(pixels[1], green >> 10)
 
     def test_lone_field_goes_with_the_next_picture(self):
         """Its frame has no store of its own and is not shown."""

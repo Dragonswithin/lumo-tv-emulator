@@ -38,16 +38,25 @@
 #define AVD_IRQ      19u
 
 /* Word indexes at AVD_PAGE in the 1 MiB sx7video file. The core writes
- * EPOCH, BASE, COMMANDS and the four SCAN words: the frame that the
- * scan-out engine (hardware/lumo-mpegdisp.h) reads for the main picture.
- * SCAN is odd during an update. The engine writes READY and EVENTS. The
- * HEVC and VP9 decoders have the words from 12 on (hardware/lumo-vdsp.h,
- * hardware/lumo-g2.h). */
+ * EPOCH, BASE, COMMANDS and the SCAN words: the frame that the scan-out
+ * engine (hardware/lumo-mpegdisp.h) reads for the main picture, the field of
+ * it, and the three fields shown before. SCAN is odd during an update. The
+ * engine writes READY and EVENTS. The HEVC and VP9 decoders have words 12
+ * to 16 (hardware/lumo-vdsp.h, hardware/lumo-g2.h). */
 #define AVD_PAGE 0x8000u
 #define AVD_V1   0x31445641u
 enum {
     AVD_READY, AVD_EPOCH, AVD_BASE, AVD_COMMANDS, AVD_EVENTS,
     AVD_SCAN = 8, AVD_SCAN_LUMA, AVD_SCAN_CHROMA, AVD_SCAN_BLANK,
+    AVD_SCAN_FIELD = 17, AVD_SCAN_PAST, AVD_WORDS = AVD_SCAN_PAST + 3,
+};
+enum { AVD_FRAME, AVD_FIELD_TOP, AVD_FIELD_BOTTOM }; /* AVD_SCAN_FIELD */
+
+struct avd_scan {
+    uint32_t luma, chroma;
+    bool blank;
+    uint32_t field;   /* AVD_FRAME for a progressive scan */
+    uint32_t past[3]; /* luma of the fields shown one, two and three fields ago */
 };
 
 typedef struct {
@@ -68,17 +77,23 @@ static inline bool avd_pending(const SX7Avd *d)
     return d->words && __atomic_load_n(d->words + AVD_EVENTS, __ATOMIC_ACQUIRE) != d->seen;
 }
 
-/* Tell the decoder process which frame is on screen, only when it changes. */
-static inline void avd_scan(SX7Avd *d, uint32_t luma, uint32_t chroma, bool blank)
+/* Tell the decoder process which frame is on screen, and which field of an
+ * interlaced one, only when that changes. */
+static inline void avd_scan(SX7Avd *d, struct avd_scan s)
 {
     uint32_t *w = d->words;
-    if (!w || (w[AVD_SCAN_LUMA] == luma && w[AVD_SCAN_CHROMA] == chroma && w[AVD_SCAN_BLANK] == blank)) {
+    if (!w || (w[AVD_SCAN_LUMA] == s.luma && w[AVD_SCAN_CHROMA] == s.chroma && w[AVD_SCAN_BLANK] == s.blank &&
+               w[AVD_SCAN_FIELD] == s.field)) {
         return;
     }
     __atomic_add_fetch(w + AVD_SCAN, 1, __ATOMIC_SEQ_CST);
-    w[AVD_SCAN_LUMA] = luma;
-    w[AVD_SCAN_CHROMA] = chroma;
-    w[AVD_SCAN_BLANK] = blank;
+    w[AVD_SCAN_LUMA] = s.luma;
+    w[AVD_SCAN_CHROMA] = s.chroma;
+    w[AVD_SCAN_BLANK] = s.blank;
+    w[AVD_SCAN_FIELD] = s.field;
+    for (unsigned i = 0; i < 3; i++) {
+        w[AVD_SCAN_PAST + i] = s.past[i];
+    }
     __atomic_add_fetch(w + AVD_SCAN, 1, __ATOMIC_SEQ_CST);
     avd_wake(d->words);
 }

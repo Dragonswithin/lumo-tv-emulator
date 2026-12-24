@@ -41,6 +41,7 @@
  * (hardware/avd-pes.h). The engine writes them to the frame's slot in the
  * user data buffer. Captions and other user data are not extracted. */
 #include "avd-codec.h"
+#include "avd-fields.h"
 #include "avd-frames.h"
 #include "avd-g2.h"
 #include "avd-guest.h"
@@ -629,24 +630,59 @@ static bool commands(void)
     return any;
 }
 
-/* Show the frame that the scan-out engine reads. Its address register
- * holds either an AV address or, for upper memory, the plain RAM offset.
- * The caller retries when the words were busy. */
+/* An address register of the scan-out engine holds either an AV address or,
+ * for upper memory, the plain RAM offset. */
+static bool scanned_frame(uint32_t address, struct picture_source *frame)
+{
+    const uint8_t *luma = address ? guest(address, 1) : NULL;
+    return luma && picture_find(luma, frame);
+}
+
+/* Show the frame that the scan-out engine reads, or one field of it. The
+ * caller retries when the words were busy. */
 static bool present(uint32_t sequence)
 {
+    static struct fields fields;
     uint32_t address = __atomic_load_n(page + AVD_SCAN_LUMA, __ATOMIC_RELAXED);
     uint32_t blank = __atomic_load_n(page + AVD_SCAN_BLANK, __ATOMIC_RELAXED);
+    uint32_t field = __atomic_load_n(page + AVD_SCAN_FIELD, __ATOMIC_RELAXED);
+    uint32_t past[3];
+    for (unsigned i = 0; i < 3; i++) {
+        past[i] = __atomic_load_n(page + AVD_SCAN_PAST + i, __ATOMIC_RELAXED);
+    }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if ((sequence & 1) || __atomic_load_n(page + AVD_SCAN, __ATOMIC_RELAXED) != sequence) {
         return false;
     }
-    const uint8_t *luma = address && !blank ? guest(address, 1) : NULL;
-    struct picture_source frame;
-    if (luma && picture_find(luma, &frame)) {
-        picture_show(picture, &frame);
-    } else if (picture[PICTURE_COLUMNS]) {
-        picture_show(picture, NULL);
+    struct picture_source frame, earlier[3];
+    if (blank || !scanned_frame(address, &frame)) {
+        fields = (struct fields){0};
+        if (picture[PICTURE_COLUMNS]) {
+            picture_show(picture, NULL, NULL);
+        }
+        return true;
     }
+    if (!field || !picture_fits(&frame)) {
+        fields = (struct fields){0};
+        picture_show(picture, &frame, NULL);
+        return true;
+    }
+    const struct picture_source *before = NULL;
+    fields.bottom = field == AVD_FIELD_BOTTOM;
+    for (unsigned i = 0; i < 3; i++) {
+        bool known = scanned_frame(past[i], &earlier[i]) && picture_alike(&earlier[i], &frame);
+        fields.past[i] = known ? &earlier[i] : NULL;
+        if (known && !before && earlier[i].luma != frame.luma) {
+            before = &earlier[i];
+        }
+    }
+    if (fields.shown != frame.luma) {
+        fields.shown = frame.luma;
+        fields_frame(&fields, &frame, before);
+    } else if (fields.whole) {
+        return true; /* the second field of a whole frame adds nothing */
+    }
+    picture_show(picture, &frame, &fields);
     return true;
 }
 
@@ -658,7 +694,7 @@ static void boot(uint32_t base)
         codec_close(&s->codec);
         *s = (struct stream){.data = data};
     }
-    picture_show(picture, NULL);
+    picture_show(picture, NULL, NULL);
     block = guest(base, 0x2000) ? base : 0;
     trace("avd: boot %08x\n", base);
     if (block) {

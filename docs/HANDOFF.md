@@ -49,7 +49,7 @@ to look.
 | 2D engine | `hardware/lumo-2d.h` | [Coverage table](HARDWARE.md#hardware-coverage) |
 | Processors | `hardware/lumo-{locks,wakeup}.h`, `hardware/sx7-{speed,tlbi,locks,asid,lookup}.patch` | [Locks and wake-ups](HARDWARE.md#locks-and-wake-ups-between-processors), [ARM engine](HARDWARE.md#arm-engine) |
 | Standby controller | `hardware/lumo-{c52,8052}.h`, `native/controller.cpp`, `sim/sx7_controller.py` | [Standby controller](HARDWARE.md#standby-controller) |
-| Video decoders | `hardware/avd-*.{h,c}` in a process of their own, `hardware/lumo-{avd,vdsp,g2,window}.h`, `sim/decoder.py` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
+| Video decoders | `hardware/avd-*.{h,c}` in a process of their own, `hardware/lumo-{avd,vdsp,g2,window}.h`, `sim/decoder.py` | [De-interlacer](HARDWARE.md#de-interlacer), [video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Late lines on HDMI 1 to 4 | `sim/sx7a_line_start.py` | [Green bars](HARDWARE.md#green-bars-without-game-low-latency) |
@@ -112,8 +112,7 @@ Four rules cost time to learn.
 4. **One late process of the web shell.** It starts after 26 to 33 s in the
    emulator and after 12.7 s [on a TV](STARTUP.md#speed-beside-a-tv). The
    reason is not known. The network may play a part.
-5. **Interlaced video** shows combing, because no de-interlacer is modeled.
-6. **Graphics gaps** that no stock screen has used so far are
+5. **Graphics gaps** that no stock screen has used so far are
    [listed](HARDWARE.md#general-pixel-programs-and-primitives) with the
    model. The board monitor's rejection counters show when one matters.
 
@@ -184,10 +183,10 @@ Run on December 23, 2026, with the engines that belong to these sources.
 | Check | Result |
 | --- | --- |
 | `make engines` for both boards | Pass |
-| `make check` | Pass, 373 tests and 54 model programs. The first run failed once: a test of the video decoder laid out new pointers without halting the old decoder first. The test now does |
+| `make check` | Pass, 374 tests and all model programs |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
-| `make check-stress` | Pass, one million rounds on each of the four ARM cores |
+| `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer, which leaves the ARM engine alone |
 | `git diff --check` and the links between documents | Clean |
 
 The stock image ran with them at normal speed:
@@ -195,7 +194,8 @@ The stock image ran with them at normal speed:
 - SmartCast Home with its pictures, about 90 seconds after the start.
 - A web clip of 60 seconds with sound to the end. After the last fix in the
   decoder, four jumps in it.
-- A video from USB with sound.
+- A video from USB with sound. After the de-interlacer, two 1080i clips: video
+  at 60 pictures per second and a film in 3:2 cadence at 42, as intended.
 - A CEC player on HDMI 2 that turned the TV off and woke it again.
 - The commands for assistants: state, keys and pictures over MCP, a saved
   picture and standby through `call`.

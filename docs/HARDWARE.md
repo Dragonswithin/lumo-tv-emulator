@@ -1238,12 +1238,13 @@ Hantro parts.
 | VP9 decoder: start, result, identity and interrupt 30 | [lumo-g2.h](../hardware/lumo-g2.h) in the AV core | The largest picture size is inferred |
 | VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
 | Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
-| Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. Field polarity is an assumption |
+| Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. The first polarity after a start is an assumption |
 | Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No delay lines or FIFO errors |
 | HDMI sound: format detection and capture stream 0 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) in the AV core | Always a 48 kHz test tone in 16-bit PCM. No compressed sound, which uses stream 1, and no analog inputs |
 | Speaker sound on the computer | [lumo-sound.h](../hardware/lumo-sound.h), read by [sound.py](../sim/sound.py) | Off until **Session > TV sound** is selected. Needs Qt Multimedia. Follows the stock volume but none of the TV's other sound processing. A slowed board plays slower and lower |
 | [Optical output](#optical-output) | [lumo-spdif.h](../hardware/lumo-spdif.h) in the AV core, read by [optical.py](../sim/optical.py) | Two of the socket's sources. Compressed sound is recorded, not decoded. No lip-sync delay |
-| Picture in the window | [avd-present.h](../hardware/avd-present.h), read by [decoder.py](../sim/decoder.py) and placed by [sx7a_window.py](../sim/sx7a_window.py) | Drawn in the guest's window under its graphics. No scaler filters, de-interlacer or picture settings |
+| Picture in the window | [avd-present.h](../hardware/avd-present.h), read by [decoder.py](../sim/decoder.py) and placed by [sx7a_window.py](../sim/sx7a_window.py) | Drawn in the guest's window under its graphics. No scaler filters or picture settings |
+| [De-interlacer](#de-interlacer) | [avd-fields.h](../hardware/avd-fields.h) in the decoder process | For decoded video. Filters and thresholds are choices of the model |
 | Capture events for decoded video | [lumo-feed.h](../hardware/lumo-feed.h) in the display core | Vertical timing only. The source selector values are inferred |
 | Fixed and movable memory windows of the media cores | [lumo-window.h](../hardware/lumo-window.h) | The movable window's reset value is inferred |
 
@@ -1345,6 +1346,31 @@ cover 8 to 192 kHz, repeated bursts, the error word and the read pointer
 the firmware uses as its audio clock. The
 [optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
 socket through both transmitters.
+
+#### De-interlacer
+
+A frame of interlaced video holds two fields on alternate lines, taken at
+different moments. The TV's display processor turns each field into a full
+picture, with motion detection and film detection in hardware. The model
+does the same in the decoder process ([avd-fields.h](../hardware/avd-fields.h)).
+
+At each field the stock firmware sets four addresses, the present field and
+the three before it. A 1080i stream in the stock USB player showed that they
+are fields: the bottom one has the address of the frame's second line. The
+polarity bit in the scan-out engine was set at the same time. The model
+compares these four fields:
+
+- **Still parts** keep the lines of both fields, at full sharpness.
+- **Moving parts** keep the lines of the present field and rebuild those
+  between them from the lines above and below.
+- **Film** has frames whose two fields fit together. After a few of them such
+  frames are shown whole. In a 3:2 cadence that takes about 20 frames. The
+  mixed frames of that cadence are treated as video.
+
+The TV's own filters and thresholds are not known. The model does not follow
+slanted edges, so these look rougher in motion than they may on a TV.
+Interlaced test sources on HDMI are not affected. They change their picture
+only once per pair of fields.
 
 #### HEVC decoder
 

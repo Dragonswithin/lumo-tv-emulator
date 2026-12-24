@@ -102,7 +102,7 @@ The stock photo, music and video lists open it.
 | --- | --- |
 | H.264 in MP4, HEVC 720p and 2160p 10-bit, VP9 720p and 2160p | Play to the end with sound in step, then the next file starts |
 | HEVC in a transport stream | Plays through the [transport processor](HARDWARE.md#video-decoding-and-scan-out) |
-| H.264 at 1080i in a transport stream | Plays. Moving edges show combing, because no de-interlacer is modeled |
+| H.264 at 1080i in a transport stream | Plays, one picture per field, through the [de-interlacer](HARDWARE.md#de-interlacer) |
 | Dolby Digital and Dolby Digital Plus sound | Plays on the speakers and leaves the [optical output](HARDWARE.md#optical-output) |
 | MP3 | Plays. A 440 Hz tone reached the [amplifier](HARDWARE.md#hdmi-sound) on both channels, without a gap in the 9.7 seconds recorded. Volume and mute act on it |
 | JPEG | Shows |

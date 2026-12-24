@@ -227,9 +227,16 @@ static bool media_playback(SX7Media *s, int64_t now)
     snd_volume(&s->audio.sound, s->avbank);
     aud_report(&s->audio, s->registers);
     if (field && s->playback.next[0] != field) {
-        avd_scan(&s->avd, sx7_get(s->registers, MPD_PORT + MPD_LUMA, 4),
-                 sx7_get(s->registers, MPD_PORT + MPD_CHROMA, 4),
-                 !s->playback.next[0] || sx7_get(s->registers, MPD_PORT + MPD_BLANK, 4));
+        avd_scan(&s->avd, (struct avd_scan){
+            .luma = sx7_get(s->registers, MPD_PORT + MPD_LUMA, 4),
+            .chroma = sx7_get(s->registers, MPD_PORT + MPD_CHROMA, 4),
+            .blank = !s->playback.next[0] || sx7_get(s->registers, MPD_PORT + MPD_BLANK, 4),
+            .field = !mpd_interlaced(s->registers, 0) ? AVD_FRAME :
+                     mpd_bottom(s->registers, 0) ? AVD_FIELD_BOTTOM : AVD_FIELD_TOP,
+            .past = {sx7_get(s->registers, MPD_PORT + MPD_LUMA + 4, 4),
+                     sx7_get(s->registers, MPD_PORT + MPD_LUMA + 8, 4),
+                     sx7_get(s->registers, MPD_PORT + MPD_LUMA + 12, 4)},
+        });
     }
     return raised;
 }

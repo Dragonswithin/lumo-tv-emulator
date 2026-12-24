@@ -16,11 +16,13 @@
  * by at most two meanwhile. A width of zero means nothing to show.
  *
  * Conversion assumes 8-bit limited range, BT.709 above 576 lines and
- * BT.601 below, with chroma repeated. The TV's own scaler, picture
- * settings and de-interlacer are not modeled. */
+ * BT.601 below, with chroma repeated. Interlaced video goes through
+ * hardware/avd-fields.h, one picture per field. The TV's own scaler and
+ * picture settings are not modeled. */
 #ifndef AVD_PRESENT_H
 #define AVD_PRESENT_H
 
+#include "avd-fields.h"
 #include "avd-frames.h"
 
 #define PICTURE_MIB    69u
@@ -49,15 +51,6 @@ static inline void picture_row(uint8_t *restrict out, const uint8_t *restrict lu
         out[4 * x + 3] = 255;
     }
 }
-
-/* A decoded frame in guest memory. Its planes have room for pitch * rows
- * bytes of luma and half as many of CbCr. */
-struct picture_source {
-    const uint8_t *luma, *chroma;
-    enum avd_samples form;
-    uint32_t pitch, rows;
-    unsigned width, height;
-};
 
 #define PICTURE_KEPT 256u
 static struct picture_source picture_kept[PICTURE_KEPT];
@@ -117,24 +110,38 @@ static inline bool picture_find(const uint8_t *at, struct picture_source *s)
     return false;
 }
 
-/* Publish a frame, or nothing at all for a NULL source. */
-static inline void picture_show(uint32_t *file, const struct picture_source *s)
+/* Whether the rows of a frame lie in its planes and fit the picture file. */
+static inline bool picture_fits(const struct picture_source *s)
 {
-    unsigned width = s ? s->width : 0, height = s ? s->height : 0;
+    return s->width && s->height && s->width <= PICTURE_WIDTH && s->height <= PICTURE_HEIGHT &&
+           s->height <= s->rows && s->width * (s->form == AVD_PACKED ? 5 : 4) / 4 <= s->pitch;
+}
+
+/* Whether a frame can be compared with another one line by line. */
+static inline bool picture_alike(const struct picture_source *a, const struct picture_source *b)
+{
+    return a->form == b->form && a->width == b->width && a->height == b->height && picture_fits(a);
+}
+
+/* Publish a frame, or nothing at all for a NULL source. fields is NULL
+ * unless the scan is interlaced. */
+static inline void picture_show(uint32_t *file, const struct picture_source *s, const struct fields *fields)
+{
+    unsigned width = s && picture_fits(s) ? s->width : 0, height = width ? s->height : 0;
     uint32_t sequence = __atomic_load_n(file + PICTURE_SEQUENCE, __ATOMIC_RELAXED) & ~1u;
     unsigned buffer = !file[PICTURE_BUFFER];
-    if (!width || !height || width > PICTURE_WIDTH || height > PICTURE_HEIGHT || height > s->rows ||
-        width * (s->form == AVD_PACKED ? 5 : 4) / 4 > s->pitch) {
-        width = height = 0;
-    }
     __atomic_store_n(file + PICTURE_SEQUENCE, sequence + 1, __ATOMIC_SEQ_CST);
     if (width) {
         uint8_t *out = (uint8_t *)file + PICTURE_OFFSET + buffer * (size_t)PICTURE_BYTES;
         uint8_t luma[PICTURE_WIDTH + 4], chroma[PICTURE_WIDTH + 4];
         for (unsigned y = 0; y < height; y++) {
-            avd_get_row(s->luma, s->form, s->pitch, y, luma, width);
-            if (!(y & 1)) {
-                avd_get_row(s->chroma, s->form, s->pitch, y / 2, chroma, width);
+            if (fields) {
+                fields_rows(fields, s, y, luma, chroma);
+            } else {
+                avd_get_row(s->luma, s->form, s->pitch, y, luma, width);
+                if (!(y & 1)) {
+                    avd_get_row(s->chroma, s->form, s->pitch, y / 2, chroma, width);
+                }
             }
             picture_row(out + (size_t)y * width * 4, luma, chroma, width, height > 576);
         }

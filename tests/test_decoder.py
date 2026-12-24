@@ -27,6 +27,7 @@ from sim import decoder, isolated, media, process, profile
 PAGE = 0x8000  # hardware/lumo-avd.h
 READY, EPOCH, BASE, COMMANDS, EVENTS = range(5)
 SCAN = 8  # sequence, luma, chroma, blank
+FIELD = 17  # field, luma of the three fields shown before
 BLOCK = 0x0DB00000
 INPUT, INPUT_SIZE = 0x10A00000, 1 << 20  # above 256 MiB, as the ARM driver places it
 DESCRIPTORS, WINDOW = 0x05093C74, 0x05080000  # in the register file, and the decoder's origin
@@ -198,10 +199,12 @@ class Firmware:
         self.put(0x08, write)
         self.bump(COMMANDS)
 
-    def scan(self, luma, blank=0):
+    def scan(self, luma, blank=0, field=(0, 0, 0, 0)):
         """Select the frame on screen as the scan-out engine does at a field."""
         before = self.screen.header()[0]
         self.bump(SCAN)
+        for index, value in enumerate(field, FIELD):
+            self.bump(index, value)
         self.bump(SCAN + 1, luma)
         self.bump(SCAN + 3, blank)
         self.bump(SCAN)

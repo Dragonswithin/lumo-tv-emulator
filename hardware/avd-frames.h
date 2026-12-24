@@ -33,6 +33,15 @@
 
 enum avd_samples { AVD_TILES, AVD_ROWS, AVD_PACKED };
 
+/* A decoded frame in guest memory. Its planes have room for pitch * rows
+ * bytes of luma and half as many of CbCr. */
+struct picture_source {
+    const uint8_t *luma, *chroma;
+    enum avd_samples form;
+    uint32_t pitch, rows;
+    unsigned width, height;
+};
+
 struct avd_layout {
     uint32_t pitch, rows;   /* bytes, aligned luma rows */
     uint32_t chroma, bytes; /* offset of CbCr, whole store with the record */

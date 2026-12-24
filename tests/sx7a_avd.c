@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Boot, start, doorbell and interrupt words of the three video decoders as
  * the AV core drives them. Also what the decoder process shares between
- * them: frame-store geometry, sample layouts and the list of finished
- * frames, and the stream decoder's table of frame stores. The process
+ * them: frame-store geometry, sample layouts, the de-interlacer and the list
+ * of finished frames, and the stream decoder's table of frame stores. The process
  * itself is covered by tests/test_decoder.py, tests/test_hevc.py and
  * tests/test_vp9.py. */
 #define _GNU_SOURCE
@@ -61,18 +61,30 @@ static void check_events(void)
 
 static void check_scan(void)
 {
-    uint32_t words[12] = {0};
+    uint32_t words[AVD_WORDS] = {0};
     SX7Avd d = {words, 0};
-    avd_scan(&d, 0, 0, false);
+    struct avd_scan s = {0};
+    avd_scan(&d, s);
     assert(!words[AVD_SCAN] && !words[AVD_COMMANDS]);
-    avd_scan(&d, 0x18000000, 0x18200000, false);
-    avd_scan(&d, 0x18000000, 0x18200000, false);
+    s = (struct avd_scan){.luma = 0x18000000, .chroma = 0x18200000};
+    avd_scan(&d, s);
+    avd_scan(&d, s);
     assert(words[AVD_SCAN] == 2 && words[AVD_COMMANDS] == 1);
     assert(words[AVD_SCAN_LUMA] == 0x18000000 && words[AVD_SCAN_CHROMA] == 0x18200000 && !words[AVD_SCAN_BLANK]);
-    avd_scan(&d, 0x18000000, 0x18200000, true);
+    s.blank = true;
+    avd_scan(&d, s);
     assert(words[AVD_SCAN] == 4 && words[AVD_COMMANDS] == 2 && words[AVD_SCAN_BLANK] == 1);
+    /* Every field counts, also when a frame keeps its address. */
+    for (unsigned i = 0; i < 4; i++) {
+        s = (struct avd_scan){.luma = 0x19000000, .field = i & 1 ? AVD_FIELD_BOTTOM : AVD_FIELD_TOP,
+                              .past = {0x18000780, 0x18000000, 0x17000780}};
+        avd_scan(&d, s);
+        avd_scan(&d, s);
+        assert(words[AVD_SCAN] == 6 + 2 * i && words[AVD_SCAN_FIELD] == s.field);
+    }
+    assert(words[AVD_SCAN_PAST] == 0x18000780 && words[AVD_WORDS - 1] == 0x17000780);
     SX7Avd none = {0};
-    avd_scan(&none, 1, 2, false);
+    avd_scan(&none, s);
 }
 
 /* The HEVC decoder has no mailbox. The firmware steps its control register
@@ -156,6 +168,59 @@ static void check_g2(void)
     SX7G2 none = {0};
     g2_reset(&none);
     assert(!g2_pending(&none) && !g2_write(&none, G2_STATE, G2_START));
+}
+
+/* Luma of a gray square on a pattern of stripes, at one moment. */
+static uint8_t scene(unsigned x, unsigned y, unsigned at)
+{
+    return x >= at && x < at + 24 && y >= 8 && y < 40 ? 200 : y & 4 ? 60 : 40;
+}
+
+/* Four frames whose fields were taken at moment + 0 and + step, eight
+ * columns apart from frame to frame. */
+static void film_scene(uint8_t *memory, struct picture_source *s, unsigned step)
+{
+    for (unsigned n = 0; n < 8; n++) {
+        s[n] = (struct picture_source){memory + n * 0x4000, memory + n * 0x4000 + 0x2000, AVD_ROWS, 128, 48, 128, 48};
+        for (unsigned y = 0; y < 48; y++) {
+            for (unsigned x = 0; x < 128; x++) {
+                memory[n * 0x4000 + y * 128 + x] = scene(x, y, 8 + 8 * n + (y & 1) * step);
+            }
+        }
+        memset(memory + n * 0x4000 + 0x2000, 128, 0x1000);
+    }
+}
+
+/* Video keeps still lines and rebuilds moving ones, film is shown whole. */
+static void check_fields(void)
+{
+    static uint8_t memory[8 * 0x4000], luma[128 + 4], chroma[128 + 4];
+    struct picture_source s[8];
+    for (unsigned film = 0; film < 2; film++) {
+        struct fields f = {0};
+        film_scene(memory, s, film ? 0 : 4);
+        for (unsigned n = 0; n < 8; n++) {
+            fields_frame(&f, &s[n], n ? &s[n - 1] : NULL);
+            assert(f.whole == (film && 2 * n >= FIELDS_LOCK));
+        }
+        for (unsigned bottom = 0; bottom < 2; bottom++) {
+            f.bottom = bottom;
+            for (unsigned i = 0; i < 3; i++) {
+                f.past[i] = &s[(14 + bottom - i - 1) / 2]; /* counted in fields */
+            }
+            for (unsigned y = 10; y < 38; y++) {
+                unsigned at = 8 + 8 * 7 + bottom * (film ? 0 : 4);
+                fields_rows(&f, &s[7], y, luma, chroma);
+                for (unsigned x = 0; x < 128; x++) {
+                    /* What the square has just left or reached is built from
+                     * its neighbors. Everything else is exact. */
+                    bool square = x >= at && x < at + 24, moves = x + 16 >= at && x < at + 32;
+                    assert(square ? luma[x] == 200 : moves ? luma[x] >= 40 && luma[x] <= 60 : luma[x] == scene(x, y, at));
+                }
+                assert(chroma[0] == 128 && chroma[127] == 128);
+            }
+        }
+    }
 }
 
 /* What the scan-out engine finds at an address. */
@@ -337,6 +402,7 @@ int main(void)
     check_boot();
     check_events();
     check_scan();
+    check_fields();
     check_vdsp();
     check_g2();
     check_pictures();

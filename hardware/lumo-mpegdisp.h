@@ -14,14 +14,16 @@
  * it stops playback by masking the input, so a channel keeps running.
  *
  * Register meanings and both clock families come from the stock
- * firmware's use: its own tables give the nominal rate for every mode.
- * Which field polarity value means "bottom", and the first one after
- * START, are assumptions. The joint start of both channels for dual-layer
+ * firmware's use: its own tables give the nominal rate for every mode. A
+ * set polarity bit means that the bottom field is on screen: a stock guest
+ * then has the address of the frame's second line in the register, and that
+ * of the first line otherwise. The first polarity after START is an
+ * assumption. The joint start of both channels for dual-layer
  * HDR (0xc4, 0xd0) is not modeled. This header reads no frame memory.
- * The AV core forwards channel 0's first frame address at each field
- * through avd_scan (hardware/lumo-avd.h). The other three address slots
- * name the three frames before it, which the scaler can use for motion
- * processing. They are not used here. The display core reads channel 0's
+ * The AV core forwards channel 0's addresses and polarity at each field
+ * through avd_scan (hardware/lumo-avd.h). The first of four address slots
+ * names the present field and the others the three before it. They are for the
+ * TV's de-interlacer, modeled in hardware/avd-fields.h. The display core reads channel 0's
  * raster as well, to time its capture input (hardware/lumo-feed.h) and to
  * count the lines of that input (hardware/lumo-panel.h). */
 #ifndef LUMO_MPEGDISP_H
@@ -78,6 +80,12 @@ static inline bool mpd_raster(uint8_t *bus, unsigned channel, uint64_t *pixels, 
 static inline bool mpd_interlaced(uint8_t *bus, unsigned channel)
 {
     return sx7_get(bus, MPD_PORT + channel * MPD_STRIDE + MPD_INTERLACED, 4) & 1;
+}
+
+/* Whether the bottom field of an interlaced frame is on screen. */
+static inline bool mpd_bottom(uint8_t *bus, unsigned channel)
+{
+    return sx7_get(bus, mpd_polarity(channel), 4) & MPD_FIELD;
 }
 
 /* Nanoseconds per field, or zero for a stopped or unusable raster. */
