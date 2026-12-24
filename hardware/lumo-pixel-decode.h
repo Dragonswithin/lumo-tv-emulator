@@ -4,13 +4,19 @@
  * reachable bundle once per pass and checks it, so that the interpreter
  * in lumo-pixel.h can run the result without looking at guest memory
  * again. Field offsets and operation numbers follow Mesa Lima's
- * ir/pp/codegen.h. The scaled sums, the conditional ways to end or discard
- * a pixel and the moves in the store unit, which Mesa does not list, follow
- * the stock compiler.
+ * ir/pp/codegen.h, and those of the arc tangent the public ISA notes at
+ * github.com/cwabbott0/mali-isa-docs. The scaled sums, the conditional ways
+ * to end or discard a pixel and the moves in the store unit, which Mesa does
+ * not list, follow the stock compiler.
+ *
+ * Inferred, because no source shows them in use: a move takes an offset
+ * register from the bits where a store of a temporary has it, and a discard
+ * that names several components happens if any of them is below zero, as a
+ * kill does in other shader instruction sets.
  *
  * A program is refused if it has a field without a known meaning. That
- * includes the arc tangent operations, cube maps, function calls and a
- * discard that tests several components. The caller owns the bundles.
+ * includes function calls, whose encoding neither source describes, and a
+ * cube coordinate that is kept in a register. The caller owns the bundles.
  * Nothing here blocks or allocates. */
 #ifndef LUMO_PIXEL_DECODE_H
 #define LUMO_PIXEL_DECODE_H
@@ -55,10 +61,11 @@ typedef struct {
     SX7PixelArg coord;
     struct {
         uint8_t kind, divide, first, width, offset, dest, mask;
+        bool cube;                    /* a direction for a cube map */
     } varying;
     struct {
         uint8_t index, offset, lod;
-        bool indirect, biased, explicit_lod;
+        bool indirect, biased, explicit_lod, cube;
     } sampler;
     struct {
         int16_t first;
@@ -73,7 +80,7 @@ typedef struct {
     SX7PixelAlu move;                 /* only operand a, dest and mask */
     struct {
         uint8_t flow, a, b, condition;
-        bool zero;                    /* compare a with zero, not with b */
+        uint8_t negative;             /* instead, test these components of register a */
     } branch;
 } SX7PixelBundle;
 
@@ -137,7 +144,10 @@ static bool sx7_pixel_scalar(SX7PixelAlu *alu, const uint32_t *words, unsigned a
     return (!alu->mask || alu->dest < 12) && sx7_pixel_operation(alu->op, add, false);
 }
 
-/* Operation 32 is the scalar by vector product, which has no opcode. */
+/* The scalar by vector product and the second half of the arc tangent have
+ * no opcode. */
+enum { COMBINE_ATAN = 8, COMBINE_ATAN2, COMBINE_SCALE = 32, COMBINE_ATAN_END };
+
 static bool sx7_pixel_combine(SX7PixelAlu *alu, const uint32_t *words, unsigned at)
 {
     bool vector_dest = sx7_field(words, at, 1), vector_source = sx7_field(words, at + 1, 1);
@@ -149,9 +159,14 @@ static bool sx7_pixel_combine(SX7PixelAlu *alu, const uint32_t *words, unsigned 
         for (unsigned k = 0; k < 4; ++k) {
             alu->b.lane[k] = sx7_field(words, at + 2 + 2 * k, 2);
         }
-        alu->op = 32;
+        alu->op = vector_dest ? COMBINE_SCALE : COMBINE_ATAN_END;
     } else {
         alu->op = sx7_field(words, at + 2, 4);
+        if (vector_dest && alu->op == COMBINE_ATAN2) {
+            sx7_pixel_scalar_arg(&alu->b, words, at + 8);
+            alu->b.absolute = sx7_field(words, at + 6, 1);
+            alu->b.negate = sx7_field(words, at + 7, 1);
+        }
     }
     if (vector_dest) {
         alu->mask = sx7_field(words, at + 22, 4);
@@ -162,8 +177,11 @@ static bool sx7_pixel_combine(SX7PixelAlu *alu, const uint32_t *words, unsigned 
         alu->mask = 1u << (dest & 3);
         alu->dest = dest >> 2;
     }
-    /* Both halves of the arc tangent use an undocumented intermediate. */
-    return alu->mask && alu->dest < 12 && (vector_source ? vector_dest : alu->op < 8);
+    if (alu->op == COMBINE_ATAN_END && sx7_field(words, at + 14, 10)) {
+        return false;
+    }
+    return alu->mask && alu->dest < 12 && (vector_source || alu->op < 8 ||
+                                           (vector_dest && alu->op <= COMBINE_ATAN2));
 }
 
 static bool sx7_pixel_varying(SX7PixelProgram *p, SX7PixelBundle *b, const uint32_t *words, unsigned at)
@@ -184,7 +202,9 @@ static bool sx7_pixel_varying(SX7PixelProgram *p, SX7PixelBundle *b, const uint3
         /* Projected coordinates divide by the loaded z or w. */
         b->varying.divide = perspective;
     }
-    if (type == 0) {
+    /* Type 2 is a direction for a cube map, from a varying or a register. */
+    b->varying.cube = type == 2 && perspective < 2;
+    if (type == 0 || (b->varying.cube && !perspective)) {
         unsigned vector = sx7_field(words, at + 10, 4);
         unsigned first = sx7_field(words, at + 18, 6) * b->varying.width;
         if (vector != 15) {
@@ -212,20 +232,22 @@ static bool sx7_pixel_varying(SX7PixelProgram *p, SX7PixelBundle *b, const uint3
     for (unsigned k = 0; k < 4; ++k) {
         b->coord.lane[k] = sx7_field(words, at + 16 + 2 * k, 2);
     }
-    b->varying.kind = type == 1 && !sx7_field(words, at + 6, 1) ? LOAD_REGISTER : LOAD_NORMALIZE;
-    return type == 1 || perspective == 2;
+    b->varying.kind = b->varying.cube || (type == 1 && !sx7_field(words, at + 6, 1)) ? LOAD_REGISTER :
+                      LOAD_NORMALIZE;
+    return true;
 }
 
 static bool sx7_pixel_sampler(SX7PixelProgram *p, SX7PixelBundle *b, const uint32_t *words, unsigned at)
 {
-    unsigned index = sx7_field(words, at + 30, 12);
+    unsigned index = sx7_field(words, at + 30, 12), type = sx7_field(words, at + 24, 5);
+    b->sampler.cube = type == 31;
     b->sampler.lod = sx7_field(words, at, 6);
     b->sampler.offset = sx7_field(words, at + 6, 6);
     b->sampler.explicit_lod = sx7_field(words, at + 17, 1);
     b->sampler.biased = sx7_field(words, at + 18, 1);
     b->sampler.indirect = sx7_field(words, at + 29, 1);
     b->sampler.index = index;
-    if (index >= SX7_PIXEL_SAMPLERS || sx7_field(words, at + 24, 5) ||
+    if (index >= SX7_PIXEL_SAMPLERS || (type && type != 31) ||
         (b->sampler.explicit_lod && !b->sampler.biased)) {
         return false;
     }
@@ -275,15 +297,17 @@ static bool sx7_pixel_uniform(SX7PixelProgram *p, SX7PixelBundle *b, const uint3
 /* The store unit can copy a register too. The stock compiler moves a value
  * there when the other units of a bundle are taken. Kind 0 copies a vector
  * to the register that the index names. Kind 1 copies a scalar into one
- * component of a register, and the index names the component. Indexed
- * writes, which add an offset register, have not been seen. */
+ * component of a register, and the index names the component. An offset
+ * register adds to the index, as it does for a temporary. */
 static bool sx7_pixel_move(SX7PixelBundle *b, const uint32_t *words, unsigned at)
 {
     bool component = sx7_field(words, at, 4);
     unsigned address = sx7_field(words, at + 4, 6), scalar = sx7_field(words, at + 12, 6);
     unsigned index = sx7_field(words, at + 25, 16);
     b->store.move = true;
-    if ((address & 3) || sx7_field(words, at + 10, 2) != (component ? 0 : 2) || sx7_field(words, at + 18, 7) ||
+    b->store.offset = sx7_field(words, at + 18, 6);
+    b->store.indirect = sx7_field(words, at + 24, 1);
+    if ((address & 3) || sx7_field(words, at + 10, 2) != (component ? 0 : 2) || (!b->store.indirect && b->store.offset) ||
         index > (component ? 3 : 11) || (component ? address >= 48 : scalar)) {
         return false;
     }
@@ -322,7 +346,7 @@ static bool sx7_pixel_store(SX7PixelProgram *p, SX7PixelBundle *b, const uint32_
  * distance and the length of its target. The stock compiler turns a jump
  * to an empty exit into an end of the program (1), and a discard can have
  * a condition (3). A test for a register component below zero is a
- * discard of its own (8). It names the component in a mask, where a jump
+ * discard of its own (8). It names the components in a mask, where a jump
  * has the length. */
 static bool sx7_pixel_flow(SX7PixelBundle *b, const uint32_t *words, unsigned at, int *distance)
 {
@@ -346,13 +370,12 @@ static bool sx7_pixel_flow(SX7PixelBundle *b, const uint32_t *words, unsigned at
         return extra == 15 && !source && !target && !last;
     case 8:
         if (b->branch.condition != 7 || b->branch.a || b->branch.b || extra || (source & 3) || target ||
-            !last || last > 8 || (last & (last - 1))) {
+            !last || last > 15) {
             return false;
         }
         b->branch.flow = FLOW_DISCARD;
-        b->branch.a = source + __builtin_ctz(last);
-        b->branch.condition = 1;
-        b->branch.zero = true;
+        b->branch.a = source;
+        b->branch.negative = last;
         return true;
     default:
         return false;
@@ -390,6 +413,11 @@ static bool sx7_pixel_bundle(SX7PixelProgram *p, SX7PixelBundle *b, const uint32
         (at[PIPE_ADD] && !sx7_pixel_scalar(&b->sadd, words, at[PIPE_ADD], true)) ||
         (at[PIPE_COMBINE] && !sx7_pixel_combine(&b->combine, words, at[PIPE_COMBINE])) ||
         (at[PIPE_TEMP] && !sx7_pixel_store(p, b, words, at[PIPE_TEMP]))) {
+        return false;
+    }
+    /* What the varying unit makes of a direction is only known to a sampler. */
+    if (b->varying.cube != b->sampler.cube ||
+        (b->varying.cube && b->varying.dest != 15 && b->varying.mask)) {
         return false;
     }
     *distance = 0;

@@ -73,7 +73,7 @@ class Signals(unittest.TestCase):
     def test_receiver_progress_before_picture(self):
         wire = dict(route="main", receiver=dict(port=1, sampled=True), audio_modes=[9, 0, 0, 0, 0])
         data = dict(sockets=dict(cables=wire))
-        self.assertIn("Awaiting PCM report", board_monitor._capture(data))
+        self.assertIn("Awaiting sound report", board_monitor._capture(data))
         report = dict(port=1, mode=9, rate=48000, depth=24, frames=5510, valid=True,
                       clock_read=False, rate_read=True, detector_read=True, packet_read=False)
         wire["audio"] = report
@@ -83,7 +83,7 @@ class Signals(unittest.TestCase):
         self.assertNotIn("Audio data read", lines)
         self.assertNotIn("Waiting for amplifier", lines)
         report.update(clock_read=True, packet_read=True, valid=False)
-        self.assertIn("Invalid PCM report", board_monitor._capture(data))
+        self.assertIn("Invalid sound report", board_monitor._capture(data))
         report["valid"] = True
         self.assertIn("Audio data read", board_monitor._capture(data))
         self.assertIsNone(pcm.observe(wire))

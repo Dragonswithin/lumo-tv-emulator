@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Utgard texture descriptors and two-dimensional sampling. The format
- * numbers and sampler fields follow Mesa Lima's genxml/common.xml. */
+ * numbers and sampler fields follow Mesa Lima's genxml/common.xml. The faces
+ * of a cube map and depth images are read by lumo-sampling.h. */
 #ifndef LUMO_TEXTURE_H
 #define LUMO_TEXTURE_H
 
@@ -28,6 +29,7 @@ enum {
     SX7_TEX_I16 = 0x14,
     SX7_TEX_RGBA8888 = 0x16,
     SX7_TEX_RGBX8888 = 0x17,
+    SX7_TEX_Z24X8 = 0x2c,             /* depth for a shader, low 24 bits */
     SX7_TEX_Z24S8 = 0x32,             /* unchanged words, for a reload only */
 };
 
@@ -37,7 +39,7 @@ typedef struct {
     uint8_t format, texel_bytes, wrap[2];
     bool unnormalized, min_nearest;
     bool tiled, nearest, reverse, swap, opaque;
-    bool mip_linear;
+    bool mip_linear, cube;            /* a cube has six faces per level */
     uint8_t min_lod, max_lod;
     int16_t lod_bias;
     uint32_t mip[SX7_LEVELS - 1];
@@ -69,6 +71,7 @@ static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Textur
     tex->height = sx7_field(d, 99, 13);
     tex->address = sx7_field(d, 222, 26) << 6;
     tex->tiled = layout == 3;
+    tex->cube = d[1] & 0x200;
     tex->reverse = d[0] & 64;
     tex->swap = d[0] & 128;
     tex->format = format;
@@ -91,15 +94,17 @@ static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Textur
     case SX7_TEX_RGBA8888:
     case SX7_TEX_RGBX8888:
     case SX7_TEX_Z24S8:
+    case SX7_TEX_Z24X8:
         tex->texel_bytes = 4;
         break;
     default:
         return false;
     }
-    /* Only 2D UNORM sampling. Reject cubes, volumes, signed formats and
+    /* Only 2D UNORM sampling and cubes. Reject volumes, signed formats and
      * anisotropic requests before interpreting any level addresses. */
     if ((tex->reverse && tex->texel_bytes < 4 && format != SX7_TEX_BGRA4444) ||
-        (d[0] & 0x700) || (d[1] & 0xa00) || (d[2] & 0xe0) ||
+        ((tex->reverse || tex->swap) && format == SX7_TEX_Z24X8) || (tex->cube && (!tex->tiled || tex->width != tex->height)) ||
+        (d[0] & 0x700) || (d[1] & 0x800) || (d[2] & 0xe0) ||
         sx7_field(d, 112, 13) > 1) {
         return false;
     }
@@ -166,7 +171,8 @@ static unsigned sx7_map_level(SX7Memory *mem, const SX7Texture *t, uint32_t root
         (t->texel_bytes != 1 && t->texel_bytes != 2 && t->texel_bytes != 4)) {
         return 0;
     }
-    unsigned h = t->tiled ? (t->height + 15) & ~15u : t->height;
+    unsigned h = t->tiled || t->cube ? (t->height + 15) & ~15u : t->height;
+    h *= t->cube ? 6 : 1;
     uint64_t end = (uint64_t)t->address + (uint64_t)h * t->pitch * t->texel_bytes;
     uint32_t start = t->address & ~4095u;
     if (end > (1ULL << 32) || end - start > 4096ULL * SX7_TEXTURE_PAGES) {
@@ -311,18 +317,29 @@ static inline uint32_t sx7_unpack(unsigned format, uint32_t p)
     }
 }
 
-static bool sx7_fetch(SX7Memory *mem, const SX7Texture *t, const uint32_t *mapping,
-                      unsigned x, unsigned y, uint32_t *color)
+/* The bytes of one texel in the low bits of a word, with others above them. */
+static inline bool sx7_texel_word(SX7Memory *mem, const SX7Texture *t, const uint32_t *mapping,
+                                  unsigned x, unsigned y, uint32_t *word)
 {
     unsigned index = t->tiled ? ((y >> 4) * (t->pitch >> 4) + (x >> 4)) * 256 + sx7_texel(x, y)
                               : t->pitch * y + x;
     unsigned at = (t->address & 4095) + index * t->texel_bytes;
     if (x >= t->width || y >= t->height ||
-        !mem->word(mem->opaque, mapping[at >> 12] + (at & 4092), color)) {
+        !mem->word(mem->opaque, mapping[at >> 12] + (at & 4092), word)) {
+        return false;
+    }
+    *word >>= 8 * (at & 3);
+    return true;
+}
+
+static bool sx7_fetch(SX7Memory *mem, const SX7Texture *t, const uint32_t *mapping,
+                      unsigned x, unsigned y, uint32_t *color)
+{
+    if (!sx7_texel_word(mem, t, mapping, x, y, color)) {
         return false;
     }
     if (t->texel_bytes != 4) {
-        *color = sx7_unpack(t->format, *color >> (8 * (at & 3)));
+        *color = sx7_unpack(t->format, *color);
     }
     /* The two component order flags are independent. GL's packed RGBA
      * uploads put alpha in the low nibble and request both operations. */

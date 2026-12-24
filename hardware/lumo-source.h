@@ -35,8 +35,8 @@ static inline int64_t sx7a_receiver_deadline(const SX7Receiver *rx)
     return rx->stable ? rx->next : rx->acquire;
 }
 
-/* One optional LPCM stream on the selected HDMI receiver. Its samples are
- * made in lumo-audio-in.h. */
+/* One optional sound stream on the selected HDMI receiver. Its samples are
+ * made in lumo-audio-in.h, its compressed bursts in lumo-coded.h. */
 typedef struct {
     uint32_t mode, n, cts, rate;
     uint64_t first_edge, frames;
@@ -57,16 +57,31 @@ typedef struct {
 #define SX7A_COLOR(w)   (((w) >> 9) & 3u)
 #define SX7A_MODE(w)    (&sx7a_timings[(w) & 255u])
 
-/* A generator starts stereo only for an exact EDID rate/depth pair. */
-static inline unsigned sx7a_stereo_mode(uint32_t selected, uint32_t mask)
+/* A sound format is 0 for none, 1 to 9 for stereo PCM with three word sizes
+ * per rate, or one of these at 48 kHz. A mask of offered formats has the
+ * rate/depth pairs of SX7Edid.stereo and two bits above them. */
+enum { SX7A_AC3 = 10, SX7A_EAC3 = 11 };
+#define SX7A_OFFER_AC3  (1u << 24)
+#define SX7A_OFFER_EAC3 (1u << 25)
+
+static inline uint32_t sx7a_offered(uint32_t stereo, uint32_t channels)
 {
-    return selected && selected <= 9 && (mask & (1u << (selected - 1))) ? selected : 0;
+    return stereo | (channels >> 4 & 15 ? SX7A_OFFER_AC3 : 0) | (channels >> 8 & 15 ? SX7A_OFFER_EAC3 : 0);
 }
 
-static inline unsigned sx7a_pcm_hz(unsigned mode)
+/* A generator starts only a format that the TV's EDID offers. */
+static inline unsigned sx7a_sound_mode(uint32_t selected, uint32_t mask)
 {
-    static const unsigned rates[] = {32000, 44100, 48000};
-    return mode && mode <= 9 ? rates[(mode - 1) / 3] : 0;
+    uint32_t bit = selected == SX7A_AC3 ? SX7A_OFFER_AC3 : selected == SX7A_EAC3 ? SX7A_OFFER_EAC3 :
+                   selected && selected <= 9 ? 1u << (selected - 1) : 0;
+    return mask & bit ? selected : 0;
+}
+
+/* Frames per second on the link. E-AC-3 needs four times its sample rate. */
+static inline unsigned sx7a_sound_hz(unsigned mode)
+{
+    static const unsigned rates[] = {32000, 44100, 48000, 48000, 192000};
+    return !mode || mode > SX7A_EAC3 ? 0 : rates[mode <= 9 ? (mode - 1) / 3 : mode - 7];
 }
 
 /* Source-side HPD filtering, independent of the receiver PLL. Use the

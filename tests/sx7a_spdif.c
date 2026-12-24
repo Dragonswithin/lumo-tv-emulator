@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The optical socket in hardware/lumo-spdif.h, driven through the outputs of
  * hardware/lumo-audio.h: IEC 61937 bursts and their loss, PCM with its own
- * volume and level, and the registers that choose a transmitter or mute the
- * socket. The rings are filled the way the stock firmware's driver lays them
+ * volume and level, the registers that choose a transmitter or mute the
+ * socket, and the delay lines of hardware/lumo-delay.h before both copies. The rings are filled the way the stock firmware's driver lays them
  * out, with made-up payloads. No QEMU or firmware is involved. */
 #include <assert.h>
 #include <stdint.h>
@@ -70,7 +70,7 @@ static void reset(unsigned transmitter)
     memset(processor, 0, sizeof(processor));
     memset(ram, 0, RAM);
     memset(page, 0, 1u << 20);
-    audio = (SX7AudioOut){.sound = {ram, page},
+    audio = (SX7AudioOut){.sound = {.ram = ram, .page = page},
                           .optical = {.ram = ram, .page = page, .processor = processor}};
     now = 0;
     processor[0x0003] = 0x8000 | transmitter << 8;
@@ -320,6 +320,56 @@ static void check_socket(void)
     assert(report(SPD_COUNT) == 1);
 }
 
+/* Every 8-byte frame of the ring holds its own number from 1 up. */
+static void check_delay(void)
+{
+    reset(SPD_OWN);
+    for (uint32_t i = 0; i < 16384; ++i) {
+        uint32_t frame[2] = {(i + 1) << 16, (i + 1) << 16};
+        memcpy(ram + PCM + 8 * i, frame, 8);
+    }
+    processor[SND_ROUTE] = 0x2e2f;
+    processor[SPD_ROUTE] = 0xaeaf;
+    processor[DLY_MODE] = 0x8488;
+    put(DLY_CONTROL, 0xf0000000);
+    put(DLY_LENGTH(0), 100);
+    put(DLY_LENGTH(1), 2438); /* 50 ms */
+    start(0, PCM, 16384 * 8, 48000, 480);
+    play(100000000);
+    const uint32_t *head = (const uint32_t *)(page + SND_PAGE), *ring = (const uint32_t *)(page + SND_RING);
+    uint32_t sent = report(SPD_COUNT);
+    assert(sent >= 4799 && head[SND_COUNT] == sent && head[SND_DELAY] == 98 && report(SPD_DELAY) == 2400);
+    for (uint32_t n = 0; n < sent; ++n) {
+        assert((ring[n] & 0xffff) == (n < 98 ? 0 : n - 97));
+        assert((wire(n) & 0xffff) == (n < 2400 ? 0 : n - 2399));
+    }
+
+    /* A trimmed clock keeps the delay. A new length starts with silence. */
+    put(aud_config(0) - 4, 324000000ull * 65536 / 48004);
+    play(1000000);
+    assert(report(SPD_DELAY) == 2400 && wire(report(SPD_COUNT) - 1));
+    uint32_t from = report(SPD_COUNT);
+    put(DLY_LENGTH(1), 4876);
+    play(110000000);
+    assert(report(SPD_DELAY) == 4800 && !wire(from) && !wire(from + 4799) && wire(from + 4800));
+
+    /* A stopped line, a disabled unit, and a route around the line. */
+    for (unsigned i = 0; i < 3; ++i) {
+        put(DLY_CONTROL, i ? 0xf0000000 : 0xc0000000);
+        processor[DLY_MODE] = i == 1 ? 0 : 0x8488;
+        processor[SPD_ROUTE] = i == 2 ? 0x696a : 0xaeaf;
+        play(1000000);
+        assert(!report(SPD_DELAY) && wire(report(SPD_COUNT) - 1));
+    }
+    assert(dly_line(0x35) == 0 && dly_line(0x36) == DLY_LINES && dly_line(0xad) == DLY_LINES);
+    assert(dly_line(0xb1) == 2 && dly_line(0xb3) == 3 && dly_line(0xb4) == DLY_LINES);
+
+    /* The published registers carry their numbers. */
+    snd_report(&audio.sound, bus, processor);
+    assert(head[SND_STAGES] == sizeof(snd_stages) / 2 && head[SND_STAGE] == 0x00202e2f);
+    assert(head[SND_LINES] == 0xf0000000 && head[SND_LINES + 2] == 4876);
+}
+
 int main(void)
 {
     ram = calloc(1, RAM);
@@ -329,6 +379,7 @@ int main(void)
     check_loss();
     check_pcm();
     check_socket();
+    check_delay();
     free(ram);
     free(page);
     return 0;

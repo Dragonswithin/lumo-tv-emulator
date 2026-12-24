@@ -77,10 +77,10 @@ the physical TV does.
    startup. Without the guest change the original services still wait for
    the [local API certificate](HARDWARE.md#local-api-certificate-not-emulated).
 4. **Graphics.** Home, the settings, the media player and the apps no
-   longer draw anything that the models reject. Cube maps, multisampling,
-   polygon offset, shader-written depth, function calls in pixel programs
-   and branches in vertex programs remain. Add them when the rejection
-   counters show a stock draw that needs one. Keep checksums and
+   longer draw anything that the models reject. Function calls in pixel
+   programs and 16x multisampling remain, because no public source describes
+   them. Add them when the rejection counters show a stock draw that needs
+   one. Keep checksums and
    mapped-memory tests for each operation.
 5. **Sound.** PCM from files, apps, live channels and all five HDMI
    inputs [reaches the speakers](HARDWARE.md#hdmi-sound) with the stock
@@ -88,8 +88,10 @@ the physical TV does.
    sends PCM or the AC-3, E-AC-3 and DTS bursts that the stock firmware
    packs. A stock guest sends PCM and AC-3 there, and turns E-AC-3 into AC-3.
    DTS was not tried. Its assumptions still need a real receiver.
-   Compressed sound from HDMI and the audio processor's other effects are
-   missing. The converter's reply for HDMI 5 gives only whole kHz.
+   AC-3 and E-AC-3 from HDMI play on the speakers. Compare a TV's optical
+   socket while E-AC-3 comes in, because the emulated one is dark. The
+   audio processor's [SRS effects](HARDWARE.md#sound-processing) are missing.
+   The converter's reply for HDMI 5 gives only whole kHz.
 6. **USB and converter.** The stock player [plays files](STARTUP.md#usb-media)
    from a drive on EHCI0 or xHCI. The combined Broadcom radio stays on
    internal EHCI1. Physical socket order, installing an update and
@@ -102,9 +104,9 @@ the physical TV does.
    HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire). Its audio return channel
    carries no sound yet. Look for physical
    evidence of the [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far
-   rests on the stock software's board table. The panel's response to the
-   [light sensor](STARTUP.md#ambient-light) lies in the converter's own
-   program, and lux calibration is unknown. Verify stock Ethernet
+   rests on the stock software's board table. The [backlight
+   model](HARDWARE.md#panel-backlight) needs measured light from a panel, and
+   the light sensor's lux calibration is unknown. Verify stock Ethernet
    throughput and Wi-Fi data transfer. Test Bluetooth with
    [Lumo TV](https://github.com/Dragonswithin/lumo-tv/blob/main/docs/bluetooth.md), because the stock software leaves it switched off. Its
    labs use four simulated peers over a software link, and the modeled

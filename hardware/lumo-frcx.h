@@ -7,6 +7,7 @@
  *
  * This protocol endpoint runs no FRCX firmware
  * and drives no panel, SPI port or reset line,
+ * though lumo-backlight.h works out how bright the panel would be lit,
  * and it reports its own boot as finished from the first transfer. It
  * answers the echo, boot status, activity counter, HDMI 5 voltage and
  * events, programmable EDID, input timing and parameter queries. It
@@ -31,6 +32,7 @@
 #include "lumo-source.h"
 #include "lumo-edid.h"
 #include "lumo-pattern.h"
+#include "lumo-backlight.h"
 
 /* lumo-i2c.h numbers the masters by register block. The 0xf502d000 block
  * is its port 2 and stock Linux's i2c-1, shared with the TAS5707. */
@@ -90,6 +92,7 @@
 #define FRCX_ACTIVITY_V1 0x31435246u
 #define FRCX_OSD (FRCX_ACTIVITY + 28u)
 #define FRCX_OSD_V1 0x3144534fu
+#define FRCX_BACKLIGHT (FRCX_OSD + 44u)
 
 typedef struct {
     uint16_t command, argument, size;
@@ -133,6 +136,7 @@ typedef struct {
     int64_t drive_at;
     uint8_t edid[260];
     SX7Edid caps;
+    SX7Backlight backlight;
 } SX7Frcx;
 
 /* The ARM display library samples the HDMI 5 power byte at startup.
@@ -184,12 +188,12 @@ static void frcx_status_input(SX7Frcx *f, uint32_t selected, bool edge)
     static const uint32_t colors[] = {1, 3, 2, 5};
     uint32_t word = f->hdmi.stable;
     if (word) {
-        unsigned mode = sx7a_stereo_mode(selected, f->caps.stereo);
+        unsigned mode = sx7a_sound_mode(selected, sx7a_offered(f->caps.stereo, f->caps.channels));
         if (!edge && mode != ((f->hdmi_status >> 16) & 15)) {
             mode = 0;
         }
         word |= colors[SX7A_COLOR(word)] << 28;
-        word |= (sx7a_pcm_hz(mode) / 1000) << 20 | mode << 16;
+        word |= (sx7a_sound_hz(mode) / 1000) << 20 | mode << 16;
     }
     if (word != (f->hdmi_status & ~FRCX_STATUS_READ)) {
         f->status_left = 0;
@@ -417,6 +421,7 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->ssr_size = parameters[6] | (parameters[7] << 8) |
                       (parameters[8] << 16) | ((uint32_t)parameters[9] << 24);
     }
+    backlight_command(&f->backlight, command, parameters, size);
     bool lookup = command == FRCX_PARAMETERS && size == 2;
     unsigned argument = lookup ? parameters[0] | parameters[1] << 8 : 0;
     SX7FrcxSlot *slot = frcx_slot(f, command, argument, true);
@@ -466,6 +471,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         sx7a_edid(&f->caps, f->edid + 4);
     } else if (command == FRCX_GET_EDID) {
         memcpy(data, f->edid, sizeof(f->edid));
+    } else if (command == BACKLIGHT_READ && f->backlight.tables) {
+        backlight_table(&f->backlight, data);
     } else if (command == FRCX_CALLBACK_MASK && size == 4) {
         f->announced = parameters[0]; /* low byte of a little-endian word */
     } else if (command == FRCX_CALLBACKS) {
@@ -556,6 +563,7 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
         __atomic_thread_fence(__ATOMIC_RELEASE);
         sx7_put(page, FRCX_OSD + 4 + sizeof(osd), 4, seq);
     }
+    backlight_report(&f->backlight, page, FRCX_BACKLIGHT);
     for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
         uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;
         sx7_put(page, record, 2, f->slots[i].command);

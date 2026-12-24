@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Unprotected HDMI 1..4. Optional stereo LPCM source on the locked input.
+/* Unprotected HDMI 1..4. Optional sound source on the locked input, stereo
+ * LPCM or IEC 61937 bursts of AC-3 or E-AC-3 in the frames of such a stream.
  * This part of the display core models the receiver's status, packet RAM
  * and audio clock recovery. Its report in SX7A_AUDIO_REPORT tells the AV
- * core that sound arrives. hardware/lumo-audio-in.h makes the samples.
+ * core that sound arrives. hardware/lumo-audio-in.h makes the samples. The
+ * detector's code for 192 kHz continues its table and is an assumption. The
+ * stock driver only checks that the code is not zero.
  * See tests/sx7a_capture.c for timing and readback examples. */
 #ifndef LUMO_HDMI_AUDIO_H
 #define LUMO_HDMI_AUDIO_H
@@ -22,6 +25,9 @@
  * each for N and CTS. Use the nearest integer CTS for a stable source. */
 static inline uint32_t sx7a_audio_n(uint32_t tmds, unsigned rate)
 {
+    if (rate == 3) { /* 192 kHz takes four times the N of 48 kHz */
+        return 4 * sx7a_audio_n(tmds, 2);
+    }
     static const uint16_t values[][3] = {
         {4096, 6272, 6144}, {4576, 7007, 6864}, {11648, 17836, 11648},
         {11648, 8918, 5824}, {5824, 4459, 5824}, {3072, 4704, 5120},
@@ -43,11 +49,11 @@ static inline uint32_t sx7a_audio_n(uint32_t tmds, unsigned rate)
 
 static void sx7a_audio_begin(SX7Audio *a, unsigned mode, uint32_t tmds)
 {
-    static const uint8_t codes[] = {3, 0, 2}; /* IEC 60958 consumer sampling frequency */
-    unsigned rate = (mode - 1) / 3;
+    static const uint8_t codes[] = {3, 0, 2, 14}; /* IEC 60958 consumer sampling frequency */
+    unsigned rate = mode == SX7A_EAC3 ? 3 : mode == SX7A_AC3 ? 2 : (mode - 1) / 3;
     unsigned depth = (mode - 1) % 3;
     a->mode = mode;
-    a->rate = sx7a_pcm_hz(mode);
+    a->rate = sx7a_sound_hz(mode);
     a->frequency = codes[rate];
     a->n = sx7a_audio_n(tmds, rate);
     uint32_t scale = 128u * a->rate;
@@ -55,12 +61,15 @@ static void sx7a_audio_begin(SX7Audio *a, unsigned mode, uint32_t tmds)
 
     /* HDMI Audio InfoFrame, two channels, front left/right. The synthetic
      * generator labels its PCM format explicitly. Payload size excludes
-     * the checksum. All other fields and reserved bytes remain zero. */
+     * the checksum. All other fields and reserved bytes remain zero.
+     * Compressed sound leaves its format to the bursts. */
     a->packet[0] = 0x84;
     a->packet[1] = 1;
     a->packet[2] = 10;
-    a->packet[4] = 0x11;
-    a->packet[5] = ((rate + 1) << 2) | (depth + 1);
+    if (mode <= 9) {
+        a->packet[4] = 0x11;
+        a->packet[5] = ((rate + 1) << 2) | (depth + 1);
+    }
     unsigned sum = 0;
     for (unsigned i = 0; i < sizeof(a->packet); ++i) {
         sum += a->packet[i];
@@ -131,7 +140,7 @@ static uint8_t sx7a_audio_register(SX7Media *s, unsigned reg)
          * sample rate table uses 1, 2 and 3 in bits 6:4 for these rates.
          * Zero takes the audio reset branch at display offset 1a8988. */
         sx7a_audio_sampled(s, SX7A_AUDIO_FS_READ);
-        return (1u + (a->mode - 1) / 3) << 4;
+        return (a->mode == SX7A_EAC3 ? 7 : a->mode == SX7A_AC3 ? 3 : 1u + (a->mode - 1) / 3) << 4;
     }
     if (reg == SX7A_RX_FREQ) {
         sx7a_audio_sampled(s, SX7A_AUDIO_FREQ_READ);
@@ -157,7 +166,7 @@ static void sx7a_audio_sync(SX7Media *s, unsigned channel, bool changed)
     uint32_t mode = 0;
     if (c->measured && c->rx.port < 4 && channel < 4) {
         uint32_t selected = sx7_get(s->video, SX7A_AUDIO_MODE(c->rx.port), 4);
-        mode = sx7a_stereo_mode(selected, sx7_get(s->video, SX7A_RX_STEREO(channel), 4));
+        mode = sx7a_sound_mode(selected, sx7_get(s->video, SX7A_RX_STEREO(channel), 4));
     }
     if (mode == a->mode && (!changed || !mode)) {
         return;

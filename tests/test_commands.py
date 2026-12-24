@@ -54,7 +54,7 @@ class List(unittest.TestCase):
             patterns = 2 if port in commands.HDMI_PORTS else 0
             self.assertEqual(len(commands.SOCKETS[port]), 1 + len(socket.devices) + patterns, port)
         self.assertEqual(len(commands.COLORS), len(signals.COLORS))
-        self.assertEqual(len(commands.AUDIO), 1 + len(cables.PCM))
+        self.assertEqual(len(commands.AUDIO), 1 + cables.SOUNDS)
         self.assertEqual(len(commands.CEC_DEVICES), len(cec.KINDS))
         self.assertLess(set(board_monitor.TOPICS), set(commands.TOPICS))
 

@@ -19,7 +19,7 @@ import wave
 from sim import optical, sound, sx7a_cables as cables
 
 HEADER = (Path(__file__).resolve().parents[1] / "hardware/lumo-spdif.h").read_text()
-WORDS = re.findall(r"^    SPD_([A-Z]+),", HEADER, re.M)
+WORDS = re.findall(r"^    SPD_([A-Z_]+),", HEADER, re.M)
 PAGE, RING = (int(re.search(rf"#define SPD_{name} +(0x[0-9a-f]+)u", HEADER)[1], 16) for name in ("PAGE", "RING"))
 
 # Channel status as the stock firmware composes it: data, copies allowed, US broadcast, 48 kHz.
@@ -118,8 +118,14 @@ class Words(unittest.TestCase):
             report = self.core.report(**{"STATE": 0x10, **words})
             self.assertEqual((optical.signal(report), optical.summary(report)), ("", f"No signal. {reason}."))
             self.assertIn(f"Signal        None · {reason}", optical.lines(report, True))
-        for sender, text in ((7, "HDMI sound (not modeled)"), (5, "Unknown source 5")):
+        for sender, text in ((7, "HDMI input · no compressed sound"), (5, "Unknown source 5")):
             self.assertEqual(optical.signal(self.core.report(STATE=0x10 | sender)), text)
+
+    def test_compressed_sound_from_hdmi(self):
+        for rate, burst, text in ((48000, 1 | 3072 << 16, "AC-3 from HDMI · 48 kHz\n96 kbit/s"),
+                                  (192000, 21 | 384 << 16, "E-AC-3 from HDMI · 192 kHz\n96 kbit/s")):
+            report = self.core.report(STATE=0x14, HDMI=rate, HDMI_BURST=burst)
+            self.assertEqual(optical.summary(report), "Receiving: " + text)
 
     def test_nothing_before_the_av_core_runs(self):
         report = self.core.report(**{**AC3, "STATE": 0})

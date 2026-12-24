@@ -1,15 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Interpreter for the straight-line Mali-400 vertex programs of the SX7A's
- * compositor and apps. The instruction layout follows Mesa Lima's
- * ir/gp/codegen.h. Inputs are decoded GPU attributes and constants. No ARM
- * code runs here.
+/* Interpreter for Mali-400 vertex programs, with branches and loops. The
+ * instruction layout follows Mesa Lima's ir/gp/codegen.h and the public ISA
+ * notes at github.com/cwabbott0/mali-isa-docs. Inputs are decoded GPU
+ * attributes and constants. No ARM code runs here.
+ *
+ * A branch names its target as an instruction number, tests the pass unit's
+ * result and is taken when that is not zero. Both sources agree on this. The
+ * other units of its bundle still finish, and the bundle that runs next reads
+ * the results of the one that ran before it, whatever their places. That
+ * follows a public listing of a loop compiled by the vendor's own compiler.
+ *
+ * Exponential, logarithm and reciprocal square root come in several steps
+ * that refine an approximation. The model computes them once at full
+ * precision in the complex unit, and the other steps hand the value on.
  *
  * Arithmetic follows IEEE single precision. A result may be infinite or not
  * a number, because an app's own data can contain such values and the
  * hardware does not check them. The rasterizers decide what they mean:
  * lumo-draw.h leaves out a triangle with such a corner. The interpreter
- * refuses a program with an unknown field, a branch, an address out of range
- * or a constant that neither the job nor the program itself has written. */
+ * refuses a program with an unknown field, a branch or an address out of
+ * range or a constant that neither the job nor the program itself has
+ * written. It also stops one that uses up the caller's steps. */
 #ifndef LUMO_VERTEX_H
 #define LUMO_VERTEX_H
 
@@ -22,7 +33,11 @@ typedef struct {
     float c[4];
 } SX7Vec;
 
-#define SX7_VS_LIMIT 128u
+/* The size of the instruction memory in Mesa Lima. */
+#define SX7_VS_LIMIT 512u
+/* Bundles that one geometry job may run. This protects the host from a loop
+ * without an end and does not exist in hardware. */
+#define SX7_VERTEX_STEPS (1u << 24)
 #define SX7_GP_UNIFORMS 256u
 
 typedef struct {
@@ -90,8 +105,10 @@ static uint32_t sx7_vertex_operands(const uint32_t *code)
 
 /* The two multipliers, two accumulators, pass and complex units read the
  * previous cycles' results in parallel. Commit register stores only after
- * evaluating the entire bundle, including both address register reads. */
-static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes, SX7Vec *varyings)
+ * evaluating the entire bundle, including both address register reads.
+ * *steps counts down the bundles that may still run. */
+static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes, SX7Vec *varyings,
+                       unsigned *steps)
 {
     SX7Vec regs[16] = {0};
     SX7Vec local[SX7_GP_UNIFORMS];
@@ -102,11 +119,12 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
     if (!shader->length || shader->length > SX7_VS_LIMIT || shader->rows > SX7_GP_UNIFORMS) {
         return false;
     }
-    for (unsigned pc = 0; pc < shader->length; pc++) {
-        const uint32_t *code = shader->code[pc];
-        if (sx7_field(code, 69, 1)) { /* branch */
+    for (unsigned pc = 0; pc < shader->length; ) {
+        const uint32_t *code = shader->code[pc++];
+        if (!*steps) {
             return false;
         }
+        --*steps;
         int row = sx7_field(code, 46, 9);
         unsigned relative = sx7_field(code, 55, 3);
         if (relative >= 1 && relative <= 3) {
@@ -163,7 +181,7 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
         switch (mul) {
         case 0: break;
         case 1:
-            /* Use the full precision result of the preceding reciprocal
+            /* Use the full precision result of the preceding complex unit
              * instead of approximating its hardware refinement steps. */
             result[2] = result[3] = s[22];
             break;
@@ -177,7 +195,7 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
         unsigned pass = sx7_field(code, 111, 5);
         if (pass != 21) {
             switch (sx7_field(code, 103, 3)) {
-            case 2: result[4] = s[pass]; break;
+            case 2: case 4: case 5: result[4] = s[pass]; break;
             case 6: result[4] = sx7_clampf(s[pass], s[12], s[13]); break;
             default: return false;
             }
@@ -186,6 +204,9 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
         if (arg != 21) {
             float x = s[arg];
             switch (op) {
+            case 2: result[6] = exp2f(x); break;
+            case 3: result[6] = log2f(x); break;
+            case 4: result[6] = 1.0f / sqrtf(x); break;
             case 5: result[6] = 1.0f / x; break;
             case 9: result[6] = x; break;
             case 12:
@@ -224,6 +245,16 @@ static bool sx7_vertex(const SX7VertexProgram *shader, const SX7Vec *attributes,
             unsigned at = 90 + 5 * (i / 2);
             SX7Vec *dest = sx7_field(code, at + 4, 1) ? varyings : regs;
             dest[sx7_field(code, at, 4)].c[i] = result[unit];
+        }
+        if (sx7_field(code, 69, 1)) {
+            /* The target has nine bits. The top one is stored inverted. */
+            unsigned target = sx7_field(code, 120, 8) | !sx7_field(code, 70, 1) << 8;
+            if (pass == 21 || target >= shader->length) {
+                return false;
+            }
+            if (result[4] != 0) {
+                pc = target;
+            }
         }
         memcpy(s + 28, s, sizeof(SX7Vec));
         memcpy(s + 24, s + 16, sizeof(SX7Vec));

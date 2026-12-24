@@ -549,7 +549,7 @@ static void edid(void)
     SX7DdcReport reports[4] = {0};
     sx7a_report_edid(reports + 2, &cap);
     sx7a_ddc_mirror(board.video, 0x444, reports);
-    assert(sx7_get(board.video, SX7A_RX_STEREO(2), 4) == 0x1ff);
+    assert(sx7_get(board.video, SX7A_RX_STEREO(2), 4) == (0x1ff | SX7A_OFFER_AC3 | SX7A_OFFER_EAC3));
     assert(!sx7_get(board.video, SX7A_RX_STEREO(0), 4));
     ++reports[2].begin;
     sx7a_ddc_mirror(board.video, 0x444, reports);
@@ -573,6 +573,42 @@ static void edid(void)
     assert(cap.stereo == 0x49 && cap.channels == 2);
     ext[127]++;
     assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM) && !cap.stereo);
+}
+
+static uint32_t backlight_word(unsigned index)
+{
+    return sx7_get(board.video, FRCX_BACKLIGHT + 4 * index, 4);
+}
+
+/* A made-up panel table. The real one comes from the guest. */
+static void backlight(void)
+{
+    static const uint16_t words[BACKLIGHT_WORDS] = {
+        [0] = 1000, 4000, 500, 2000,
+        [4] = 100, 200, 300, 400, 500, 0, 1000, 2000, 3000, 4000,
+        [46] = 1,
+    };
+    uint8_t reply[FRCX_REPLY], table[2 * BACKLIGHT_WORDS];
+    for (unsigned i = 0; i < BACKLIGHT_WORDS; i++) {
+        table[2 * i] = words[i];
+        table[2 * i + 1] = words[i] >> 8;
+    }
+    assert(!ask(BACKLIGHT_LEVEL, (uint8_t[]){100}, 1, reply));
+    assert(backlight_word(8) == BACKLIGHT_FULL && backlight_word(9) == 65536);
+    assert(!ask(BACKLIGHT_TABLE, table, sizeof(table), reply));
+    assert(!ask(BACKLIGHT_LEVEL, (uint8_t[]){50}, 1, reply) && backlight_word(8) == 2500);
+    assert(ask(BACKLIGHT_READ, NULL, 0, reply) == sizeof(table) && !memcmp(reply, table, sizeof(table)));
+    /* The sensor takes over with its first reading. */
+    assert(!ask(BACKLIGHT_SENSOR, (uint8_t[]){1}, 1, reply) && backlight_word(8) == 2500);
+    assert(!ask(BACKLIGHT_VALUE, (uint8_t[]){0xdc, 5}, 2, reply) && backlight_word(8) == 250);
+    assert(!ask(BACKLIGHT_SENSOR, (uint8_t[]){0}, 1, reply) && backlight_word(8) == 2500);
+    /* Clear Action has its own limits and twice the current here. */
+    assert(!ask(BACKLIGHT_CURRENT, (uint8_t[]){0, 0, 0x80, 0, 0, 0x40}, 6, reply));
+    assert(!ask(BACKLIGHT_CLEAR, (uint8_t[]){1}, 1, reply) && backlight_word(8) == 1250);
+    assert(backlight_word(9) == 2 * ((1250u << 16) / BACKLIGHT_FULL));
+    assert(!ask(BACKLIGHT_HDR, (uint8_t[]){1}, 1, reply) && backlight_word(8) == 2500);
+    assert(!ask(BACKLIGHT_ZONES, (uint8_t[]){15}, 1, reply) && !backlight_word(5));
+    assert(backlight_word(1) == BACKLIGHT_V1 && backlight_word(0) == backlight_word(10));
 }
 
 static void hdmi5(void)
@@ -1177,6 +1213,7 @@ int main(void)
     hdmi5();
     edid();
     input_timing();
+    backlight();
     check_monitor();
     check_picture();
     test_light();

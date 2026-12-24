@@ -353,21 +353,21 @@ static void constants(void)
         set(code, 103, 3, 2);
         set(code, unit, 5, 0);
         set(code, at, 5, 12 + n % 4);
-        assert(sx7_vertex(&p, attributes, varying));
+        assert(sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         set(code, 46, 9, 1);
-        assert(!sx7_vertex(&p, attributes, varying));
+        assert(!sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         set(code, unit, 5, NONE);
-        assert(sx7_vertex(&p, attributes, varying));
+        assert(sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         /* The pass unit's clamp takes both bounds from the row. */
         set(code, 111, 5, 0);
-        assert(sx7_vertex(&p, attributes, varying));
+        assert(sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         set(code, 103, 3, 6);
-        assert(!sx7_vertex(&p, attributes, varying));
+        assert(!sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         set(code, 46, 9, 0);
-        assert(sx7_vertex(&p, attributes, varying));
+        assert(sx7_vertex(&p, attributes, varying, &(unsigned){512}));
         set(code, 46, 9, 1);
         set(code, 111, 5, NONE);
-        assert(sx7_vertex(&p, attributes, varying));
+        assert(sx7_vertex(&p, attributes, varying, &(unsigned){512}));
     }
 }
 

@@ -264,7 +264,7 @@ class Devices(Playing):
         def send(frames):
             os.pwrite(self.board.video, b"\x72\xf8\x1f\x4e" * frames, optical.RING)
             os.pwrite(self.board.video, optical.LAYOUT.pack(48000, frames, 0, 0, 0x16, 0x8600, 0, 0, 0, 0x60260040, 0,
-                                                            48000, 1, 1, 14336, 1536, 0, 0), optical.PAGE)
+                                                            48000, 1, 1, 14336, 1536, 0, 0, 0, 0, 0, 0), optical.PAGE)
 
         self.ready()
         inputs = self.window.inputs

@@ -28,12 +28,14 @@ from . import sx7a_cables as cables
 from .sound import Samples, Switch
 
 PAGE, RING = 0xf000, 0x10000
-LAYOUT = struct.Struct("<2I2hI4H4I2HI2H")
+LAYOUT = struct.Struct("<2I2hI4H4I2HI2HI2HI")
+DELAY = LAYOUT.size - 4  # offset of the last word
 TRANSMITTER, PRESENT, MUTED = 0xf, 0x10, 0x20
 PCM, BITSTREAM, HDMI = 3, 6, (4, 7, 11)
 
 RATES = tuple(int(base * factor) for base in (32000, 44100, 48000) for factor in (.5, 1, 2, 4))
 CODECS = {1: "AC-3", 11: "DTS", 12: "DTS", 21: "E-AC-3"}
+PERIODS = {1: 1536, 21: 6144}  # frames from burst to burst, as HDMI brings them
 IN_BYTES = (21,)  # Pd counts bits for the other types.
 # Channel status has its first bit on top here, as in the TV's registers:
 # bits 24 to 27 as Hz, and bits 8 to 15 without the last, the generation.
@@ -58,8 +60,12 @@ class Report(NamedTuple):
     kind: int  # Pc of the last burst, or 0
     length: int  # Pd
     period: int  # frames from burst to burst, or 0
-    left_peak: int
+    left_peak: int  # before the delay
     right_peak: int
+    hdmi_rate: int  # of compressed sound from the HDMI input, or 0
+    hdmi_kind: int  # Pc and Pd of its bursts
+    hdmi_length: int
+    delay: int  # frames of PCM that the TV's delay line holds back
 
 
 def read(video):
@@ -78,27 +84,33 @@ def _khz(rate):
     return f"{rate / 1000:g} kHz"
 
 
-def codec(report):
-    """Name of the compressed sound in the AV core's bitstream, or "" for none."""
-    kind = report.kind & 31
-    return CODECS.get(kind, f"Type {kind}") if report.kind else ""
+def codec(kind):
+    """Name of the compressed sound in bursts with this Pc, or "" for none."""
+    return CODECS.get(kind & 31, f"Type {kind & 31}") if kind else ""
 
 
-def burst_bytes(report):
-    return report.length if report.kind & 31 in IN_BYTES else report.length // 8
+def burst_bytes(kind, length):
+    return length if kind & 31 in IN_BYTES else length // 8
 
 
-def _bit_rate(report):
+def _bit_rate(kind, length, period, rate):
     """Of the compressed sound, or "" before two bursts have come."""
-    if not report.kind or not report.period:
-        return ""
-    return f"{burst_bytes(report) * 8 * nominal(report.bitstream_rate) / report.period / 1000:g} kbit/s"
+    return f"{burst_bytes(kind, length) * 8 * rate / period / 1000:g} kbit/s" if kind and period else ""
+
+
+def _own_bit_rate(report):
+    return _bit_rate(report.kind, report.length, report.period, nominal(report.bitstream_rate))
+
+
+def _hdmi_bit_rate(report):
+    kind = report.hdmi_kind
+    return _bit_rate(kind, report.hdmi_length, PERIODS.get(kind & 31), report.hdmi_rate)
 
 
 def _bitstream(report):
     if not report.bitstream_rate:
         return ""
-    return f"{codec(report) or 'Bitstream without bursts'} · {_khz(nominal(report.bitstream_rate))}"
+    return f"{codec(report.kind) or 'Bitstream without bursts'} · {_khz(nominal(report.bitstream_rate))}"
 
 
 def signal(report):
@@ -109,7 +121,9 @@ def signal(report):
     if sender == BITSTREAM:
         return _bitstream(report)
     if sender in HDMI:
-        return "HDMI sound (not modeled)"
+        if not report.hdmi_kind:
+            return "HDMI input · no compressed sound"
+        return f"{codec(report.hdmi_kind)} from HDMI · {_khz(report.hdmi_rate)}"
     return f"Unknown source {sender}" if sender else ""
 
 
@@ -137,7 +151,9 @@ def summary(report):
         return f"No signal. {_dark(report)}."
     detail = ""
     if report.state & TRANSMITTER == BITSTREAM:
-        detail = _bit_rate(report)
+        detail = _own_bit_rate(report)
+    elif report.state & TRANSMITTER in HDMI:
+        detail = _hdmi_bit_rate(report)
     elif report.state & TRANSMITTER == PCM and report.pcm_rate:
         detail = _level(report)
     return "\n".join(filter(None, (f"Receiving: {text}", detail)))
@@ -157,16 +173,20 @@ def lines(report, connected):
     sender = report.state & TRANSMITTER
     out.append(f"Signal        {signal(report) or f'None · {_dark(report)}'}")
     if sender == PCM:
-        out += [f"Level         {_level(report)}", *_origin(report.control & 0x40, report.category)]
+        rate = report.rate or 48000
+        out += [f"Level         {_level(report)}", f"Delay         {report.delay * 1000 / rate:.1f} ms",
+                *_origin(report.control & 0x40, report.category)]
+    if report.hdmi_kind:
+        out.append(f"HDMI input    {codec(report.hdmi_kind)} · {_hdmi_bit_rate(report)}")
     out += ["", "AV core bitstream"]
     if not report.bitstream_rate:
         out.append("Stopped")
     else:
-        out.append(f"Format        {codec(report) or 'No bursts'}")
+        out.append(f"Format        {codec(report.kind) or 'No bursts'}")
         out.append(f"Frame rate    {report.bitstream_rate:,} Hz")
         if report.kind:
-            out.append(f"Burst         {burst_bytes(report):,} bytes")
-        if rate := _bit_rate(report):
+            out.append(f"Burst         {burst_bytes(report.kind, report.length):,} bytes")
+        if rate := _own_bit_rate(report):
             out += [f"Period        {report.period:,} frames", f"Bit rate      {rate}"]
         frequency = FREQUENCIES.get(report.status >> 4 & 15)
         out.append(f"Status        {'Data' if report.status & 1 << 30 else 'PCM'} · "
@@ -192,7 +212,7 @@ class Recorder:
     MOST_BYTES = 2**32 - 2**16  # A WAV file counts its bytes in 32 bits.
 
     def __init__(self, video, path):
-        self.samples = Samples(video, PAGE, RING, Samples.FRAMES * 3 // 4)
+        self.samples = Samples(video, PAGE, RING, Samples.FRAMES * 3 // 4, DELAY)
         self.name, self.rate, self.frames = Path(path).name, 0, 0
         self.file = wave.open(str(path), "wb")
         self.file.setparams((2, 2, 48000, 0, "NONE", ""))

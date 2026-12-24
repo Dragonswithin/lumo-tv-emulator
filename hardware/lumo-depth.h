@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Single-sample Mali-400 Z24/S8. Layout and operations follow the
+/* Mali-400 Z24/S8 for one sample. Layout and operations follow the
  * Render State and Stencil fields in Mesa Lima's genxml/common.xml. The
- * draw that reloads a saved depth image follows its lima_job.c. */
+ * draw that reloads a saved depth image follows its lima_job.c, and the
+ * depth that a program writes its lima_draw.c and ir/pp/regalloc.c.
+ *
+ * Mesa encodes a polygon offset as signed quarters of the slope and signed
+ * halves of the depth unit, with a note that its result looks wrong. The
+ * model applies OpenGL's formula to these numbers and takes one step of the
+ * 24-bit depth as the unit. Both are assumptions. */
 #ifndef LUMO_DEPTH_H
 #define LUMO_DEPTH_H
 
@@ -17,6 +23,9 @@ typedef struct {
     uint8_t compare;
     bool write, front_ccw, active;
     bool reload, reload_stencil;      /* the shader returns saved Z24/S8 */
+    bool written;                     /* the program supplies the depth */
+    uint8_t source;                   /* in the first component of this register */
+    float offset_scale, offset_units; /* polygon offset, in slopes and depth steps */
     uint32_t nearest, farthest;       /* window depth outside is clipped */
 } SX7Depth;
 
@@ -24,14 +33,20 @@ static bool sx7_depth_state(const uint32_t *state, SX7Depth *depth)
 {
     /* Bit 10 makes the shader return a packed Z24/S8 word in place of a
      * color. Bit 11 takes the depth from it and bit 12 the stencil
-     * reference. Other shader-written depth and polygon offsets are not
-     * modeled. The driver sets a clip disable bit for a side it need not
-     * test, and the range applies only to the other sides. */
+     * reference. Without bit 10, bit 11 takes the depth from the register in
+     * bits 6 to 9. No source shows a program that writes only the stencil.
+     * The driver sets a clip disable bit for a side it need not test, and
+     * the range applies only to the other sides. */
     unsigned output = (state[3] >> 10) & 7;
-    if ((state[3] & ~0x1c3fu) || (output && (!(output & 1) || output == 1))) {
+    depth->written = output == 2;
+    depth->source = (state[3] >> 6) & 15;
+    if ((state[3] & 0xe000) || output == 1 || output == 4 || output == 6 ||
+        (depth->written ? depth->source > 11 : depth->source)) {
         return false;
     }
-    depth->reload = output;
+    depth->offset_scale = (int8_t)(state[3] >> 16) / 4.0f;
+    depth->offset_units = (int8_t)(state[3] >> 24) / 2.0f;
+    depth->reload = output && !depth->written;
     depth->reload_stencil = output & 4;
     unsigned nearest = state[4] & 0xffff, farthest = state[4] >> 16;
     depth->nearest = state[3] & 0x10 ? 0 : (nearest << 8) | (nearest >> 8);

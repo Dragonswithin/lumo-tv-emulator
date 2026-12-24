@@ -52,7 +52,8 @@ DRIVES = {"none": usb.EMPTY, "sample-drive": usb.SAMPLE, "update-drive": usb.UPD
 DEVICES = tuple(dict.fromkeys(name for names in (*SOCKETS.values(), DRIVES) for name in names))
 
 COLORS = ("rgb", "ycbcr-422", "ycbcr-444", "ycbcr-420")  # the order of signals.COLORS
-AUDIO = ("off", *(f"{rate / 1000:g}khz-{bits}bit" for rate, bits in cables.PCM))
+AUDIO = ("off", *(f"{rate / 1000:g}khz-{bits}bit" for rate, bits in cables.PCM),
+         *(name.lower() for name, _, _ in cables.CODED))
 SIGNAL = ("resolution", "refresh", "color", "aspect", "audio")
 CEC_DEVICES = ("none", "playback", "sound-bar")  # the order of sx7a_cec.KINDS
 CEC_ACTIONS = {"play": sx7a_cec.PLAY, "standby": sx7a_cec.STANDBY}

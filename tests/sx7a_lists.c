@@ -54,9 +54,10 @@ static void vertex_ranges(void)
     assert(lit() == 32 && at(3, 3) == 0xffff8000 && at(8, 8) == 0xffff8000 && at(11, 11) == 0xffff8000);
     assert(at(4, 4) == 0xff000000 && at(7, 7) == 0xff000000 && at(12, 12) == 0xff000000);
 
-    /* An index into the gap has no vertex. */
+    /* An index into the gap has no vertex. Only its triangle is lost. */
     ram[INDICES / 4 + 3] = 22u << 16 | 9;
-    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp) && raster.stage == SX7_STAGE_TOPOLOGY);
+    assert(sx7_primitives(&mem, &pass, &raster, ROOT, gp) && sx7_render(&mem, &pass, &raster, black));
+    assert(at(3, 3) == 0xffff8000 && at(11, 8) == 0xff000000 && at(8, 11) == 0xffff8000);
     ram[INDICES / 4 + 3] = 22u << 16 | 21;
 
     /* The first range starts at the lowest index and the others follow it. */
@@ -75,6 +76,30 @@ static void vertex_ranges(void)
     ram[OUTPUTS / 4 + 2] = RESULTS + 64;                /* directly behind the first range */
     assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp) && raster.stage == SX7_STAGE_TOPOLOGY);
     ram[OUTPUTS / 4 + 2] = RESULTS + 256;
+
+    /* A culled mesh draws two parts of the index list over one vertex job,
+     * without its state or with it repeated. */
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        list();
+        range_draw(STATE);
+        commands -= 4;
+        command(INDICES, 0x10000101);
+        command(6u << 24 | 5, 0x200000 | SX7_TRIANGLES << 16);
+        if (repeat) {
+            command(STATE, 0x80000000 | RESULTS >> 4);
+            command(RESULTS, 0x10000100);
+        }
+        command(INDICES + 12, 0x10000101);
+        command(6u << 24 | 5, 0x200000 | SX7_TRIANGLES << 16);
+        command(0, 0x50000000);
+        gp[3] = here();
+        assert(sx7_primitives(&mem, &pass, &raster, ROOT, gp) && raster.count == 2);
+        assert(sx7_render(&mem, &pass, &raster, black) && lit() == 32 && at(11, 11) == 0xffff8000);
+    }
+    gp[3] = end;
+    list();
+    range_draw(STATE);
+    command(0, 0x50000000);
 
     /* Every range repeats the stream counts, and the list has to end. */
     uint32_t *second = ram + VS / 4 + 18;

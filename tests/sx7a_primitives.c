@@ -2,9 +2,11 @@
 /* Synthetic Mali-400 draws for the primitive types other than plain
  * triangles: points, lines, polygons in perspective, the screen, depth and
  * stencil reloads that start an incremental frame, the rectangle that clears
- * a scissor box, state left over from a dropped draw and a draw with
- * thousands of triangles. Each test builds a job with sx7a_jobs.h and checks
+ * a scissor box, state left over from a dropped draw, a draw with
+ * thousands of triangles, and a depth from a program or a polygon offset. Each test builds a job with sx7a_jobs.h and checks
  * the pixels. sx7a_lists.c covers the command lists themselves. */
+#include <stdlib.h>
+
 #include "sx7a_jobs.h"
 
 static void points(void)
@@ -237,9 +239,9 @@ static void reload(unsigned dest)
             assert(pass.pixels[i] == 0xff000000);
         }
     }
-    /* Shader-written depth in any other form is not modeled. */
-    static const uint32_t bad[] = {0x40e, 0x80f, 0x100e, 0x180f, 0x200e};
-    for (unsigned i = 0; i < 5; ++i) {
+    /* A stencil without a depth is not modeled, nor is an unknown bit. */
+    static const uint32_t bad[] = {0x40e, 0x100e, 0x180f, 0x200e};
+    for (unsigned i = 0; i < 4; ++i) {
         state[3] = bad[i];
         commands = end;
         assert(!finish(0, 0, true) && raster.stage == SX7_STAGE_STATE);
@@ -369,6 +371,26 @@ static void long_list(void)
     assert(lit() == 32 && at(3, 3) == 0xffff8000 && at(11, 11) == 0xffff8000 && at(4, 4) == 0xff000000);
 }
 
+/* A program's own depth replaces the one of its triangle. A polygon offset
+ * adds the slope, here a 32nd per pixel, and two steps of the depth. */
+static void moved_depth(void)
+{
+    begin(2);
+    shade(false);
+    for (unsigned i = 0; i < 4; ++i) {
+        float x = i == 1 || i == 2, y = i >= 2;
+        vertex(0, i, 0.25f, 0, 0, 1);
+        vertex(1, i, 16 * x, 16 * y, x / 2, 1);
+    }
+    ram[STATE / 4 + 3] = 0x83f;                         /* from register 0 */
+    assert(arrays(SX7_TRIANGLE_FAN, 4, 2, 0) && pass.depth_pixels);
+    assert((pass.depth_pixels[sx7_texel(9, 4)] & 0xffffff) == 0x400000);
+    ram[STATE / 4 + 3] = 4u << 24 | 4 << 16 | 0x3f;
+    assert(arrays(SX7_TRIANGLE_FAN, 4, 2, 0));
+    int depth = pass.depth_pixels[sx7_texel(9, 4)] & 0xffffff;
+    assert(abs(depth - (int)(10.5 / 32 * 0xffffff + 2)) <= 1);
+}
+
 int main(void)
 {
     /* sx7a_raster.c covers batch pairing and the tile writeback. */
@@ -386,5 +408,6 @@ int main(void)
     scissored_clear();
     abandoned();
     long_list();
+    moved_depth();
     return 0;
 }

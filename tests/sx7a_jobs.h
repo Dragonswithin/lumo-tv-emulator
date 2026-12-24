@@ -221,7 +221,7 @@ static bool draw_arrays(unsigned mode, unsigned count, unsigned outputs, float w
     }
     command(count << 24, mode << 16);
     command(0x10001, 0x60000000);
-    ram[STATE / 4 + 8] = 0xf007 | (mode ? mode < 4 ? 1 : 2 : 0) << 10;
+    ram[STATE / 4 + 8] = (ram[STATE / 4 + 8] & ~0xc00u) | (mode ? mode < 4 ? 1 : 2 : 0) << 10;
     return finish(outputs, count, false);
 }
 

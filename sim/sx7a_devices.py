@@ -175,8 +175,8 @@ class Source(QFrame):
             if name == "Audio":
                 self.audio = obj
                 obj.addItem("Off", 0)
-                for i, (rate, bits) in enumerate(cables.PCM, 1):
-                    obj.addItem(f"{rate / 1000:g} kHz · {bits}-bit", i)
+                for i in range(1, cables.SOUNDS + 1):
+                    obj.addItem(cables.sound_name(i), i)
                 obj.activated.connect(lambda _: self.audio_changed.emit())
             else:
                 obj.activated.connect(self.edit)
@@ -238,18 +238,19 @@ class Source(QFrame):
         mode = self.audio.currentData()
         enabled = self.audio.isEnabled()
         tip = ("The converter reports whole kHz. The TV sees 44 kHz for 44.1 kHz."
-               if self.port == 4 else "Stereo PCM with a test tone. Only formats in the active EDID start a stream.")
+               if self.port == 4 else "A stereo test tone. Only formats in the active EDID start a stream.")
         self.audio.setToolTip(tip if enabled else "Connect a source to enable audio.")
         self.sound.setVisible(enabled and bool(mode))
         if not enabled or not mode:
             return
         warning = False
+        name = entry[0] if (entry := cables.coded(mode)) else "PCM"
         if not caps:
-            line = "PCM · waiting for EDID"
-        elif not caps.get("stereo", 0) & (1 << (mode - 1)):
-            line, warning = "PCM off · format missing from EDID", True
+            line = f"{name} · waiting for EDID"
+        elif not cables.sound_offered(caps, mode):
+            line, warning = f"{name} off · format missing from EDID", True
         elif not audio or audio["port"] != self.port + 1 or audio["mode"] != mode:
-            line = "PCM · waiting for receiver lock"
+            line = f"{name} · waiting for receiver lock"
         elif self.port == 4:
             if not audio["valid"]:
                 line, warning = "HDMI 5 · invalid converter status", True
@@ -258,12 +259,12 @@ class Source(QFrame):
             else:
                 line = "HDMI 5 · waiting for driver status read"
         elif not audio["valid"]:
-            line, warning = "PCM · invalid packet or clock", True
+            line, warning = f"{name} · invalid packet or clock", True
         else:
             reads = [title for title, field in (("packet", "packet_read"), ("clock", "clock_read"),
                                                  ("rate", "rate_read"), ("detector", "detector_read")) if audio[field]]
             stage = "driver read " + ", ".join(reads) if reads else "waiting for driver read"
-            line = f"PCM · {stage}"
+            line = f"{name} · {stage}"
         if line != self.sound.text():
             self.sound.setText(line)
             restyle(self.sound, "warning", warning)

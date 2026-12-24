@@ -6,7 +6,7 @@ import time
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtWidgets import QFrame
 
-from . import pcm
+from . import pcm, sx7a_cables as cables
 from .sx7a_widgets import button, label, layout, restyle
 
 
@@ -105,6 +105,8 @@ class StereoTest(QFrame):
             reason = "Turn on the TV to run the test."
         elif board.demo and data["graphics"]["flips"][0]:
             reason = "Restart the demo with Power to return to HDMI."
+        elif cables.coded(board.cables.audio[port - 1]):
+            reason = "The stereo test needs a PCM format."
         elif wire.get("active") != port:
             reason = f"Select HDMI {port} and wait for the picture."
         elif not loop or loop.port != port:

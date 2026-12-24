@@ -39,6 +39,12 @@ typedef struct {
     unsigned inputs, outputs, vertices;
 } SX7Streams;
 
+/* What one geometry job may still use: vertices to produce and bundles of
+ * vertex programs to run. */
+typedef struct {
+    unsigned vertices, steps;
+} SX7VertexBudget;
+
 /* Each list is a chain of 8 KiB buffers. The last command of a full buffer
  * jumps to the next one, which can lie anywhere and can begin in the middle
  * of a draw. The end address is in the last buffer, so memory between two
@@ -129,7 +135,7 @@ static bool sx7_vertex_program(SX7Memory *mem, uint32_t root, const uint32_t *c,
  * first index of the range. */
 static bool sx7_vertex_range(SX7Memory *mem, uint32_t root, const SX7VertexProgram *prog,
                              const SX7Streams *s, uint32_t position, SX7Draw *draw,
-                             SX7Vertex *vertices, SX7Ranges *ranges)
+                             SX7Vertex *vertices, SX7VertexBudget *budget, SX7Ranges *ranges)
 {
     /* Position and point size have their own strides and are not fragment
      * interpolators. The other outputs keep their order. */
@@ -161,7 +167,7 @@ static bool sx7_vertex_range(SX7Memory *mem, uint32_t root, const SX7VertexProgr
                 return false;
             }
         }
-        if (!sx7_vertex(prog, attributes, varying)) {
+        if (!sx7_vertex(prog, attributes, varying, &budget->steps)) {
             return false;
         }
         SX7Vertex *dst = &vertices[ranges->vertices + i];
@@ -176,11 +182,35 @@ static bool sx7_vertex_range(SX7Memory *mem, uint32_t root, const SX7VertexProgr
     return true;
 }
 
+/* Whether the next vertex job of an indexed draw writes its positions to this
+ * place. If not, a draw that reads them there shares the vertices of the draw
+ * before it. */
+static bool sx7_vertices_follow(SX7Memory *mem, uint32_t root, uint32_t vs, uint32_t end, uint32_t position)
+{
+    uint32_t c[14], output[2];
+    if (!sx7_commands(mem, root, &vs, end, c, 7) || c[7] != 0x10000042) {
+        return false;
+    }
+    unsigned outputs = ((c[6] >> 8) & 255) + 1;
+    if (c[13] != (0x20000008 | outputs << 17)) {
+        return false;
+    }
+    for (unsigned k = 0; k < outputs; ++k) {
+        if (!gpu_words(mem, root, c[12] + 8ULL * k, output, 2)) {
+            return false;
+        }
+        if (output[1] == 0x8020) {
+            return output[0] == position;
+        }
+    }
+    return false;
+}
+
 /* Run the vertex job of the next draw and leave *vs behind it. Only an
- * indexed draw can have more than one range. *available counts down the
- * vertices that the whole geometry job may still produce. */
+ * indexed draw can have more than one range. *budget counts down what
+ * the whole geometry job may still use. */
 static bool sx7_vertices(SX7Memory *mem, uint32_t root, uint32_t *vs, uint32_t end, uint32_t position,
-                         bool indexed, SX7Draw *draw, SX7Vertex *vertices, unsigned *available,
+                         bool indexed, SX7Draw *draw, SX7Vertex *vertices, SX7VertexBudget *budget,
                          SX7Ranges *ranges)
 {
     uint32_t c[10];
@@ -206,17 +236,17 @@ static bool sx7_vertices(SX7Memory *mem, uint32_t root, uint32_t *vs, uint32_t e
          * after them tells whether another range follows. */
         if (!sx7_commands(mem, root, vs, end, c + 2, 4) || c[1] != (0x20000000 | s.inputs << 17) ||
             c[3] != (0x20000008 | s.outputs << 17) || (c[4] & 0xffffff) != (unsigned)indexed ||
-            c[5] > (*available >> 8) || c[6] || c[7] != 0x60000000 ||
+            c[5] > (budget->vertices >> 8) || c[6] || c[7] != 0x60000000 ||
             !gpu_words(mem, root, c[0], s.input, s.inputs * 2) ||
             !gpu_words(mem, root, c[2], s.output, s.outputs * 2)) {
             return false;
         }
         s.vertices = (c[5] << 8) | (c[4] >> 24);
-        if (!s.vertices || s.vertices > *available ||
-            !sx7_vertex_range(mem, root, &prog, &s, position, draw, vertices, ranges)) {
+        if (!s.vertices || s.vertices > budget->vertices ||
+            !sx7_vertex_range(mem, root, &prog, &s, position, draw, vertices, budget, ranges)) {
             return false;
         }
-        *available -= s.vertices;
+        budget->vertices -= s.vertices;
         c[0] = c[8];
         c[1] = c[9];
     } while (indexed && c[1] != 0x50000000);

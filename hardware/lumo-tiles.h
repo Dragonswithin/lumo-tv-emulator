@@ -31,10 +31,15 @@ typedef struct {
     uint32_t mapping[TILE_PAGES];
 #ifdef LUMO_SX7B_DRAW
     uint32_t depth[TILE_PAGES];
-    uint32_t outputs[11];
+    uint32_t outputs[15];
 #endif
 #ifdef LUMO_SX7A_488
-    const uint32_t *pixels, *depth_pixels;
+    /* The drawn image, or NULL for a plain clear. With samples it is their
+     * mean, and `samples` holds four images of color and then four of depth
+     * at the distance `sample_size`. Depth has no mean. */
+    const uint32_t *pixels, *depth_pixels, *samples;
+    unsigned sample_size;
+    uint8_t sample;                     /* the one that is being drawn */
     uint8_t touched[TILE_COUNT];        /* tiles that a draw can reach */
     uint32_t *target[TILE_PAGES];
 #endif
@@ -143,8 +148,7 @@ static bool prepare_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, con
 
     pass->remaining = 0;
 #ifdef LUMO_SX7A_488
-    pass->pixels = NULL;
-    pass->depth_pixels = NULL;
+    pass->pixels = pass->depth_pixels = pass->samples = NULL;
 #else
     const bool primitives = false;
 #endif

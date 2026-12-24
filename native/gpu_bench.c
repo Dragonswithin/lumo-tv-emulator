@@ -9,7 +9,7 @@
 #include <time.h>
 #define LUMO_SX7B_DRAW 1
 #define LUMO_SX7A_488 1
-#include "../hardware/lumo-raster.h"
+#include "../hardware/lumo-multisample.h"
 #include "../hardware/lumo-writeback.h"
 #include "../hardware/lumo-2d.h"
 

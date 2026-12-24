@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Utgard per-fragment operations for one UNORM8 color attachment.
  * Fields follow Mesa Lima genxml/common.xml. The dual-source factors
- * require a second shader result and aren't on this path. */
+ * require a second shader result and aren't on this path. A draw covers
+ * whole pixels, or each of their four samples by itself when the four bits
+ * that Mesa calls MSAA hold 13. No source shows another value, so a sixteen
+ * sample mode stays unknown. The sample mask counts in both cases, because
+ * Mesa restores a multisampled image with four masked draws. */
 #ifndef LUMO_COLOR_H
 #define LUMO_COLOR_H
 
@@ -20,6 +24,8 @@ typedef struct {
     SX7Equation rgb, alpha;
     uint8_t compare, ref;
     uint32_t constant, mask;
+    uint8_t hidden;                   /* one bit for each sample to leave alone */
+    bool multisample, alpha_coverage, alpha_one;
     SX7Depth depth;
 } SX7Color;
 
@@ -41,10 +47,17 @@ static bool sx7_color_state(const uint32_t *state, SX7Color *c, SX7Blend *mode)
 {
     uint32_t ctrl = state[2];
     unsigned kind = (ctrl >> 24) & 15;
-    /* Kind 12 is a normal draw and kind 0 a screen reload. Single sample,
-     * no coverage conversion. The command decoder checks the primitive
-     * type in bits 10 and 11 of word 8. */
-    if ((kind != 12 && kind) || !sx7_depth_state(state, &c->depth) || (state[8] & 0xf3f8) != 0xf000) {
+    /* Kind 12 is a normal draw and kind 0 a screen reload. The command
+     * decoder checks the primitive type in bits 10 and 11 of word 8. */
+    unsigned coverage = (state[8] >> 3) & 15;
+    c->multisample = coverage == 13;
+    c->alpha_coverage = state[8] & 0x80;
+    c->alpha_one = state[8] & 0x100;
+    c->hidden = ~(state[8] >> 12) & 15;
+    /* OpenGL turns alpha into coverage only when it draws samples. Nothing
+     * tells whether the hardware or its driver sees to that. */
+    if ((kind != 12 && kind) || !sx7_depth_state(state, &c->depth) || (state[8] & 0x200) ||
+        (coverage && !c->multisample) || (!c->multisample && (c->alpha_coverage || c->alpha_one))) {
         return false;
     }
     c->compare = state[8] & 7;
@@ -70,6 +83,12 @@ static bool sx7_color_state(const uint32_t *state, SX7Color *c, SX7Blend *mode)
         }
     }
     return true;
+}
+
+/* Whether only the general rasterizer can finish the draw's fragments. */
+static inline bool sx7_color_general(const SX7Color *c)
+{
+    return c->multisample || c->depth.written || c->depth.offset_scale != 0 || c->depth.offset_units != 0;
 }
 
 static inline unsigned sx7_factor(unsigned factor, unsigned shift, uint32_t src,

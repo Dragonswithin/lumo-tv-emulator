@@ -101,16 +101,13 @@ static void vertex(void)
     attributes[2] = (SX7Vec){{2, 4, 6, 8}};
     program.uniforms[0] = (SX7Vec){{1, 2, 3, 4}};
     const SX7Vec expected = {{3, 2, 18, 32}};
-    assert(sx7_vertex(&program, attributes, varying));
+    assert(sx7_vertex(&program, attributes, varying, &(unsigned){512}));
     assert(!memcmp(&expected, varying, sizeof(expected)));
-    set(op, 69, 1, 1);
-    assert(!sx7_vertex(&program, attributes, varying));
-    set(op, 69, 1, 0);
     set(op, 71, 3, 5);                                  /* no such unit */
-    assert(!sx7_vertex(&program, attributes, varying));
+    assert(!sx7_vertex(&program, attributes, varying, &(unsigned){512}));
     set(op, 71, 3, 0);
     program.rows = 0;
-    assert(!sx7_vertex(&program, attributes, varying));
+    assert(!sx7_vertex(&program, attributes, varying, &(unsigned){512}));
     assert(sx7_half(0x3c00) == 1 && sx7_half(0xc000) == -2);
     assert(sx7_half(1) == 0x1p-24f && isnan(sx7_half(0x7fff)));
 
@@ -133,10 +130,47 @@ static void vertex(void)
     set(load, 10, 5, 15);
     set(load, 15, 5, 22);
     memset(varying, 0, sizeof(varying));
-    assert(sx7_vertex(&program, attributes, varying));
+    assert(sx7_vertex(&program, attributes, varying, &(unsigned){512}));
     assert(!memcmp(&expected, varying, sizeof(expected)));
     program.uniforms[0].c[1] = 3;
-    assert(!sx7_vertex(&program, attributes, varying));
+    assert(!sx7_vertex(&program, attributes, varying, &(unsigned){512}));
+}
+
+/* Count to an attribute in a loop that jumps back over two bundles. */
+static void vertex_loop(void)
+{
+    SX7VertexProgram program = {.length = 5, .rows = 1, .uniforms = {{{1}}}};
+    for (unsigned i = 0; i < 5; ++i) {
+        static const uint8_t selectors[] = {0, 5, 10, 15, 22, 27, 32, 37, 106, 111};
+        for (unsigned k = 0; k < sizeof(selectors); ++k) {
+            set(program.code[i], selectors[k], 5, 21);
+        }
+        set(program.code[i], 71, 12, i == 3 ? 0xfff : 0xff8);
+    }
+    uint32_t (*op)[4] = program.code;
+    set(op[0], 62, 1, 1);                               /* r1.x = attribute */
+    set(op[0], 22, 5, 0);
+    set(op[0], 27, 5, 22);
+    set(op[0], 90, 4, 1);
+    set(op[1], 22, 5, 4);                               /* r0.x += 1 */
+    set(op[1], 27, 5, 12);
+    set(op[2], 58, 4, 1);                               /* r2.x = r0.x < r1.x */
+    set(op[2], 22, 5, 4);
+    set(op[2], 27, 5, 0);
+    set(op[2], 83, 3, 5);
+    set(op[2], 90, 4, 2);
+    set(op[3], 111, 5, 16);                             /* back to 1 if so */
+    set(op[3], 103, 3, 2);
+    set(op[3], 69, 2, 3);
+    set(op[3], 116, 4, 13);
+    set(op[3], 120, 8, 1);
+    set(op[4], 22, 5, 4);                               /* varying = r0.x */
+    set(op[4], 27, 5, 22);
+    set(op[4], 94, 1, 1);
+    const SX7Vec attributes[16] = {{{7}}};
+    SX7Vec varying[16] = {0};
+    unsigned steps = 2 + 3 * 7;
+    assert(sx7_vertex(&program, attributes, varying, &steps) && varying[0].c[0] == 7 && !steps);
 }
 
 static void quad(void)
@@ -756,7 +790,7 @@ static void blending(void)
         assert(!sx7_color_state(state, &c, &mode));
     }
     state[2] = 0xfc3b1ad2;
-    state[8] = 0xf887;
+    state[8] = 0xf887;                                  /* alpha to coverage without samples */
     assert(!sx7_color_state(state, &c, &mode));
     state[8] = 0xf807;
     state[5] = 0x207;
@@ -765,9 +799,9 @@ static void blending(void)
     state[3] |= 1;
     assert(sx7_color_state(state, &c, &mode) && c.depth.active && c.depth.write);
     state[3] |= 1 << 11; /* fragment writes depth */
-    assert(!sx7_color_state(state, &c, &mode));
-    state[3] = 0x1003e; /* polygon offset */
-    assert(!sx7_color_state(state, &c, &mode));
+    assert(sx7_color_state(state, &c, &mode) && c.depth.written && sx7_color_general(&c));
+    state[3] = 0xfc02003e; /* polygon offset */
+    assert(sx7_color_state(state, &c, &mode) && c.depth.offset_scale == 0.5f && c.depth.offset_units == -2);
 }
 
 static void combined_spans(void)
@@ -1362,7 +1396,9 @@ static void element_stream(void)
     const uint16_t gaps[] = {99, 102, 109, 111, 399, 403, 65535};
     for (unsigned i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
         ram[TEX / 4] = gaps[i];
-        assert(!sx7_elements(&mem, ROOT, 0x4000, 2, 100, 1, &split, out));
+        bool between = gaps[i] > 100 && gaps[i] < 402;
+        assert(sx7_elements(&mem, ROOT, 0x4000, 2, 100, 1, &split, out) == between);
+        assert(!between || out[0] == SX7_VERTEX_LIMIT);
     }
 }
 
@@ -1403,7 +1439,7 @@ static void topology(void)
     assert(!sx7_assemble(&raster, &state, 3, 4));
     assert(!sx7_assemble(&raster, &state, 4, 5));
     assert(!sx7_assemble(&raster, &state, 6, 2));
-    raster.elements[0] = SX7_VERTEX_LIMIT;
+    raster.elements[0] = SX7_VERTEX_LIMIT + 1;
     assert(!sx7_assemble(&raster, &state, 4, 3));
     raster.elements[0] = 0;
     raster.count = SX7_DRAW_LIMIT - 1;
@@ -1764,6 +1800,7 @@ static void overlapping_jobs(void)
 int main(void)
 {
     vertex();
+    vertex_loop();
     quad();
     rectangles();
     solid_edge_rectangles();

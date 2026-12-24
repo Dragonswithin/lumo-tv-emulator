@@ -36,7 +36,7 @@ typedef struct {
     unsigned count;
     SX7Stage stage;
     SX7DrawCounts counts;
-    SX7Vertex transformed[SX7_VERTEX_LIMIT];
+    SX7Vertex transformed[SX7_VERTEX_LIMIT + 1]; /* the last has no place */
     uint16_t elements[SX7_ELEMENT_LIMIT];
     uint32_t pixels[TILE_COUNT * 256];
     uint32_t depth[TILE_COUNT * 256];
@@ -47,6 +47,8 @@ typedef struct {
     /* Separate from the mip filter rows and from the previous framebuffer. */
     uint32_t fragments[TILE_COLS * TILE_WIDTH];
     SX7General general;
+    uint32_t *samples;                /* owned by lumo-multisample.h */
+    size_t sample_room;
     uint16_t x_weight[TILE_COLS * TILE_WIDTH], y_weight[TILE_ROWS * TILE_WIDTH];
 } SX7Raster;
 
@@ -1047,20 +1049,20 @@ static void sx7_touch(SX7Pass *pass, const SX7Draw *draw)
  * full-HD page of many shaded layers within a few seconds. */
 #define SX7_WORK_LIMIT (1u << 29)
 
-static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32_t pp[static 7])
+/* Draw the pass for the sample in pass->sample. *budget counts down the
+ * units and r->general.budget the interpreter's steps. */
+static bool sx7_render_sample(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32_t pp[static 7],
+                              unsigned *budget)
 {
     r->counts = (SX7DrawCounts){0};
     uint32_t clear = pp[6];
     bool depth = false;
-    pass->pixels = NULL;
-    pass->depth_pixels = NULL;
+    pass->pixels = pass->depth_pixels = pass->samples = NULL;
     if (!pass->remaining || !pass->width || !pass->height || !r->count || r->count > SX7_DRAW_LIMIT ||
         pass->width > TILE_COLS * 16 || pass->height > TILE_ROWS * 16) {
         return false;
     }
-    unsigned budget = SX7_WORK_LIMIT;
     unsigned tiles = ((pass->width + 15) / TILE_WIDTH) * ((pass->height + 15) / TILE_WIDTH);
-    r->general.budget = SX7_GENERAL_LIMIT;
     memset(pass->touched, 0, tiles);
     /* Reuse translations for a run of glyphs from the same atlas. Never
      * carry a page mapping into another job or cache guest pixel values. */
@@ -1107,6 +1109,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
             return false;
         }
         const SX7Vertex *v[4];
+        bool drawn = !(draw->color.hidden >> pass->sample & 1);
         bool rect = sx7_rectangle(draw, v) && sx7_rect_program(draw, v);
         SX7Scissor clip = {0};
         if (rect) {
@@ -1124,7 +1127,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
             /* The browser often starts with a full-screen solid quad.
              * Combine it with the initial clear once, after validating
              * the scissor, triangle coverage and blend mode. */
-            bool full = rect && draw->fragment == SX7_FS_SOLID &&
+            bool full = drawn && rect && draw->fragment == SX7_FS_SOLID &&
                         !draw->clip.left && !draw->clip.top &&
                         draw->clip.right >= pass->width && draw->clip.bottom >= pass->height &&
                         v[0]->position.c[0] <= 0.5f && v[0]->position.c[1] <= 0.5f &&
@@ -1135,7 +1138,7 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
                 uint32_t color = sx7_solid(draw->uniform);
                 clear = draw->blend == SX7_OVER ? sx7_over(color, clear) :
                         draw->blend == SX7_COMBINE ? sx7_combine(&draw->color, color, clear) : color;
-                budget -= size;
+                *budget -= size;
             }
             for (unsigned k = 0; k < size; ++k) {
                 r->pixels[k] = clear;
@@ -1144,16 +1147,19 @@ static bool sx7_render(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const uint32
                 continue;
             }
         }
+        if (!drawn) {
+            continue;
+        }
         if (rect) {
-            if (!sx7_rect_draw(mem, pass, r, draw, v, clip, &budget)) {
+            if (!sx7_rect_draw(mem, pass, r, draw, v, clip, budget)) {
                 return false;
             }
         } else if (draw->fragment == SX7_FS_GENERAL) {
             if (!sx7_general_draw(mem, pass, &r->general, draw, r->pixels, r->depth)) {
                 return false;
             }
-        } else if (!sx7_triangle(mem, pass, r, draw, 0, &budget) ||
-                   !sx7_triangle(mem, pass, r, draw, 3, &budget)) {
+        } else if (!sx7_triangle(mem, pass, r, draw, 0, budget) ||
+                   !sx7_triangle(mem, pass, r, draw, 3, budget)) {
             return false;
         }
     }

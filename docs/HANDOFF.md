@@ -23,7 +23,7 @@ emulated.
 | Video and sound | H.264, HEVC and VP9 files, web videos, HDMI pictures and sound, the optical output, unprotected live channels |
 | HDMI-CEC | The stock software controls a virtual player and sound bar. The player wakes the TV and turns it off |
 | Speed | At normal speed Home starts about as fast [as on a TV](STARTUP.md#speed-beside-a-tv) on the development host. The feature walks ran at half speed and slower |
-| Not emulated | Protected playback, Netflix, compressed HDMI sound, panel dimming, anything that needs a factory certificate |
+| Not emulated | Protected playback, Netflix, anything that needs a factory certificate |
 
 ## Checkout and build state
 
@@ -45,7 +45,7 @@ to look.
 
 | Area | Owner | Details |
 | --- | --- | --- |
-| Graphics | `hardware/lumo-{gpu-jobs,commands,vertex-job,general,pixel,pixel-decode,texture,depth,writeback,draw,raster}.h` | [Programs, lists and primitives](HARDWARE.md#general-pixel-programs-and-primitives), [write-back](HARDWARE.md#tile-write-back) |
+| Graphics | `hardware/lumo-{gpu-jobs,commands,vertex-job,general,multisample,pixel,pixel-decode,sampling,texture,depth,writeback,draw,raster}.h` | [Programs, lists and primitives](HARDWARE.md#general-pixel-programs-and-primitives), [write-back](HARDWARE.md#tile-write-back) |
 | 2D engine | `hardware/lumo-2d.h` | [Coverage table](HARDWARE.md#hardware-coverage) |
 | Processors | `hardware/lumo-{locks,wakeup}.h`, `hardware/sx7-{speed,tlbi,locks,asid,lookup}.patch` | [Locks and wake-ups](HARDWARE.md#locks-and-wake-ups-between-processors), [ARM engine](HARDWARE.md#arm-engine) |
 | Standby controller | `hardware/lumo-{c52,8052}.h`, `native/controller.cpp`, `sim/sx7_controller.py` | [Standby controller](HARDWARE.md#standby-controller) |
@@ -53,10 +53,10 @@ to look.
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Late lines on HDMI 1 to 4 | `sim/sx7a_line_start.py` | [Green bars](HARDWARE.md#green-bars-without-game-low-latency) |
-| Sound | `hardware/lumo-{audio,audio-in,hdmi-audio,sound,spdif}.h`, `sim/{sound,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
+| Sound | `hardware/lumo-{audio,audio-in,coded,delay,hdmi-audio,sound,spdif,tone}.h`, `sim/{sound,sound_path,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | HDMI-CEC devices | `hardware/lumo-{cec,cec-wire,cec-device,cec-link}.h`, `sim/sx7a_cec.py` | [CEC wire](HARDWARE.md#hdmi-cec-wire) |
-| Converter and light sensor | `hardware/lumo-frcx.h` | [Ambient light](STARTUP.md#ambient-light) |
+| Converter, backlight and light sensor | `hardware/lumo-{frcx,backlight}.h`, `sim/{backlight,dimming}.py` | [Panel backlight](HARDWARE.md#panel-backlight), [ambient light](STARTUP.md#ambient-light) |
 | Input pins and second SD host | `hardware/lumo-{gpio,slot}.h` | [HDMI 5 cable events](HARDWARE.md#hdmi-5-cable-events), [second SD host](HARDWARE.md#second-sd-host) |
 | Interrupt counts | `hardware/lumo-arm-irqs.h`, `hardware/sx7a-arm-irqs.patch`, `sim/board_counters.py` | [Interrupts beside a TV](STARTUP.md#interrupts-beside-a-tv) |
 | Internet uplink | `native/router-policy.h` | [Network choice](BUILD.md#network-uplink) |
@@ -112,7 +112,9 @@ Four rules cost time to learn.
 4. **One late process of the web shell.** It starts after 26 to 33 s in the
    emulator and after 12.7 s [on a TV](STARTUP.md#speed-beside-a-tv). The
    reason is not known. The network may play a part.
-5. **Graphics gaps** that no stock screen has used so far are
+5. **E-AC-3 from HDMI leaves the optical output dark.** The stock software
+   selects no sender for it. A TV was not compared.
+6. **Graphics gaps** that no stock screen has used so far are
    [listed](HARDWARE.md#general-pixel-programs-and-primitives) with the
    model. The board monitor's rejection counters show when one matters.
 
@@ -183,10 +185,10 @@ Run on December 23, 2026, with the engines that belong to these sources.
 | Check | Result |
 | --- | --- |
 | `make engines` for both boards | Pass |
-| `make check` | Pass, 374 tests and all model programs |
+| `make check` | Pass, 383 tests and all model programs |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
-| `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer, which leaves the ARM engine alone |
+| `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer and later changes, which leave the ARM engine alone |
 | `git diff --check` and the links between documents | Clean |
 
 The stock image ran with them at normal speed:
@@ -196,6 +198,12 @@ The stock image ran with them at normal speed:
   decoder, four jumps in it.
 - A video from USB with sound. After the de-interlacer, two 1080i clips: video
   at 60 pictures per second and a film in 3:2 cadence at 42, as intended.
+- AC-3 and E-AC-3 tones on HDMI 1 and 5, clean on the speakers. AC-3 also
+  left the optical output.
+- An equalizer preset changed the recorded speaker tone. Lip Sync 0 to 5
+  moved the delay by 300 ms.
+- Panel backlight with Auto Brightness on and off. The **Session** switch, HDR
+  and Clear Action were not tried there.
 - A CEC player on HDMI 2 that turned the TV off and woke it again.
 - The commands for assistants: state, keys and pictures over MCP, a saved
   picture and standby through `call`.

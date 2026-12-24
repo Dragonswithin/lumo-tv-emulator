@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, QTimer
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWidget
 
-from . import hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
+from . import backlight, hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
 from .sound import Switch
 from . import sx7a_signals as signals, sx7b_display as planes
@@ -62,6 +62,7 @@ class Window(QMainWindow):
         self.mixer = sx7a_mixer.History()
         self.mixer_boot = None
         self.overlay_hidden = False
+        self.backlight = None
         self.last = None
         self.layers = "Waiting for scanout"
         self.setWindowTitle(TITLE)
@@ -89,6 +90,7 @@ class Window(QMainWindow):
         self.end_session = None
         self.session_menu = None
         self.sound = None
+        self.lit = None
         self.load_card = load_card
         if load_card is not None:
             self.setAcceptDrops(True)
@@ -104,6 +106,11 @@ class Window(QMainWindow):
             self.pause.setEnabled(False)
             self.pause.triggered.connect(self.toggle_pause)
             self.sound = Switch(menu.addAction("TV sound"), lambda text: self.inputs.record(text))
+            self.lit = menu.addAction("Panel backlight")
+            self.lit.setCheckable(True)
+            self.lit.setChecked(True)
+            self.lit.setToolTip("Dim the view as the TV's backlight would. Clear to see the picture at full light.")
+            self.lit.toggled.connect(self.show_backlight)
             self.cold_boot = menu.addAction("Cold boot · Standby required")
             self.cold_boot.setEnabled(False)
             self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
@@ -471,6 +478,13 @@ class Window(QMainWindow):
             self.inputs.record(f"HDMI {self.current[0]} · Green bars as on the TV · 4:4:4 without Game Low Latency")
         self.panel.start_late(late)
 
+    def show_backlight(self):
+        follow = self.backlight and self.lit and self.lit.isChecked()
+        if follow:
+            self.panel.shade(backlight.shade(self.backlight.light), backlight.zoned(self.backlight), self.backlight.hdr)
+        else:
+            self.panel.shade(0)
+
     def render_board(self, data):
         board = self.board
         sockets = data["sockets"]
@@ -547,6 +561,8 @@ class Window(QMainWindow):
         if board.screen_off and not board.standby:
             status = "Screen off"
         self.panel.blank(board.screen_off or board.standby)
+        self.backlight = data.get("backlight")
+        self.show_backlight()
         if board.demo:
             if board.standby:
                 text = "Remote or TV  ·  Press Power to wake"

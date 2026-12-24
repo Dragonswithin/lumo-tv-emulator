@@ -29,12 +29,14 @@
  * Register names and offsets come from the stock firmware's own debug
  * table, bit meanings from its use of them. That stream N always feeds
  * output N and that pause stops the ring are assumptions. Not modeled:
- * the delay lines, FIFO errors, the fetch-ahead of the hardware FIFO and
- * the S/PDIF output's own packing of compressed sound, which the stock
- * firmware leaves unused. The host's copy of the speaker output, stream 0,
- * is made by hardware/lumo-sound.h, and that of the optical socket, from
- * streams 0 and 3, by hardware/lumo-spdif.h. Capture from HDMI shares both
- * interrupt words and is in hardware/lumo-audio-in.h. */
+ * FIFO errors, the fetch-ahead of the hardware FIFO and the S/PDIF output's
+ * own packing of compressed sound, which the stock firmware leaves unused.
+ * The delay lines behind outputs 1 and 4 share this register block. Only
+ * the host's copies apply them, see hardware/lumo-delay.h. The host's copy
+ * of the speaker output, stream 0, is made by hardware/lumo-sound.h, and
+ * that of the optical socket, from streams 0 and 3, by hardware/lumo-spdif.h.
+ * Capture from HDMI shares both interrupt words and is in
+ * hardware/lumo-audio-in.h. */
 #ifndef LUMO_AUDIO_H
 #define LUMO_AUDIO_H
 
@@ -162,7 +164,8 @@ static inline void aud_read_ring(SX7AudioOut *a, uint8_t *bus, unsigned n, uint3
             .channels = config >> 14 & 15, .bytes = config >> 8 & 7,
         };
         if (!n) {
-            snd_play(&a->sound, &run);
+            const uint16_t *processor = a->optical.processor;
+            snd_play(&a->sound, &run, processor, processor ? dly_samples(bus, processor, SND_ROUTE) : 0);
         }
         spd_play(&a->optical, bus, n ? SPD_AV : SPD_OWN, &run);
     }

@@ -8,13 +8,14 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Component | What is modeled | Limits |
 | --- | --- | --- |
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
-| Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs, compressed HDMI sound and broadcast input are missing. No protected playback. |
+| Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs and broadcast input are missing. No protected playback. |
 | Controller | C52 code uploaded by the guest on a [core of its own](#standby-controller), keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
-| Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
-| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
+| Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No function calls in pixel programs and no 16x multisampling. A chart does not exercise the entire GPU. |
+| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), sound status and a [test tone](#hdmi-sound) in PCM, AC-3 or E-AC-3 | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
 | HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket. The stock software finds and controls both | The audio return channel is negotiated but carries no sound. Needs CPU mode. |
-| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
+| Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The meter scales a register. |
+| Panel backlight | [Overall brightness](#panel-backlight) from the level, picture mode, light sensor, HDR state and Clear Action, and the panel's off state. [Local dimming](#panel-backlight) in 64 zones. The viewer dims with both | How the hardware measures the picture is not known. No extra current for HDR peaks. |
 | Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
 | Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
@@ -76,10 +77,11 @@ No physical calibration or automatic brightness curve is assumed.
 | ARM interrupts | How often the ARM cores accepted each interrupt line since the boot, with the board's time. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
-| Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
+| Panel output | Latched graphics slots, HDMI routing, video cover, [backlight](#panel-backlight), converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes PCM format and read status on HDMI 1–4. |
 | HDMI-CEC | The virtual devices with their addresses and states, counts from the wire and the last 16 messages by name. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
+| Sound processing | The stages of the audio processor before the speakers and the optical PCM, in the order of the sound, with their settings. |
 | Optical output | What leaves the socket: format, rate and level. Also the AV core's bursts, the channel status and the audio processor's registers. |
 | I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
 | Network | Virtual adapter state and frame counters when an uplink is configured. |
@@ -330,6 +332,8 @@ The C52 panel bus counters continue through
 standby and reset on a cold boot. The dimming SPI model counts transfers
 without simulating the brightness of individual LEDs. It cannot program
 the converter over the missing secondary SPI interface.
+**Backlight** has nothing to do with that SPI port. It shows what the
+guest asked of the [panel converter](#panel-backlight).
 
 Click the TV display to send arrows and Enter as infrared buttons. Select
 a port, slider or text field to use those keys there instead. The remote
@@ -756,6 +760,81 @@ to 14 and kept asking all of them for their physical address. How the
 other port 0 pins read while released is not known. They read as latch and
 pin, like the other ports.
 
+### Panel backlight
+
+The panel converter drives the LEDs of the M60-D1. The stock software
+only sends it settings:
+
+| Command | Setting |
+| --- | --- |
+| `0x011c` | Panel light on or off |
+| `0x0600` | Backlight level, 0 to 100 |
+| `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |
+| `0x060f` | Active LED Zones, and HDR for the values 3 and 4 |
+| `0x0610`, `0x0319` | Clear Action, and the LED current with and without it |
+| `0x031f` | HDR state of the source |
+| `0x0612` | The panel's limits and curves, 52 words. `0x0611` reads them back |
+
+The [backlight model](../hardware/lumo-backlight.h) keeps these values
+and repeats the converter's duty calculation, which was read from its
+program. With Auto Brightness off, the level sets the duty on a straight
+line between two limits. With it on, the sensor alone sets the duty on one
+of three curves and the level has no effect. HDR ignores the sensor and
+Clear Action. The limits and curves come from the guest's own table.
+
+The viewer dims the picture to match. **Session > Panel backlight** turns
+that off. The 1:1 view, the captures for assistants and the guest never
+include it. **Hardware → Board → Panel output** lists the settings, the
+duty and the resulting share of the full light.
+
+A stock guest sent its table and switched local dimming on by itself. Level
+and Auto Brightness matched its Picture menu. With Auto Brightness on
+**Low** the duty was 19 to 24%, depending on the sensor, and with it off 74%
+at level 70 and 70% at level 66. HDR and Clear Action were not tried there.
+
+These points are choices of the model:
+
+- The computer's screen at its own brightness stands for the LEDs at full
+  duty. An exponent of 2.2 turns the share of light into picture values
+  (`GAMMA` in [backlight.py](../sim/backlight.py)). The TV's light in nits
+  is not known.
+- Until the guest sends its table, the limits are 15% and 100%. Until it
+  sends a level, the picture is not dimmed.
+- Until the guest sends a sensor reading, for example because no sensor
+  was attached at startup, the level applies.
+- Changes are immediate. The converter moves to a new sensor value in small
+  steps.
+
+**Local dimming.** While Active LED Zones is on, the picture itself sets
+64 zones, 8 by 8. The main chip sends no brightness for them, so the viewer
+[works them out](../sim/dimming.py) from the picture it draws, graphics
+included, in the order that the converter's program uses:
+
+1. Measure 24 by 16 segments.
+2. Follow a brighter segment slowly and a darker one quickly. HDR follows
+   at once.
+3. Raise the result to a floor of about 2% with a slope of 1.5, smooth it
+   over the neighbours and average it into the zones.
+4. Raise the picture's values where the light is low.
+
+Because of step 4 most of the picture looks the same. Visible are small
+bright details on a dark background, which stay dimmer, and bright areas
+that take about a second to reach full light. **Session > Panel backlight**
+covers this too.
+
+These parts are choices of the model:
+
+- The rule of the measurement is in hardware and not known. The model uses
+  the brightest color value among small averaged cells.
+- The numbers are round ones near the converter's, not its tables. Its
+  gain for dark zones is a little weaker. How often it repeats the steps is
+  not known, so the times are estimates.
+- The light of a zone fades into the next over about a third of its
+  width. The real spread also has a weak, wide tail.
+
+Missing are the treatment of black bars, the extra LED current for HDR
+peaks and the glow of black, since the panel's contrast is not known.
+
 ### HDMI 5 cable events
 
 The panel converter reports changes through a wire of its own. It pulses
@@ -1049,8 +1128,8 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   example a transparent one, and it discards on a comparison or on a
   register component below zero. Mesa only discards unconditionally. The
   model took these forms for jumps to the same place, which never end. A
-  discard that tests several components at once and function calls are
-  refused.
+  discard can name several components and happens if any of them is below
+  zero, which is inferred. Function calls are refused.
 - **Scaled sums.** The adder can scale its result by 2, 4, 8, ⅛, ¼ or ½,
   as the multiplier can. Mesa never uses that and does not list it. The
   stock compiler folds such a factor into the sum. Apple TV's start screen
@@ -1058,8 +1137,9 @@ now run such programs. Field meanings follow Mesa's Lima driver.
 - **Moves in the store unit.** The unit that spills temporaries can also
   copy a register, or one component of it, into another register. The
   stock compiler does that when a bundle's other units are taken. Mesa
-  does not list it. Angel's start page needs it. Copies with an indexed
-  destination are refused.
+  does not list it. Angel's start page needs it. An offset register can
+  pick the destination. Its bits are inferred from the store of a
+  temporary.
 - **Perspective and points.** [lumo-general.h](../hardware/lumo-general.h)
   rasterizes draws whose vertices have a `w` other than one, and supplies
   point coordinates. [lumo-commands.h](../hardware/lumo-commands.h) turns
@@ -1116,7 +1196,32 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   not exist in hardware.
 - **Vertex ranges.** When the indices of a draw leave out eight or more
   vertices, the driver runs its vertex program in several ranges, at most
-  256. An index that falls between two ranges rejects the job.
+  256. An index between two ranges names memory that the job did not write.
+  Its triangles cover nothing, which is an assumption, and the rest is drawn.
+- **Culled meshes.** From 700 vertices on, the driver can cull parts of a
+  mesh and draw the rest as several index ranges over one vertex job. No
+  public source shows its commands. The model takes a draw as part of the
+  mesh before it if it reads the same positions and no new vertex job writes
+  them. The render state may be repeated or left out.
+- **Vertex branches.** A vertex program can jump, so loops and conditions
+  work, and it can have 512 instructions. One geometry job may run 16.8
+  million of them, a limit of the model.
+- **Cube maps and depth textures.**
+  [lumo-sampling.h](../hardware/lumo-sampling.h) finds the face and filters
+  within it. Depth keeps its 16 or 24 bits. Cube maps must be tiled. The
+  [sampling checks](../tests/sx7a_sampling.c) cover both.
+- **Depth.** A program can write its own depth, and a polygon offset moves
+  the depth of a triangle. Mesa gives the fields of the offset but doubts its
+  own result, so the exact size of its unit is an assumption.
+- **Arctangent.** The two operations and the product between them follow the
+  public [ISA notes](https://github.com/cwabbott0/mali-isa-docs). The vector
+  that passes between them is not documented. The model chooses one that
+  gives the right angle.
+- **Multisampling.** [lumo-multisample.h](../hardware/lumo-multisample.h)
+  draws a pass once for each of four samples if a draw asks for it or masks
+  some of them. The write-back stores four images or their mean. The places
+  of the samples, their mean and the rule for alpha to coverage are not
+  measured. The [multisample checks](../tests/sx7a_multisample.c) cover this.
 
 Two stock compositor programs settled what a masked varying load does.
 A two-component load with only `y` enabled delivers the second component,
@@ -1126,11 +1231,13 @@ component. Before this, the mask on the focus ring and the application
 row was sampled along a diagonal: the ring became a single vertical line
 and the first tiles faded out.
 
-Cube maps, arctangent, multisampling, polygon offset, depth written by a
-program, depth textures and vertex program branches are still rejected. So
-are meshes of more than 700 vertices when the driver culls parts of them
-and draws the rest as several index ranges. The board monitor counts
-rejections. Programs over 65,536 steps per quad stop.
+No stock screen has used the features from culled meshes to multisampling
+yet, and none was compared with a TV. Still rejected, because no public
+source gives their encoding or meaning, are function calls in pixel
+programs, multisampling with sixteen samples, a plain depth image from a
+pass with samples, a program that writes only the stencil, and volume
+textures. The board monitor counts rejections. Programs over 65,536 steps
+per quad stop.
 
 For stock measurements, see the [initial wait for IRQ 116](STARTUP.md#irq-116-during-startup),
 [400 MHz video timestamps](STARTUP.md#video-timestamps) and
@@ -1239,10 +1346,13 @@ Hantro parts.
 | VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
 | Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
 | Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. The first polarity after a start is an assumption |
-| Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No delay lines or FIFO errors |
-| HDMI sound: format detection and capture stream 0 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) in the AV core | Always a 48 kHz test tone in 16-bit PCM. No compressed sound, which uses stream 1, and no analog inputs |
-| Speaker sound on the computer | [lumo-sound.h](../hardware/lumo-sound.h), read by [sound.py](../sim/sound.py) | Off until **Session > TV sound** is selected. Needs Qt Multimedia. Follows the stock volume but none of the TV's other sound processing. A slowed board plays slower and lower |
-| [Optical output](#optical-output) | [lumo-spdif.h](../hardware/lumo-spdif.h) in the AV core, read by [optical.py](../sim/optical.py) | Two of the socket's sources. Compressed sound is recorded, not decoded. No lip-sync delay |
+| Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No FIFO errors |
+| HDMI sound: format detection and capture streams 0 and 1 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) and [lumo-coded.h](../hardware/lumo-coded.h) in the AV core | A 48 kHz test tone in 16-bit PCM, AC-3 or E-AC-3. No DTS and no analog inputs |
+| Speaker sound on the computer | [lumo-sound.h](../hardware/lumo-sound.h), read by [sound.py](../sim/sound.py) | Off until **Session > TV sound** is selected. Needs Qt Multimedia. Follows the stock volume, balance and [delay line](#sound-processing). No SRS effects or speaker correction of the audio processor. A slowed board plays slower and lower |
+| [Optical output](#optical-output) | [lumo-spdif.h](../hardware/lumo-spdif.h) in the AV core, read by [optical.py](../sim/optical.py) | Compressed sound is recorded, not decoded |
+| [Delay lines](#sound-processing) before both outputs | [lumo-delay.h](../hardware/lumo-delay.h) in the AV core | Applied to the host's copies only. 512 ms at most at 48 kHz |
+| [Tone control](#sound-processing) before the speakers | [lumo-tone.h](../hardware/lumo-tone.h) in the AV core | Applied to the host's copy only. The shape of the filters is an assumption |
+| [Sound processing](#sound-processing) in the monitor | [sound_path.py](../sim/sound_path.py) | Shows settings. The parametric equalizers do not change the sound |
 | Picture in the window | [avd-present.h](../hardware/avd-present.h), read by [decoder.py](../sim/decoder.py) and placed by [sx7a_window.py](../sim/sx7a_window.py) | Drawn in the guest's window under its graphics. No scaler filters or picture settings |
 | [De-interlacer](#de-interlacer) | [avd-fields.h](../hardware/avd-fields.h) in the decoder process | For decoded video. Filters and thresholds are choices of the model |
 | Capture events for decoded video | [lumo-feed.h](../hardware/lumo-feed.h) in the display core | Vertical timing only. The source selector values are inferred |
@@ -1449,7 +1559,7 @@ that part, yet every HDMI input stayed silent in the stock software.
    the receiver of HDMI 1 to 4 and `0x3839` for HDMI 5, whose converter
    delivers S/PDIF. It leaves the register empty for the component input.
    The samples arrive through capture stream 0 of the audio bridge.
-   Compressed sound would use stream 1.
+   Compressed sound comes through stream 1, described below.
 4. The firmware's PCM decoder takes 48 kHz for granted, whatever the
    source reports. The audio processor must therefore resample. That is an
    inference.
@@ -1459,10 +1569,61 @@ charts' own sound, 400 Hz on the left and 600 Hz on the right at −18 dBFS.
 Choose a format under **Hardware → Ports → Audio** to turn it on. The tone
 stays at 48 kHz with 16 bits while the receiver reports the chosen format.
 
+**AC-3** and **E-AC-3** send the same tone compressed, at 96 kbit/s in the
+bursts of IEC 61937. [lumo-coded.h](../hardware/lumo-coded.h) models their
+way through the TV:
+
+- The status byte becomes `0xe1` for AC-3 and `0xf5` for E-AC-3.
+- The AV core's second S/PDIF input finds the preamble, latches the burst's
+  type and length at `0x11002050` and interrupts. The firmware then expects
+  the next burst one period later.
+- Capture stream 1 writes the frames to a ring in memory, 16-bit words
+  without gaps. The firmware searches the ring for frames and decodes them.
+- E-AC-3 arrives at four times the sample rate, so the receiver reports
+  192 kHz. Its detector code for that rate is an assumption.
+
+The stock software played both on the speakers as clean 400 and 600 Hz
+tones, from HDMI 1 and from HDMI 5. For the first seconds after a change of
+format the sound can break up. DTS is missing because the TV's EDID does not
+offer it.
+
 The same audio processor holds the TV's volume. The remote changes its
 register `0x0050` in steps of a quarter decibel and leaves the TAS5707
 alone, which only handles **Mute**. **Session > TV sound** applies both.
-Its equalizer, surround and leveling stages are not modeled.
+Its other stages have a [section of their own](#sound-processing).
+
+### Sound processing
+
+The stock software can shape the sound in two places. Which one it uses
+depends on the settings file for the speaker type.
+
+**In the firmware.** With a DTS settings file loaded, the AV core runs DTS
+Studio Sound II on its PCM. A stock guest did not: its flag for a loaded
+file was off, and no setting changed the samples that leave the AV core.
+If a card uses it, its effects are already in the samples.
+
+**In the audio processor.** This is what the stock guest used. Each stage
+has a register that names its source. The settings files for speaker type
+`0xA1`, which the stock card uses, connect them like this:
+
+| Output | Stages after the AV core |
+| --- | --- |
+| Speakers | With surround: SRS TruVolume, surround and voice. Then always: tone control, two parametric equalizers, a trim per channel, delay line 0 |
+| Optical PCM | The same surround stages if selected, a volume per channel, delay line 1 |
+
+**Board → Sound processing** follows the routes that the guest really set.
+
+| Stage | In the emulator |
+| --- | --- |
+| Volume, trims and balance | Applied, in quarter decibels |
+| Delay lines | [Applied](../hardware/lumo-delay.h). A change starts with silence, because the firmware restarts the line. The firmware counts 48.768 samples per millisecond and never sets fewer than 100. In a stock guest **Lip Sync** 0 to 5 gave the speakers 94 to 394 ms and the optical PCM 14 to 314 ms, 60 ms per step |
+| Tone control: the **Equalizer** page, or bass and treble | [Applied](../hardware/lumo-tone.h) to the speaker sound. The page names its bands 100 Hz, 300 Hz, 1, 3 and 10 kHz, and one of its steps is four units of the register |
+| Parametric equalizers | Shown only. They correct the TV's own speakers, for example with +12 dB at 120 Hz, and would be wrong for other speakers. **Surround Sound** and **Volume Leveling** change them |
+| SRS TruVolume and surround | Not modeled. They are programs for the audio processor with a hidden algorithm, so **Surround Sound** and **Volume Leveling** make no difference in the emulator |
+
+These points are assumptions: a line that is stopped passes its sound on
+at once, a unit of the tone control is an eighth of a decibel, and the
+shape of its filters.
 
 ### Optical output
 
@@ -1533,10 +1694,17 @@ These points are still assumptions:
 | PCM leaves at the rate of the AV core's output. The audio processor may resample it to a fixed rate | A real receiver on a TV that plays a 44.1 kHz file |
 
 The stock software sets bits 4 and 3 of `0x800c` for a bitstream only.
-What they do is not known. The delay for lip sync is not modeled, and
-neither is a second decoder that some programs mix into the PCM. The
-socket's other transmitters pass on compressed sound from HDMI. The monitor
-names them, but nothing is sent.
+What they do is not known. PCM passes a [delay line](#sound-processing)
+for lip sync. The firmware delays a bitstream itself, by whole frames. A
+second decoder that some programs mix into the PCM is not modeled.
+
+With AC-3 on an HDMI input and the setting on **Auto**, the firmware sends
+the same AC-3 through transmitter 6. With E-AC-3 it decodes the sound for the
+speakers but leaves its bitstream output off, on **Auto**, **Dolby D** and
+**Bitstream** alike, so the socket is dark. **PCM** works. Whether a real TV
+does the same is not known. Transmitters 4, 7 and 11 would pass on HDMI's
+compressed sound unchanged. They are modeled, but the stock software did not
+select them in any of these cases.
 
 ### Device identities
 

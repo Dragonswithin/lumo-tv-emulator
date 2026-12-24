@@ -16,12 +16,17 @@
  * modifier rounds half to even, and the vector and scalar adders share
  * the rule that stock programs show for the multipliers: both read their
  * registers before either writes. Later pipes of a bundle do see those
- * writes. The caller owns all storage. Texture reads go through its
+ * writes. The arc tangent takes two operations with a vector between them
+ * that no source describes. Here it holds the first operand, the reciprocal
+ * of the second and the angle to add for its quadrant. The documented
+ * product of the first two between the operations then gives the ratio. A
+ * program that does anything else with the vector could tell. The caller owns all storage. Texture reads go through its
  * SX7Memory. Nothing here blocks or allocates. */
 #ifndef LUMO_PIXEL_H
 #define LUMO_PIXEL_H
 
 #include "lumo-pixel-decode.h"
+#include "lumo-sampling.h"
 
 #define SX7_PIXEL_STEPS 65536u   /* bundles one quad may execute */
 #define SX7_PIXEL_HELPERS 4096u  /* and how many may wait for a helper lane */
@@ -231,17 +236,37 @@ static void sx7_pixel_stage(SX7PixelMachine *m, const SX7PixelAlu *vector, const
     }
 }
 
+/* The first half of the arc tangent of y, or of y and x. */
+static void sx7_pixel_arc(bool two, SX7Lanes y, SX7Lanes x, SX7Lanes result[4])
+{
+    result[0] = y;
+    result[1] = sx7_lanes(1);
+    result[2] = result[3] = sx7_lanes(0);
+    for (unsigned i = 0; two && i < 4; ++i) {
+        result[1][i] = x[i] == 0 && y[i] == 0 ? 0 : 1 / x[i];
+        result[2][i] = signbit(x[i]) ? copysignf(3.14159265f, y[i]) : 0;
+    }
+}
+
 static void sx7_pixel_combine_pipe(SX7PixelMachine *m, const SX7PixelAlu *alu, SX7LaneMask live)
 {
     SX7Lanes a = sx7_pixel_read(&alu->a, m->reg[alu->a.reg], 0), result[4];
-    if (alu->op != 32) {
+    if (alu->op == COMBINE_ATAN || alu->op == COMBINE_ATAN2) {
+        sx7_pixel_arc(alu->op == COMBINE_ATAN2, a, sx7_pixel_read(&alu->b, m->reg[alu->b.reg], 0), result);
+        sx7_pixel_write(m->reg[alu->dest], alu->mask, result, live);
+        return;
+    }
+    if (alu->op == COMBINE_ATAN_END) {
+        const SX7Lanes *source = m->reg[alu->b.reg];
+        a = sx7_each(source[alu->b.lane[0]], atanf) + source[alu->b.lane[2]];
+    } else if (alu->op != COMBINE_SCALE) {
         for (unsigned i = 0; alu->op != 1 && i < 4; ++i) {
             a[i] = sx7_pixel_special(alu->op, a[i]);
         }
         a = sx7_pixel_modify(a, alu->modifier);
     }
     for (unsigned k = 0; k < 4; ++k) {
-        result[k] = alu->op == 32 ? a * m->reg[alu->b.reg][alu->b.lane[k]] : a;
+        result[k] = alu->op == COMBINE_SCALE ? a * m->reg[alu->b.reg][alu->b.lane[k]] : a;
     }
     sx7_pixel_write(m->reg[alu->dest], alu->mask, result, live);
 }
@@ -313,6 +338,49 @@ static bool sx7_pixel_save(SX7PixelMachine *m, const SX7PixelBundle *b, unsigned
     return true;
 }
 
+/* A copy between registers. An offset register moves it to another one, or
+ * within the four components of one. */
+static bool sx7_pixel_copy(SX7PixelMachine *m, const SX7PixelBundle *b, unsigned live, unsigned wanted,
+                           SX7LaneMask mask)
+{
+    SX7Lanes value[4];
+    for (unsigned k = 0; k < 4; ++k) {
+        value[k] = sx7_pixel_read(&b->move.a, m->reg[b->move.a.reg], k);
+    }
+    if (!b->store.indirect) {
+        sx7_pixel_write(m->reg[b->move.dest], b->move.mask, value, mask);
+        return true;
+    }
+    bool component = b->move.mask != 15;
+    int first = component ? __builtin_ctz(b->move.mask) : b->move.dest, limit = component ? 4 : 12;
+    int at[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!sx7_pixel_offset(m, b->store.offset, i, live & wanted, 1, &at[i])) {
+            return false;
+        }
+        at[i] += first;
+        if (at[i] < 0 || at[i] >= limit) {
+            if (live & wanted & (1u << i)) {
+                return false;
+            }
+            at[i] = -1;
+        }
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(live & (1u << i)) || at[i] < 0) {
+            continue;
+        }
+        if (component) {
+            m->reg[b->move.dest][at[i]][i] = value[0][i];
+        } else {
+            for (unsigned k = 0; k < 4; ++k) {
+                m->reg[at[i]][k][i] = value[k][i];
+            }
+        }
+    }
+    return true;
+}
+
 /* One footprint serves the whole quad, like the rasterizer's own sampler
  * selection. Every lane is fetched because a helper lane's color can
  * feed a later derivative. */
@@ -329,13 +397,18 @@ static bool sx7_pixel_sample(SX7Memory *mem, SX7PixelMachine *m, const SX7PixelB
         index += (unsigned)offset;
     }
     const SX7Texture *t = &in->texture[index];
-    if (!t->width) {
+    if (!t->width || t->cube != b->sampler.cube) {
         return false;
     }
-    float u[4], v[4];
+    float u[4], v[4], direction[4][3];
     for (unsigned i = 0; i < 4; ++i) {
         u[i] = sx7_finite(coord[0][i]);
         v[i] = sx7_finite(coord[1][i]);
+        if (t->cube) {
+            memcpy(direction[i], (const float[]){u[i], v[i], sx7_finite(coord[2][i])}, sizeof(direction[i]));
+            /* The footprint needs all places on one face. */
+            sx7_cube_project(direction[i], sx7_cube_axis(direction[0]), &u[i], &v[i]);
+        }
     }
     double footprint2 = 0;
     for (unsigned i = 1; i < 3; ++i) {
@@ -348,18 +421,23 @@ static bool sx7_pixel_sample(SX7Memory *mem, SX7PixelMachine *m, const SX7PixelB
         return false;
     }
     for (unsigned i = 0; i < 4; ++i) {
-        uint32_t texel;
+        float texel[4];
+        unsigned face = 0;
         if (b->sampler.biased) {
             double level = sx7_finite(lod[i]) + (b->sampler.explicit_lod ? 0 : sx7_implicit_lod(footprint2));
             if (!sx7_select_level(t, level, in->levels[index], &sampler)) {
                 return false;
             }
         }
-        if (!sx7_sample_lod(mem, &sampler, in->pages[index], u[i], v[i], &texel)) {
+        if (t->cube) {
+            face = sx7_cube_axis(direction[i]);
+            sx7_cube_project(direction[i], face, &u[i], &v[i]);
+        }
+        if (!sx7_sample_value(mem, &sampler, in->pages[index], face, u[i], v[i], texel)) {
             return false;
         }
         for (unsigned k = 0; k < 4; ++k) {
-            m->reg[14][k][i] = ((texel >> (k == 3 ? 24 : (2 - k) * 8)) & 255) / 255.0f;
+            m->reg[14][k][i] = texel[k];
         }
     }
     return true;
@@ -445,8 +523,16 @@ static bool sx7_pixel_varying_pipe(SX7Memory *mem, SX7PixelMachine *m, const SX7
 static inline bool sx7_pixel_condition(const SX7PixelMachine *m, const SX7PixelBundle *b, unsigned lane)
 {
     unsigned condition = b->branch.condition;
+    if (b->branch.negative) {
+        const SX7Lanes *reg = m->reg[b->branch.a >> 2];
+        bool below = false;
+        for (unsigned k = 0; k < 4; ++k) {
+            below |= (b->branch.negative >> k & 1) && reg[k][lane] < 0;
+        }
+        return below;
+    }
     float x = m->reg[b->branch.a >> 2][b->branch.a & 3][lane];
-    float y = b->branch.zero ? 0 : m->reg[b->branch.b >> 2][b->branch.b & 3][lane];
+    float y = m->reg[b->branch.b >> 2][b->branch.b & 3][lane];
     return condition == 7 || ((condition & 1) && x < y) || ((condition & 2) && x == y) ||
            ((condition & 4) && x > y);
 }
@@ -509,11 +595,9 @@ static bool sx7_pixel_run(SX7Memory *mem, const SX7PixelProgram *p, const SX7Pix
                 SX7Lanes depth[4] = {in->depth, in->depth, in->depth, in->depth};
                 sx7_pixel_write(m->reg[b->store.source], 15, b->store.color ? in->color : depth, mask);
             } else if (b->store.move) {
-                SX7Lanes value[4];
-                for (unsigned k = 0; k < 4; ++k) {
-                    value[k] = sx7_pixel_read(&b->move.a, m->reg[b->move.a.reg], k);
+                if (!sx7_pixel_copy(m, b, live, wanted, mask)) {
+                    return false;
                 }
-                sx7_pixel_write(m->reg[b->move.dest], b->move.mask, value, mask);
             } else if (!sx7_pixel_save(m, b, live, wanted)) {
                 return false;
             }

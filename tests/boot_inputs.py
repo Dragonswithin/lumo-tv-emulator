@@ -199,7 +199,7 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
             signal.mode.width, signal.mode.height, 1, round(signal.hz)), converter_timing
         assert status[4:7] == bytes([1, 1, 48]) and status[10] == (5 if signal.color == 3 else 1)
         print(f"PASS  HDMI 5  {signal.mode.resolution}  {signal.rate}  {signal.sampling}  converter status", flush=True)
-    wait(lambda: "PCM status   48 kHz" in controls.probes.text(), "converter indication")
+    wait(lambda: "Sound clock  48 kHz" in controls.probes.text(), "converter indication")
     check_volume()
     assert window.current == (5, signal.word)
     raw = light.light_status(board.video)
@@ -214,7 +214,7 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
     wait(lambda: "HDMI 1 · Receiver" in controls.probes.text(), "both HDMI reports")
     reports = controls.probes.text()
     assert reports.startswith("HDMI 5 · Converter\nRouted to panel") and "Sampled · no panel route" in reports
-    assert "PCM status   48 kHz" in reports and "PCM 48 kHz · 24 bit" in reports
+    assert "Sound clock  48 kHz" in reports and "Sound clock  48 kHz · PCM · 24 bit" in reports
     # The ARM guest has a whole-kHz status byte, independent of the main
     # receiver. A silent HDMI 5 must also silence the AV mailbox when HDMI
     # 1 has audio. The diagnostic never claims to read a source bit depth.

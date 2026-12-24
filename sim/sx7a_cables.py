@@ -68,10 +68,38 @@ CHOICES.update({struct.pack("<cBH", b"V", port, word): (port, word)
                 for port, choices in enumerate(signals.SOURCES) for word in choices})
 EMPTY = (0,) * len(SOCKETS)
 PCM = tuple((rate, bits) for rate in (32000, 44100, 48000) for bits in (16, 20, 24))
+# Sound formats of a source: 0 for none, then these. hardware/lumo-source.h
+# has the same order. Compressed ones name their field in capabilities().
+CODED = (("AC-3", "ac3", 48000), ("E-AC-3", "eac3", 192000))  # and their rate on the link
+SOUNDS = len(PCM) + len(CODED)
 SILENT = (0,) * len(HDMI)
 NO_CEC = (sx7a_cec.NONE,) * len(HDMI)
 AUDIO_CHOICES = {b"S" + bytes([port, mode]): (port, mode)
-                 for port in range(len(SILENT)) for mode in range(len(PCM) + 1)}
+                 for port in range(len(SILENT)) for mode in range(SOUNDS + 1)}
+
+
+def coded(mode):
+    """The CODED entry of a sound format, or None for PCM and silence."""
+    return CODED[mode - len(PCM) - 1] if mode > len(PCM) else None
+
+
+def link_rate(mode):
+    """Frames per second on the cable."""
+    return coded(mode)[2] if coded(mode) else PCM[mode - 1][0]
+
+
+def sound_name(mode):
+    if entry := coded(mode):
+        return f"{entry[0]} · 48 kHz"
+    rate, bits = PCM[mode - 1]
+    return f"{rate / 1000:g} kHz · {bits}-bit"
+
+
+def sound_offered(caps, mode):
+    """Whether the TV's EDID, as read by capabilities(), offers this format."""
+    if entry := coded(mode):
+        return caps.get(entry[1], 0) > 0
+    return bool(caps.get("stereo", 0) & 1 << mode - 1)
 
 
 def passive_plugs(wire):
@@ -140,7 +168,7 @@ def avi_read(video, key):
 def audio_read(video, key, mode):
     """Read the receiver independently of picture routing and of the PC's settings."""
     port = (key >> 16) - 1
-    if not 0 <= port < 4 or not 1 <= mode <= len(PCM):
+    if not 0 <= port < 4 or not 1 <= mode <= SOUNDS:
         return None
     source = signals.SOURCES[port].get(key & 0xffff)
     report = _report(video, AUDIO_REPORT, AUDIO_REPORT_OFFSET)
@@ -149,15 +177,19 @@ def audio_read(video, key, mode):
     _, lock, selected, n, cts, status, frames, packet, _ = report
     if lock != key or selected != mode:
         return None
-    rate, bits = PCM[mode - 1]
+    rate, bits = link_rate(mode), 0 if coded(mode) else PCM[mode - 1][1]
+    # Rate code from IEC 60958-3, then bytes 1 and 2 of the InfoFrame. For
+    # compressed sound these refer to the stream itself.
+    code = {32000: 3, 44100: 0, 48000: 2, 192000: 14}[rate]
     r, depth = divmod(mode - 1, 3)
+    body = bytes(2) if coded(mode) else bytes((0x11, (r + 1) * 4 + depth + 1))
     # Allow integer CTS rounding, including fractional-rate clocks and 4:2:0.
     expected = 128 * rate * cts
-    valid = (0 < n < 1 << 20 and 0 < cts < 1 << 20 and status >> 8 == (3, 0, 2)[r]
+    valid = (0 < n < 1 << 20 and 0 < cts < 1 << 20 and status >> 8 == code
              and not status & 0xf0 and abs(source.tmds * n - expected) * 1_000_000 <= 25 * expected)
     if status & 1:
         valid &= (packet[:3] == b"\x84\x01\x0a" and sum(packet) & 255 == 0
-                  and packet[4] == 0x11 and packet[5] == (r + 1) * 4 + depth + 1 and not any(packet[6:]))
+                  and packet[4:6] == body and not any(packet[6:]))
     return dict(port=port + 1, mode=mode, rate=rate, depth=bits, n=n, cts=cts, frames=frames,
                 valid=valid, packet_read=bool(status & 1), clock_read=bool(status & 2),
                 rate_read=bool(status & 4), detector_read=bool(status & 8))
@@ -167,14 +199,14 @@ def converter_read(video, word, mode):
     """HDMI 5 reports integral kHz and color via a separate FRCX command."""
     source = signals.SOURCES[4].get(word)
     raw = os.pread(video, 4, HDMI5_STATUS)
-    if not source or not 0 <= mode <= len(PCM) or len(raw) != 4:
+    if not source or not 0 <= mode <= SOUNDS or len(raw) != 4:
         return None
     status = int.from_bytes(raw, "little")
     if status & 0xfffff != word | mode << 16:
         return None
     khz = (status >> 20) & 255
     color = (status >> 28) & 7
-    valid = color == (1, 3, 2, 5)[source.color] and khz == (PCM[mode - 1][0] // 1000 if mode else 0)
+    valid = color == (1, 3, 2, 5)[source.color] and khz == (link_rate(mode) // 1000 if mode else 0)
     return dict(port=5, mode=mode, khz=khz, color=color, valid=valid, status_read=bool(status >> 31))
 
 
@@ -202,8 +234,8 @@ def packet(port, device):
 
 def audio_packet(port, mode):
     if (type(port) is not int or type(mode) is not int
-            or not 0 <= port < len(SILENT) or not 0 <= mode <= len(PCM)):
-        raise ValueError("Unknown M60-D1 audio source or PCM format")
+            or not 0 <= port < len(SILENT) or not 0 <= mode <= SOUNDS):
+        raise ValueError("Unknown M60-D1 audio source or sound format")
     return b"S" + bytes([port, mode])
 
 

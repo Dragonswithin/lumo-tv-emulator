@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* General Mali-400 rasterizer. It draws the triangles whose shader needs
  * the lumo-pixel.h interpreter or whose vertices are in perspective,
- * including the pairs that lumo-commands.h expands points and lines to.
+ * including the pairs that lumo-commands.h expands points and lines to. It
+ * also takes every draw with coverage per sample, a depth from its program
+ * or a polygon offset. lumo-multisample.h draws a pass once for each sample.
  *
  * SX7General belongs to one SX7Raster and lives for one pass.
  * sx7_general_reset empties it before the command walk, sx7_general_state
@@ -16,7 +18,9 @@
  * coordinate w holds the clip w, which the stock compiler inverts itself.
  * A triangle that crosses the eye plane is rejected. The coordinate
  * within a point runs down the target. The frame's flip bits, which
- * could reverse it, are not modeled. */
+ * could reverse it, are not modeled. A program always runs at the middle of
+ * a pixel, and only coverage and depth belong to a sample. OpenGL allows
+ * both. No measurement of the hardware exists. */
 #ifndef LUMO_GENERAL_H
 #define LUMO_GENERAL_H
 
@@ -150,6 +154,26 @@ static bool sx7_general_map(SX7Memory *mem, uint32_t root, SX7General *g, unsign
     return true;
 }
 
+/* Where the four samples of a pixel lie, from its middle. ARM's public
+ * material calls the pattern a rotated grid. The exact places are assumed. */
+static const float sx7_sample_place[4][2] = {
+    {-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f}
+};
+
+/* OpenGL's polygon offset: the steeper of the depth slopes along x and y
+ * times the scale, and the units. */
+static double sx7_depth_offset(const SX7Depth *depth, const SX7Triangle *t)
+{
+    if (depth->offset_scale == 0 && depth->offset_units == 0) {
+        return 0;
+    }
+    const float *p = t->a->position.c, *q = t->b->position.c, *s = t->c->position.c;
+    double along = 0, down = 0;
+    along += p[2] * ((double)s[1] - q[1]) + q[2] * ((double)p[1] - s[1]) + s[2] * ((double)q[1] - p[1]);
+    down += p[2] * ((double)s[0] - q[0]) + q[2] * ((double)p[0] - s[0]) + s[2] * ((double)q[0] - p[0]);
+    return fmax(fabs(along), fabs(down)) / t->area * depth->offset_scale + depth->offset_units / 0xffffff;
+}
+
 static bool sx7_general_triangle(SX7Memory *mem, const SX7Pass *pass, SX7General *g,
                                  const SX7Draw *draw, unsigned first, uint32_t *pixels, uint32_t *depth)
 {
@@ -166,18 +190,29 @@ static bool sx7_general_triangle(SX7Memory *mem, const SX7Pass *pass, SX7General
     }
     bool flat = p[3] == 1 && q[3] == 1 && s[3] == 1;
     SX7PixelInput *in = &g->input;
-    in->front = draw->color.depth.front_ccw == tri.ccw;
+    const SX7Color *state = &draw->color;
+    const float *place = state->multisample ? sx7_sample_place[pass->sample] : NULL;
+    double offset = sx7_depth_offset(&state->depth, &tri);
+    in->front = state->depth.front_ccw == tri.ccw;
     for (unsigned y = tri.y0 & ~1u; y < tri.y1; y += 2) {
         for (unsigned x = tri.x0 & ~1u; x < tri.x1; x += 2) {
-            SX7Lanes fa, fb, fc, z;
+            SX7Lanes fa, fb, fc, z, deep;
             in->covered = 0;
             for (unsigned i = 0; i < 4; ++i) {
                 unsigned px = x + lane_x[i], py = y + lane_y[i];
                 fa[i] = sx7_edge(q, s, px + 0.5f, py + 0.5f);
                 fb[i] = sx7_edge(s, p, px + 0.5f, py + 0.5f);
                 fc[i] = sx7_edge(p, q, px + 0.5f, py + 0.5f);
+                float wa = fa[i], wb = fb[i], wc = fc[i];
+                if (place) {
+                    float sx = px + 0.5f + place[0], sy = py + 0.5f + place[1];
+                    wa = sx7_edge(q, s, sx, sy);
+                    wb = sx7_edge(s, p, sx, sy);
+                    wc = sx7_edge(p, q, sx, sy);
+                }
+                deep[i] = (p[2] * wa + q[2] * wb + s[2] * wc) / tri.area + offset;
                 bool inside = px >= tri.x0 && px < tri.x1 && py >= tri.y0 && py < tri.y1 &&
-                              sx7_inside(fa[i], q, s) && sx7_inside(fb[i], s, p) && sx7_inside(fc[i], p, q);
+                              sx7_inside(wa, q, s) && sx7_inside(wb, s, p) && sx7_inside(wc, p, q);
                 in->covered |= inside << i;
                 in->fragcoord[0][i] = px + 0.5f;
                 in->fragcoord[1][i] = py + 0.5f;
@@ -221,12 +256,24 @@ static bool sx7_general_triangle(SX7Memory *mem, const SX7Pass *pass, SX7General
             if (!sx7_pixel_run(mem, program, g->bundles, in, &g->machine, &g->budget, color, &kept)) {
                 return false;
             }
+            if (state->depth.written) {
+                deep = g->machine.reg[state->depth.source][0];
+            }
             for (unsigned i = 0; i < 4; ++i) {
-                if (kept & (1u << i)) {
-                    float rgba[4] = {color[0][i], color[1][i], color[2][i], color[3][i]};
-                    sx7_output(pass, draw, pixels, depth, x + lane_x[i], y + lane_y[i], z[i], tri.ccw,
-                               sx7_solid(rgba));
+                if (!(kept & (1u << i))) {
+                    continue;
                 }
+                float rgba[4] = {color[0][i], color[1][i], color[2][i], color[3][i]};
+                /* The alpha value covers the first of its samples, as many
+                 * as it is quarters. OpenGL leaves this rule open. */
+                if (state->alpha_coverage && !(sx7_clampf(rgba[3], 0, 1) * 4 >= pass->sample + 0.5f)) {
+                    continue;
+                }
+                if (state->alpha_one) {
+                    rgba[3] = 1;
+                }
+                sx7_output(pass, draw, pixels, depth, x + lane_x[i], y + lane_y[i], deep[i], tri.ccw,
+                           sx7_solid(rgba));
             }
         }
     }

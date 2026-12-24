@@ -12,7 +12,7 @@
 #ifndef LUMO_COMMANDS_H
 #define LUMO_COMMANDS_H
 
-#include "lumo-raster.h"
+#include "lumo-multisample.h"
 #include "lumo-vertex-job.h"
 
 /* The GP can submit both buffers of a composition and both screen pages
@@ -114,7 +114,8 @@ static bool sx7_flat(const SX7Vertex *vertices, unsigned count)
 
 /* Decode the render state's shader, uniforms and texture. A program that
  * the expression decoder declines runs in the general rasterizer. One with
- * an opacity that its optimized evaluator cannot take runs as an expression. */
+ * an opacity that its optimized evaluator cannot take runs as an expression.
+ * Samples, written or offset depth and depth images need the general one. */
 static bool sx7_fragment(SX7Memory *mem, uint32_t root, const uint32_t state[static 16],
                          SX7General *general, SX7Draw *draw, SX7Stage *stage)
 {
@@ -124,7 +125,8 @@ static bool sx7_fragment(SX7Memory *mem, uint32_t root, const uint32_t state[sta
         return false;
     }
     *stage = SX7_STAGE_SHADER;
-    if (!sx7_pp_decode(mem, root, state[9], (state[8] >> 16) & 15, &draw->program)) {
+    if (sx7_color_general(&draw->color) ||
+        !sx7_pp_decode(mem, root, state[9], (state[8] >> 16) & 15, &draw->program)) {
         return sx7_general_state(mem, root, state, general, draw, stage);
     }
     draw->fragment = sx7_pp_classify(&draw->program);
@@ -143,9 +145,16 @@ static bool sx7_fragment(SX7Memory *mem, uint32_t root, const uint32_t state[sta
         draw->fragment = SX7_FS_PROGRAM;
     }
     *stage = SX7_STAGE_TEXTURE;
-    return !draw->program.coord[0] ||
-           (sx7_texture(mem, root, state[12] & ~15u, &draw->texture) &&
-            !(draw->program.lod && draw->texture.unnormalized));
+    if (!draw->program.coord[0]) {
+        return true;
+    }
+    if (!sx7_texture(mem, root, state[12] & ~15u, &draw->texture)) {
+        return false;
+    }
+    if (draw->texture.format == SX7_TEX_Z24X8) {
+        return sx7_general_state(mem, root, state, general, draw, stage);
+    }
+    return !draw->texture.cube && !(draw->program.lod && draw->texture.unnormalized);
 }
 
 enum {
@@ -156,7 +165,11 @@ enum {
 /* The vertex stream is already based at the minimum index. An indexed
  * draw supplies absolute indices, whereas a draw-arrays command consumes
  * the transformed vertices in order. A subrange can start mid-word. An
- * index that no vertex range contains rejects the draw. */
+ * index outside all ranges rejects the draw. One between two ranges names
+ * memory that this draw's vertex job did not write. The hardware takes
+ * whatever is there, which the model cannot know. It gives such an index a
+ * vertex without a place, so its triangles cover nothing (an assumption) and
+ * the rest of the mesh is drawn. */
 static bool sx7_elements(SX7Memory *mem, uint32_t root, uint32_t addr, unsigned size,
                          unsigned start, unsigned count, const SX7Ranges *ranges, uint16_t *elements)
 {
@@ -189,7 +202,12 @@ static bool sx7_elements(SX7Memory *mem, uint32_t root, uint32_t addr, unsigned 
             for (range = ranges->part; range < end && index - range->first >= range->count; ++range) {
             }
             if (range == end) {
-                return false;
+                range = ranges->part;
+                if (index < range->first || index >= end[-1].first + end[-1].count) {
+                    return false;
+                }
+                elements[i] = SX7_VERTEX_LIMIT;
+                continue;
             }
         }
         elements[i] = range->at + index - range->first;
@@ -225,7 +243,7 @@ static bool sx7_assemble(SX7Raster *r, const SX7Draw *state, unsigned mode, unsi
             unsigned n = used, k;
             for (k = 0; k < 3; ++k) {
                 uint16_t index = list[refs[k]];
-                if (index >= SX7_VERTEX_LIMIT) {
+                if (index > SX7_VERTEX_LIMIT) {
                     return false;
                 }
                 unsigned slot = 0;
@@ -257,7 +275,7 @@ static bool sx7_assemble(SX7Raster *r, const SX7Draw *state, unsigned mode, unsi
 
 /* Turn each point or line into a pair of triangles. A line is as wide as
  * `width` pixels across its minor axis, the rule for aliased lines, and
- * a point is a square. Neither has a face to cull. */
+ * a point is a square. Neither has a face to cull or a polygon offset. */
 static bool sx7_expand(SX7Raster *r, const SX7Draw *state, unsigned mode, unsigned count, float width)
 {
     if (mode > SX7_LINE_STRIP || !count || (mode != SX7_POINTS && count < 2)) {
@@ -267,13 +285,14 @@ static bool sx7_expand(SX7Raster *r, const SX7Draw *state, unsigned mode, unsign
     unsigned items = mode == SX7_LINES ? count / 2 : mode == SX7_LINE_STRIP ? count - 1 : count;
     SX7Draw base = *state;
     base.cull = 0;
+    base.color.depth.offset_scale = base.color.depth.offset_units = 0;
     memcpy(base.indices, (const uint16_t[]){0, 1, 2, 0, 2, 3}, sizeof(base.indices));
     for (unsigned i = 0; i < items; ++i) {
         unsigned first = r->elements[i * step], last = first;
         if (mode != SX7_POINTS) {
             last = r->elements[(i * step + 1) % count];
         }
-        if (first >= SX7_VERTEX_LIMIT || last >= SX7_VERTEX_LIMIT || r->count >= SX7_DRAW_LIMIT) {
+        if (first > SX7_VERTEX_LIMIT || last > SX7_VERTEX_LIMIT || r->count >= SX7_DRAW_LIMIT) {
             return false;
         }
         const SX7Vertex *a = &r->transformed[first], *b = &r->transformed[last];
@@ -347,7 +366,14 @@ static bool sx7_reload(SX7Memory *mem, uint32_t root, uint32_t position, uint32_
 /* A scissor survives until the next scissor word, including across draws.
  * The stock driver can write the state of a draw and then leave the draw
  * out, for example a reload that a later clear makes pointless. The last
- * value before a draw counts, so the next draw replaces that state. */
+ * value before a draw counts, so the next draw replaces that state.
+ *
+ * The registers of the list keep their values, so an indexed draw may follow
+ * another one with new indices only. For a large mesh the driver culls parts
+ * and draws the rest as several index ranges over one vertex job. How it
+ * writes them is not known from a public source. The model accepts both forms
+ * that the commands allow, with the render state repeated or left as it was,
+ * and tells them from a new mesh by the place of the positions. */
 static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
                            uint32_t root, const uint32_t *gp)
 {
@@ -360,7 +386,12 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
     uint32_t vs = gp[0], pc = gp[2] + 72, state = 0, position = 0, indices = 0;
     float width = 1;
     SX7Scissor clip = {0, 0, pass->width, pass->height};
-    unsigned available = SX7_VERTEX_LIMIT, index_size = 0, cull = 0;
+    SX7VertexBudget budget = {SX7_VERTEX_LIMIT, SX7_VERTEX_STEPS};
+    unsigned index_size = 0, cull = 0;
+    SX7Ranges ranges = {.parts = 0};
+    uint32_t kept = 0;                  /* positions of the vertices in batch->transformed */
+    unsigned supplied = 0;
+    batch->transformed[SX7_VERTEX_LIMIT] = (SX7Vertex){ .position = {{NAN, NAN, NAN, NAN}} };
     bool setup = false, dest = false, arrays = false, end_arrays = false, forced = false, reload = false;
     for (unsigned left = SX7_COMMAND_LIMIT; left; --left) {
         uint32_t pair[2];
@@ -380,6 +411,10 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
         } else if (op == 0x60000000 && value == 0x10002 && !arrays) {
             arrays = true;
             setup = false;
+            if (kept) {
+                state = 0;              /* it belonged to the indexed draw */
+            }
+            kept = 0;
         } else if (op == 0x1000010b && !(setup && arrays)) {
             /* A non-indexed array and byte indices both encode 0x2200.
              * Their PLBU and VS array semaphores distinguish the two.
@@ -448,7 +483,6 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
             memset(draw, 0, sizeof(*draw));
             draw->clip = clip;
             draw->cull = cull;
-            SX7Ranges ranges;
             uint32_t render[16];
             unsigned type = reload || mode == SX7_POINTS ? 0 : mode < SX7_TRIANGLES ? 1 : 2;
             batch->stage = SX7_STAGE_STATE;
@@ -467,14 +501,20 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
                     return false;
                 }
                 batch->stage = SX7_STAGE_COMMAND;
-                state = position = indices = 0;
+                state = position = indices = kept = 0;
                 dest = setup = false;
                 continue;
             }
-            if (!sx7_vertices(mem, root, &vs, gp[1], position, indexed, draw,
-                              batch->transformed, &available, &ranges)) {
+            if (indexed && kept == position && !sx7_vertices_follow(mem, root, vs, gp[1], position)) {
+                if (draw->fragment != SX7_FS_GENERAL && draw->program.varyings > supplied) {
+                    return false;
+                }
+                draw->supplied = supplied;
+            } else if (!sx7_vertices(mem, root, &vs, gp[1], position, indexed, draw,
+                                     batch->transformed, &budget, &ranges)) {
                 return false;
             }
+            supplied = draw->supplied;
             /* Only the general rasterizer divides varyings by w. */
             if (draw->fragment != SX7_FS_GENERAL && !sx7_flat(batch->transformed, ranges.vertices) &&
                 !sx7_general_state(mem, root, render, &batch->general, draw, &batch->stage)) {
@@ -489,8 +529,11 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
             }
             batch->stage = SX7_STAGE_COMMAND;
             end_arrays = arrays;
-            state = position = indices = 0;
-            dest = setup = arrays = false;
+            kept = indexed ? position : 0;
+            if (arrays) {
+                state = position = indices = 0;
+                dest = setup = arrays = false;
+            }
         } else {
             return false;
         }

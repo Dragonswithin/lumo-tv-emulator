@@ -2,7 +2,9 @@
 /* Sample rates, burst lengths, ring pointer, both interrupt words and the
  * error word of the audio output in hardware/lumo-audio.h, the host's copy
  * of its samples and volume in hardware/lumo-sound.h, and format detection,
- * routing, ring and tone of the HDMI capture in hardware/lumo-audio-in.h.
+ * routing, ring and tone of the HDMI capture in hardware/lumo-audio-in.h,
+ * with its compressed bursts from hardware/lumo-coded.h, and the
+ * gains of the tone control in hardware/lumo-tone.h.
  * Register contents and samples are made up. No QEMU or firmware is
  * involved. */
 #include <assert.h>
@@ -143,7 +145,7 @@ static void check_samples(void)
         /* 16 KiB is not a whole number of 18-byte frames. */
         unsigned frames = 16384 / width;
         start(0, 44100, channels, bytes, 4096);
-        audio.sound = (SX7Sound){ram, page};
+        audio.sound = (SX7Sound){.ram = ram, .page = page};
         memset(page, 0, 1u << 20);
         for (unsigned i = 0; i < 16384 / bytes; ++i) {
             uint16_t sample = i * 37 + 5;
@@ -165,17 +167,17 @@ static void check_samples(void)
         assert(head[1] == 1);
     }
     start(1, 48000, 2, 2, 4096);
-    audio.sound = (SX7Sound){ram, page};
+    audio.sound = (SX7Sound){.ram = ram, .page = page};
     aud_tick(&audio, bus, 10000000);
     assert(((uint32_t *)(page + SND_PAGE))[1] == 1);
     /* An output with no page or a ring outside low RAM copies nothing. */
     SX7AudioRun run = {.ring = 64, .frames = 4, .rate = 48000, .channels = 2, .bytes = 2};
-    snd_play(&(SX7Sound){ram, NULL}, &run);
+    snd_play(&(SX7Sound){.ram = ram}, &run, NULL, 0);
     run.channels = 0;
-    snd_play(&audio.sound, &run);
+    snd_play(&audio.sound, &run, NULL, 0);
     run.channels = 2;
     run.start = 0xffffff0;
-    snd_play(&audio.sound, &run);
+    snd_play(&audio.sound, &run, NULL, 0);
     assert(((uint32_t *)(page + SND_PAGE))[1] == 1);
 
     /* Volume 85 of 100 with the left speaker trimmed by 1 dB, then the
@@ -188,7 +190,7 @@ static void check_samples(void)
         processor[0x52] = settings[i].left;
         processor[0x53] = settings[i].right;
         snd_volume(&audio.sound, processor);
-        snd_volume(&(SX7Sound){ram, NULL}, processor);
+        snd_volume(&(SX7Sound){.ram = ram}, processor);
         assert(!memcmp(page + SND_PAGE + 8, settings[i].gain, 4));
     }
     free(ram);
@@ -470,15 +472,88 @@ static void check_source(void)
     assert(!ain_source(video));
 }
 
+/* AC-3 and E-AC-3 arrive on stream 1 as whole bursts at their distance,
+ * each frame complete behind its preamble, while stream 0 hears nothing. */
+static void check_coded(uint8_t *ram)
+{
+    static const struct { uint16_t source; uint32_t status, burst, period, rate; const uint8_t *data; } cases[] = {
+        {0x116, 0xe1, 3072u << 16 | 1, 1536, 48000, cod_ac3},
+        {0x1538, 0xf5, 384u << 16 | 21, 6144, 192000, cod_eac3},
+    };
+    const uint32_t size = 65536;
+    for (unsigned i = 0; i < 2; ++i) {
+        record(ram);
+        put(COD_CONTROL, 0x80000000);
+        put(COD_FORMAT, 0x8017);
+        put(COD_STREAM + AUD_START, RING >> 4);
+        put(COD_STREAM + AUD_END, (RING + size - 1) >> 4);
+        put(COD_STREAM + AUD_LENGTH, 0x18);
+        put(COD_STREAM + AUD_CONFIG, 0x2407);
+        put(AIN_CONTROL, 0);
+        ain_tick(&heard, &audio, bus, cases[i].source, 1);
+        assert(get(AIN_STATUS) == cases[i].status && processor[0x800a] == cases[i].status);
+        put(AUD_OUTPUT, get(AUD_OUTPUT));
+        int64_t due = ain_deadline(&heard, bus, 1000000000);
+        assert(due > 1 && llabs(due - 96 * 1000000000ll / cases[i].rate) < 10);
+        assert(ain_tick(&heard, &audio, bus, cases[i].source, due) && get(AUD_BRIDGE_ST) == COD_FILLED);
+        assert(get(AUD_OUTPUT) == COD_SYNCED && get(COD_SYNC) == 1 && get(COD_BURST) == cases[i].burst);
+
+        ain_tick(&heard, &audio, bus, cases[i].source, 70000000); /* two periods and more */
+        for (unsigned n = 0; n < 2; ++n) {
+            const uint8_t *at = ram + RING + n * cases[i].period * 4, *data = cases[i].data + n * COD_BYTES;
+            assert(!memcmp(at, (uint8_t[]){0x72, 0xf8, 0x1f, 0x4e}, 4));
+            for (unsigned k = 0; k < COD_BYTES; ++k) {
+                assert(at[8 + (k ^ 1)] == data[k]);
+            }
+            assert(!at[8 + COD_BYTES] && !at[cases[i].period * 4 - 1]);
+        }
+        /* The end of the sound is reported once. */
+        put(AUD_OUTPUT, get(AUD_OUTPUT));
+        ain_tick(&heard, &audio, bus, 0, 80000000);
+        assert(get(AUD_OUTPUT) == (COD_SYNCED | AIN_CHANGED) && !get(COD_SYNC) && !get(AIN_STATUS));
+    }
+}
+
+/* A band changes a tone at its frequency by its gain and leaves a distant
+ * one alone, and only while the speakers' route passes the tone control. */
+static void check_tone(void)
+{
+    static uint16_t registers[65536];
+    static const struct { uint16_t mode, bass, low, middle; double hertz, gain; } cases[] = {
+        {1, 0, 0, 48 << 8, 1000, 2}, {1, 0, 0, 0xd000, 1000, 0.5}, {1, 0, 0, 48 << 8, 30, 1},
+        {0, 48 << 8, 0, 0, 20, 2}, {0, 48, 0, 0, 20000, 2}, {1, 0, 0, 0, 1000, 1},
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+        SX7Tone tone = {0};
+        registers[0x20] = 0x2e2f;
+        registers[0x36] = 0x6263;
+        registers[0x8052] = 0x72;
+        registers[TON_MODE] = cases[i].mode;
+        registers[TON_BASS] = cases[i].bass;
+        registers[TON_BAND + 1] = cases[i].middle;
+        for (unsigned through = 0; through < 2; ++through) {
+            registers[0x8052] = through ? 0x72 : 0x3a;
+            ton_setup(&tone, registers, 0x20, 48000);
+            int peak = 0;
+            for (unsigned n = 0; n < 48000; ++n) {
+                int16_t out = ton_apply(&tone, 0, (int16_t)lrint(8000 * sin(6.283185307 * cases[i].hertz * n / 48000)));
+                peak = n > 24000 && out > peak ? out : peak;
+            }
+            assert(fabs(peak / 8000.0 - (through ? cases[i].gain : 1)) < 0.03);
+        }
+    }
+}
+
 static void check_capture(void)
 {
     check_source();
-    uint8_t *ram = calloc(1, RING + 8192);
+    uint8_t *ram = calloc(1, RING + 65536 + 4096);
     assert(ram);
     check_detection(ram);
     check_recording(ram);
+    check_coded(ram);
     assert(ain_register(AIN_STREAM + AIN_WRITE) && aud_register(AIN_STATUS));
-    assert(!ain_register(AIN_STREAM - 4) && !ain_register(AIN_STREAM + 0x40));
+    assert(!ain_register(AIN_STREAM - 4) && !ain_register(AIN_STREAM + 0x80));
     heard = (SX7AudioIn){0};
     free(ram);
 }
@@ -491,5 +566,6 @@ int main(void)
     check_bursts();
     check_registers();
     check_capture();
+    check_tone();
     return 0;
 }

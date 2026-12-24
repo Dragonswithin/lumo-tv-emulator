@@ -72,6 +72,7 @@
 !/tools/check-models.sh
 !/tools/engines.sha256
 !/tools/fetch-engines.sh
+!/tools/make-bursts.py
 !/tools/shortcut.py
 !/tools/preview.py
 **/.*

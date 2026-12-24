@@ -56,14 +56,14 @@ to.
 | Feature | Result | Limits |
 | --- | --- | --- |
 | SmartCast Home | Draws, follows the remote and opens every page of its side menu: Search, Live TV, Free Movies & TV, Browse, Apps, Settings and Extras. Trailers play in the page | The web shell restarts after most apps. Home then takes one to two host minutes to return, or longer on a busy host |
-| Picture settings | All subpages open. Brightness 50 to 54 turned the mode into `Standard*` | [The picture does not dim](#ambient-light) |
-| Audio settings | Volume, balance, mute and speakers reach the [audio processor and amplifier](HARDWARE.md#hdmi-sound). An equalizer preset redraws its bands | **Digital Audio Out** selects what leaves the [optical output](HARDWARE.md#optical-output) |
+| Picture settings | All subpages open. Brightness 50 to 54 turned the mode into `Standard*` | [Local dimming](HARDWARE.md#panel-backlight) is approximate and was added after this run |
+| Audio settings | Volume, balance, mute and speakers reach the [audio processor and amplifier](HARDWARE.md#hdmi-sound). An equalizer preset redraws its bands. The equalizer changes the [speaker sound](HARDWARE.md#sound-processing), surround and leveling do not | **Digital Audio Out** selects what leaves the [optical output](HARDWARE.md#optical-output) |
 | Network settings | DHCP off with a static address, then on again. The connection test finds the DNS and time servers | It shows a few kb/s, because VIZIO's speed-test address only returns an error page, also to the host |
 | Timers, System, Reset & Admin | All pages open, including the support code. The update check reports an up-to-date TV. Sleep timer, time format, language, aspect ratio, power mode and power indicator changed and were set back | The serial number is blank |
 | Input Settings | A renamed input shows its name in every list, a hidden one leaves them. **Full UHD Color** raised the EDID limit of its port. The menu has it for HDMI 1 and 5 only | |
 | Closed captions | Turned on and kept | No captioned broadcast to show |
 | User Manual | The web page opens and names this model | |
-| HDMI 1–5 | Pictures up to 2160p60 with [sound](HARDWARE.md#hdmi-sound) from 32, 44.1 and 48 kHz sources | One of HDMI 1–4 at a time. No compressed sound |
+| HDMI 1–5 | Pictures up to 2160p60 with [sound](HARDWARE.md#hdmi-sound) from 32, 44.1 and 48 kHz sources, and Dolby Digital and Dolby Digital Plus | One of HDMI 1–4 at a time. DTS is not offered |
 | Unused HDMI and component inputs | Show **No Signal** and count down to Home | |
 | Volume bar, mute, input list | Draw over HDMI and apps | |
 | HDMI-CEC | Every mode is accepted. Discovery finds the [virtual player and sound bar](HARDWARE.md#hdmi-cec-wire) and controls both. A player can wake the TV and turn it off. With nothing connected, discovery ends with **No CEC devices are connected** | No sound through the return channel |
@@ -130,7 +130,9 @@ With **Auto Brightness** set to Low, each change of the light level sent
 one new value to the panel converter (command `0x060e`). A change of
 picture mode sent the backlight level (`0x0600`) and the sensor mode
 (`0x060d`). The converter's own program turns those numbers into LED
-current. That program is not run, so the picture keeps its brightness.
+brightness. That program is not run, but the [backlight
+model](HARDWARE.md#panel-backlight) repeats its calculation and the viewer
+dims with it. These runs were made before that model.
 
 ### Guest-file changes
 
@@ -177,8 +179,7 @@ repository.
 | Netflix | Exits at once without the identity file that the factory writes for each TV |
 | YouTube video as a guest | The service asks for a sign-in before most videos. Shorts play |
 | Cast registration, HomeKit, telemetry with device certificates | Need factory certificates |
-| Panel brightness curve and the converter's start-up logo | Produced by the converter's own program |
-| Compressed sound from HDMI | The audio processor's input for it is not modeled. Neither the speakers nor the [optical output](HARDWARE.md#optical-output) get any |
+| The converter's start-up logo and its extra LED current for [HDR peaks](HARDWARE.md#panel-backlight) | Produced by the converter's own program and hardware |
 | Update installation from the update agent | Needs a factory key |
 
 ### Effects of the slower clock

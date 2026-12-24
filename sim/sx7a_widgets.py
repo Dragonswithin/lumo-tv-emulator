@@ -3,6 +3,7 @@
 
 `Panel` draws the TV's picture for the window. `Panel.capture` returns the
 same picture alone for an assistant, and `Panel.pictures` counts its changes.
+The backlight (sim/backlight.py, sim/dimming.py) changes only the window's view.
 """
 
 import itertools
@@ -14,7 +15,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QBoxLayout, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from . import profile, sx7_display, sx7a_keypad as keys, sx7a_line_start, sx7b_display as planes
+from . import dimming, profile, sx7_display, sx7a_keypad as keys, sx7a_line_start, sx7b_display as planes
 
 
 MINT = "#68e4c1"
@@ -162,12 +163,19 @@ class Panel(QWidget):
         self.color = None
         self.slate = None
         self.screen_off = False
+        self.dark = 0  # opacity of the backlight's shade, sim/backlight.py
+        self.dimming = None  # sim/dimming.py while the LED zones follow the picture
+        self.hdr = False
+        self.meter = QTimer(self, interval=dimming.INTERVAL, singleShot=True)
+        self.meter.timeout.connect(self.measure)
         self.pictures = 0
         self.message("Ready to start", f"{model.title}    ·    {model.board}")
 
     def changed(self):
         """Count what a viewer could notice, unlike a repaint for a resize or a drag."""
         self.pictures += 1
+        if self.dimming and not self.meter.isActive():
+            self.meter.start()
         self.update()
 
     def message(self, title, detail):
@@ -183,6 +191,30 @@ class Panel(QWidget):
         if self.screen_off != off:
             self.screen_off = off
             self.changed()
+
+    def shade(self, dark, zones=False, hdr=False):
+        """Dim the view as the backlight would, with `zones` also by picture content.
+
+        The TV's picture and `pictures` stay as they are.
+        """
+        self.hdr = hdr
+        if self.dark != dark:
+            self.dark = dark
+            self.update()
+        if zones != bool(self.dimming):
+            self.dimming = dimming.Dimming() if zones else None
+            if zones:
+                self.measure()
+            self.update()
+
+    def measure(self):
+        """Move the LED zones one step toward the present picture. Repeat until they settle."""
+        if not self.dimming or self.slate or self.screen_off:
+            return
+        settled = self.dimming.step(dimming.reduce(self.capture(480)), self.hdr)
+        self.update()
+        if not settled:
+            self.meter.start()
 
     def set_cover(self, color):
         if self.color != color:
@@ -317,20 +349,29 @@ class Panel(QWidget):
                 p.drawImage(self.source_rect(), self.pattern)
             else:
                 self.draw_picture(p, self.width(), self.height())
+                if self.dimming:
+                    self.dimming.draw(p, self.picture_rect(self.width(), self.height()))
+                p.fillRect(self.rect(), QColor.fromRgbF(0, 0, 0, self.dark))
 
     def capture(self, width):
-        """The TV's own 16:9 picture, regardless of the window's size and the 1:1 view."""
+        """The TV's own 16:9 picture, regardless of the window's size, the 1:1 view and the backlight."""
         image = QImage(width, round(width * 9 / 16), QImage.Format_RGB32)
         image.fill(Qt.black)
         with QPainter(image) as p:
             self.draw_picture(p, image.width(), image.height())
         return image
 
-    def draw_picture(self, p, width, height):
-        """Compose the source and both graphics layers in the largest 16:9 area of this size."""
+    @staticmethod
+    def picture_rect(width, height):
+        """The largest 16:9 area of this size."""
         w = min(width, height * 16 / 9)
         h = w * 9 / 16
-        rect = QRectF((width - w) / 2, (height - h) / 2, w, h)
+        return QRectF((width - w) / 2, (height - h) / 2, w, h)
+
+    def draw_picture(self, p, width, height):
+        """Compose the source and both graphics layers in picture_rect()."""
+        rect = self.picture_rect(width, height)
+        w, h = rect.width(), rect.height()
         if self.color:
             p.fillRect(rect, QColor(self.color))
         elif not self.pattern.isNull():

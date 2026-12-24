@@ -2,8 +2,9 @@
 """Play the TV's speaker output on the computer, once the user asks for it.
 
 The AV core copies every sample that its speaker output plays into the
-sx7video page (hardware/lumo-sound.h), together with the volume that the
-stock software sets in the TV's audio processor. Samples reads both. Player
+sx7video page (hardware/lumo-sound.h), late by the TV's delay line, together
+with the volume that the stock software sets in the TV's audio processor.
+Samples reads both. sim/sound_path.py reads the rest of that page. Player
 owns the host's audio device and follows the guest's sample rate and volume,
 the board's clock divisor and the amplifier's gain and mute. Switch ties a
 Player to the checkable action in the Session menu of sim/desktop.py, which
@@ -28,12 +29,15 @@ class Samples:
 
     HEADER = struct.Struct("<2I")  # rate in Hz, frames written modulo 2**32
     GAINS = struct.Struct("<2h")  # left and right in quarter decibels, after the header
+    AHEAD = struct.Struct("<I")  # frames that a delay line keeps in the ring after the newest one
     SILENT = -512  # -128 dB, the lowest setting
     PAGE, RING, FRAMES = 0x40000, 0x41000, 32768
     WIDTH = 4
 
-    def __init__(self, video, page=PAGE, ring=RING, most=FRAMES // 4):
+    def __init__(self, video, page=PAGE, ring=RING, most=FRAMES // 4, ahead=12):
+        """ahead is the offset of the delay in the page."""
         self.video, self.page, self.ring, self.most = video, page, ring, most
+        self.ahead = page + ahead
         self.count = self.header()[1]
         self.lost = 0  # frames that no call returned
 
@@ -53,13 +57,14 @@ class Samples:
         """
         rate, count = self.header()
         passed = (count - self.count) % 2**32
-        fresh = min(passed, self.most)
+        room = self.FRAMES - self.AHEAD.unpack(os.pread(self.video, self.AHEAD.size, self.ahead))[0]
+        fresh = min(passed, self.most, room)
         self.count = count
         first = (count - fresh) % self.FRAMES
         part = min(fresh, self.FRAMES - first)
         data = (os.pread(self.video, part * self.WIDTH, self.ring + first * self.WIDTH)
                 + os.pread(self.video, (fresh - part) * self.WIDTH, self.ring))
-        if (self.header()[1] - count) % 2**32 > self.FRAMES - fresh:
+        if (self.header()[1] - count) % 2**32 > room - fresh:
             fresh, data = 0, b""
         self.lost += passed - fresh
         return rate, data

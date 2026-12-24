@@ -41,7 +41,8 @@ static inline void sx7a_ddc_mirror(uint8_t *video, uint32_t lines, const SX7DdcR
         uint32_t stereo = 0;
         if (lines & (256u << i)) {
             uint32_t tag = __atomic_load_n(&r->end, __ATOMIC_ACQUIRE);
-            uint32_t mask = __atomic_load_n(&r->caps.stereo, __ATOMIC_RELAXED);
+            uint32_t mask = sx7a_offered(__atomic_load_n(&r->caps.stereo, __ATOMIC_RELAXED),
+                                         __atomic_load_n(&r->caps.channels, __ATOMIC_RELAXED));
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (tag && tag == __atomic_load_n(&r->begin, __ATOMIC_RELAXED)) {
                 stereo = mask;

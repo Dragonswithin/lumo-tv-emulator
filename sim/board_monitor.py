@@ -4,12 +4,12 @@
 `describe` formats a topic from readings that were already taken, and
 `snapshot` keeps the formatted text of a boot that has ended. The readings
 come from sim/machine.py, sim/board_counters.py and the device modules.
-sim/optical.py words its own topic. Nothing here polls a guest driver or
-keeps guest memory.
+sim/optical.py and sim/backlight.py word their own readings. Nothing here
+polls a guest driver or keeps guest memory.
 """
 from typing import NamedTuple
 
-from . import optical, pcm, sx7a_cables as cables, sx7a_signals as signals
+from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -18,7 +18,8 @@ TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage":
           "startup": "Startup timing", "display": "Display timing", "arm": "ARM interrupts",
           "media": "Media processors",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "cec": "HDMI-CEC",
-          "amp": "Amplifier", "optical": "Optical output", "i2c": "I²C devices", "network": "Network",
+          "amp": "Amplifier", "sound": "Sound processing", "optical": "Optical output",
+          "i2c": "I²C devices", "network": "Network",
           "limits": "Model limits"}
 
 
@@ -122,7 +123,7 @@ def _controller(data, stopped=False):
     return lines
 
 
-def _panel(panel, sockets, controls=None, gates=None):
+def _panel(panel, sockets, controls=None, gates=None, light=None):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
     overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
     wire = sockets["cables"]
@@ -154,6 +155,7 @@ def _panel(panel, sockets, controls=None, gates=None):
         for cpu, row in gates.items():
             lines.append(f"{cpu:<10}{row.full_global:,} / {row.full_local:,} · "
                          f"{row.full_on:,} / {row.full_off:,}")
+    lines += ["", "Backlight", *backlight.lines(light)]
     lines += ["", "Panel converter",
               f"Commands      {panel.commands:,}",
               f"Echoes        {panel.echoes:,}",
@@ -482,14 +484,13 @@ def _input(data, port, report):
         lines.append("Waiting for input timing")
     mode = wire.get("audio_modes", [0] * 5)[port - 1]
     if mode:
-        rate, depth = cables.PCM[mode - 1]
-        lines.append(f"PCM source   {rate / 1000:g} kHz · {depth} bit")
+        lines.append(f"Sound source {cables.sound_name(mode)}")
     if port == 5:
         status = wire.get("converter_status") or {}
         if status.get("status_read"):
             lines.append("Status read" if status["valid"] else "Invalid status")
             if status["khz"]:
-                lines.append(f'PCM status   {status["khz"]} kHz')
+                lines.append(f'Sound clock  {status["khz"]} kHz')
         else:
             lines.append("Awaiting status read")
     else:
@@ -497,10 +498,11 @@ def _input(data, port, report):
         lines.append("AVI valid" if avi.get("valid") else "AVI unconfirmed")
         audio = wire.get("audio")
         if audio and audio["port"] == port:
-            lines.append(f'PCM {audio["rate"] / 1000:g} kHz · {audio["depth"]} bit')
+            depth = f'PCM · {audio["depth"]} bit' if audio["depth"] else "Compressed"
+            lines.append(f'Sound clock  {audio["rate"] / 1000:g} kHz · {depth}')
             missing = [label for key, label in pcm.RECEIVER_READS if not audio[key]]
             if not audio["valid"]:
-                lines.append("Invalid PCM report")
+                lines.append("Invalid sound report")
             if missing:
                 lines.append("Awaiting " + ", ".join(missing))
             elif audio["valid"]:
@@ -508,7 +510,7 @@ def _input(data, port, report):
             if "frames" in audio:
                 lines.append(f'Input clock  {audio["frames"]:,} frames')
         elif mode:
-            lines.append("Awaiting PCM report")
+            lines.append("Awaiting sound report")
     return lines
 
 
@@ -664,7 +666,7 @@ def _limits(data):
     if bench:
         lines.extend(["No analog or optical stream", "No stock speaker output"])
     else:
-        lines.extend(["No analog stream", "HDMI sound is always PCM", "No equalizer or surround",
+        lines.extend(["No analog stream", "No SRS effects",
                       "", "Outside boot verification", "Transport demultiplexing",
                       "Converter flash programming", "DRM and secure-world behavior",
                       "Recovery on a physical TV"])
@@ -690,13 +692,17 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         if data.get("standby"):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
-                      data.get("gate_activity"))
+                      data.get("gate_activity"), data.get("backlight"))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":
         if data.get("standby"):
             return ["Standby · amplifier off"]
         return _amplifier(data["sockets"]["amplifier"])
+    if topic == "sound":
+        if data.get("standby"):
+            return ["Standby · no sound"]
+        return sound_path.lines(data.get("sound"))
     if topic == "optical":
         if data.get("standby"):
             return ["Standby · no optical signal"]

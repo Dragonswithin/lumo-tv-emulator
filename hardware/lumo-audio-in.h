@@ -4,21 +4,21 @@
  * The selected HDMI input hands its audio to a separate audio processor,
  * which the AV core reaches through the register ports at 0x11004000. It
  * finds out what the source sends. Its register AIN_ROUTE selects what
- * goes on to the AV core, always as PCM at 48 kHz: the receiver of HDMI 1
+ * goes on to the AV core as PCM at 48 kHz: the receiver of HDMI 1
  * to 4, the S/PDIF line from the converter behind HDMI 5 or, on other
  * inputs, nothing. Capture stream 0 of the audio bridge writes that to a
  * ring in memory without a break, silence included. The stock firmware
  * decodes the ring and plays it through the speaker output in
- * hardware/lumo-audio.h. Stream 1 is for compressed sound and never
- * receives any here.
+ * hardware/lumo-audio.h. Compressed sound takes another
+ * way, through stream 1 in hardware/lumo-coded.h, and stream 0 gets silence.
  *
  * The AV core owns one SX7AudioIn. Every call holds the device lock and
  * uses virtual nanoseconds. Whether sound arrives comes from the reports
  * that the receiver (hardware/lumo-hdmi-audio.h) and, for HDMI 5, the
  * converter (hardware/lumo-frcx.h) leave in the sx7video page.
  *
- * One status byte says what arrives. Bit 7 means locked, and bits 5:0
- * would name a compressed format. The firmware polls it in register 0x800a
+ * One status byte says what arrives. Bit 7 means locked, bit 6 not fit to
+ * play as PCM and bit 5 compressed, with the burst type in bits 4:0. The firmware polls it in register 0x800a
  * of the audio processor. The output block repeats it at AIN_STATUS and
  * latches AIN_CHANGED in its own status word. Until the firmware sees the
  * lock it only listens to stream 1, so PCM would stay silent.
@@ -29,18 +29,20 @@
  *
  * Register meanings come from the stock firmware's use of them. It assumes
  * 48 kHz for all PCM from HDMI, from which the resampling is inferred. Not
- * modeled: compressed sound, samples other than 16 bits, the analog inputs
+ * modeled: samples other than 16 bits, the analog inputs
  * and everything else that the audio processor can route or change on this
  * way. hardware/lumo-sound.h covers its speaker volume. */
 #ifndef LUMO_AUDIO_IN_H
 #define LUMO_AUDIO_IN_H
 
-#include "lumo-audio.h"
+#include "lumo-coded.h"
 #include "lumo-connectors.h"
+#include "lumo-source.h"
 
 #define AIN_RATE      48000u
 #define AIN_PERIOD    240u         /* frames until both tones repeat */
 #define AIN_LOCKED    0x80u        /* linear PCM: no format bits */
+#define AIN_CODED     0x60u
 #define AIN_PROCESSOR 0x800au      /* the status byte in the audio processor */
 #define AIN_ROUTE     0x0130u      /* there too: a source per channel, left on top */
 #define AIN_MAIN      0x16u        /* HDMI 1 to 4, left. The right is one more */
@@ -60,20 +62,26 @@ typedef struct {
     uint32_t position;   /* bytes written since the start of the ring */
     uint32_t since;      /* bytes written since the last bridge interrupt */
     unsigned tone;       /* frames into the tone, below AIN_PERIOD */
-    uint8_t source;      /* AIN_MAIN or AIN_HDMI5 while it brings sound, or 0 */
+    uint16_t source;     /* AIN_MAIN or AIN_HDMI5 while it brings sound, or 0.
+                            The upper byte holds a compressed one's burst type */
+    SX7Coded coded;
     uint8_t *ram;        /* the first 256 MiB. This and the next: set by the owner */
     uint16_t *processor; /* the audio processor's 65536 registers */
 } SX7AudioIn;
 
 /* Which HDMI input brings sound? Panel route 6 shows HDMI 5, whose status
- * word holds its sample rate in kHz. The other inputs share a receiver.
- * Its report names the locked source and its PCM format. */
-static inline uint8_t ain_source(uint8_t *video)
+ * word holds its format and sample rate. The other inputs share a receiver.
+ * Its report names the locked source and its format. */
+static inline uint16_t ain_source(uint8_t *video)
 {
-    if (sx7_get(video, SX7A_FRC_SOURCE, 4) == 6) {
-        return sx7_get(video, SX7A_HDMI5_STATUS, 4) >> 20 & 255 ? AIN_HDMI5 : 0;
+    bool fifth = sx7_get(video, SX7A_FRC_SOURCE, 4) == 6;
+    uint32_t status = sx7_get(video, SX7A_HDMI5_STATUS, 4);
+    unsigned mode = fifth ? status >> 16 & 15 : sx7_get(video, SX7A_AUDIO_REPORT + 8, 4);
+    if (!mode || !(fifth ? status >> 20 & 255 : sx7_get(video, SX7A_AUDIO_REPORT + 4, 4))) {
+        return 0;
     }
-    return sx7_get(video, SX7A_AUDIO_REPORT + 4, 4) && sx7_get(video, SX7A_AUDIO_REPORT + 8, 4) ? AIN_MAIN : 0;
+    unsigned type = mode == SX7A_AC3 ? COD_AC3 : mode == SX7A_EAC3 ? COD_EAC3 : 0;
+    return type << 8 | (fifth ? AIN_HDMI5 : AIN_MAIN);
 }
 
 /* One sine period in AIN_PERIOD steps, by Bhaskara's approximation. It
@@ -85,7 +93,8 @@ static inline int16_t ain_sine(unsigned step)
     return step % AIN_PERIOD < AIN_PERIOD / 2 ? level : -level;
 }
 
-/* What the audio processor sends for one channel's source number now. */
+/* What the audio processor sends for one channel's source number now, as
+ * PCM. Compressed sound matches no source number, so it gives silence. */
 static inline uint16_t ain_sample(const SX7AudioIn *in, uint8_t source)
 {
     unsigned channel = source - in->source;
@@ -102,14 +111,15 @@ static inline void ain_publish(const SX7AudioIn *in, uint8_t *bus)
 {
     uint32_t start = sx7_get(bus, AIN_STREAM + AUD_START, 4) & 0xffffff;
     sx7_put(bus, AIN_STREAM + AIN_WRITE, 4, start + (in->position >> 4));
-    sx7_put(bus, AIN_STATUS, 4, in->source ? AIN_LOCKED : 0);
-    in->processor[AIN_PROCESSOR] = in->source ? AIN_LOCKED : 0;
+    unsigned type = in->source >> 8, status = !in->source ? 0 : type ? AIN_LOCKED | AIN_CODED | type : AIN_LOCKED;
+    sx7_put(bus, AIN_STATUS, 4, status);
+    in->processor[AIN_PROCESSOR] = status;
 }
 
 /* Record every frame due by now from what ain_source returned. Returns true
  * when a status bit of the outputs or the bridge was newly set. Call before
  * aud_tick. */
-static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint8_t source, int64_t now)
+static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint16_t source, int64_t now)
 {
     uint32_t output = out->output, bridge = out->bridge;
     uint64_t gone = now > in->last ? now - in->last : 0;
@@ -137,6 +147,7 @@ static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint
         }
         in->since = length ? (in->since + bytes) % length : 0;
     }
+    cod_tick(&in->coded, in->ram, out, bus, source >> 8, gone < 1000000000 ? gone : 1000000000);
     ain_publish(in, bus);
     sx7_put(bus, AUD_OUTPUT, 4, out->output);
     sx7_put(bus, AUD_BRIDGE_ST, 4, out->bridge);
@@ -147,6 +158,8 @@ static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint
 static inline int64_t ain_deadline(const SX7AudioIn *in, uint8_t *bus, int64_t wake)
 {
     uint32_t length = (sx7_get(bus, AIN_STREAM + AUD_LENGTH, 4) & 0xffffff) << 4;
+    int64_t coded = cod_wait(&in->coded, bus);
+    wake = coded && in->last + coded < wake ? in->last + coded : wake;
     if (!ain_running(bus) || length <= in->since) {
         return wake;
     }
@@ -162,6 +175,7 @@ static inline void ain_write(SX7AudioIn *in, uint8_t *bus, uint32_t reg, uint32_
     if (reg == AIN_STREAM + AUD_FLUSH && (value & 1)) {
         in->position = in->since = 0;
     }
+    cod_write(&in->coded, bus, reg, value);
     if (reg == AIN_STATUS || reg - AIN_STREAM < 0x40) {
         ain_publish(in, bus);
     }
@@ -171,7 +185,7 @@ static inline void ain_write(SX7AudioIn *in, uint8_t *bus, uint32_t reg, uint32_
  * of aud_register. */
 static inline bool ain_register(uint32_t reg)
 {
-    return reg - AIN_STREAM < 0x40;
+    return reg - AIN_STREAM < 0x80; /* streams 0 and 1 */
 }
 
 #endif
