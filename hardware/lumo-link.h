@@ -14,6 +14,15 @@
 #define LINK_BYTES (1024 * 1024)
 #define SX7_ROM_BYTES 65536
 
+/* What the panel converter keeps in its own flash. The host clears it with
+ * a new session only, as the TV's flash outlives a loss of power. */
+typedef struct {
+    uint32_t saved; /* the converter has saved at least once */
+    uint8_t checksum[4], current[6];
+    uint8_t reserved[2];
+    uint8_t table[104];
+} SX7ConverterFlash;
+
 #ifdef LUMO_SX7A_488
 /* Other watchdog intervals on the same wire as the application's
  * 25-second request. Record deliveries only, never a presumed expiry. */
@@ -92,6 +101,11 @@ typedef struct {
     SX7ClockPace sync;
     /* Appended. Virtual HDMI-CEC devices, see lumo-cec-link.h. */
     SX7CecLink cec;
+    /* Appended. The latches of the C52's ports 0 to 3, low byte first. The
+     * controller writes them. */
+    uint32_t ports;
+    /* Appended. The ARM process owns it, see lumo-frcx.h. */
+    SX7ConverterFlash converter;
 #endif
 } SX7Link;
 

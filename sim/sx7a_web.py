@@ -74,14 +74,14 @@ class Bridge(QObject):
         self.text.clear()
 
     @Slot(str, result=bool)
-    def key(self, name):
+    def key(self, name, hold=False):
         if not self.remote or (self.wake and name not in self.wake_buttons):
             return False
         if name == "power" and (self.remote.queue or time.monotonic() < self.power_after):
             return False
         if name in ("forward", "rewind") and self.remote.queue:
             return False
-        if not self.remote.submit(name):
+        if not self.remote.submit(name, hold):
             return False
         self.cancel()
         if name in ("power", "link"):
@@ -121,7 +121,7 @@ class Bridge(QObject):
         pulse = (remote.transmitted, remote.queue[0]) if remote and remote.busy and remote.queue else None
         current, signal = handset.source(self.data)
         if pulse and pulse != self.pulse:
-            name = BUTTON[pulse[1]]
+            name = BUTTON.get(pulse[1]) or BUTTON[pulse[1][:1]]  # a held key looks like its tap
             # Power blanks the display before the controller cuts board
             # power. Only the board transition can confirm standby.
             self.standby_until = now + 30 * speed if name == "power" and not wake else 0
@@ -145,7 +145,7 @@ class Bridge(QObject):
         state = dict(ready=bool(remote and remote.ready), wake=wake,
                      status="Power requested" if pending_power else status,
                      screenOff=screen_off, pendingPower=pending_power,
-                     holding=bool(pulse and pulse[1] == sx7a_remote.HOLD_MUTE),
+                     holding=bool(pulse and pulse[1][1:]),
                      detail=detail, input=self.input, signal=signal, busy=bool(pulse),
                      audio=self.data.get("audio"),
                      power=bool(remote and not remote.queue and now >= self.power_after),

@@ -13,6 +13,7 @@ read a second one.
 """
 import os
 import struct
+from unittest import mock
 
 from sim import board_counters, light, machine, pcm, sx7_controller as controller, sx7a_cables as cables
 from sim import sx7a_mixer, sx7a_signals as signals, sx7a_timing as timing, sx7a_window, sx7b_display as planes
@@ -123,6 +124,11 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
             wait(lambda: pixel(.1, .25) == "#000000", "no picture without a scaler")
             os.pwrite(board.bus, b"\1", sx7a_window.CROP)
             wait(lambda: pixel(.1, .25) != "#000000", "picture with the scaler")
+            # The converter can leave out the graphics. This guest never asks for that.
+            seen, off = pixel(.5, .5), board_counters.ConverterOSD(False, 0, 1, 0, 0, None, 0, 0)
+            with mock.patch.object(board_counters, "converter_osd", return_value=off):
+                wait(lambda: pixel(.5, .5) != seen, "picture without the graphics")
+            wait(lambda: pixel(.5, .5) == seen, "graphics back")
         picture(port, signal)
         assert abs(rx["cadence"]["hz"] - float(signal.hz)) < .001, rx
         stamp = machine.read32(board.ram, 0x10230)

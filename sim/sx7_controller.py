@@ -43,6 +43,18 @@ REQUEST_TRACE = struct.Struct("=3I4x2Q")
 INTERVAL_TRACE = struct.Struct("=I4x" + "3I4x2Q" * 2)
 PACING = struct.Struct("=4I")
 DELAY = struct.Struct("=3I4x")
+PORTS_AT = 66736  # the port latches, after the CEC link. tests/sx7a_cec.cpp pins it.
+
+
+def ports(link):
+    """The output latches of the controller's ports 0 to 3, low byte first."""
+    return struct.unpack("=I", os.pread(link, 4, PORTS_AT))[0]
+
+
+def front_light(link):
+    """Whether the light on the TV's front is on: port 1 pin 0. The brightness, which the controller also sets, is
+    not read. The pin was found by watching the stock software turn its display off and on."""
+    return bool(ports(link) >> 8 & 1)
 
 
 class RequestTrace(NamedTuple):

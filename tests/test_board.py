@@ -228,6 +228,16 @@ class Devices(unittest.TestCase):
         self.step()
         self.assertFalse(b.standby)
 
+    def test_a_held_key(self):
+        # The receiving end checks each request too. A long press must pass both.
+        b = self.board
+        self.assertTrue(b.remote.submit("volumeup", hold=True))
+        self.assertFalse(b.remote.submit("volumeup"))
+        self.step(7000)
+        request, complete = ir.state(b.link)
+        self.assertEqual((request, request >> 31, request & 255), (complete, 1, ir.KEYS["volumeup"][0]))
+        self.assertTrue(b.remote.submit("volumeup"))
+
     def test_full_bench_volume_range(self):
         b = self.board
         self.step()

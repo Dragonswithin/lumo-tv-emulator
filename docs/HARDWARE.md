@@ -37,6 +37,10 @@ count, light readback when attached and the amplifier register when available.
 Bench samples come from a test driver. With a local card the guest controls
 the receiver and other devices.
 
+**Front light** follows port 1 pin 0 of the controller. The stock software
+lights it while Screen Off is active and during the start. The pin was found
+by watching that, not on a TV. The light's brightness is not read.
+
 Use the **Board monitor** selector to inspect one group at a time. Pausing
 a guest keeps the readings available. After the first main board power
 loss, switch between **Live** and **Last boot**. The latter holds the
@@ -445,7 +449,9 @@ verified. The viewer uses pixel alpha.
 the ARM times of the last on and off requests (`0x0413`). It also shows
 the source selector from recognized `0x050f` requests and counts
 separate blanking requests (`0x0418`). These commands go to the panel
-converter. They do not drive the two SX7 graphics enables in the viewer.
+converter. They do not drive the two SX7 graphics enables. While the last
+plane request is off, the panel shows no graphics at all, only the video.
+The stock software keeps the plane on, apart from 0.1 s at startup.
 Older engines can omit these counters.
 
 To compare input history, keep the same source format and compare a first
@@ -774,6 +780,12 @@ only sends it settings:
 | `0x0610`, `0x0319` | Clear Action, and the LED current with and without it |
 | `0x031f` | HDR state of the source |
 | `0x0612` | The panel's limits and curves, 52 words. `0x0611` reads them back |
+
+The stock software also calculates a checksum of these settings, stores it
+in the converter (`0x031b`) and has it saved (`0x0102`). At the next start it
+reads the checksum back (`0x031c`) and sends the table and the LED current
+only if it differs. The converter keeps those three over a cold boot. A new
+session starts without them, like a converter that was never set up.
 
 The [backlight model](../hardware/lumo-backlight.h) keeps these values
 and repeats the converter's duty calculation, which was read from its
@@ -1664,7 +1676,7 @@ socket. The stock software uses two of them for the TV's own sound:
 | | PCM | Bitstream |
 | --- | --- | --- |
 | Transmitter, bits 11:8 of register `0x0003` | 3, the audio processor's own | 6, the AV core's S/PDIF output at `0x11002030` |
-| Source | Output 1 of the AV core, as for the speakers, with a volume of its own in `0x0059` and `0x005a` | Stream 3 of the audio bridge |
+| Source | The AV core output that its route leads to, with a volume of its own in `0x0059` and `0x005a`. The stock software takes output 1, as for the speakers | Stream 3 of the audio bridge |
 | Channel status | `0x800c` and `0x800d` | `0x11002078`, with status bit 0 on top |
 
 The AV firmware and the TV's platform library show how they are used:

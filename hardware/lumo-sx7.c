@@ -803,6 +803,9 @@ static void sx7_common(MachineState *ms, bool installer)
         s->frcx.monitor = sx7_backend("/objects/sx7pattern", SX7A_PATTERN_MIB * MiB);
         __atomic_store_n(s->frcx.monitor, 0, __ATOMIC_SEQ_CST);
     }
+    if (s->controller.link) {
+        frcx_restore(&s->frcx, &s->controller.link->converter);
+    }
 #endif
     mail_tick(s);
     s->traced = g_hash_table_new(g_direct_hash, g_direct_equal);

@@ -16,6 +16,11 @@
  * stock library knows, it has HDMI 5 power and signal changes, not the
  * latency, blue screen and panel link ones. The
  * unprotected source monitor follows the video source and screen cover.
+ * It keeps the checksum of the backlight settings, and with FRCX_SAVE the
+ * settings too, in the controller link for the next start of the session.
+ * The number of V-by-One lanes that the guest names (0x050d) changes
+ * nothing: the TV's converter can also find it out by itself, and what a
+ * wrong number shows is not known.
  * Other replies are zero-filled at the requested size
  * or empty when the host expects none.
  *
@@ -33,6 +38,7 @@
 #include "lumo-edid.h"
 #include "lumo-pattern.h"
 #include "lumo-backlight.h"
+#include "lumo-link.h"
 
 /* lumo-i2c.h numbers the masters by register block. The 0xf502d000 block
  * is its port 2 and stock Linux's i2c-1, shared with the TAS5707. */
@@ -62,6 +68,9 @@
 #define FRCX_TICK_NS INT64_C(100000000)
 #define FRCX_PARAMETERS 0x01f0u
 #define FRCX_VIDEO_BLANK 0x0402u
+#define FRCX_SAVE 0x0102u
+#define FRCX_CHECKSUM_SET 0x031bu
+#define FRCX_CHECKSUM 0x031cu
 #define FRCX_OSD_PLANE 0x0413u
 #define FRCX_OSD_BLANK 0x0418u
 #define FRCX_INPUT 0x0506u
@@ -137,6 +146,8 @@ typedef struct {
     uint8_t edid[260];
     SX7Edid caps;
     SX7Backlight backlight;
+    uint8_t checksum[4];        /* of the backlight settings, as the guest calculated it */
+    SX7ConverterFlash *flash;   /* NULL without a controller link */
 } SX7Frcx;
 
 /* The ARM display library samples the HDMI 5 power byte at startup.
@@ -256,7 +267,7 @@ static const struct {
     {0x0316, 4},  /* SPI size */
     {0x0318, 1},  /* SPI order */
     {0x031a, 6},  /* SPI current */
-    {0x031c, 4},  /* SPI settings checksum */
+    {FRCX_CHECKSUM, 4},
     {0x0415, 4},  /* output window type */
     {FRCX_INPUT, 13},
     {0x0507, 7},  /* input timing */
@@ -317,6 +328,36 @@ static SX7FrcxSlot *frcx_slot(SX7Frcx *f, unsigned command, unsigned argument, b
         }
     }
     return NULL;
+}
+
+/* The converter keeps its settings in flash. The stock software compares the
+ * checksum at each start and sends the backlight table and the LED current
+ * only if it differs. Those three are kept here. The TV's converter saves
+ * every setting, but the stock software sends the others again anyway. */
+static void frcx_save(const SX7Frcx *f)
+{
+    SX7ConverterFlash *flash = f->flash;
+    if (!flash || !f->backlight.tables) {
+        return;
+    }
+    memcpy(flash->checksum, f->checksum, sizeof(flash->checksum));
+    memcpy(flash->current, f->backlight.current, sizeof(flash->current));
+    for (unsigned i = 0; i < BACKLIGHT_WORDS; i++) {
+        flash->table[2 * i] = f->backlight.table[i];
+        flash->table[2 * i + 1] = f->backlight.table[i] >> 8;
+    }
+    flash->saved = 1;
+}
+
+/* Start with what an earlier start of this session has saved. */
+static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)
+{
+    f->flash = flash;
+    if (flash->saved) {
+        memcpy(f->checksum, flash->checksum, sizeof(f->checksum));
+        backlight_command(&f->backlight, BACKLIGHT_CURRENT, flash->current, sizeof(flash->current));
+        backlight_command(&f->backlight, BACKLIGHT_TABLE, flash->table, sizeof(flash->table));
+    }
 }
 
 static void frcx_ignore(SX7Frcx *f)
@@ -473,6 +514,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         memcpy(data, f->edid, sizeof(f->edid));
     } else if (command == BACKLIGHT_READ && f->backlight.tables) {
         backlight_table(&f->backlight, data);
+    } else if (command == FRCX_CHECKSUM_SET && size == sizeof(f->checksum)) {
+        memcpy(f->checksum, parameters, size);
+    } else if (command == FRCX_CHECKSUM) {
+        memcpy(data, f->checksum, sizeof(f->checksum));
+    } else if (command == FRCX_SAVE) {
+        frcx_save(f);
     } else if (command == FRCX_CALLBACK_MASK && size == 4) {
         f->announced = parameters[0]; /* low byte of a little-endian word */
     } else if (command == FRCX_CALLBACKS) {

@@ -51,11 +51,11 @@ def problem(exc):
     return exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
 
 
-def press(desk, name):
+def press(desk, name, hold=False):
     """Send one key as the on-screen remote does and wait until the TV's receiver has it."""
     bridge, remote, board = desk.window.remote.bridge, desk.board.remote, desk.board
-    patience = time.monotonic() + PRESS_SECONDS + 4 * board.clock_divisor
-    while bridge.text or not bridge.key(name):  # never cut off what the user types
+    patience = time.monotonic() + PRESS_SECONDS + (4 + 6 * hold) * board.clock_divisor
+    while bridge.text or not bridge.key(name, hold):  # never cut off what the user types
         if bridge.wake and name not in bridge.wake_buttons:
             raise CommandError(NOT_READY, "This key does not wake the TV from standby. "
                                           "Use power, home, link or an app key.")
@@ -83,9 +83,11 @@ def transmitted(desk, target, *, power=False):
         yield
 
 
-def press_keys(desk, keys=None, text=None):
+def press_keys(desk, keys=None, text=None, hold=False):
     if (keys is None) == (text is None):
         raise invalid("Give either keys or text.")
+    if hold and (text is not None or len(keys) != 1):
+        raise invalid("hold takes exactly one key.")
     bridge, remote, panel = desk.window.remote.bridge, desk.board.remote, desk.window.panel
     if bridge.text:
         raise CommandError(BUSY, "The user is typing on the remote.")
@@ -110,7 +112,7 @@ def press_keys(desk, keys=None, text=None):
     for sent, key in enumerate(keys):
         seen = panel.pictures
         try:
-            yield from press(desk, commands.KEYS[key])
+            yield from press(desk, commands.KEYS[key], hold)
         except CommandError as error:
             raise CommandError(error.code, f"{sent} of {len(keys)} keys were transmitted. {key} was not confirmed. "
                                            f"{error}") from error

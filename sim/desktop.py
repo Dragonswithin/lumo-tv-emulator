@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, QTimer
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWidget
 
-from . import backlight, hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
+from . import backlight, board_counters, hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
 from .sound import Switch
 from . import sx7a_signals as signals, sx7b_display as planes
@@ -62,6 +62,7 @@ class Window(QMainWindow):
         self.mixer = sx7a_mixer.History()
         self.mixer_boot = None
         self.overlay_hidden = False
+        self.graphics_off = False  # by the panel converter
         self.backlight = None
         self.last = None
         self.layers = "Waiting for scanout"
@@ -396,6 +397,7 @@ class Window(QMainWindow):
         self.mixer_boot = self.board.last_boot
         self.mixer = sx7a_mixer.History()
         self.overlay_hidden = False
+        self.graphics_off = False  # by the panel converter
         self.current = self.publication = self.last = self.frame = None
         self.layers = "Waiting for scanout"
         self.native.setChecked(False)
@@ -589,9 +591,13 @@ class Window(QMainWindow):
         if message := self.mixer.observe(self.board, before, layers, self.last):
             self.inputs.record(message)
         direct = planes.direct_path(self.board.bus)
+        # The panel converter can leave out all graphics, whatever the guest's mixer does.
+        osd = board_counters.converter_osd(self.board.video)
+        dropped = osd is not None and osd.plane is False
         if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden
-                                   or direct != self.panel.direct):
-            visible = (layers[0], None) if hidden else layers
+                                   or direct != self.panel.direct or dropped != self.graphics_off):
+            visible = (None, None) if dropped else (layers[0], None) if hidden else layers
+            self.graphics_off = dropped
             self.panel.present(visible[0], self.source_cover(), visible[1], direct=direct)
             self.overlay_hidden = hidden
             self.last = layers

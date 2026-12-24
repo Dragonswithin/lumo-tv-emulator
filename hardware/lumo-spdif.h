@@ -5,8 +5,9 @@
  * The audio processor connects one of several transmitters to the socket.
  * The stock software uses two of them for sound that the models produce:
  *
- *   3  the processor's own, for PCM. It gets the samples of the AV core's
- *      output 1, as the speakers do, through a volume control of its own.
+ *   3  the processor's own, for PCM. It gets the samples of the AV core
+ *      output that SPD_ROUTE leads to, through a volume control of its own.
+ *      The stock software takes output 1, as it does for the speakers.
  *   6  the AV core's output 4, stream 3 in hardware/lumo-audio.h. The AV
  *      firmware fills it with AC-3, E-AC-3 and DTS in IEC 61937 bursts.
  *   4, 7 and 11  the HDMI input's compressed sound, unchanged.
@@ -32,10 +33,11 @@
  * set them. That the return channel carries the socket's signal is inferred
  * too: the AV firmware's handler for it is empty. Assumptions: the mute
  * register silences both, the socket is dark while the mute register holds a
- * one, PCM leaves at the rate of output 1, and the enable bit covers the
+ * one, PCM leaves at the rate of its output, and the enable bit covers the
  * processor's own transmitter alone. Not modeled: PCM from
  * HDMI through transmitters 4, 7 and 11, and a second decoder (stream 2) that
- * some paths mix in. */
+ * some paths mix in, where a
+ * mixer adds several outputs. */
 #ifndef LUMO_SPDIF_H
 #define LUMO_SPDIF_H
 
@@ -56,7 +58,7 @@ enum {                    /* words at SPD_PAGE, the first two as at SND_PAGE */
     SPD_PATH,             /* processor registers SPD_SELECT and SPD_ROUTE */
     SPD_FORM,             /* processor registers SPD_CONTROL and SPD_CATEGORY */
     SPD_STATUS,           /* AV core register SPD_CSBITS */
-    SPD_PCM,              /* rate of output 1, 0 while it stands still */
+    SPD_PCM,              /* rate of the output that PCM comes from, 0 while it stands still */
     SPD_CORE,             /* the same for output 4 */
     SPD_BURSTS,           /* bursts that began in output 4 */
     SPD_BURST,            /* Pc and Pd of the last one, or 0 */

@@ -18,6 +18,7 @@ static_assert(offsetof(SX7CecLink, begin) == 12 && offsetof(SX7CecLink, devices)
 static_assert(sizeof(SX7CecState) == 8 && offsetof(SX7CecState, physical) == 6 &&
               sizeof(SX7CecMessage) == 32 && offsetof(SX7CecMessage, length) == 24,
               "CEC rows in sim/sx7a_cec.py");
+static_assert(offsetof(SX7Link, ports) == 66736, "port latches in sim/sx7_controller.py");
 static_assert(offsetof(SX7Link, cec) + sizeof(SX7CecLink) <= LINK_BYTES, "the link fits its file");
 
 static void hot_plug()

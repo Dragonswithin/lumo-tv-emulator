@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Demodulated NEC receiver on the 488 board's external interrupt 0.
  * The controller measures falling-edge intervals with its own timer.
- * A tap supplies one active-low frame. The TV's Screen Off shortcut
- * holds Mute with a bounded train of NEC repeat pulses. */
+ * A tap supplies one active-low frame. A held key adds a bounded train of
+ * NEC repeat pulses, about 5 seconds. Holding Mute is the TV's Screen Off
+ * shortcut. */
 #ifndef LUMO_SX7A_IR_H
 #define LUMO_SX7A_IR_H
 
@@ -14,7 +15,7 @@
  * decoder counts 9216 C52 oscillator ticks per receiver tick. This is
  * local to the IR timer and independent of the board wall-clock divisor. */
 #define SX7_IR_UNIT (9ULL * 9216)
-#define SX7_IR_HOLD_MUTE 0x80000000u
+#define SX7_IR_HOLD 0x80000000u
 #define SX7_IR_REPEATS 49u
 
 typedef struct {
@@ -53,7 +54,7 @@ static inline bool sx7_ir_tick(SX7Infrared *ir, SX7Link *link, uint64_t ticks)
     if (ticks < ir->due) {
         return false;
     }
-    bool hold = (ir->request & (SX7_IR_HOLD_MUTE | 255u)) == (SX7_IR_HOLD_MUTE | 0x09u);
+    bool hold = ir->request & SX7_IR_HOLD;
     unsigned end = 68u + (hold ? 4u * SX7_IR_REPEATS : 0u);
     if (ir->edge == end) {
         __atomic_store_n(&link->ir_complete, ir->request, __ATOMIC_RELEASE);

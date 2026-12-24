@@ -33,8 +33,9 @@
  * own packing of compressed sound, which the stock firmware leaves unused.
  * The delay lines behind outputs 1 and 4 share this register block. Only
  * the host's copies apply them, see hardware/lumo-delay.h. The host's copy
- * of the speaker output, stream 0, is made by hardware/lumo-sound.h, and
- * that of the optical socket, from streams 0 and 3, by hardware/lumo-spdif.h.
+ * of the speaker output is made by hardware/lumo-sound.h, and that of the
+ * optical socket by hardware/lumo-spdif.h. Each gets the PCM of the stream
+ * that its route in the audio processor leads to, and the socket stream 3 too.
  * Capture from HDMI shares both interrupt words and is in
  * hardware/lumo-audio-in.h. */
 #ifndef LUMO_AUDIO_H
@@ -156,18 +157,22 @@ static inline void aud_read_ring(SX7AudioOut *a, uint8_t *bus, unsigned n, uint3
     if (!q->armed || !ring || !width) {
         return;
     }
-    if (!n || n == 3) {
+    const uint16_t *processor = a->optical.processor;
+    bool speakers = n < 3 && n == rou_output(processor, SND_ROUTE);
+    bool socket = n < 3 && n == rou_output(processor, SPD_ROUTE);
+    if (speakers || socket || n == 3) {
         uint32_t config = sx7_get(bus, aud_stream(n) + AUD_CONFIG, 4);
         SX7AudioRun run = {
             .start = (sx7_get(bus, aud_stream(n) + AUD_START, 4) & 0xffffff) << 4,
             .ring = ring, .position = q->position, .frames = frames, .rate = aud_rate(bus, n),
             .channels = config >> 14 & 15, .bytes = config >> 8 & 7,
         };
-        if (!n) {
-            const uint16_t *processor = a->optical.processor;
+        if (speakers) {
             snd_play(&a->sound, &run, processor, processor ? dly_samples(bus, processor, SND_ROUTE) : 0);
         }
-        spd_play(&a->optical, bus, n ? SPD_AV : SPD_OWN, &run);
+        if (socket || n == 3) {
+            spd_play(&a->optical, bus, n == 3 ? SPD_AV : SPD_OWN, &run);
+        }
     }
     uint64_t bytes = (uint64_t)frames * width;
     q->position = (q->position + bytes) % ring;
@@ -218,7 +223,8 @@ static inline bool aud_tick(SX7AudioOut *a, uint8_t *bus, int64_t now)
 /* Tell the host what the optical socket sends, after aud_tick. */
 static inline void aud_report(SX7AudioOut *a, uint8_t *bus)
 {
-    spd_report(&a->optical, bus, aud_playing(a, bus, 0), aud_playing(a, bus, 3));
+    spd_report(&a->optical, bus, aud_playing(a, bus, rou_output(a->optical.processor, SPD_ROUTE)),
+               aud_playing(a, bus, 3));
 }
 
 /* Interrupt inputs currently asserted, by input number. */

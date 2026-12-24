@@ -394,6 +394,7 @@ class Machine(Board):
         data["usb_stats"] = tuple(self.usb.stats)
         data["usb_transfers"] = self.usb.transfers()
         data["controller"] = controller.activity(self.link)
+        data["front_light"] = controller.front_light(self.link)
         # During cycle() the cached power tuple still describes the
         # previous poll. Capture the actual stop in the last boot report.
         data["power"] = controller.power_events(self.link)

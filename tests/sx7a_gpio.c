@@ -164,6 +164,28 @@ static void command(unsigned number, const uint8_t *data, unsigned size)
     assert(f->frames == frames + 1);
 }
 
+/* The checksum is 0 until the guest sets it. A new start gets it back, with
+ * the table, only if the guest has told the converter to save. */
+static void kept_settings(void)
+{
+    static const uint8_t none[4], sum[4] = {1, 2, 3, 4};
+    uint8_t table[2 * BACKLIGHT_WORDS] = {0x67, 2};
+    SX7ConverterFlash flash = {0};
+    for (unsigned start = 0; start < 3; ++start) {
+        memset(&board.frcx, 0, sizeof(board.frcx));
+        frcx_restore(&board.frcx, &flash);
+        command(FRCX_CHECKSUM, NULL, 0);
+        assert(!memcmp(board.frcx.reply + 4, start == 2 ? sum : none, 4));
+        assert(board.frcx.backlight.tables == (start == 2) && (start < 2 || board.frcx.backlight.table[0] == 0x267));
+        command(BACKLIGHT_TABLE, table, sizeof(table));
+        command(FRCX_CHECKSUM_SET, sum, sizeof(sum));
+        if (start == 1) {
+            command(FRCX_SAVE, NULL, 0);
+        }
+    }
+    memset(&board.frcx, 0, sizeof(board.frcx));
+}
+
 /* Moves the cable and returns whether the host was interrupted. */
 static bool plug(bool powered)
 {
@@ -219,6 +241,7 @@ int main(void)
 {
     power_on();
     pin_words();
+    kept_settings();
     power_on();
     converter_events();
     return 0;

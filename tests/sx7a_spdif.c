@@ -219,6 +219,32 @@ static int16_t side(uint32_t frame, unsigned k)
     return frame >> 16 * k;
 }
 
+/* The socket can have another output than the speakers. Output 2 plays a
+ * constant here, and the route decides which of the two leaves the socket. */
+static void check_route(void)
+{
+    for (unsigned second = 0; second < 2; ++second) {
+        reset(SPD_OWN);
+        tone();
+        for (unsigned i = 0; i < 480; ++i) {
+            ((uint32_t *)(ram + CORE))[2 * i] = 0x11110000;
+            ((uint32_t *)(ram + CORE))[2 * i + 1] = 0x22220000;
+        }
+        processor[SND_ROUTE] = 0x2e2f;
+        processor[0x0036] = 0x6263;
+        processor[0x8052] = 0x3a;
+        processor[SPD_ROUTE] = 0xaeaf;
+        processor[0x004d] = 0x696a;
+        processor[0x8059] = second ? 0x42 : 0x3a;
+        start(0, PCM, 384 * 8, 48000, 480);
+        start(1, CORE, 480 * 8, 44100, 480);
+        play(50000000);
+        assert(report(SPD_RATE) == (second ? 44100 : 48000) && report(SPD_PCM) == report(SPD_RATE));
+        assert((wire(100) == 0x22221111) == second && report(SPD_COUNT) > 1000);
+        assert(((const uint32_t *)(page + SND_PAGE))[1] >= 2399); /* the speakers keep output 1 */
+    }
+}
+
 static void check_pcm(void)
 {
     static const struct { uint16_t volume[2]; double factor[2]; int gain[2]; uint32_t peaks; } levels[] = {
@@ -390,6 +416,7 @@ int main(void)
     check_bursts();
     check_loss();
     check_pcm();
+    check_route();
     check_socket();
     check_delay();
     free(ram);

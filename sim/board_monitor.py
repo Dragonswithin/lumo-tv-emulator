@@ -97,6 +97,8 @@ def _controller(data, stopped=False):
              f"Stops         {stops:,}",
              f"Restarts      {restarts:,}",
              f'Watchdog req. {data["watchdog_requests"]:,}']
+    if "front_light" in data:
+        lines.append(f'Front light   {"On" if data["front_light"] else "Off"}')
     if trace := data.get("power_trace"):
         if trace.signal:
             lines.extend([f"Stop signal   {trace.edge}", f"Stopped at    {trace.stopped_at / CLOCK_HZ:,.3f} s"])

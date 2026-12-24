@@ -30,7 +30,8 @@ def _commands():
 
 
 KEYS, CHARACTERS = _commands()
-HOLD_MUTE = KEYS["mute"] + b"H"
+HOLD = b"H"  # follows the code of a key that is held for about 5 TV seconds
+HOLD_MUTE = KEYS["mute"] + HOLD
 COMMANDS = {**KEYS, "screenoff": HOLD_MUTE}
 READY, WAIT, TRANSMITTED, FAILED = b"R", b"W", b"T", b"F"
 STANDBY = b"S"
@@ -48,15 +49,20 @@ def state(link):
     return IR_STATE.unpack(os.pread(link, IR_STATE.size, IR_OFFSET))
 
 
+def valid(command):
+    """A key's code, alone for a tap or with HOLD."""
+    return command[:1] in KEYS.values() and command[1:] in (b"", HOLD)
+
+
 def send_frame(link, command):
     """Issue a single new frame to the C52, never overwrite an unfinished one."""
-    if command not in COMMANDS.values():
+    if not valid(command):
         raise ValueError("Unknown infrared command")
     previous, complete = state(link)
     if previous != complete:
         return None
     request = ((previous + 256) & 0x7fffff00) | command[0]
-    if command == HOLD_MUTE:
+    if command[1:]:
         request |= 0x80000000
     if os.pwrite(link, struct.pack("=I", request), IR_OFFSET) != 4:
         raise OSError("Incomplete infrared request")
@@ -82,14 +88,15 @@ class Remote:
         self.ready = self.standby = self.busy = self.failed = False
         self.transmitted = 0
 
-    def submit(self, name):
+    def submit(self, name, hold=False):
         if name not in COMMANDS or len(self.queue) >= MAX_PENDING:
             return False
-        if self.queue and (name == "screenoff" or HOLD_MUTE in self.queue):
+        command = COMMANDS[name][:1] + HOLD if hold else COMMANDS[name]
+        if self.queue and (len(command) > 1 or any(len(key) > 1 for key in self.queue)):
             return False
         if not self.ready and not (self.standby and COMMANDS[name] in WAKE_KEYS and not self.queue):
             return False
-        self.queue.append(COMMANDS[name])
+        self.queue.append(command)
         self.poll()
         return True
 
@@ -142,7 +149,7 @@ class Transmitter:
 
     def poll(self, link, seconds, ready, *, standby=False):
         message = receive(self.channel)
-        if message == b"" or (message is not None and message not in COMMANDS.values()):
+        if message == b"" or (message is not None and not valid(message)):
             return False
         target = STANDBY if standby else READY if ready else WAIT
         if target == WAIT or (self.state in (READY, STANDBY) and self.state != target):
@@ -166,7 +173,7 @@ class Transmitter:
                 self.request = None
                 self.status(FAILED)
         elif message is not None:
-            if self.state != READY and not (self.state == STANDBY and message in WAKE_KEYS):
+            if self.state != READY and not (self.state == STANDBY and message[:1] in WAKE_KEYS):
                 return False
             self.request = send_frame(link, message)
             if self.request is None:

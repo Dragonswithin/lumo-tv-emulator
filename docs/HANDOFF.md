@@ -195,7 +195,7 @@ Run on December 24, 2026, with the engines that belong to these sources.
 | Check | Result |
 | --- | --- |
 | `make engines` for both boards | Pass |
-| `make check` | Pass, 384 tests and all model programs |
+| `make check` | Pass, 385 tests and all model programs |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
 | `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer and later changes, which leave the ARM engine alone |

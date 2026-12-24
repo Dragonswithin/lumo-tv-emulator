@@ -174,8 +174,10 @@ COMMANDS = {command.name: command for command in (
             "navigate to a reset with these unless the user asked for it.",
             {"keys": _list(KEYS, MAX_KEYS, "Up to 10 keys, such as home, or down and ok"),
              "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT,
-                      "description": f"Up to {MAX_TEXT} printable ASCII characters"}},
-            optional=("keys", "text"), destructive=True),
+                      "description": f"Up to {MAX_TEXT} printable ASCII characters"},
+             "hold": {"type": "boolean", "description": "Hold the one key for about 5 TV seconds, as a finger on the "
+                                                        "remote does. The TV gets the remote's repeat signals."}},
+            optional=("keys", "text", "hold"), destructive=True),
     Command("emulator_hold_buttons", "Hold the TV's buttons",
             "Hold one or more buttons on the virtual TV itself, all together, for a number of TV seconds and then "
             "release them. 0.2 seconds is a tap. TV firmware reads a long hold of input as a setup command. With "

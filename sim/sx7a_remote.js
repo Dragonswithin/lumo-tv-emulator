@@ -216,7 +216,7 @@ function update(next) {
   screen.dataset.key = state.screenOff ? "exit" : "screenoff";
   screen.classList.toggle("chosen", !!state.screenOff);
   label(screen, state.screenOff ? "Screen on" : "Screen off");
-  if (state.holding) $("info").textContent = "Holding Mute…";
+  if (state.holding) $("info").textContent = "Holding the key…";
   const level = state.audio?.level;
   $("volume").textContent = level ?? "–";
   $("level").style.height = `${level ?? 0}%`;

@@ -143,7 +143,8 @@ class Bench(Board):
         request, complete = ir.state(self.link)
         if complete != self.last_ir and request == complete:
             self.last_ir = complete
-            self.action(COMMANDS[ir.HOLD_MUTE if complete >> 31 else bytes([complete & 255])])
+            code = bytes([complete & 255])
+            self.action(COMMANDS.get(code + ir.HOLD if complete >> 31 else code) or COMMANDS[code])
 
     def observe(self):
         data = super().observe()

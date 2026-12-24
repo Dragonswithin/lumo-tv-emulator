@@ -169,9 +169,17 @@ private:
     }
 
     /* Bits 6 and 7 of SFR 0xf4 tell the main processor that the 16 bytes at
-     * 0xf800 are a reply or a message. The host also sees them without. */
+     * 0xf800 are a reply or a message. The host also sees them without, and
+     * the port latches. */
     void outputs()
     {
+#ifdef LUMO_SX7A_488
+        const uint32_t latches = cpu.sfr[SX7C52::P0] | cpu.sfr[SX7C52::P1] << 8 |
+                                 cpu.sfr[SX7C52::P2] << 16 | uint32_t(cpu.sfr[SX7C52::P3]) << 24;
+        if (latches != link->ports) {
+            __atomic_store_n(&link->ports, latches, __ATOMIC_RELAXED);
+        }
+#endif
         const uint8_t now = cpu.sfr[0xf4], rising = now & ~lines;
         lines = now;
         if (!(rising & 0xc0) && count & 1023) {

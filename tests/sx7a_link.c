@@ -69,9 +69,9 @@ static void infrared(void)
         assert(!sx7_ir_tick(&ir, &link, ticks + 500));
         ticks += 1000;
     }
-    /* Only the Screen Off shortcut holds Mute. The complete frame is
+    /* A held key, here Mute for the Screen Off shortcut. The complete frame is
      * followed by NEC repeats, never another data frame or a stuck key. */
-    link.ir_request = SX7_IR_HOLD_MUTE | 0x209u;
+    link.ir_request = SX7_IR_HOLD | 0x209u;
     uint64_t start = ticks;
     for (unsigned edge = 0; edge < 68; edge++) {
         assert(sx7_ir_tick(&ir, &link, ticks));
