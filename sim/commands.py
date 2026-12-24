@@ -19,7 +19,7 @@ import json
 from typing import NamedTuple
 
 from . import board_monitor, light, machine, sx7a_cables as cables, sx7a_keypad as contacts
-from . import sx7a_remote as infrared, sx7a_signals as signals, usb
+from . import sx7a_cec, sx7a_remote as infrared, sx7a_signals as signals, usb
 
 # Codes that a caller can rely on. The message says what to do.
 UNKNOWN, INVALID, NOT_READY = "unknown_tool", "invalid_input", "not_ready"
@@ -54,6 +54,8 @@ DEVICES = tuple(dict.fromkeys(name for names in (*SOCKETS.values(), DRIVES) for 
 COLORS = ("rgb", "ycbcr-422", "ycbcr-444", "ycbcr-420")  # the order of signals.COLORS
 AUDIO = ("off", *(f"{rate / 1000:g}khz-{bits}bit" for rate, bits in cables.PCM))
 SIGNAL = ("resolution", "refresh", "color", "aspect", "audio")
+CEC_DEVICES = ("none", "playback", "sound-bar")  # the order of sx7a_cec.KINDS
+CEC_ACTIONS = {"play": sx7a_cec.PLAY, "standby": sx7a_cec.STANDBY}
 
 
 def resolution(mode):
@@ -190,14 +192,20 @@ COMMANDS = {command.name: command for command in (
                        {"hdmi1 to hdmi5": SOCKETS["hdmi1"], **{k: v for k, v in SOCKETS.items() if k not in HDMI_PORTS},
                         "usb1 and usb2": tuple(DRIVES)}.items())
             + " A pattern keeps the socket's last signal except for the values given here, and picks the nearest "
-              "signal for the rest. Connecting does not select an input. Press hdmi1 to hdmi5 for that.",
+              "signal for the rest. Connecting does not select an input. Press hdmi1 to hdmi5 for that. On a TV "
+              "with processors, an HDMI socket that has something plugged in can have an HDMI-CEC device too. The "
+              "cec topic of emulator_read_board shows its state and what was said.",
             {"port": _choice((*SOCKETS, *USB_PORTS)), "device": _choice(DEVICES),
              "resolution": _choice(RESOLUTIONS, "For a pattern"),
              "refresh": {"type": "number", "minimum": 1, "maximum": 240,
                          "description": "For a pattern, in Hz, such as 60 or 59.94"},
              "color": _choice(COLORS, "For a pattern"), "aspect": _choice(ASPECTS, "For a pattern"),
-             "audio": _choice(AUDIO, "Test tone of a pattern")},
-            optional=SIGNAL, repeatable=True),
+             "audio": _choice(AUDIO, "Test tone of a pattern"),
+             "cec": _choice(CEC_DEVICES, "HDMI-CEC device at an HDMI socket. The default keeps the present one."),
+             "cec_action": _choice(tuple(CEC_ACTIONS), "Press a button on the HDMI-CEC device that is already "
+                                                       "there. play makes a playback device wake the TV and ask "
+                                                       "for its input. standby sends the TV to standby too.")},
+            optional=(*SIGNAL, "cec", "cec_action"), repeatable=True),
     Command("emulator_set_light", "Set the ambient light",
             "Set the raw level that the TV's light sensor measures. Only the hardware bench can attach the sensor "
             "or take it off.",

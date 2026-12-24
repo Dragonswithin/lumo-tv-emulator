@@ -96,10 +96,11 @@ the physical TV does.
    right geometry. Compare captured timings with the EDID bandwidth,
    chroma, bit depth and HDR declarations for each input. Stock panel
    output, HDR metadata processing and tone mapping still need evidence.
-8. **Other peripherals.** Model an HDMI-CEC device to exercise device
-   control and the audio return channel. Look for physical evidence of the
-   [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far rests on the
-   stock software's board table. The panel's response to the
+8. **Other peripherals.** Check the [virtual HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire)
+   with the stock software: discovery, remote keys, system audio and the
+   audio return channel, which carries no sound yet. Look for physical
+   evidence of the [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far
+   rests on the stock software's board table. The panel's response to the
    [light sensor](STARTUP.md#ambient-light) lies in the converter's own
    program, and lux calibration is unknown. Verify stock Ethernet
    throughput and Wi-Fi data transfer. Test Bluetooth with

@@ -12,11 +12,12 @@ from typing import NamedTuple
 from . import optical, pcm, sx7a_cables as cables, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
+from .sx7a_cec import lines as cec_lines
 
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
           "startup": "Startup timing", "display": "Display timing", "arm": "ARM interrupts",
           "media": "Media processors",
-          "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture",
+          "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "cec": "HDMI-CEC",
           "amp": "Amplifier", "optical": "Optical output", "i2c": "I²C devices", "network": "Network",
           "limits": "Model limits"}
 
@@ -706,6 +707,8 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         return _devices(data)
     if topic == "network":
         return _network(data.get("network"))
+    if topic == "cec":
+        return cec_lines(data["sockets"]["cables"].get("cec"))
     sockets = data["sockets"]
     if probe := data.get("test"):
         a, b = probe["adc"]

@@ -95,6 +95,7 @@ to look.
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Sound | `hardware/lumo-{audio,audio-in,hdmi-audio,sound,spdif}.h`, `sim/{sound,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
+| HDMI-CEC devices | `hardware/lumo-{cec,cec-wire,cec-device,cec-link}.h`, `sim/sx7a_cec.py` | [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | Converter and light sensor | `hardware/lumo-frcx.h` | [Ambient light](STARTUP.md#ambient-light) |
 | Input pins and second SD host | `hardware/lumo-{gpio,slot}.h` | [HDMI 5 cable events](HARDWARE.md#hdmi-5-cable-events), [second SD host](HARDWARE.md#second-sd-host) |
 | Interrupt counts | `hardware/lumo-arm-irqs.h`, `hardware/sx7a-arm-irqs.patch`, `sim/board_counters.py` | [Interrupts beside a TV](STARTUP.md#interrupts-beside-a-tv) |
@@ -138,9 +139,10 @@ Three rules cost time to learn.
 3. **Graphics gaps** that no stock screen has used so far are
    [listed](HARDWARE.md#general-pixel-programs-and-primitives) with the
    model. The board monitor's rejection counters show when one matters.
-4. **HDMI-CEC device.** The bus works, but nothing answers on it. A model
-   of one device would exercise device control and the audio return channel.
-   A player and a sound bar are [written](#work-in-progress) and not merged.
+4. **HDMI-CEC devices in a stock guest.** A virtual
+   [player and sound bar](HARDWARE.md#hdmi-cec-wire) answer synthetic
+   programs. Check that the stock software finds both, controls them with the
+   remote and negotiates the return channel with the sound bar on HDMI 1.
 5. **HDMI 1 acquisition.** A missing HDMI 1 profile and a missing cover
    clear after 576p → 480i each occurred once, and neither came back in
    12 and 15 later tries. The cause is unknown.

@@ -66,7 +66,7 @@ to.
 | HDMI 1–5 | Pictures up to 2160p60 with [sound](HARDWARE.md#hdmi-sound) from 32, 44.1 and 48 kHz sources | One of HDMI 1–4 at a time. No compressed sound |
 | Unused HDMI and component inputs | Show **No Signal** and count down to Home | |
 | Volume bar, mute, input list | Draw over HDMI and apps | |
-| HDMI-CEC | Every mode is accepted. Discovery ends with **No CEC devices are connected** | No CEC device is modeled |
+| HDMI-CEC | Every mode is accepted. With nothing connected, discovery ends with **No CEC devices are connected** | Not yet tried with the [virtual devices](HARDWARE.md#hdmi-cec-wire) |
 | Front buttons | Volume, input and both held combinations work, including the ten-second factory reset | |
 | Search | The on-screen keyboard and the start page work. "98" found films, series, channels and videos | VIZIO's service answered most titles with an empty list. A plain request from the host got the same answers |
 | USB drive, apps, phones | See the sections below | |

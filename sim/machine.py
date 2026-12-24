@@ -323,6 +323,7 @@ class Machine(Board):
             self.tasks.pop("mcu")
             self.controller_group.enter_context(pending.pop_all())
             self.link = self.keypad.link = fresh
+            self.cables.publish_cec(fresh)
             self.power = (0, 0)
             if clock_divisor != previous:
                 # Rebase at the handoff. Applying the new rate to earlier

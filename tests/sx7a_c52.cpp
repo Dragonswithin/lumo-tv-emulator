@@ -268,6 +268,19 @@ static void cec()
             }
         }
     }
+    /* The program itself pulls only with a low latch and its driver on. */
+    assert(sx7a_c52_pulls(0x7f, 0x80) && !sx7a_c52_pulls(0x7f, 0x7f));
+    assert(!sx7a_c52_pulls(0xff, 0xff) && !sx7a_c52_pulls(0xff, 0x00));
+    /* The wire's interrupt has one enable bit and one bit for the level. */
+    for (unsigned enable = 0; enable < 256; ++enable) {
+        for (unsigned select : {0x00u, 0x7fu, 0x80u, 0xffu}) {
+            for (unsigned port : {0x00u, 0x7fu, 0x80u, 0xffu}) {
+                bool low = !(port & 0x80), wants_low = select & 0x80;
+                assert(sx7a_c52_wire_request(enable, select, port) ==
+                       ((enable & 8) && low == wants_low));
+            }
+        }
+    }
 }
 
 static void baud(unsigned initial, unsigned reload, int ticks)

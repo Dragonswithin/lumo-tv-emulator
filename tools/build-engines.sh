@@ -65,7 +65,7 @@ cp /board/lumo-{8052,link,ir,ir-keys}.h src/sims/s51.src/
 cp /board/lumo-lamp.h src/sims/s51.src/
 sed -i '1i#define LUMO_SX7B_DRAW 1' src/sims/s51.src/lumo-8052.h
 if [[ $BOARD == m60 ]]; then
-    cp /board/lumo-{clock,c52,ddc,edid,power}.h src/sims/s51.src/
+    cp /board/lumo-{clock,c52,cec,cec-device,cec-link,cec-wire,ddc,edid,power}.h src/sims/s51.src/
     patch --silent -p1 -F0 -f < /board/sx7a-c52.patch
     sed -i '1i#define LUMO_SX7A_488 1' src/sims/s51.src/lumo-8052.h
 fi

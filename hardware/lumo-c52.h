@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Specializations for the M60-D1's single, fixed C52. sx7a-c52.patch
- * calls them from uCsim: cached timer cells, a cheap interrupt test, the
- * baud generator and the pin level of the HDMI-CEC wire. */
+/* Specializations for the M60-D1's single, fixed C52. sx7a-c52.patch and
+ * lumo-8052.h call them from uCsim: cached timer cells, a cheap interrupt
+ * test, the baud generator, and the pin and interrupt of the HDMI-CEC wire. */
 #ifndef LUMO_C52_H
 #define LUMO_C52_H
 
@@ -39,7 +39,7 @@ struct SX7C52TimerByte {
     }
 };
 
-/* Cheap negative test for the eight interrupt sources of the C52.
+/* Cheap negative test for the eight standard interrupt sources of a C52.
  * Leave priorities, masking within an ISR, edge clearing and interrupt
  * entry to uCsim. The two serial and two Timer 2 sources share enables. */
 static inline bool sx7a_c52_pending(uint8_t ie, uint8_t tcon, uint8_t scon, uint8_t t2con)
@@ -55,12 +55,31 @@ static inline bool sx7a_c52_pending(uint8_t ie, uint8_t tcon, uint8_t scon, uint
  * of SFR 0xd2 enables that pin's driver. To look for an acknowledgement
  * the program pulls the wire low, clears the enable and reads the pin,
  * so a released pin follows the bus and not the level it last drove.
- * pins holds the outside levels. No CEC device is modeled, so the wire
- * idles high. The outside levels of the other pins while released are
- * not known, and they keep the simulator's rule of latch and pin. */
+ * pins holds the outside levels. On the wire that is what the virtual
+ * devices of lumo-cec.h leave of it. The outside levels of the other pins
+ * while released are not known, and they keep the simulator's rule of
+ * latch and pin. */
 static inline unsigned sx7a_c52_port0(unsigned latch, unsigned pins, unsigned enable)
 {
     return (latch | (~enable & 0x80u)) & pins & 0xffu;
+}
+
+/* Whether the program itself pulls the CEC wire low. A pin that it drives
+ * high counts as released, because the wire is open drain for the others. */
+static inline bool sx7a_c52_pulls(unsigned latch, unsigned enable)
+{
+    return ~latch & enable & 0x80u;
+}
+
+/* The CEC wire's own interrupt, vector 0x4b. Bit 3 of SFR 0xe8 enables it
+ * and bit 7 of SFR 0xf3 selects the wire's level that requests it: set for
+ * low, clear for high. The program waits for one edge after the other by
+ * inverting that bit at the end of its handler, which also ends the request
+ * here. A request by level is an assumption. The part could latch edges
+ * instead, but the program clears no such latch. */
+static inline bool sx7a_c52_wire_request(unsigned enable, unsigned select, unsigned port0)
+{
+    return (enable & 0x08u) && ((select ^ port0) & 0x80u);
 }
 
 /* The baud generator advances six counts per machine cycle. Between

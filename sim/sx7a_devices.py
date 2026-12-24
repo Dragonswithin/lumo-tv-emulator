@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Per-port source controls and receiver checks."""
+"""Per-port source controls, the HDMI-CEC device and receiver checks."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFrame, QListWidget, QListWidgetItem, QSizePolicy
 
-from . import hdmi, sx7a_cables as cables, sx7a_signals as signals
+from . import hdmi, sx7a_cables as cables, sx7a_cec as cec, sx7a_signals as signals
 from .sx7a_widgets import Choice, button, label, layout, restyle
 
 
@@ -104,6 +104,51 @@ class Checks(QFrame):
         self.detail.setText(f"{label}\n{measured}  ·  {r.sampling or 'No detail'}\n{stages}")
         self.offer.setText("EDID advertises this format" if r.offer == "Advertised" else r.offer)
         restyle(self.offer, "warning", r.offer != "Advertised")
+
+
+class CecDevice(QFrame):
+    """The HDMI-CEC device at the shown socket, with the buttons that its user could press."""
+
+    changed = Signal(int)
+    asked = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        box = layout(self, gap=7)
+        row = layout(None, True, gap=4)
+        row.addWidget(label("CEC device", "socket"), 3)
+        self.kind = Choice("HDMI-CEC device", dict(enumerate(cec.KINDS)))
+        self.kind.setObjectName("port")
+        self.kind.setToolTip("A device with a made-up name on the HDMI-CEC wire. The TV finds it when CEC is on "
+                             "in its settings. Board, HDMI-CEC lists what they say.")
+        self.kind.activated.connect(lambda _: self.changed.emit(self.kind.currentData()))
+        row.addWidget(self.kind, 7)
+        box.addLayout(row)
+        row = layout(None, True, gap=7)
+        self.play = button("Play")
+        self.play.setToolTip("The device wakes the TV and asks it to show this input")
+        self.standby = button("Standby")
+        self.standby.setToolTip("The device sends everything on the CEC wire to standby, the TV too")
+        for control, name in ((self.play, cec.PLAY), (self.standby, cec.STANDBY)):
+            control.clicked.connect(lambda _, name=name: self.asked.emit(name))
+            row.addWidget(control, 1)
+        box.addLayout(row)
+        self.shown = None
+
+    def show_kind(self, kind):
+        self.kind.setCurrentIndex(self.kind.findData(kind))
+        if kind != self.shown:
+            self.shown = kind
+            self.report(None)  # until the controller has seen it
+        restyle(self.kind, "connected", bool(kind))
+        self.play.setVisible(kind == cec.PLAYER)
+        self.standby.setVisible(bool(kind))
+
+    def report(self, device):
+        """Only a device with a logical address can speak."""
+        ready = device is not None and device.kind == self.kind.currentData() and device.registered
+        self.play.setEnabled(ready)
+        self.standby.setEnabled(ready)
 
 
 class Source(QFrame):

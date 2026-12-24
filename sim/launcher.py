@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QInputDialog,
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QProgressDialog)
 
-from . import backends, engines, firmware, library, light, machine, network, profile, sx7a_cables as cables
+from . import backends, engines, firmware, library, light, machine, network, profile
 from .access_menu import AccessControl
 from .desktop import Window, local_files
 from .sx7a_widgets import Choice, button, label, layout, restyle, speed_label
@@ -437,7 +437,7 @@ class CardDialog(QDialog):
         try:
             ports = level = None
             if self.keep.isChecked():
-                ports = cables.Cables(tuple(self.bench.cables.devices), tuple(self.bench.cables.audio))
+                ports = self.bench.cables.copy()
                 if sensor := light.light_status(self.bench.video):
                     level = sensor["level"]
             options = dict(connections=ports, level=level, programs=self.programs, model=self.bench.model,
@@ -614,7 +614,7 @@ class Session:
             return
         scope = ExitStack()
         try:
-            ports = cables.Cables(tuple(guest.cables.devices), tuple(guest.cables.audio))
+            ports = guest.cables.copy()
             sensor = light.light_status(guest.video) if not guest.error else None
             backend = backends.for_model(guest.model)
             bench = backend.bench(scope, ports, sensor["level"] if sensor else None, model=guest.model)

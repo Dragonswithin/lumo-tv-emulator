@@ -179,7 +179,28 @@ def choose_signal(source, port, wanted):
     return source.nearest(same or choices, current.word & 511, current.color).word
 
 
-def connect(desk, port, device, audio=None, **wanted):
+def check_cec(desk, port, device, kind, action):
+    """Refuse an HDMI-CEC device where none can be, and a button on one that cannot speak."""
+    adding = kind not in (None, "none")
+    if port not in commands.HDMI_PORTS or (device == "none" and (adding or action)):
+        raise invalid("cec and cec_action belong to an HDMI port with something plugged in.")
+    if desk.board.driver and (adding or action):
+        raise CommandError(NOT_READY, "The hardware bench has no standby controller, which runs HDMI-CEC.")
+    if action is None:
+        return
+    index = commands.HDMI_PORTS.index(port)
+    present = commands.CEC_DEVICES[desk.board.cables.cec[index]]
+    if present == "none" or kind not in (None, present):
+        raise invalid(f"cec_action needs a device that is already there. {port} has {present}.")
+    if action == "play" and present != "playback":
+        raise invalid("Only a playback device can play.")
+    report = desk.window.inputs.observations["sockets"]["cables"].get("cec")
+    if not report or not report.devices[index].registered:
+        raise CommandError(NOT_READY, "The HDMI-CEC device has no address yet. The cec topic of emulator_read_board "
+                                      "shows when it has one.")
+
+
+def connect(desk, port, device, audio=None, cec=None, cec_action=None, **wanted):
     board, inputs = desk.board, desk.window.inputs
     if port in commands.USB_PORTS:
         index = commands.USB_PORTS.index(port)
@@ -193,6 +214,8 @@ def connect(desk, port, device, audio=None, **wanted):
     if (wanted or audio) and device not in commands.PATTERNS:
         raise invalid(f"{', '.join(commands.SIGNAL)} describe a pattern, so device must be test-pattern or "
                       "moving-pattern.")
+    if cec or cec_action:
+        check_cec(desk, port, device, cec, cec_action)
     seen = desk.window.panel.pictures
     if port in commands.USB_PORTS:
         try:
@@ -203,8 +226,11 @@ def connect(desk, port, device, audio=None, **wanted):
         index = list(commands.SOCKETS).index(port)
         word = choose_signal(inputs.source(index), port, wanted) if device in commands.PATTERNS else None
         inputs.connect_port(index, offered.index(device), word=word,
-                            audio=None if audio is None else commands.AUDIO.index(audio))
-    desk.record(f"{port} · {device}")
+                            audio=None if audio is None else commands.AUDIO.index(audio),
+                            cec=None if cec is None else commands.CEC_DEVICES.index(cec))
+        if cec_action and not inputs.ask_cec(index, commands.CEC_ACTIONS[cec_action]):
+            raise CommandError(BUSY, "The HDMI-CEC device has not finished the last request.")
+    desk.record(" · ".join([port, device, *(f"CEC {word}" for word in (cec, cec_action) if word)]))
     return {**outcome(desk, port=port, **connections(desk.window)[port]), "picture": seen}
 
 

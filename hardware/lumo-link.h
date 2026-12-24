@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #ifdef LUMO_SX7A_488
+#include "lumo-cec-link.h"
 #include "lumo-edid.h"
 #include "lumo-clock.h"
 #endif
@@ -89,6 +90,8 @@ typedef struct {
         uint64_t start_ns;
     } delay;
     SX7ClockPace sync;
+    /* Appended. Virtual HDMI-CEC devices, see lumo-cec-link.h. */
+    SX7CecLink cec;
 #endif
 } SX7Link;
 

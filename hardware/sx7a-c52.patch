@@ -1,16 +1,24 @@
-Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-21.
+Lumo TV Emulator changes to uCsim (SDCC 4.5.0), 2026-12-23.
 Upstream files retain their original notices and licenses. See NOTICE.md.
 
 --- a/src/sims/s51.src/uc51.cc
 +++ b/src/sims/s51.src/uc51.cc
-@@ -1902,5 +1902,5 @@
+@@ -951,4 +951,7 @@
+   p3->init();
+ 
++  /* The HDMI-CEC wire on port 0 has its own vector. See lumo-8052.h. */
++  it_sources->add(new SX7CecInterrupt(this));
++
+   class cl_port_data pd;
+   pd.init();
+@@ -1902,5 +1905,5 @@
    result= resGO;
  
 -  save_hist();
 +  /* The private board has no debugger or instruction history consumer. */
    if (state == stGO)
      {
-@@ -1916,5 +1916,14 @@
+@@ -1916,5 +1919,14 @@
        post_inst();
      }
 +  else if (state == stIDLE)
@@ -25,24 +33,25 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
    else
      {
        // tick hw in idle state
-@@ -2004,5 +2013,5 @@
+@@ -2004,5 +2016,5 @@
  cl_51core::do_interrupt(void)
  {
 -  int i, ie= 0;
 +  int i;
  
    if (interrupt->was_reti)
-@@ -2011,5 +2020,8 @@
+@@ -2011,5 +2023,9 @@
        return(resGO);
      }
 -  if (!((ie= sfr->get(IE)) & bmEA))
 +  const SX7C52Pins &io = sx7a_pins(this);
 +  uint8_t ie = *io.ie;
-+  if (!(ie & bmEA) || (it_sources->count == 8 &&
-+      !sx7a_c52_pending(ie, *io.tcon, *io.scon, *io.t2con)))
++  if (!(ie & bmEA) || (it_sources->count == 9 &&
++      !sx7a_c52_pending(ie, *io.tcon, *io.scon, *io.t2con) &&
++      !io.wire_request()))
      return(resGO);
    class it_level *il= (class it_level *)(it_levels->top()), *IL= 0;
-@@ -2025,11 +2037,6 @@
+@@ -2025,11 +2041,6 @@
  	      pr <= il->level)
  	    continue;
 -	  if (state == stIDLE)
@@ -56,7 +65,7 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
 +	   * before the instruction following IDLE can execute. */
  	  is->clear();
  	  sim->app->get_commander()->
-@@ -2063,4 +2070,7 @@
+@@ -2063,4 +2074,7 @@
    it_levels->push(il);
    tick(1);
 +  /* Interrupt entry is outside post_inst(). Account for its cycle

@@ -3,7 +3,9 @@
  * of 16-byte hardware mailboxes, control lines, and interrupt edges.
  * The hook also stands in for the controller's ADC inputs: the supply on
  * the comparison boards and the two keypad ladders on the 488 board.
- * On that board it counts power cycles of the main board for the lab. */
+ * On that board it counts power cycles of the main board for the lab. It
+ * also connects the HDMI-CEC wire of lumo-cec.h to the controller's pin
+ * and gives uCsim the interrupt source of that wire. */
 #ifndef LUMO_8052_H
 #define LUMO_8052_H
 
@@ -16,6 +18,7 @@
 #include <time.h>
 #include <typeinfo>
 #include "lumo-c52.h"
+#include "lumo-cec.h"
 #include "lumo-ddc.h"
 #include "lumo-clock.h"
 #include "lumo-power.h"
@@ -134,6 +137,8 @@ static const uint8_t *sx7a_fixed_byte(cl_memory_cell *cell)
 struct SX7C52Pins {
     const uint8_t *lamp, *p3, *reset, *converter, *output;
     const uint8_t *ie, *tcon, *scon, *t2con;
+    const uint8_t *port0, *drivers, *wire_enable, *wire_select;
+    cl_port *p0;
 
     explicit SX7C52Pins(cl_51core *cpu)
         : lamp(sx7a_fixed_byte(cpu->xram->get_cell(0xf01c))),
@@ -144,7 +149,18 @@ struct SX7C52Pins {
           ie(sx7a_fixed_byte(cpu->sfr->get_cell(IE))),
           tcon(sx7a_fixed_byte(cpu->sfr->get_cell(TCON))),
           scon(sx7a_fixed_byte(cpu->sfr->get_cell(SCON))),
-          t2con(sx7a_fixed_byte(cpu->sfr->get_cell(T2CON))) {}
+          t2con(sx7a_fixed_byte(cpu->sfr->get_cell(T2CON))),
+          port0(sx7a_fixed_byte(cpu->sfr->get_cell(P0))),
+          drivers(sx7a_fixed_byte(cpu->sfr->get_cell(0xd2))),
+          wire_enable(sx7a_fixed_byte(cpu->sfr->get_cell(0xe8))),
+          wire_select(sx7a_fixed_byte(cpu->sfr->get_cell(0xf3))),
+          p0(static_cast<cl_port *>(cpu->get_hw(HW_PORT, 0, nullptr))) {}
+
+    bool wire_request() const
+    {
+        return sx7a_c52_wire_request(*wire_enable, *wire_select,
+                                     sx7a_c52_port0(*port0, p0->port_pins, *drivers));
+    }
 };
 
 static inline const SX7C52Pins &sx7a_pins(cl_51core *cpu)
@@ -152,6 +168,20 @@ static inline const SX7C52Pins &sx7a_pins(cl_51core *cpu)
     static const SX7C52Pins pins(cpu);
     return pins;
 }
+
+/* The CEC interrupt as uCsim's ninth source, polled last. It has no flag
+ * that acceptance could clear. That it shares its priority bit with Timer 1
+ * is an assumption. The program raises that bit and uses both for CEC. */
+class SX7CecInterrupt : public cl_it_src {
+    cl_51core *core;
+
+public:
+    explicit SX7CecInterrupt(cl_51core *cpu)
+        : cl_it_src(cpu, 9, cpu->sfr->get_cell(0xe8), 0x08, nullptr, 0, 0x4b, false, false,
+                    "CEC wire", 9), core(cpu) {}
+
+    bool pending() override { return sx7a_pins(core).wire_request(); }
+};
 #endif
 
 static void controller_cycle(cl_51core *cpu)
@@ -197,9 +227,19 @@ static void controller_cycle(cl_51core *cpu)
         __atomic_store_n(&link->clock_ticks, ticks, __ATOMIC_RELEASE);
     }
     static SX7Infrared ir;
+    static SX7CecBus cec;
     if (!(count & 4095)) {
         sx7a_ddc_sample(cpu->xram, link, cpu->sfr->get(0x80), cpu->sfr->get(0x90),
                         !(count & 0xfffff));
+        cec.sample(cpu->xram, link, cpu->ticks->get_ticks());
+    }
+    /* 64 calls take 5 to 20 us, a small part of the shortest CEC pulse. */
+    bool pulls = sx7a_c52_pulls(*io.port0, *io.drivers);
+    if (pulls != cec.tv || !(count & 63)) {
+        bool held = cec.held;
+        if (cec.run(cpu->ticks->get_ticks(), pulls) != held) {
+            io.p0->set_pin((io.p0->port_pins & ~0x80u) | (held ? 0x80u : 0u));
+        }
     }
     if (!(count & 255) || (ir.edge && !(count & 15))) {
         if (sx7_ir_tick(&ir, link, cpu->ticks->get_ticks())) {

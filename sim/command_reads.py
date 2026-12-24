@@ -67,6 +67,8 @@ def connections(window):
                            "locked": bool(wire.get("clock") and wire["clock"][i]), "shown": wire.get("active") == i + 1}
         else:
             found[port] = {"device": names[device]}
+        if i < len(cables.HDMI) and board.cables.cec[i]:
+            found[port]["cec"] = commands.CEC_DEVICES[board.cables.cec[i]]
     if not board.driver:
         names = {choice: name for name, choice in commands.DRIVES.items()}
         found.update({f"usb{i + 1}": {"device": names[choice]} for i, choice in enumerate(board.usb.selected)})

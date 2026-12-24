@@ -13,6 +13,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
+| HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket | Not yet tried with the stock software. The audio return channel is negotiated but carries no sound. Needs CPU mode. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
 | Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
@@ -77,6 +78,7 @@ No physical calibration or automatic brightness curve is assumed.
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes PCM format and read status on HDMI 1–4. |
+| HDMI-CEC | The virtual devices with their addresses and states, counts from the wire and the last 16 messages by name. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
 | Optical output | What leaves the socket: format, rate and level. Also the AV core's bursts, the channel status and the audio processor's registers. |
 | I²C devices | Sensor counts, amplifier controls, plus bus, address and direction for requests with no virtual responder. |
@@ -603,17 +605,60 @@ firmware acceptance, physical panel support, HDR or protected playback.
 
 The stock controller program runs CEC in software on port 0 pin 7. It
 drives the wire low, releases the pin by clearing bit 7 of SFR `0xd2`
-and samples it. To find other devices it polls each address in turn. A
-device answers its own address by holding the released wire low.
+and samples it. While it listens, an interrupt reports each edge. Every
+two seconds it polls the other addresses in turn to find devices. A device
+answers its own address by holding the released wire low.
 
-No CEC device is modeled, so a released wire reads high and no poll is
-answered. The TV then behaves as if nothing on HDMI supports CEC.
+In CPU mode, plug something into an HDMI socket under **Hardware → Ports**
+and choose a **CEC device** below it. A 5 V plug is enough. The device takes
+its physical address from the EDID that the TV serves at that socket. After
+hot plug it looks for a free logical address and announces itself.
+
+Both devices report their physical address, name, vendor, CEC version (1.4)
+and power state when asked, and follow Standby and the remote's power keys.
+
+| Device | Logical address | Also handles |
+| --- | --- | --- |
+| Playback device, "Test Player" | 4, 8 or 11 | Stream path, active source and menu state |
+| Sound bar, "Test Sound Bar" | 5 | System audio mode, volume and mute keys, audio descriptors (stereo PCM and AC-3), start and end of the audio return channel |
+
+Any other message to one of them alone gets a Feature Abort. The names and
+the vendor number are made up. **Play** and **Standby** below the selector
+stand for buttons on the device. Play sends Image View On and Active Source,
+and Standby sends the whole wire to standby. The TV can also select the
+player, which then becomes the active source. Otherwise a device never
+starts anything. **Hardware → Board → HDMI-CEC** lists the messages. It names
+the keys of the remote, but not which digit was pressed.
+
+The devices run in the controller's process, on its simulated clock.
+[lumo-cec-wire.h](../hardware/lumo-cec-wire.h) handles bits, acknowledgment,
+arbitration, retries and line errors.
+[lumo-cec-device.h](../hardware/lumo-cec-device.h) decides what a device
+says, and [lumo-cec.h](../hardware/lumo-cec.h) joins the devices with the
+controller's pin and the desktop.
+
+| Aspect | Basis |
+| --- | --- |
+| Pin, driver enable, edge interrupt at vector `0x4b` | The stock controller program. Bit 3 of SFR `0xe8` enables the interrupt. Bit 7 of `0xf3` selects the wire's level, and the program inverts it after each edge |
+| The interrupt lasts as long as the wire has that level and shares the priority bit of Timer 1 | Assumed. The program would work the same with a latched edge |
+| Bit times, retries, waiting times and messages | The CEC specification in HDMI 1.4. The devices send its nominal times and accept its limits |
+| The return channel needs an audio system at 1.0.0.0 | The stock software. Connect the sound bar to HDMI 1 |
+| A device at HDMI 5 has the address 5.0.0.0 and does not wait for hot plug | Assumed. The converter serves that EDID, out of the controller's reach |
+
+A synthetic TV checks [what the devices say](../tests/sx7a_cec.cpp) and
+[the rules of the wire](../tests/sx7a_cec_wire.cpp), with nominal times and
+with the longest and shortest that the specification allows. The
+[controller check](../tests/sx7a_c52.cpp) covers the latch, enable, wire
+levels and the interrupt's condition. With the CPU engines built,
+[another check](../tests/test_controller.py) runs a small synthetic program on
+the simulated controller. It finds the player and asks for its address.
+
+Without a device a released wire reads high and no poll is answered.
 Earlier builds returned the level the program had last driven. Every
 poll looked answered, so the TV found a device at each address from 1
-to 14 and kept asking all of them for their physical address. The
-[controller check](../tests/sx7a_c52.cpp) covers the latch, enable and
-wire levels. How the other port 0 pins read while released is not known.
-They keep the simulator's rule of latch and pin.
+to 14 and kept asking all of them for their physical address. How the
+other port 0 pins read while released is not known. They keep the
+simulator's rule of latch and pin.
 
 ### HDMI 5 cable events
 

@@ -39,6 +39,7 @@ class Board:
         self.keypad = keys.Keypad(self.link)
         self.cables = connections if connections is not None else cables.Cables()
         self.cables.publish(self.video)
+        self.cables.publish_cec(self.link)
         light.set_light(self.video, level)
         client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
         self.remote = ir.Remote(stack.enter_context(client))

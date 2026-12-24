@@ -2,18 +2,20 @@
 """The M60-D1's signal connectors: what is plugged in, and what the TV makes of it.
 
 `Cables` holds the cables and each HDMI port's picture and sound source and
-writes them to the sx7video file (hardware/lumo-connectors.h). They survive
-a power cycle of the board. `status` collects what the receivers, the
-controller and the converter report about them, without identity data. The
-host writes nothing but its own three selections. A report that a model is
-just changing is read again, up to READ_ATTEMPTS times, and then left out.
+writes them to the sx7video file (hardware/lumo-connectors.h). It also holds
+the HDMI-CEC device at each HDMI port, which sim/sx7a_cec.py passes to the
+controller. All of them survive a power cycle of the board. `status` collects
+what the receivers, the controller and the converter report about them,
+without identity data. The host writes nothing but its own selections. A
+report that a model is just changing is read again, up to READ_ATTEMPTS
+times, and then left out.
 """
 
 from dataclasses import dataclass
 import os
 import struct
 
-from . import sx7a_signals as signals
+from . import sx7a_cec, sx7a_signals as signals
 
 
 # hardware/lumo-connectors.h. The desktop drives cable power and five
@@ -67,6 +69,7 @@ CHOICES.update({struct.pack("<cBH", b"V", port, word): (port, word)
 EMPTY = (0,) * len(SOCKETS)
 PCM = tuple((rate, bits) for rate in (32000, 44100, 48000) for bits in (16, 20, 24))
 SILENT = (0,) * len(HDMI)
+NO_CEC = (sx7a_cec.NONE,) * len(HDMI)
 AUDIO_CHOICES = {b"S" + bytes([port, mode]): (port, mode)
                  for port in range(len(SILENT)) for mode in range(len(PCM) + 1)}
 
@@ -207,7 +210,7 @@ def audio_packet(port, mode):
 class Cables:
     """Cables and sources survive a simulated main-board power cycle."""
 
-    def __init__(self, devices=EMPTY, audio=SILENT):
+    def __init__(self, devices=EMPTY, audio=SILENT, cec=NO_CEC):
         if len(devices) != len(SOCKETS):
             raise ValueError("Incomplete M60-D1 cable configuration")
         for i, device in enumerate(devices):
@@ -216,8 +219,14 @@ class Cables:
             raise ValueError("Expected five HDMI audio selections")
         for i, mode in enumerate(audio):
             audio_packet(i, mode)
+        sx7a_cec.check(cec)
         self.devices = list(devices)
         self.audio = list(audio)
+        self.cec = list(cec)
+
+    def copy(self):
+        """The same selections for another board."""
+        return Cables(tuple(self.devices), tuple(self.audio), tuple(self.cec))
 
     def publish(self, video):
         self.publish_audio(video)
@@ -233,6 +242,11 @@ class Cables:
         if os.pwrite(video, AUDIO_GENERATORS.pack(*self.audio), AUDIO_MODES) != AUDIO_GENERATORS.size:
             raise ValueError("Incomplete HDMI audio selection")
 
+    def publish_cec(self, link):
+        """Put the CEC devices on the controller's wire. One without a cable is not there."""
+        sx7a_cec.select(link, tuple(kind if plug else sx7a_cec.NONE
+                                    for kind, plug in zip(self.cec, self.devices)))
+
     def connect(self, video, message):
         if message in AUDIO_CHOICES:
             port, mode = AUDIO_CHOICES[message]
@@ -247,6 +261,9 @@ class Cables:
         result = {"devices": self.devices.copy()}
         if any(self.audio):
             result["audio_modes"] = self.audio.copy()
+        if link is not None:
+            # The controller runs in standby too, and so does the wire.
+            result["cec"] = sx7a_cec.decode(_report(link, sx7a_cec.REPORT, sx7a_cec.REPORT_AT))
         if display:
             _, requests, events, flags = WIRES.unpack(os.pread(video, WIRES.size, CABLES))
             switch, = os.pread(bus, 1, SENSE)

@@ -57,7 +57,7 @@ starts. A session that a client starts for itself does not use it.
 | `emulator_wait` | Waits up to 120 seconds for standby, power on, a new picture, a still picture or an HDMI source. |
 | `emulator_press_keys` | Presses up to ten remote keys or types text. |
 | `emulator_hold_buttons` | Holds buttons on the TV itself, also together. |
-| `emulator_connect` | Connects or removes cables, test patterns and USB drives. |
+| `emulator_connect` | Connects or removes cables, test patterns, HDMI-CEC devices and USB drives. Also presses Play or Standby on a CEC device. |
 | `emulator_set_light` | Sets the raw level of the light sensor. |
 | `emulator_power` | Switches to standby, wakes the TV or cold boots it, at another speed if you like. |
 | `emulator_save` | Saves the picture or the working card as a new file. |
@@ -200,7 +200,9 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   card handling and controller uploads. No guest image is used. With FFmpeg
   installed it also plays synthetic streams through the video decoders. These
   tests need libx264, libx265 and libvpx, and skip the formats whose encoder
-  is missing. With PySide6 it also opens the bench on Qt's offscreen platform
+  is missing. With engines built from the same sources it runs the
+  controller alone for two seconds with a small synthetic program.
+  With PySide6 it also opens the bench on Qt's offscreen platform
   and compares the [commands for assistants](#ai-assistants-and-scripts) with
   the window's controls. No window appears on your desktop.
 - `tools/check-models.sh tests/sx7a_panel.c` builds and runs one C fixture.

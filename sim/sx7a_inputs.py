@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The side panel with virtual ports, board readings and bench checks.
 
-`Inputs` changes cables, test sources, USB drives and the light level of
-one running board, and shows what sim/board_monitor.py makes of its
+`Inputs` changes cables, test sources, HDMI-CEC devices, USB drives and the light
+level of one running board, and shows what sim/board_monitor.py makes of its
 readings. sim/desktop.py owns the panel and calls `update_state` with a
 fresh `Machine.observe()`, so nothing here reads the board on its own. For
 the optical socket it shows the line of sim/optical.py and holds the button
 that records, which the window stops with the board like the stereo test.
 `connect_port`, `connect_usb` and `readings` also serve an assistant's
-commands (sim/command_changes.py and sim/command_reads.py).
+commands (sim/command_changes.py and sim/command_reads.py), and so does
+`ask_cec`.
 `EventHistory` keeps the last 64 changes that sim/events.py reports. All
 of it belongs to the Qt thread.
 """
@@ -19,7 +20,8 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QPlainTextEdit
 
 from . import board_monitor, events, light, optical, sx7a_cables as cables
 from .stereo import StereoTest
-from .sx7a_devices import Checks, Source
+from .sx7a_cec import press_button
+from .sx7a_devices import CecDevice, Checks, Source
 from .sx7a_widgets import Choice, button, frame, label, layout, restyle, speed_label
 
 
@@ -102,6 +104,10 @@ class Inputs(QFrame):
         self.route.setToolTip("Send a discrete infrared input key")
         self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
         box.addWidget(self.route)
+        self.cec = CecDevice()
+        self.cec.changed.connect(lambda kind: self.set_cec(self.port.currentIndex(), kind))
+        self.cec.asked.connect(lambda button: self.ask_cec(self.port.currentIndex(), button))
+        box.addWidget(self.cec)
         self.stereo = StereoTest()
         box.addWidget(self.stereo)
         self.info = label("", "muted")
@@ -243,6 +249,7 @@ class Inputs(QFrame):
         diagnostic = i < 5 and (self.board.demo or self.board.driver)
         pattern = i < 5 and self.plug.currentData() in (2, 3)
         show = diagnostic and pattern and bool(self.board.cables.audio[i])
+        self.show_cec(i)
         self.stereo.setVisible(show)
         self.info.setVisible(not show)
         self.sources.setVisible(pattern)
@@ -284,8 +291,9 @@ class Inputs(QFrame):
         if self.board.cables.devices[i] != device:
             self.set_device(i, device)
 
-    def connect_port(self, i, kind, *, word=None, audio=None):
-        """Set a port that these controls need not show, with a signal and tone for an HDMI pattern."""
+    def connect_port(self, i, kind, *, word=None, audio=None, cec=None):
+        """Set a port that these controls need not show, with a signal and tone for an HDMI
+        pattern and a device on the CEC wire."""
         if word is not None:
             self.source(i).select(word)
         self.plug_in(i, kind)
@@ -293,12 +301,30 @@ class Inputs(QFrame):
             tones = self.source(i).audio
             tones.setCurrentIndex(tones.findData(audio))
             self.audio(i)
+        if cec is not None:
+            self.set_cec(i, cec)
         if i == self.port.currentIndex():
             self.change_port()
 
     def set_device(self, i, device):
         self.stereo.stop()
         self.board.cables.connect(self.board.video, cables.packet(i, device))
+        self.board.cables.publish_cec(self.board.link)  # it comes and goes with its cable
+
+    def show_cec(self, i):
+        # The bench has no controller, whose process runs the CEC wire.
+        self.cec.setVisible(i < 5 and bool(self.plug.currentData()) and not self.board.driver)
+        if i < 5:
+            self.cec.show_kind(self.board.cables.cec[i])
+
+    def set_cec(self, i, kind):
+        self.board.cables.cec[i] = kind
+        self.board.cables.publish_cec(self.board.link)
+        self.show_cec(self.port.currentIndex())
+
+    def ask_cec(self, i, button):
+        """Press a button on the CEC device. False while the controller has not taken the last one."""
+        return press_button(self.board.link, i, button)
 
     def audio(self, i):
         self.stereo.stop()
@@ -321,6 +347,9 @@ class Inputs(QFrame):
         if i < 5 and self.sources.isVisible():
             self.source(i).report(ports.get("profiles", [None] * 5)[i],
                                   ports.get("converter_status" if i == 4 else "audio"))
+        if i < 5 and self.cec.isVisible():
+            report = ports.get("cec")
+            self.cec.report(report and report.devices[i])
         raw = sockets["light"]
         if raw is None:
             note = "No sensor attached" if self.board.driver else "Attach on the bench before boot."

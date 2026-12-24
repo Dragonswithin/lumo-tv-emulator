@@ -9,7 +9,8 @@ What the commands do is in tests/test_window_commands.py.
 import json
 import unittest
 
-from sim import board_monitor, commands, sx7a_cables as cables, sx7a_remote as infrared, sx7a_signals as signals
+from sim import board_monitor, commands, sx7a_cables as cables, sx7a_cec as cec, sx7a_remote as infrared
+from sim import sx7a_signals as signals
 from sim.commands import COMMANDS, INVALID, UNKNOWN, CommandError, check
 
 READS = {"emulator_status", "emulator_read_board", "emulator_capture", "emulator_wait"}
@@ -54,6 +55,7 @@ class List(unittest.TestCase):
             self.assertEqual(len(commands.SOCKETS[port]), 1 + len(socket.devices) + patterns, port)
         self.assertEqual(len(commands.COLORS), len(signals.COLORS))
         self.assertEqual(len(commands.AUDIO), 1 + len(cables.PCM))
+        self.assertEqual(len(commands.CEC_DEVICES), len(cec.KINDS))
         self.assertLess(set(board_monitor.TOPICS), set(commands.TOPICS))
 
 
