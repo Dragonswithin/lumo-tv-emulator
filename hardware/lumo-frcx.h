@@ -20,7 +20,8 @@
  * settings too, in the controller link for the next start of the session.
  * Turning the display on or off (0x011c) also opens or closes the video
  * cover, and 0x0127 takes the panel's power until the converter starts
- * again. lumo-frcx-reset.h follows its reset line.
+ * again. lumo-frcx-reset.h follows its reset line, and
+ * lumo-frcx-timing.h describes the signal at HDMI 5.
  * The number of V-by-One lanes that the guest names (0x050d) changes
  * nothing: the TV's converter can also find it out by itself, and what a
  * wrong number shows is not known.
@@ -42,6 +43,8 @@
 #include "lumo-pattern.h"
 #include "lumo-backlight.h"
 #include "lumo-link.h"
+#include "lumo-format.h"
+#include "lumo-frcx-timing.h"
 
 /* lumo-i2c.h numbers the masters by register block. The 0xf502d000 block
  * is its port 2 and stock Linux's i2c-1, shared with the TAS5707. */
@@ -70,6 +73,7 @@
 #define FRCX_DISPLAY_STATUS 0x011eu
 #define FRCX_POWER_OFF 0x0127u
 #define FRCX_LAMPS 0x031eu
+#define FRCX_LATENCY 0x01f3u
 #define FRCX_PARAMETERS 0x01f0u
 #define FRCX_VIDEO_BLANK 0x0402u
 #define FRCX_SAVE 0x0102u
@@ -143,6 +147,7 @@ typedef struct {
     uint32_t presented, sequence, publication;
     uint64_t picture;
     bool cable_seen, cable_power, hdmi_on, screen_off, panel_off, held;
+    bool dvi;                   /* the source at HDMI 5 sends no packets */
     int64_t ready_at;           /* end of the start after a release */
     uint16_t releases;
     uint8_t polls, lamps;
@@ -210,7 +215,7 @@ static void frcx_status_input(SX7Frcx *f, uint32_t selected, bool edge)
     static const uint32_t colors[] = {1, 3, 2, 5};
     uint32_t word = f->hdmi.stable;
     if (word) {
-        unsigned mode = sx7a_sound_mode(selected, sx7a_offered(f->caps.stereo, f->caps.channels));
+        unsigned mode = f->dvi ? 0 : sx7a_sound_mode(selected, sx7a_offered(f->caps.stereo, f->caps.channels));
         if (!edge && mode != ((f->hdmi_status >> 16) & 15)) {
             mode = 0;
         }
@@ -221,34 +226,6 @@ static void frcx_status_input(SX7Frcx *f, uint32_t selected, bool edge)
         f->status_left = 0;
         f->hdmi_status = word;
     }
-}
-
-/* FrcGetInputerSignal unpacks a 13-byte little-endian record. The
- * platform translates the first byte through its signal class table.
- * These are provisional classes, distinct from the source's CTA VIC.
- * Unknown fields (including the 16-bit auxiliary value) remain zero. */
-static void frcx_timing(uint8_t *data, uint32_t word)
-{
-    const SX7Timing *m = SX7A_MODE(word);
-    unsigned h = m->height >> (m->flags & 1);
-    unsigned interval = sx7a_period(m);
-    unsigned rate = (sx7a_pixel_hz(word) + interval / 2) / interval;
-
-    switch (m->width) {
-    case 640: data[0] = 193; break;
-    case 720: data[0] = m->height == 480 ? 131 : 151; break;
-    case 1280: data[0] = 135; break;
-    case 1920: data[0] = (m->flags & 1) ? 133 : 159; break;
-    case 3840: data[0] = 97; break;
-    case 4096: data[0] = 98; break;
-    default: return;
-    }
-    data[3] = m->width;
-    data[4] = m->width >> 8;
-    data[5] = h;
-    data[6] = h >> 8;
-    data[7] = !(m->flags & 1);
-    data[8] = rate;
 }
 
 /* Reply sizes the stock display library requests. Commands that are not
@@ -267,7 +244,7 @@ static const struct {
     {0x0124, 6},  /* callback event */
     {FRCX_CALLBACKS, 32},
     {0x01e2, 1},  /* input GPIO mode */
-    {0x01f3, 2},  /* current latency in ms, not known: answered with 0 */
+    {FRCX_LATENCY, 2}, /* current latency in ms */
     {0x01f4, 16}, /* temperatures */
     {0x01fa, 3},  /* V-by-One lock */
     {0x01fb, 3},  /* V-by-One recovery reset */
@@ -506,18 +483,21 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     } else if (command == FRCX_PLL) {
         data[0] = !!f->hdmi.stable;
     } else if (command == FRCX_HDMI_STATUS && !size && f->hdmi.stable) {
-        /* Our virtual sources use HDMI signaling, including PC timings.
-         * Two bytes, then two little-endian 32-bit fields. */
-        data[0] = 1;
+        /* HDMI rather than DVI, a constant, then two little-endian 32-bit
+         * fields. */
+        data[0] = !f->dvi;
         data[1] = 1;
         data[2] = (uint8_t)(f->hdmi_status >> 20);
         data[6] = (f->hdmi_status >> 28) & 7;
         f->status_left = 4 + bytes;
-    } else if (command == FRCX_INPUT && size == 1 && !parameters[0] && f->hdmi.stable) {
-        frcx_timing(data, f->hdmi.stable);
-        if (data[0]) {
+    } else if (command == FRCX_INPUT && size == 1 && !parameters[0]) {
+        frcx_timing(data, f->hdmi.stable, f->hdmi.requested);
+        if (f->hdmi.stable) {
             f->timing_left = 4 + bytes;
         }
+    } else if (command == FRCX_LATENCY) {
+        /* The main chip feeds the panel at 60 Hz. HDMI 5 brings its rate. */
+        data[0] = frcx_latency(f->route == 6 && f->hdmi.stable ? frcx_rate(f->hdmi.stable) : 60);
     } else if (command == FRCX_SET_EDID) {
         if (memcmp(f->edid + 4, parameters + 4, 256)) {
             f->drive_at = 0;
@@ -560,8 +540,7 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
             memcpy(data + 2, last->kept, kept);
             bytes += kept;
         }
-    } else if (bytes && !(command == FRCX_HDMI_STATUS && !size) &&
-               !(command == FRCX_INPUT && size == 1 && !parameters[0])) {
+    } else if (bytes && !(command == FRCX_HDMI_STATUS && !size)) {
         /* A disconnected receiver has a modeled no-signal reply. Keep it
          * separate from a reply with a known size and no data model. */
         f->placeholders++;

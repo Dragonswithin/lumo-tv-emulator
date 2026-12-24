@@ -18,7 +18,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QPlainTextEdit, QScrollArea, QSizePolicy, QSlider,
                                QStackedWidget, QWidget)
 
-from . import board_monitor, events, light, optical, sx7a_cables as cables, sx7a_hdcp
+from . import board_monitor, events, light, optical, sx7a_cables as cables, sx7a_format, sx7a_hdcp
 from .stereo import StereoTest
 from .sx7a_cec import press_button
 from .sx7a_devices import CecDevice, Checks, Source
@@ -100,6 +100,12 @@ class Inputs(QFrame):
             source.audio_changed.connect(lambda i=i: self.audio(i))
             self.sources.addWidget(source)
         box.addWidget(self.sources)
+        self.form = Choice("Signal format", {})
+        self.form.setObjectName("port")
+        self.form.setToolTip("HDR10 announces HDR with 10-bit color. DVI sends no information about the picture and "
+                             "no sound. The chart looks the same in each.")
+        self.form.activated.connect(lambda _: self.set_format(self.port.currentIndex(), self.form.currentData()))
+        box.addWidget(self.form)
         self.hdcp = Choice("Copy protection", {i: name if i else "No copy protection"
                                                for i, name in enumerate(sx7a_hdcp.KINDS)})
         self.hdcp.setObjectName("port")
@@ -243,6 +249,9 @@ class Inputs(QFrame):
             self.plug.addItem("Test pattern", 2)
             self.plug.addItem("Moving pattern", 3)
             self.sources.setCurrentIndex(i)
+            self.form.clear()
+            for kind in sx7a_format.offered(i):
+                self.form.addItem(sx7a_format.KINDS[kind], kind)
             self.route.setText(f"Select HDMI {i + 1}")
         current = self.board.cables.devices[i]
         if i < 5 and current > 1:
@@ -261,6 +270,9 @@ class Inputs(QFrame):
         self.info.setVisible(not show)
         self.sources.setVisible(pattern)
         self.hdcp.setVisible(pattern and i < sx7a_hdcp.PORTS and not self.board.driver)
+        self.form.setVisible(pattern and not self.board.driver)
+        if i < 5:
+            self.form.setCurrentIndex(self.form.findData(self.board.cables.formats[i]))
         if i < sx7a_hdcp.PORTS:
             self.hdcp.setCurrentIndex(self.board.cables.hdcp[i])
         self.route.setVisible(i < 5)
@@ -274,9 +286,12 @@ class Inputs(QFrame):
             self.info.setText("Cable state only. No signal passes through it.")
         elif self.plug.currentData() == 1:
             self.info.setText("5 V presence only. Select Test pattern for a video signal.")
+        elif pattern and not sx7a_format.fits(self.signal(i), self.board.cables.formats[i]):
+            self.info.setText(f"{sx7a_format.KINDS[self.board.cables.formats[i]]} cannot carry this signal. Choose "
+                              "another color encoding.")
         elif pattern:
             self.info.setText("Choose an audio format to enable the stereo test." if diagnostic else
-                              "SDR chart with an optional test tone. Select the input to view it.")
+                              "Test chart with an optional tone. Select the input to view it.")
         else:
             self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
 
@@ -304,12 +319,16 @@ class Inputs(QFrame):
         if self.board.cables.devices[i] != device:
             self.set_device(i, device)
 
-    def connect_port(self, i, kind, *, word=None, audio=None, cec=None, hdcp=None):
+    def connect_port(self, i, kind, *, word=None, audio=None, cec=None, hdcp=None, form=None):
         """Set a port that these controls need not show, with a signal and tone for an HDMI
         pattern and a device on the CEC wire."""
+        if form is not None:
+            self.board.cables.formats[i] = form
         if word is not None:
             self.source(i).select(word)
         self.plug_in(i, kind)
+        if form is not None:
+            self.board.cables.publish(self.board.video)
         if audio is not None:
             tones = self.source(i).audio
             tones.setCurrentIndex(tones.findData(audio))
@@ -336,6 +355,20 @@ class Inputs(QFrame):
         self.board.cables.cec[i] = kind
         self.board.cables.publish_cec(self.board.link)
         self.show_cec(self.port.currentIndex())
+
+    def signal(self, i):
+        return self.source(i).modes[self.source(i).word]
+
+    def set_format(self, i, kind):
+        """Change the format, and the color encoding too if the format has no room for the present one."""
+        source = self.source(i)
+        self.board.cables.formats[i] = kind
+        word = sx7a_format.fitting(source.modes.values(), self.signal(i), kind).word
+        if word != source.word:
+            source.select(word)
+            self.set_device(i, word)
+        self.board.cables.publish(self.board.video)
+        self.refresh()
 
     def set_hdcp(self, i, kind):
         self.board.cables.hdcp[i] = kind

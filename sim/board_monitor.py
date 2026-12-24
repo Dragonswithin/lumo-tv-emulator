@@ -9,7 +9,7 @@ polls a guest driver or keeps guest memory.
 """
 from typing import NamedTuple
 
-from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_hdcp, sx7a_signals as signals
+from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -482,10 +482,11 @@ def _input(data, port, report):
         lines.append("Screen off")
     if port <= sx7a_hdcp.PORTS and "hdcp" in wire:
         lines.append(sx7a_hdcp.line(*wire["hdcp"][port - 1]))
+    form = wire.get("formats", sx7a_format.PLAIN)[port - 1]
     if devices := wire.get("devices"):
         if signal := signals.SOURCES[port - 1].get(devices[port - 1]):
             profiles = wire.get("profiles")
-            lines.extend(signal.link_report(profiles[port - 1] if profiles else None))
+            lines.extend(signal.link_report(profiles[port - 1] if profiles else None, form))
     if timing := report.get("cadence"):
         lines.extend([f'Input rate   {timing["hz"]:.3f} Hz',
                       f'Edges        {timing["edges"]}',
@@ -495,7 +496,7 @@ def _input(data, port, report):
                           f'IRQ cleared  {timing["ack"]}'])
     else:
         lines.append("Waiting for input timing")
-    mode = wire.get("audio_modes", [0] * 5)[port - 1]
+    mode = wire.get("audio_modes", [0] * 5)[port - 1] if form != sx7a_format.DVI else 0  # DVI has no sound
     if mode:
         lines.append(f"Sound source {cables.sound_name(mode)}")
     if port == 5:
@@ -508,7 +509,10 @@ def _input(data, port, report):
             lines.append("Awaiting status read")
     else:
         avi = report.get("avi") or {}
-        lines.append("AVI valid" if avi.get("valid") else "AVI unconfirmed")
+        lines.append("AVI valid" if avi.get("valid") else "AVI not sent" if form == sx7a_format.DVI
+                     else "AVI unconfirmed")
+        if form == sx7a_format.HDR10:
+            lines.append(f'HDR InfoFrame {"read" if report.get("hdr_read") else "not read yet"}')
         audio = wire.get("audio")
         if audio and audio["port"] == port:
             depth = f'PCM · {audio["depth"]} bit' if audio["depth"] else "Compressed"

@@ -127,6 +127,9 @@ Four rules cost time to learn.
    known whether a TV does the same.
 9. **Approximated sound.** [Surround Sound, Volume Leveling and the equalizer
    curves](HARDWARE.md#sound-processing) need a measured TV to become exact.
+10. **Color settings of the converter.** White balance, the Color Tuner and the
+    measured color curve (`0x1026`, `0x1029`, `0x102a`) are accepted but do not
+    change the viewer's picture.
 
 ### Experiments that were not adopted
 

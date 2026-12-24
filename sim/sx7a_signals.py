@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import struct
 
-from . import media, profile
+from . import media, profile, sx7a_format
 
 
 @dataclass(frozen=True)
@@ -115,9 +115,9 @@ class Signal:
         return self.character_rate(8)
 
     def character_rate(self, depth):
-        """TMDS characters per second. Only the 8-bit source is generated."""
+        """TMDS characters per second for a color depth."""
         if depth not in (8, 10):
-            raise ValueError("Choose an 8-bit source or a 10-bit bandwidth check")
+            raise ValueError("Choose 8 or 10 bits")
         # 4:2:2 uses fixed 12-bit packing. 4:2:0 halves the pixel rate.
         if self.color == 1:
             return self.pixels
@@ -177,10 +177,12 @@ class Signal:
             return "4:2:2 packing fits"
         return "Advertised"
 
-    def link_report(self, caps):
+    def link_report(self, caps, kind=sx7a_format.HDMI):
         """Independent source, link budget and static sink declarations."""
-        lines = [f"{COLORS[self.color]} · 8-bit SDR",
-                 f"TMDS {float(self.tmds / 1_000_000):.3f} MHz · {self.offer(caps)}"]
+        depth = 10 if kind == sx7a_format.HDR10 else 8
+        name = ("8-bit SDR", "10-bit HDR10", "8-bit DVI")[kind]
+        lines = [f"{COLORS[self.color]} · {name}",
+                 f"TMDS {float(self.character_rate(depth) / 1_000_000):.3f} MHz · {self.offer(caps, depth=depth)}"]
         if caps:
             budget = self.offer(caps, depth=10).removeprefix("Forced · ")
             rate = float(self.character_rate(10) / 1_000_000)
@@ -196,7 +198,7 @@ def _signals(port):
     # legacy and extended EDIDs. The legacy 300 MHz clock limit still
     # matters when comparing against the active EDID.
     for code, mode in TIMINGS.items():
-        if port == 4 and (128 <= code < 240 or code in (6, 7, 21, 22)):
+        if port == 4 and code in (6, 7, 21, 22):
             continue
         colors = (0, 1, 2)
         if code in UHD_FAST:

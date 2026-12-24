@@ -20,11 +20,19 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
 | Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
 
+## Speed of the main processor
+
+A program that mostly computes runs about 2.5 times as fast here as on the
+TV: a checksum over the same file took 0.085 s in the emulator and 0.21 s on
+the TV, whose main processor runs at 800 MHz. The emulator does not slow it
+down, so an animation that is smooth here can stutter on the TV.
+
 ## Reading the bench
 
 **Signal locked** means the receiver sees a stable source. The chart is a
 second observation, taken only once that signal has been sampled and routed.
-The generated chart is SDR. It can show color sampling and geometry without
+The chart has SDR levels, also when its source
+[announces HDR10](#signal-formats). It can show color sampling and geometry without
 claiming HDR, HDCP, panel calibration or full-rate OS rendering.
 
 **IR ready** describes the local transmitter. The bench handles discrete HDMI
@@ -445,7 +453,9 @@ uses it only while bit 25 at `+0x34` is set. These are driver requests
 observed in the register mirror. The stock library's request to put an
 OSD on top has no matching handler in the inspected driver dispatch, so
 software cannot change the order above. No global blend equation has been
-verified. The viewer uses pixel alpha.
+verified. The viewer uses pixel alpha and does not expect colors that were
+multiplied by it: the soft edges that the stock software draws keep their full
+color. That is evidence from the software, not a reading of the panel.
 
 **Converter OSD requests** records the most recent plane request and
 the ARM times of the last on and off requests (`0x0413`). It also shows
@@ -793,6 +803,7 @@ only sends it settings:
 | --- | --- |
 | `0x011c` | Panel light on or off. Off also covers the video in black, and on removes the cover, whatever `0x0402` set before |
 | `0x0127` | Switch the panel off for good: light, picture line, then panel power. Only a new start of the converter brings it back |
+| `0x01f3` | Asks for the converter's own delay. The model answers 0.9 pictures, and 10 ms more at 50 Hz. Only 7 ms at 120 Hz was read on a TV. Motion smoothing makes it longer, which is not modeled |
 | `0x031e` | Picture rate for the lamps, which flash 100 times a second for 25 and 50 Hz and otherwise 120 times |
 | `0x0600` | Backlight level, 0 to 100 |
 | `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |
@@ -1605,6 +1616,30 @@ The identity words describe a G2 with VP9 and a largest picture of
 3840 × 2160. The size is that of the firmware's own frame memory, not a
 measured property of the chip.
 
+### Signal formats
+
+A test source sends plain HDMI, HDR10 or DVI. Choose the format under
+**Ports**, or with `format` in `emulator_connect`. The
+[model](../hardware/lumo-format.h) changes what the source says about its
+picture, not the picture: the chart keeps its SDR levels.
+
+| Format | What the TV receives |
+| --- | --- |
+| HDMI | 8-bit color with an AVI InfoFrame |
+| HDR10 | 10-bit color, BT.2020 in the AVI InfoFrame, and an HDR InfoFrame with the PQ curve. HDMI 1 to 4 |
+| DVI | No InfoFrame and no sound |
+
+10-bit color needs a link that is a quarter faster, except in 4:2:2. That is
+too fast for 2160p60 in RGB or 4:4:4, so those are not offered with HDR10.
+**Board → HDMI capture** shows whether the display firmware has read the HDR
+InfoFrame. The stock software then reports HDR to the panel converter, which
+**Panel output** lists under **Backlight**. HDMI 5 has no HDR10 source because
+the converter's program has no code for that InfoFrame.
+
+HDMI 5 also takes PC sizes. The converter reports them with their size but
+with the format number 0. The stock library looks up only the number, so the
+stock software shows **No Signal** for them.
+
 ### HDCP requests
 
 A test source at HDMI 1 to 4 can ask for copy protection, as players, sticks
@@ -1839,6 +1874,11 @@ listener can start, a vendor helper (`libteesecuressl.so` and
 secure task reads the SoC fuse port and submits the work to the SX7A
 **Turing** unit at `0xf1044000`. A certificate error also stops the
 loopback listener, so the launcher never sees the API.
+
+**Kernel check that does not run.** The TV's fuses say that secure boot is on.
+Its kernel then starts a signature check shortly after the start, which looks
+for a NAND partition that this board does not have, and stops there. It leaves
+two idle kernel threads. With blank fuses a guest never starts that check.
 
 **What the emulator supplies.** The fuse port answers with blank data,
 so the core no longer waits there. The [Turing model](../hardware/lumo-turing.h)

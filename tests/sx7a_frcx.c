@@ -725,7 +725,8 @@ static void input_timing(void)
     assert(!sx7_get(board.video, address + 4, 4));
     assert(!sx7_get(board.video, address + 8, 4));
     assert(!sx7_get(board.video, SX7A_HDMI5_READ, 4));
-    assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !reply[0]);
+    assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
+    assert(!memcmp(reply, (uint8_t[13]){0, 0, 0, 0xff, 0x0a, 0xff, 2, 1}, 13));
     now += 34000000;
     /* Discarding a byte in the FIFO cannot be repaired by reading
      * the rest of the reply. A fresh request can still succeed. */
@@ -751,7 +752,7 @@ static void input_timing(void)
     i2c_tick(&board, now);
     now += 34000000;
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
-    assert(!memcmp(reply, (uint8_t[13]){133, 0, 0, 128, 7, 28, 2, 0, 60}, 13));
+    assert(!memcmp(reply, (uint8_t[13]){133, 0, 0, 128, 7, 28, 2, 1, 60}, 13));
     /* The final byte of an old response must not claim a measurement
      * of a different source that has since acquired lock. */
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, &input, 1));
@@ -763,9 +764,22 @@ static void input_timing(void)
     read_sub(FRCX_SUB_REPLY, reply + 16, 1);
     assert(board.frcx.hdmi.stable == hd && !board.frcx.sampled);
     assert(!sx7_get(board.video, SX7A_HDMI5_READ, 4));
+    /* A PC size has no number, only its size. A DVI source has no sound. */
+    sx7_put(board.video, SX7A_SOURCE(4), 4, SX7A_SOURCE_ON | 144);
+    sx7_put(board.video, SX7A_FORMAT + 4, 4, SX7A_FORMAT_DVI);
+    i2c_tick(&board, now);
+    i2c_tick(&board, now);
+    now += 40000000;
+    i2c_tick(&board, now);
+    assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
+    assert(!memcmp(reply, (uint8_t[13]){0, 0, 0, 0, 4, 0, 3, 1, 60}, 13));
+    assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10);
+    assert(!memcmp(reply, (uint8_t[10]){0, 1, 0, 0, 0, 0, 1}, 10));
+    sx7_put(board.video, SX7A_FORMAT + 4, 4, 0);
+    assert(frcx_latency(120) == 7 && frcx_latency(50) == 28);
     sx7_put(board.video, SX7A_CABLES, 4, 0);
     assert(ask(FRCX_PLL, NULL, 0, reply) == 1 && !reply[0]);
-    assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, (uint8_t[13]){0}, 13));
+    assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, (uint8_t[13]){FRCX_NO_SIGNAL}, 13));
     assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10 && !memcmp(reply, (uint8_t[10]){0}, 10));
     assert(!sx7_get(board.video, SX7A_HDMI5_STATUS, 4));
     sx7_put(board.video, SX7A_AUDIO_MODE(4), 4, 0);

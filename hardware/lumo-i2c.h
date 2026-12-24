@@ -89,7 +89,10 @@ static void i2c_tick(SX7 *s, int64_t now)
     }
     frcx_cable(&s->frcx, (sx7_get(s->video, SX7A_CABLES, 4) & SX7A_HDMI5_5V) != 0);
     uint32_t previous = s->frcx.hdmi.stable;
-    frcx_input(&s->frcx, sx7_get(s->video, SX7A_SOURCE(4), 4), now);
+    bool dvi = sx7a_format(s->video, 4) == SX7A_FORMAT_DVI, same = dvi == s->frcx.dvi;
+    s->frcx.dvi = dvi;
+    /* Another format interrupts the signal. */
+    frcx_input(&s->frcx, same ? sx7_get(s->video, SX7A_SOURCE(4), 4) : 0, now);
     if (s->frcx.hdmi.stable != previous) {
         sx7_put(s->video, SX7A_HDMI5_CLOCK, 4, s->frcx.hdmi.stable);
     }

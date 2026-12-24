@@ -17,7 +17,7 @@ import time
 
 from PySide6.QtWidgets import QApplication
 
-from . import access, commands, light, sx7a_cables as cables, sx7a_hdcp, sx7a_keypad as contacts
+from . import access, commands, light, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_keypad as contacts
 from . import sx7a_remote as infrared
 from .command_reads import connections, encode, kind, picture, state
 from .commands import BUSY, FAILED, FORBIDDEN, NOT_READY, CommandError, invalid
@@ -161,11 +161,13 @@ def hold_buttons(desk, buttons, seconds, confirm_reset=False):
     return {**outcome(desk, held_seconds=round(held / 1000, 1)), "picture": seen}
 
 
-def choose_signal(source, port, wanted):
+def choose_signal(source, port, wanted, form):
     """The generator signal with exactly these values that is nearest to the socket's last one."""
     readers = {"resolution": lambda s: commands.resolution(s.mode), "refresh": lambda s: float(s.rate.split()[0]),
                "aspect": lambda s: s.mode.aspect, "color": lambda s: commands.COLORS[s.color]}
-    choices, given = list(source.modes.values()), []
+    choices, given = [s for s in source.modes.values() if sx7a_format.fits(s, form)], []
+    if form:
+        given.append(f"format {commands.FORMATS[form]}")
     for name, read in readers.items():
         if name not in wanted:
             continue
@@ -202,7 +204,7 @@ def check_cec(desk, port, device, kind, action):
                                       "shows when it has one.")
 
 
-def connect(desk, port, device, audio=None, cec=None, cec_action=None, hdcp=None, **wanted):
+def connect(desk, port, device, audio=None, cec=None, cec_action=None, hdcp=None, format=None, **wanted):
     board, inputs = desk.board, desk.window.inputs
     if port in commands.USB_PORTS:
         index = commands.USB_PORTS.index(port)
@@ -223,6 +225,12 @@ def connect(desk, port, device, audio=None, cec=None, cec_action=None, hdcp=None
             raise invalid("hdcp belongs to a pattern on hdmi1 to hdmi4.")
         if board.driver:
             raise CommandError(NOT_READY, "The hardware bench has no HDMI receiver that could answer.")
+    form = None if format is None else commands.FORMATS.index(format)
+    if format:
+        if device not in commands.PATTERNS:
+            raise invalid("format belongs to a pattern.")
+        if form not in sx7a_format.offered(list(commands.SOCKETS).index(port)):
+            raise invalid("hdr10 works on hdmi1 to hdmi4. The converter behind hdmi5 does not know it.")
     seen = desk.window.panel.pictures
     if port in commands.USB_PORTS:
         try:
@@ -231,11 +239,14 @@ def connect(desk, port, device, audio=None, cec=None, cec_action=None, hdcp=None
             raise CommandError(FAILED, f"The TV's USB port did not take the change. {problem(exc)}") from exc
     else:
         index = list(commands.SOCKETS).index(port)
-        word = choose_signal(inputs.source(index), port, wanted) if device in commands.PATTERNS else None
+        word = None
+        if device in commands.PATTERNS:
+            word = choose_signal(inputs.source(index), port, wanted,
+                                 board.cables.formats[index] if form is None else form)
         inputs.connect_port(index, offered.index(device), word=word,
                             audio=None if audio is None else commands.AUDIO.index(audio),
                             cec=None if cec is None else commands.CEC_DEVICES.index(cec),
-                            hdcp=None if hdcp is None else commands.HDCP.index(hdcp))
+                            hdcp=None if hdcp is None else commands.HDCP.index(hdcp), form=form)
         if cec_action and not inputs.ask_cec(index, commands.CEC_ACTIONS[cec_action]):
             raise CommandError(BUSY, "The HDMI-CEC device has not finished the last request.")
     desk.record(" · ".join([port, device, *(f"CEC {word}" for word in (cec, cec_action) if word)]))

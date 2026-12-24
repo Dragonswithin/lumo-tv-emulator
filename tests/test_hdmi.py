@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from sim import board_monitor, hdmi, media, sx7a_cables as cables, sx7a_signals as signals
+from sim import board_monitor, hdmi, media, sx7a_cables as cables, sx7a_format as form, sx7a_signals as signals
 
 
 class LinkBudget(unittest.TestCase):
@@ -46,6 +46,24 @@ class LinkBudget(unittest.TestCase):
         self.assertEqual(self.full.offer(dict(hdr, y444=False)), "Forced · Encoding absent from EDID")
         self.assertEqual(self.half.offer(dict(hdr, y420=0)), "Forced · Mode absent from EDID")
         self.assertEqual(signals.Signal(signals.TIMINGS[1]).offer(hdr, depth=10), "VIC 1 is 8-bit only")
+
+    def test_signal_formats_and_their_link(self):
+        fits = {kind: [form.fits(s, kind) for s in (self.rgb, self.sub, self.full, self.half)]
+                for kind in range(len(form.KINDS))}
+        self.assertEqual(fits, {form.HDMI: [True] * 4, form.HDR10: [False, True, False, True],
+                                form.DVI: [True, False, False, False]})
+        choices = signals.SOURCES[0].values()
+        self.assertEqual(form.fitting(choices, self.rgb, form.HDR10), self.half)
+        self.assertEqual(form.fitting(choices, self.half, form.DVI), self.rgb)
+        self.assertIn("RGB · 8-bit DVI", self.rgb.link_report(self.caps, form.DVI))
+        with self.assertRaises(ValueError):
+            cables.Cables(formats=(0, 0, 0, 0, form.HDR10))
+        video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        plugs = cables.Cables(formats=(form.HDR10, 0, 0, 0, form.DVI)).copy()
+        plugs.publish(video)
+        self.assertEqual(os.pread(video, 5, form.AT), bytes(plugs.formats))
+        os.pwrite(video, (0x18010).to_bytes(4, "little"), form.READ_AT)
+        self.assertTrue(form.hdr_read(video, 0x18010) and not form.hdr_read(video, 0x28010))
 
     def test_ddc_reports_keep_per_port_flags_and_hide_partial_updates(self):
         with media.trial_disk("test", 256) as fd:

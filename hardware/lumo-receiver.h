@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SX7A input capture. The switch and timing counters feed the MIPS
  * firmware. HDMI 5 has its own receiver in the FRCX. A source can ask
- * for copy protection (lumo-hdcp.h), but nothing is encrypted.
+ * for copy protection (lumo-hdcp.h), but nothing is encrypted. It can
+ * send HDR10 or plain DVI (lumo-format.h).
  * Decoded video reaches the same capture interrupt through lumo-feed.h. */
 #ifndef LUMO_RECEIVER_H
 #define LUMO_RECEIVER_H
@@ -13,6 +14,7 @@
 #define SX7A_RX_STATUS  0x19c00001u
 #define SX7A_RX_LINK    0x19c00007u
 #define SX7A_RX_HDMI    0x08u
+#define SX7A_RX_DVI     0x20u
 #define SX7A_RX_EVENTS  0x19c0000eu
 #define SX7A_RX_INFO    0x19c0000fu
 #define SX7A_RX_AVI     0x02u
@@ -27,6 +29,7 @@
 #define SX7A_CAP_EVENTS 0x83u
 
 #include "lumo-feed.h"
+#include "lumo-format.h"
 #include "lumo-hdcp.h"
 #include "lumo-hdmi-audio.h"
 
@@ -37,11 +40,12 @@
 static void sx7a_measure(SX7Media *s, uint32_t word)
 {
     sx7a_avi(&s->capture, word);
+    format_avi(&s->capture);
     uint8_t timing[17] = {0};
     uint32_t count = 0;
     if (word) {
         const SX7Timing *m = SX7A_MODE(word);
-        uint32_t hz = sx7a_tmds_hz(word);
+        uint32_t hz = sx7a_link_hz(word, s->capture.format);
         count = (UINT64_C(6553600000000) + hz / 2) / hz;
         unsigned shift = SX7A_COLOR(word) == 3;
         unsigned width = m->width >> shift;
@@ -78,10 +82,47 @@ static void sx7a_measure(SX7Media *s, uint32_t word)
     }
 }
 
+/* A source without packets leaves no InfoFrame behind, and one that starts to
+ * send them raises an event for the depth. The HDR InfoFrame arrives with the
+ * first edge after the firmware has asked for its type. */
+static void format_edge(SX7Media *s)
+{
+    SX7Capture *c = &s->capture;
+    unsigned depth = sx7a_deep(c->rx.stable, c->format) ? 0x50 : 0;
+    bool hdr = c->rx.stable && c->format == SX7A_FORMAT_HDR10 && sx7_get(s->registers, SX7A_RX_HDR_TYPE, 1) == format_hdr[0];
+
+    if (sx7_get(s->registers, SX7A_RX_DEPTH, 1) != depth) {
+        unsigned events = sx7_get(s->registers, SX7A_RX_CONTROL_EVENTS, 1);
+        sx7_put(s->registers, SX7A_RX_DEPTH, 1, depth);
+        sx7_put(s->registers, SX7A_RX_CONTROL_EVENTS, 1, events | SX7A_RX_CONTROL_NEW);
+    }
+    if (hdr != (sx7_get(s->registers, SX7A_RX_HDR, 1) == format_hdr[0])) {
+        for (unsigned i = 0; i < sizeof(format_hdr); ++i) {
+            sx7_put(s->registers, SX7A_RX_HDR + i, 1, hdr ? format_hdr[i] : 0);
+        }
+    }
+}
+
+static inline void format_read(SX7Media *s, unsigned index)
+{
+    SX7Capture *c = &s->capture;
+    if (!c->measured || sx7_get(s->registers, SX7A_RX_HDR, 1) != format_hdr[0]) {
+        return;
+    }
+    c->hdr_next = !index ? 1 : index == c->hdr_next ? index + 1 : 0;
+    if (c->hdr_next == sizeof(format_hdr)) {
+        sx7_put(s->video, SX7A_FORMAT_READ, 4, c->measured);
+    }
+}
+
 static inline uint32_t sx7a_packet_read(SX7Media *s, unsigned reg, uint32_t value)
 {
     SX7Capture *c = &s->capture;
     value = hdcp_read(s, reg, value);
+    if (reg - SX7A_RX_HDR < sizeof(format_hdr)) {
+        format_read(s, reg - SX7A_RX_HDR);
+        return value;
+    }
     if (reg == SX7A_RX_FS) {
         return (value & 0x8f) | sx7a_audio_register(s, reg);
     }
@@ -189,9 +230,10 @@ static bool sx7a_capture_post(SX7Media *s, int64_t edge)
 
 static void sx7a_capture_edge(SX7Media *s, int64_t edge)
 {
+    const bool dvi = s->capture.format == SX7A_FORMAT_DVI;
     if (s->capture.detect_pending) {
         unsigned link = sx7_get(s->registers, SX7A_RX_LINK, 1);
-        sx7_put(s->registers, SX7A_RX_LINK, 1, link | SX7A_RX_HDMI);
+        sx7_put(s->registers, SX7A_RX_LINK, 1, link | (dvi ? SX7A_RX_DVI : SX7A_RX_HDMI));
         s->capture.detect_pending = false;
     }
     unsigned info = sx7_get(s->registers, SX7A_RX_INFO, 1);
@@ -199,7 +241,8 @@ static void sx7a_capture_edge(SX7Media *s, int64_t edge)
         sx7a_audio_edge(s);
         info |= SX7A_RX_AUDIO;
     }
-    sx7_put(s->registers, SX7A_RX_INFO, 1, info | SX7A_RX_AVI);
+    sx7_put(s->registers, SX7A_RX_INFO, 1, info | (dvi ? 0 : SX7A_RX_AVI));
+    format_edge(s);
     /* A cable stays locked behind another selected source. */
     if (!s->feed.next && sx7a_capture_post(s, edge)) {
         ++s->capture.rx.posted;
@@ -232,20 +275,23 @@ static void sx7a_receiver(SX7Media *s, unsigned lines, int64_t now)
     if (sx7_get(s->video, SX7A_CLOCKS, 4) != clocks) {
         sx7_put(s->video, SX7A_CLOCKS, 4, clocks);
     }
+    source = format_select(c, port < 4 ? sx7a_format(s->video, port) : 0, source);
     uint32_t stable = sx7a_sample(&c->rx, port, source, now);
     uint32_t measured = stable ? ((port + 1) << 16) | stable : 0;
     bool changed = measured != c->measured;
     if (changed) {
         c->measured = measured;
         c->read_mask = 0;
-        c->avi_next = 0;
+        c->avi_next = c->hdr_next = 0;
         sx7_put(s->video, SX7A_AVI_READ, 4, 0);
+        sx7_put(s->video, SX7A_FORMAT_READ, 4, 0);
         sx7a_measure(s, stable);
         /* The driver's link detector acknowledges 0x20 (DVI) while
-         * searching. 0x08 is its separate HDMI-detected event. All
-         * the current generators transmit HDMI, including PC timings. */
+         * searching. 0x08 is its separate HDMI-detected event. A PC
+         * timing is HDMI too, unless its socket is set to DVI. */
         c->detect_pending = stable != 0;
-        sx7_put(s->registers, SX7A_RX_LINK, 1, sx7a_receiver_write(s, SX7A_RX_LINK, SX7A_RX_HDMI));
+        sx7_put(s->registers, SX7A_RX_LINK, 1, sx7a_receiver_write(s, SX7A_RX_LINK, SX7A_RX_HDMI | SX7A_RX_DVI));
+        format_edge(s);
         sx7_put(s->registers, SX7A_RX_INFO, 1, sx7a_receiver_write(s, SX7A_RX_INFO, SX7A_RX_AVI));
         sx7_put(s->video, SX7A_RX_READ, 4, 0);
         sx7_put(s->video, SX7A_RX_CLOCK, 4, measured);

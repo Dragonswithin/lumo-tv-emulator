@@ -164,7 +164,7 @@ static void sx7a_audio_sync(SX7Media *s, unsigned channel, bool changed)
     SX7Capture *c = &s->capture;
     SX7Audio *a = &c->audio;
     uint32_t mode = 0;
-    if (c->measured && c->rx.port < 4 && channel < 4) {
+    if (c->measured && c->rx.port < 4 && channel < 4 && c->format != SX7A_FORMAT_DVI) {
         uint32_t selected = sx7_get(s->video, SX7A_AUDIO_MODE(c->rx.port), 4);
         mode = sx7a_sound_mode(selected, sx7_get(s->video, SX7A_RX_STEREO(channel), 4));
     }
@@ -175,7 +175,7 @@ static void sx7a_audio_sync(SX7Media *s, unsigned channel, bool changed)
     unsigned info = sx7_get(s->registers, SX7A_RX_INFO, 1);
     sx7_put(s->registers, SX7A_RX_INFO, 1, info & ~SX7A_RX_AUDIO);
     if (mode) {
-        sx7a_audio_begin(a, mode, sx7a_tmds_hz(c->rx.stable));
+        sx7a_audio_begin(a, mode, sx7a_link_hz(c->rx.stable, c->format));
     }
     sx7a_audio_report(s);
 }

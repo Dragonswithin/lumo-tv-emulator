@@ -60,7 +60,7 @@ static unsigned counter(unsigned reg)
 
 static void check_timings(void)
 {
-    const unsigned counts[] = {171, 153, 153, 153, 114, 0};
+    const unsigned counts[] = {171, 153, 153, 153, 135, 0};
     for (unsigned p = 0; p < 6; ++p) {
         unsigned count = 0;
         for (unsigned word = 0; word < 65536; ++word) {
@@ -665,6 +665,53 @@ static void check_hdcp(void)
     assert(!sx7_get(video, state, 4));
 }
 
+/* HDR10 changes the clock, the depth code and the InfoFrames. DVI has none. */
+static void check_format(void)
+{
+    memset(cells, 0, sizeof(cells));
+    memset(video, 0, sizeof(video));
+    SX7Media m = { .registers = cells, .video = video };
+    SX7Capture *c = &m.capture;
+    const uint32_t hd = 0x8010, uhd = 0x8061;
+    assert(sx7a_link_hz(hd, SX7A_FORMAT_HDR10) == 185625000);
+    assert(sx7a_link_hz(hd | 1u << 9, SX7A_FORMAT_HDR10) == 148500000);
+    assert(format_select(c, SX7A_FORMAT_HDMI, uhd) == uhd);
+    c->rx.stable = hd;
+    assert(!format_select(c, SX7A_FORMAT_HDR10, uhd) && !c->rx.stable);
+    assert(format_select(c, SX7A_FORMAT_HDR10, uhd | 3u << 9) == (uhd | 3u << 9));
+
+    c->rx.stable = hd;
+    c->measured = 1u << 16 | hd;
+    sx7a_measure(&m, hd);
+    uint8_t sum = 0, packet[sizeof(format_hdr)];
+    for (unsigned i = 0; i < sizeof(c->avi); ++i) {
+        sum += c->avi[i];
+    }
+    assert(!sum && c->avi[5] >> 6 == 3 && (c->avi[6] >> 4 & 7) == 6);
+    format_edge(&m);
+    assert(sx7_get(cells, SX7A_RX_DEPTH, 1) >> 4 == 5);
+    assert(sx7_get(cells, SX7A_RX_CONTROL_EVENTS, 1) == SX7A_RX_CONTROL_NEW && !sx7_get(cells, SX7A_RX_HDR, 1));
+    sx7_put(cells, SX7A_RX_HDR_TYPE, 1, 0x87);
+    format_edge(&m);
+    for (unsigned i = 0; i < sizeof(packet); ++i) {
+        assert(!sx7_get(video, SX7A_FORMAT_READ, 4));
+        packet[i] = sx7a_packet_read(&m, SX7A_RX_HDR + i, sx7_get(cells, SX7A_RX_HDR + i, 1));
+        sum += packet[i];
+    }
+    assert(!sum && !memcmp(packet, format_hdr, sizeof(packet)));
+    assert(sx7_get(video, SX7A_FORMAT_READ, 4) == c->measured);
+
+    format_select(c, SX7A_FORMAT_DVI, hd);
+    c->rx.stable = hd;
+    c->detect_pending = true;
+    sx7a_measure(&m, hd);
+    sx7_put(cells, SX7A_RX_LINK, 1, 0);
+    sx7_put(cells, SX7A_RX_INFO, 1, 0);
+    sx7a_capture_edge(&m, 0);
+    assert(sx7_get(cells, SX7A_RX_LINK, 1) == SX7A_RX_DVI && !sx7_get(cells, SX7A_RX_INFO, 1) && !c->avi[0]);
+    assert(!sx7_get(cells, SX7A_RX_DEPTH, 1) && !sx7_get(cells, SX7A_RX_HDR, 1));
+}
+
 int main(void)
 {
     check_receiver_setup();
@@ -676,5 +723,6 @@ int main(void)
     check_hdmi_audio();
     check_decoder_edges();
     check_hdcp();
+    check_format();
     return 0;
 }

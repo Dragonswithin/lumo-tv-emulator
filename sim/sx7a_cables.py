@@ -4,7 +4,9 @@
 `Cables` holds the cables and each HDMI port's picture and sound source and
 writes them to the sx7video file (hardware/lumo-connectors.h). It also holds
 the HDMI-CEC device at each HDMI port, which sim/sx7a_cec.py passes to the
-controller, and the copy protection that a source asks for (sim/sx7a_hdcp.py). All of them survive a power cycle of the board. `status` collects
+controller, the copy protection that a source asks for (sim/sx7a_hdcp.py) and
+its signal format (sim/sx7a_format.py). All of them survive a power cycle of
+the board. `status` collects
 what the receivers, the controller and the converter report about them,
 without identity data. The host writes nothing but its own selections. A
 report that a model is just changing is read again, up to READ_ATTEMPTS
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 import os
 import struct
 
-from . import sx7a_cec, sx7a_hdcp, sx7a_signals as signals
+from . import sx7a_cec, sx7a_format, sx7a_hdcp, sx7a_signals as signals
 
 
 # hardware/lumo-connectors.h. The desktop drives cable power and five
@@ -165,7 +167,7 @@ def avi_read(video, key):
                 vic=packet[7] & 127, repeat=packet[8] & 15)
 
 
-def audio_read(video, key, mode):
+def audio_read(video, key, mode, kind=sx7a_format.HDMI):
     """Read the receiver independently of picture routing and of the PC's settings."""
     port = (key >> 16) - 1
     if not 0 <= port < 4 or not 1 <= mode <= SOUNDS:
@@ -186,7 +188,7 @@ def audio_read(video, key, mode):
     # Allow integer CTS rounding, including fractional-rate clocks and 4:2:0.
     expected = 128 * rate * cts
     valid = (0 < n < 1 << 20 and 0 < cts < 1 << 20 and status >> 8 == code
-             and not status & 0xf0 and abs(source.tmds * n - expected) * 1_000_000 <= 25 * expected)
+             and not status & 0xf0 and abs(sx7a_format.clock(source, kind) * n - expected) * 1_000_000 <= 25 * expected)
     if status & 1:
         valid &= (packet[:3] == b"\x84\x01\x0a" and sum(packet) & 255 == 0
                   and packet[4:6] == body and not any(packet[6:]))
@@ -242,7 +244,8 @@ def audio_packet(port, mode):
 class Cables:
     """Cables and sources survive a simulated main-board power cycle."""
 
-    def __init__(self, devices=EMPTY, audio=SILENT, cec=NO_CEC, hdcp=sx7a_hdcp.OPEN):
+    def __init__(self, devices=EMPTY, audio=SILENT, cec=NO_CEC, hdcp=sx7a_hdcp.OPEN,
+                 formats=sx7a_format.PLAIN):
         if len(devices) != len(SOCKETS):
             raise ValueError("Incomplete M60-D1 cable configuration")
         for i, device in enumerate(devices):
@@ -253,18 +256,22 @@ class Cables:
             audio_packet(i, mode)
         sx7a_cec.check(cec)
         sx7a_hdcp.check(hdcp)
+        sx7a_format.check(formats)
         self.devices = list(devices)
         self.audio = list(audio)
         self.cec = list(cec)
         self.hdcp = list(hdcp)
+        self.formats = list(formats)
 
     def copy(self):
         """The same selections for another board."""
-        return Cables(tuple(self.devices), tuple(self.audio), tuple(self.cec), tuple(self.hdcp))
+        return Cables(tuple(self.devices), tuple(self.audio), tuple(self.cec), tuple(self.hdcp),
+                      tuple(self.formats))
 
     def publish(self, video):
         self.publish_audio(video)
         sx7a_hdcp.select(video, self.hdcp)
+        sx7a_format.select(video, self.formats)
         sources = GENERATORS.pack(*(v if v > 1 else 0 for v in self.devices[:5]))
         if os.pwrite(video, sources, SOURCES) != len(sources):
             raise ValueError("Incomplete HDMI source selection")
@@ -346,8 +353,9 @@ class Cables:
                     receiver["cadence"] = timing
                 if avi := avi_read(video, clock):
                     receiver["avi"] = avi
+                receiver["hdr_read"] = sx7a_format.hdr_read(video, clock)
                 result["receiver"] = receiver
-                if report := audio_read(video, clock, self.audio[selected]):
+                if report := audio_read(video, clock, self.audio[selected], self.formats[selected]):
                     result["audio"] = report
             if result["clock"][4]:
                 converter = dict(port=5, sampled=result["sampled"][4])
@@ -360,6 +368,8 @@ class Cables:
             if any(self.hdcp):
                 result["hdcp"] = [(kind, *report) for kind, report in
                                   zip(self.hdcp, sx7a_hdcp.read(video), strict=True)]
+            if any(self.formats):
+                result["formats"] = self.formats.copy()
             result["route"] = {5: "main", 6: "converter"}.get(route)
             port = (active >> 16) - 1
             # A host disconnect immediately hides stale pictures. Observe
@@ -374,7 +384,7 @@ class Cables:
                     and self.devices[port] == (active & 0xffff)):
                 result["active"] = port + 1
                 path = result["receiver" if port < 4 else "converter"]
-                for field in ("cadence", "avi"):
+                for field in ("cadence", "avi", "hdr_read"):
                     if field in path:
                         result[field] = path[field]
                 if port < 4 and size:

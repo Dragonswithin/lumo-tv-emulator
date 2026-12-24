@@ -58,6 +58,7 @@ typedef struct {
     uint32_t measured, read_mask;
     uint8_t avi[17], avi_next;
     bool detect_pending;
+    uint8_t format, hdr_next; /* lumo-format.h */
     SX7Hdcp hdcp;
 } SX7Capture;
 
@@ -152,7 +153,8 @@ static inline bool sx7a_alternate(unsigned code)
 }
 
 /* The generator is limited to the union of the two factory profiles
- * on each socket. Do not infer the sink's capabilities from this. */
+ * on each socket, and at HDMI 5 the PC timings that the converter's program
+ * knows. Do not infer the sink's capabilities from this. */
 static inline bool sx7a_source_valid(unsigned port, uint32_t word)
 {
     unsigned code = word & 255u;
@@ -160,8 +162,7 @@ static inline bool sx7a_source_valid(unsigned port, uint32_t word)
         ((word & SX7A_ALT) && !sx7a_alternate(code))) {
         return false;
     }
-    if (port == 4 && ((code >= 128 && code < 240) || code == 6 || code == 7 ||
-                      code == 21 || code == 22)) {
+    if (port == 4 && (code == 6 || code == 7 || code == 21 || code == 22)) {
         return false;
     }
     if (code == 96 || code == 97 || code == 101 || code == 102) {

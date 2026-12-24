@@ -70,6 +70,8 @@ def connections(window):
         if i < sx7a_hdcp.PORTS and device > 1 and (asks := board.cables.hdcp[i]):
             found[port]["hdcp"] = commands.HDCP[asks]
             found[port]["hdcp_state"] = sx7a_hdcp.STATES[wire["hdcp"][i][1]] if "hdcp" in wire else "off"
+        if i < len(cables.HDMI) and device > 1 and (form := board.cables.formats[i]):
+            found[port]["format"] = commands.FORMATS[form]
         if i < len(cables.HDMI) and board.cables.cec[i]:
             found[port]["cec"] = commands.CEC_DEVICES[board.cables.cec[i]]
     if not board.driver:

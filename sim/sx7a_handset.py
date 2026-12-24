@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-from . import sx7a_signals
+from . import sx7a_format, sx7a_signals
 
 
 INPUTS = {f"hdmi{n}": f"HDMI-{n}" for n in range(1, 6)}
@@ -54,9 +54,9 @@ def source(data):
     if type(port) is int and 1 <= port <= 5 and port <= len(devices):
         signal = sx7a_signals.SOURCES[port - 1].get(devices[port - 1])
         if signal:
-            # All current source charts are standard dynamic range. Describe
-            # the offered signal, never infer HDR from the EDID or socket.
-            return f"hdmi{port}", (f"{signal.mode.resolution} · {signal.rate} · SDR"
+            # Describe the offered signal, never infer HDR from the EDID or socket.
+            hdr = cables.get("formats", sx7a_format.PLAIN)[port - 1] == sx7a_format.HDR10
+            return f"hdmi{port}", (f"{signal.mode.resolution} · {signal.rate} · {'HDR10' if hdr else 'SDR'}"
                                    f" · {sx7a_signals.COLORS[signal.color]}")
     status = data.get("status", "")
     hdmi = re.fullmatch(r"(No Signal - )?HDMI-([1-5])", status)
