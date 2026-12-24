@@ -57,7 +57,7 @@ starts. A session that a client starts for itself does not use it.
 | `emulator_wait` | Waits up to 120 seconds for standby, power on, a new picture, a still picture or an HDMI source. |
 | `emulator_press_keys` | Presses up to ten remote keys, holds one key for about five TV seconds, or types text. |
 | `emulator_hold_buttons` | Holds buttons on the TV itself, also together. |
-| `emulator_connect` | Connects or removes cables, test patterns, HDMI-CEC devices and USB drives. Also presses Play or Standby on a CEC device, and lets a pattern ask for [HDCP](HARDWARE.md#hdcp-requests) or send [HDR10 or DVI](HARDWARE.md#signal-formats). |
+| `emulator_connect` | Connects or removes cables, test patterns, HDMI-CEC devices and USB drives. Also presses Play or Standby on a CEC device, and lets a pattern ask for [HDCP](HARDWARE.md#hdcp-requests) or send [HDR10, HLG or DVI](HARDWARE.md#signal-formats). |
 | `emulator_set_light` | Sets the raw level of the light sensor. |
 | `emulator_power` | Switches to standby, wakes the TV or cold boots it, at another speed if you like. |
 | `emulator_save` | Saves the picture or the working card as a new file. |

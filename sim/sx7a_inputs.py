@@ -102,7 +102,7 @@ class Inputs(QFrame):
         box.addWidget(self.sources)
         self.form = Choice("Signal format", {})
         self.form.setObjectName("port")
-        self.form.setToolTip("HDR10 announces HDR with 10-bit color. DVI sends no information about the picture and "
+        self.form.setToolTip("HDR10 and HLG announce HDR with 10-bit color. DVI sends no information about the picture and "
                              "no sound. The chart looks the same in each.")
         self.form.activated.connect(lambda _: self.set_format(self.port.currentIndex(), self.form.currentData()))
         box.addWidget(self.form)

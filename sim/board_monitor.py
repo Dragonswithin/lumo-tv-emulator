@@ -513,7 +513,7 @@ def _input(data, port, report):
         avi = report.get("avi") or {}
         lines.append("AVI valid" if avi.get("valid") else "AVI not sent" if form == sx7a_format.DVI
                      else "AVI unconfirmed")
-        if form == sx7a_format.HDR10:
+        if form in sx7a_format.HDR:
             lines.append(f'HDR InfoFrame {"read" if report.get("hdr_read") else "not read yet"}')
         audio = wire.get("audio")
         if audio and audio["port"] == port:

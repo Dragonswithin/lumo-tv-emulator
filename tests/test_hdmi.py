@@ -51,7 +51,7 @@ class LinkBudget(unittest.TestCase):
         fits = {kind: [form.fits(s, kind) for s in (self.rgb, self.sub, self.full, self.half)]
                 for kind in range(len(form.KINDS))}
         self.assertEqual(fits, {form.HDMI: [True] * 4, form.HDR10: [False, True, False, True],
-                                form.DVI: [True, False, False, False]})
+                                form.HLG: [False, True, False, True], form.DVI: [True, False, False, False]})
         choices = signals.SOURCES[0].values()
         self.assertEqual(form.fitting(choices, self.rgb, form.HDR10), self.half)
         self.assertEqual(form.fitting(choices, self.half, form.DVI), self.rgb)

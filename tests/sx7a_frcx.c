@@ -34,7 +34,7 @@ static SX7 board;
 static int64_t now = 1;
 static bool lines[160];
 static uint32_t capture_route; /* the display processor's capture block */
-static uint32_t panel_total, panel_family, panel_select; /* its panel raster */
+static uint32_t panel_total, panel_family, panel_select, panel_color; /* its panel raster */
 
 static int64_t qemu_clock_get_ns(int kind)
 {
@@ -73,6 +73,9 @@ static uint8_t *checked(uint8_t *bus, uint32_t address, unsigned size)
     assert(bus == board.registers);
     if (address == SX7A_CAP_ROUTE && size == 4) {
         return (uint8_t *)&capture_route;
+    }
+    if (address == PANEL_COLOR) {
+        return (uint8_t *)&panel_color;
     }
     if (address == PANEL_TIMING || address == PANEL_PLL_FAMILY || address == PANEL_PLL_SELECT) {
         return (uint8_t *)(address == PANEL_TIMING ? &panel_total : address == PANEL_PLL_FAMILY ? &panel_family : &panel_select);
@@ -916,7 +919,7 @@ static void check_monitor(void)
      * chooses a source again. The format in use changes nothing. */
     uint32_t own = frcx_own_format(&board.frcx);
     assert(own == SX7A_COLOR(hdmi5) + 1 && sx7_get(board.video, FRCX_NAMED, 4) == own << 8);
-    static const uint8_t formats[][3] = {{6, 0, 1}, {1, 2, 2}, {2, 3, 3}, {3, 4, 1}, {4, 1, 1}, {4, 0, 1}};
+    static const uint8_t formats[][3] = {{6, 0, 1}, {1, 3, 3}, {2, 2, 2}, {3, 4, 1}, {4, 1, 1}, {4, 0, 1}};
     for (unsigned i = 0; i < 6; i++) {
         ask(FRCX_DATA_FORMAT, formats[i], 1, reply);
         assert(!formats[i][1] || (sx7_get(board.video, FRCX_NAMED, 4) & 255) == formats[i][2]);
@@ -973,6 +976,10 @@ static void main_timing(void)
         panel_total = (cases[i].lines - 1) << 16 | (cases[i].columns - 1);
         panel_select = cases[i].selector << 3;
         assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, cases[i].answer, 13));
+        /* The color format on the lines comes from the same chip. */
+        panel_color = i & 1;
+        i2c_tick(&board, now);
+        assert(sx7_get(board.video, FRCX_NAMED, 4) == (i == 5 ? 0 : i & 1 ? 1 : 3) << 8);
     }
     board.frcx.bus = NULL;
 }

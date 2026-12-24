@@ -119,8 +119,8 @@
 #define FRCX_PANEL (FRCX_BACKLIGHT + 4u * BACKLIGHT_REPORT)
 #define FRCX_PICTURE (FRCX_PANEL + 4u)
 /* The color format that the guest has named for the shown source, 0 for
- * none, and in bits 15:8 the one that the source at HDMI 5 has. Both count
- * as frcx_encoding() does. */
+ * none, and in bits 15:8 the one that this source has: the one at HDMI 5, or
+ * the main chip on its lines. Both count as frcx_encoding() does. */
 #define FRCX_NAMED (FRCX_PICTURE + 4u * PICTURE_REPORT)
 
 typedef struct {
@@ -223,6 +223,11 @@ static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
 static unsigned frcx_own_format(const SX7Frcx *f)
 {
     return f->route == 6 && f->hdmi.stable ? SX7A_COLOR(f->hdmi.stable) + 1 : 0;
+}
+
+static uint32_t frcx_colors(const SX7Frcx *f)
+{
+    return f->named | (f->route == 5 && f->bus ? sx7a_panel_color(f->bus) : frcx_own_format(f)) << 8;
 }
 
 /* FrcGetHDMIStatus and the main receiver populate the same host structure.
@@ -637,7 +642,7 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
     }
     backlight_report(&f->backlight, page, FRCX_BACKLIGHT);
     picture_report(&f->settings, page, FRCX_PICTURE);
-    sx7_put(page, FRCX_NAMED, 4, f->named | frcx_own_format(f) << 8);
+    sx7_put(page, FRCX_NAMED, 4, frcx_colors(f));
     for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
         uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;
         sx7_put(page, record, 2, f->slots[i].command);

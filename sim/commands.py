@@ -57,7 +57,7 @@ AUDIO = ("off", *(f"{rate / 1000:g}khz-{bits}bit" for rate, bits in cables.PCM),
 SIGNAL = ("resolution", "refresh", "color", "aspect", "audio")
 CEC_DEVICES = ("none", "playback", "sound-bar")  # the order of sx7a_cec.KINDS
 HDCP = ("none", "1.4", "2.2")  # the order of sx7a_hdcp.KINDS
-FORMATS = ("hdmi", "hdr10", "dvi")  # the order of sx7a_format.KINDS
+FORMATS = ("hdmi", "hdr10", "dvi", "hlg")  # the order of sx7a_format.KINDS
 CEC_ACTIONS = {"play": sx7a_cec.PLAY, "standby": sx7a_cec.STANDBY}
 
 
@@ -213,8 +213,8 @@ COMMANDS = {command.name: command for command in (
              "hdcp": _choice(HDCP, "For a pattern on hdmi1 to hdmi4 of a TV with processors: the source sends no "
                                    "picture before the TV answers its request for copy protection. 2.2 only checks "
                                    "that the TV reads the first message. The default keeps the present one."),
-             "format": _choice(FORMATS, "For a pattern: hdr10 announces HDR10 with 10-bit color and works on hdmi1 "
-                                        "to hdmi4. dvi sends no information about the picture and no sound. The "
+             "format": _choice(FORMATS, "For a pattern: hdr10 and hlg announce HDR with 10-bit color and work on "
+                                        "hdmi1 to hdmi4. dvi sends no information about the picture and no sound. The "
                                         "default keeps the present one."),
              "cec_action": _choice(tuple(CEC_ACTIONS), "Press a button on the HDMI-CEC device that is already "
                                                        "there. play makes a playback device wake the TV and ask "

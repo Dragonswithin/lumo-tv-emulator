@@ -89,17 +89,20 @@ static void format_edge(SX7Media *s)
 {
     SX7Capture *c = &s->capture;
     unsigned depth = sx7a_deep(c->rx.stable, c->format) ? 0x50 : 0;
-    bool hdr = c->rx.stable && c->format == SX7A_FORMAT_HDR10 && sx7_get(s->registers, SX7A_RX_HDR_TYPE, 1) == format_hdr[0];
+    bool hdr = c->rx.stable && format_is_hdr(c->format) && sx7_get(s->registers, SX7A_RX_HDR_TYPE, 1) == format_hdr[0];
 
     if (sx7_get(s->registers, SX7A_RX_DEPTH, 1) != depth) {
         unsigned events = sx7_get(s->registers, SX7A_RX_CONTROL_EVENTS, 1);
         sx7_put(s->registers, SX7A_RX_DEPTH, 1, depth);
         sx7_put(s->registers, SX7A_RX_CONTROL_EVENTS, 1, events | SX7A_RX_CONTROL_NEW);
     }
-    if (hdr != (sx7_get(s->registers, SX7A_RX_HDR, 1) == format_hdr[0])) {
+    uint8_t type = hdr ? format_hdr[0] : 0, curve = hdr ? format_byte(c->format, 4) : 0;
+    if (sx7_get(s->registers, SX7A_RX_HDR, 1) != type || sx7_get(s->registers, SX7A_RX_HDR + 4, 1) != curve) {
         for (unsigned i = 0; i < sizeof(format_hdr); ++i) {
-            sx7_put(s->registers, SX7A_RX_HDR + i, 1, hdr ? format_hdr[i] : 0);
+            sx7_put(s->registers, SX7A_RX_HDR + i, 1, hdr ? format_byte(c->format, i) : 0);
         }
+        c->hdr_next = 0;
+        sx7_put(s->video, SX7A_FORMAT_READ, 4, 0);
     }
 }
 

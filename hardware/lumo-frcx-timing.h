@@ -101,10 +101,10 @@ static unsigned frcx_latency(unsigned rate)
 static inline unsigned frcx_encoding(unsigned value, bool hdmi5)
 {
     if (hdmi5) {
-        return value == 1 ? 2 : value == 2 ? 3 : value == 4 ? 4 : 1;
+        return value == 1 ? 3 : value == 2 ? 2 : value == 4 ? 4 : 1;
     }
-    return value == 1 || (value >= 8 && value <= 10) ? 2
-         : value == 2 || (value >= 11 && value <= 13) ? 3
+    return value == 1 || (value >= 8 && value <= 10) ? 3
+         : value == 2 || (value >= 11 && value <= 13) ? 2
          : value == 3 || (value >= 14 && value <= 16) ? 4 : 1;
 }
 

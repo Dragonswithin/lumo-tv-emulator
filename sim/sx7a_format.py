@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""How each HDMI test source sends its picture: plain HDMI, HDR10 or DVI, from the host's side.
+"""How each HDMI test source sends its picture: plain HDMI, HDR10, HLG or DVI, from the host's side.
 
 hardware/lumo-format.h plays the source. This module writes the selection to
 the sx7video file, says which signals a format has room for, and reads whether
 the TV's firmware has read the HDR InfoFrame. HDMI 5 leads to the panel
-converter, whose program does not know that InfoFrame, so HDR10 is offered at
-HDMI 1 to 4 only. The chart keeps its normal levels in every format.
+converter, whose program does not know that InfoFrame, so HDR10 and HLG are
+offered at HDMI 1 to 4 only. The chart keeps its normal levels in every format.
 """
 import os
 import struct
 
-HDMI, HDR10, DVI = range(3)
-KINDS = ("HDMI", "HDR10", "DVI")
+HDMI, HDR10, DVI, HLG = range(4)
+KINDS = ("HDMI", "HDR10", "DVI", "HLG")
+HDR = (HDR10, HLG)
 PLAIN = (HDMI,) * 5
 AT = 0x61c4  # SX7A_FORMAT in hardware/lumo-connectors.h: a byte for each socket
 READ_AT = 0x61cc  # SX7A_FORMAT_READ
@@ -20,7 +21,7 @@ LIMIT = 600_000_000  # Hz, SX7A_LINK_LIMIT
 
 def offered(port):
     """The formats of a socket, counted from 0."""
-    return (HDMI, DVI) if port == 4 else (HDMI, HDR10, DVI)
+    return (HDMI, DVI) if port == 4 else (HDMI, HDR10, HLG, DVI)
 
 
 def check(kinds):
@@ -36,11 +37,11 @@ def select(video, kinds):
 
 def clock(signal, kind):
     """The link clock of an sx7a_signals.Signal in this format."""
-    return signal.character_rate(10 if kind == HDR10 else 8)
+    return signal.character_rate(10 if kind in HDR else 8)
 
 
 def fits(signal, kind):
-    """DVI has only RGB. HDR10 needs a faster link except with 4:2:2."""
+    """DVI has only RGB. HDR needs a faster link except with 4:2:2."""
     return clock(signal, kind) <= LIMIT and (kind != DVI or signal.color == 0)
 
 

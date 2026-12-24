@@ -99,7 +99,7 @@ the physical TV does.
    secondary SPI programming remain unverified.
 7. **UHD and HDR.** 2160p HEVC files and 2160p60 HDMI pictures have the
    right geometry, and the stock software recognizes an
-   [HDR10 source](HARDWARE.md#signal-formats). Compare captured timings with the EDID bandwidth,
+   [HDR10 or HLG source](HARDWARE.md#signal-formats). Compare captured timings with the EDID bandwidth,
    chroma, bit depth and HDR declarations for each input. Stock panel
    output, HDR metadata processing and tone mapping still need evidence.
 8. **Other peripherals.** The stock software finds and controls the [virtual

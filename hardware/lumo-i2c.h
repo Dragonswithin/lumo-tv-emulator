@@ -112,6 +112,10 @@ static void i2c_tick(SX7 *s, int64_t now)
         gpio_pulse(s, FRCX_PIN);
     }
     sx7a_video_tick(&s->frcx, s->video, s->registers);
+    /* The main chip changes its color format without a command. */
+    if (sx7_get(s->video, FRCX_NAMED, 4) != frcx_colors(&s->frcx)) {
+        sx7_put(s->video, FRCX_NAMED, 4, frcx_colors(&s->frcx));
+    }
 #endif
     for (unsigned i = 0; i < I2C_PORTS; i++) {
         if (s->i2c_due[i] && now >= s->i2c_due[i]) {

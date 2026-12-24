@@ -58,4 +58,16 @@ static inline SX7PanelSignal sx7a_panel_signal(uint8_t *registers)
     return signal;
 }
 
+/* The color format on those lines, counted as in frcx_encoding(): 3 for
+ * 4:4:4, 1 for RGB, or 0 without a picture. The display firmware sets this
+ * register from its mode tables. Its meaning is inferred from the stock
+ * software: it names the matching format to the converter after each change,
+ * and covers the picture until then. */
+#define PANEL_COLOR 0x195603c4u
+
+static inline unsigned sx7a_panel_color(uint8_t *registers)
+{
+    return !sx7a_panel_signal(registers).width ? 0 : sx7_get(registers, PANEL_COLOR, 4) & 1 ? 1 : 3;
+}
+
 #endif

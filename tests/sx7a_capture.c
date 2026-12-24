@@ -701,6 +701,21 @@ static void check_format(void)
     assert(!sum && !memcmp(packet, format_hdr, sizeof(packet)));
     assert(sx7_get(video, SX7A_FORMAT_READ, 4) == c->measured);
 
+    /* HLG on the same clock keeps the lock. The new InfoFrame waits to be read. */
+    assert(format_select(c, SX7A_FORMAT_HLG, hd) == hd && c->rx.stable == hd);
+    format_edge(&m);
+    sum = 0;
+    for (unsigned i = 0; i < sizeof(packet); ++i) {
+        sum += sx7_get(cells, SX7A_RX_HDR + i, 1);
+    }
+    assert(!sum && sx7_get(cells, SX7A_RX_HDR + 4, 1) == 3 && !sx7_get(video, SX7A_FORMAT_READ, 4));
+    /* Plain 4:4:4 has another clock than HDR, plain 4:2:2 has the same. */
+    format_select(c, SX7A_FORMAT_HDMI, hd);
+    assert(!c->rx.stable);
+    c->rx.stable = hd | 1u << 9;
+    format_select(c, SX7A_FORMAT_HDR10, hd | 1u << 9);
+    assert(c->rx.stable && c->avi[5] >> 6 == 3);
+
     format_select(c, SX7A_FORMAT_DVI, hd);
     c->rx.stable = hd;
     c->detect_pending = true;

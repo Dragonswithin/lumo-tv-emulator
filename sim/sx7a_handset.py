@@ -55,8 +55,8 @@ def source(data):
         signal = sx7a_signals.SOURCES[port - 1].get(devices[port - 1])
         if signal:
             # Describe the offered signal, never infer HDR from the EDID or socket.
-            hdr = cables.get("formats", sx7a_format.PLAIN)[port - 1] == sx7a_format.HDR10
-            return f"hdmi{port}", (f"{signal.mode.resolution} · {signal.rate} · {'HDR10' if hdr else 'SDR'}"
+            form = cables.get("formats", sx7a_format.PLAIN)[port - 1]
+            return f"hdmi{port}", (f"{signal.mode.resolution} · {signal.rate} · {sx7a_format.KINDS[form] if form in sx7a_format.HDR else 'SDR'}"
                                    f" · {sx7a_signals.COLORS[signal.color]}")
     status = data.get("status", "")
     hdmi = re.fullmatch(r"(No Signal - )?HDMI-([1-5])", status)

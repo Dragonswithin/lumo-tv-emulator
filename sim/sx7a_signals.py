@@ -179,8 +179,8 @@ class Signal:
 
     def link_report(self, caps, kind=sx7a_format.HDMI):
         """Independent source, link budget and static sink declarations."""
-        depth = 10 if kind == sx7a_format.HDR10 else 8
-        name = ("8-bit SDR", "10-bit HDR10", "8-bit DVI")[kind]
+        depth = 10 if kind in sx7a_format.HDR else 8
+        name = ("8-bit SDR", "10-bit HDR10", "8-bit DVI", "10-bit HLG")[kind]
         lines = [f"{COLORS[self.color]} · {name}",
                  f"TMDS {float(self.character_rate(depth) / 1_000_000):.3f} MHz · {self.offer(caps, depth=depth)}"]
         if caps:

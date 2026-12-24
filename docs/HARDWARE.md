@@ -43,7 +43,7 @@ A few calls take long on the TV as well: choosing the main source up to
 **Signal locked** means the receiver sees a stable source. The chart is a
 second observation, taken only once that signal has been sampled and routed.
 The chart has SDR levels, also when its source
-[announces HDR10](#signal-formats). It can show color sampling and geometry without
+[announces HDR](#signal-formats). It can show color sampling and geometry without
 claiming HDR, HDCP, panel calibration or full-rate OS rendering.
 
 **IR ready** describes the local transmitter. The bench handles discrete HDMI
@@ -938,8 +938,14 @@ processor's picture, and with RGB for HDMI 5 at a cold start there. On a TV,
 4:2:0 from a PC at HDMI 5 turned purple after a program named RGB: dark gray
 became about (165, 0, 185) and white stayed white. The viewer and every
 capture repeat that for YCbCr used as RGB, with a strength taken from one
-photo. White loses some green here. Other wrong pairs were not seen on a TV
-and appear only as **Color format** in Panel output, for example "YCbCr
+photo. White loses some green here.
+
+The main chip sends RGB, or 4:4:4 in Computer mode with an RGB or 4:4:4
+source. The model reads that from register `0x195603c4`, whose meaning is
+inferred: in a stock guest the software named the matching format after every
+change, and kept the picture covered until then. If a program names RGB for
+4:4:4 there, the viewer shows the same purple. No TV was seen with that pair.
+Other wrong pairs were not seen either and appear only as **Color format** in Panel output, for example "YCbCr
 4:2:0 · used as YCbCr 4:2:2".
 
 ### HDMI 5 cable events
@@ -1676,7 +1682,7 @@ measured property of the chip.
 
 ### Signal formats
 
-A test source sends plain HDMI, HDR10 or DVI. Choose the format under
+A test source sends plain HDMI, HDR10, HLG or DVI. Choose the format under
 **Ports**, or with `format` in `emulator_connect`. The
 [model](../hardware/lumo-format.h) changes what the source says about its
 picture, not the picture: the chart keeps its SDR levels.
@@ -1685,13 +1691,18 @@ picture, not the picture: the chart keeps its SDR levels.
 | --- | --- |
 | HDMI | 8-bit color with an AVI InfoFrame |
 | HDR10 | 10-bit color, BT.2020 in the AVI InfoFrame, and an HDR InfoFrame with the PQ curve. HDMI 1 to 4 |
+| HLG | The same with the HLG curve in the HDR InfoFrame. HDMI 1 to 4 |
 | DVI | No InfoFrame and no sound |
 
 10-bit color needs a link that is a quarter faster, except in 4:2:2. That is
-too fast for 2160p60 in RGB or 4:4:4, so those are not offered with HDR10.
+too fast for 2160p60 in RGB or 4:4:4, so those are not offered with HDR10 or HLG.
+If the link clock stays the same, only the InfoFrames change and the signal
+goes on, as when a player starts an HDR film. That is so between HDR10 and
+HLG, and in 4:2:2 also from and to plain HDMI. Every other change interrupts
+the signal. How a TV takes a change without a break was not measured.
 **Board → HDMI capture** shows whether the display firmware has read the HDR
 InfoFrame. The stock software then reports HDR to the panel converter, which
-**Panel output** lists under **Backlight**. HDMI 5 has no HDR10 source because
+**Panel output** lists under **Backlight**. HDMI 5 has no HDR source because
 the converter's program has no code for that InfoFrame.
 
 The converter answers `0x0506` for the source that `0x050e` chose. With the

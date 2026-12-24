@@ -70,7 +70,7 @@ NEUTRAL = Settings(0, 0, 0, (0,) * 3, (0,) * 3, (0,) * 3, 0, ((0,) * 3,) * len(A
 class ColorFormat(NamedTuple):
     """0 for none, else 1 more than the index in COLORS of sim/sx7a_signals.py."""
     named: int  # by the guest for the shown source
-    own: int  # of the source at HDMI 5 while the converter shows it
+    own: int  # of the shown source: the one at HDMI 5, or the main chip on its lines
 
     @property
     def misread(self):
