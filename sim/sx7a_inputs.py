@@ -5,8 +5,8 @@
 level of one running board, and shows what sim/board_monitor.py makes of its
 readings. sim/desktop.py owns the panel and calls `update_state` with a
 fresh `Machine.observe()`, so nothing here reads the board on its own. For
-the optical socket it shows the line of sim/optical.py and holds the button
-that records, which the window stops with the board like the stereo test.
+the optical socket and a sound bar on the HDMI return channel it shows the
+line of sim/optical.py and holds the button that records, which the window stops with the board like the stereo test.
 `connect_port`, `connect_usb` and `readings` also serve an assistant's
 commands (sim/command_changes.py and sim/command_reads.py), and so does
 `ask_cec`.
@@ -114,7 +114,7 @@ class Inputs(QFrame):
         self.info.setWordWrap(True)
         box.addWidget(self.info)
         self.recorder = button("", "loud")
-        self.recording = optical.Recording(self.recorder, self.record, self.recording_file)
+        self.recording = optical.Recording(self.recorder, self.record, self.recording_file, self.port.currentIndex)
         box.addWidget(self.recorder)
         self.usb_controls = []
         if not board.driver:
@@ -271,12 +271,15 @@ class Inputs(QFrame):
             self.info.setText("Choose a test pattern or a 5 V plug to connect this port.")
 
     def receiving(self):
-        """Whether the shown port is the optical socket with a receiver. The bench has no sound processors."""
+        """Whether the device at the shown port gets the TV's sound. The bench has no sound processors."""
         i = self.port.currentIndex()
-        return i == cables.OPTICAL and not self.board.driver and bool(self.board.cables.devices[i])
+        if self.board.driver or not self.board.cables.devices[i]:
+            return False
+        return i == cables.OPTICAL or bool(self.observations and optical.outlet(i, self.observations))
 
     def recording_file(self):
-        return QFileDialog.getSaveFileName(self, "Record the optical output", "optical-out.wav",
+        name = "optical-out.wav" if self.port.currentIndex() == cables.OPTICAL else "return-channel.wav"
+        return QFileDialog.getSaveFileName(self, "Record the TV's sound", name,
                                            "WAV sound (*.wav)", options=QFileDialog.DontResolveSymlinks)[0]
 
     def change_plug(self):
@@ -357,9 +360,11 @@ class Inputs(QFrame):
             samples = raw["samples"]
             note = f'{raw["level"]} / 4095   ·   {samples} sample' + ("" if samples == 1 else "s")
         self.readout.setText(note)
-        self.observations = data
+        heard, self.observations = self.receiving(), data
         self.recording.poll(self.board, data)
-        if self.receiving():
+        if self.receiving() != heard:  # The TV opened or closed the return channel.
+            self.refresh()
+        elif heard:
             self.info.setText(optical.summary(data["optical"]))
         self.show_probes()
         if changes := self.changes.sample(self.board, data):

@@ -666,7 +666,7 @@ def _limits(data):
     if bench:
         lines.extend(["No analog or optical stream", "No stock speaker output"])
     else:
-        lines.extend(["No analog stream", "No SRS effects",
+        lines.extend(["No analog stream", "SRS effects are approximated",
                       "", "Outside boot verification", "Transport demultiplexing",
                       "Converter flash programming", "DRM and secure-world behavior",
                       "Recovery on a physical TV"])

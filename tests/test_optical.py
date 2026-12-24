@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from sim import optical, sound, sx7a_cables as cables
+from sim import optical, sound, sx7a_cables as cables, sx7a_cec as cec
 
 HEADER = (Path(__file__).resolve().parents[1] / "hardware/lumo-spdif.h").read_text()
 WORDS = re.findall(r"^    SPD_([A-Z_]+),", HEADER, re.M)
@@ -248,12 +248,24 @@ class Buttons(unittest.TestCase):
         self.core.play(10, 192000)
         self.poll()
         self.assertEqual(self.messages[3:], ["Optical output · 0.0 s recorded in optical.wav",
-                                             "Recording ended. The optical output changed to 192 kHz."])
+                                             "Recording ended. The sound changed to 192 kHz."])
         self.path = self.path.parent / "missing" / "optical.wav"
         self.record(10)
         self.poll()
         self.assertFalse(self.button.checked)
         self.assertEqual(self.messages[6:], ["Could not write the recording. No such file or directory"])
+
+    def test_the_return_channel_feeds_a_sound_bar_at_hdmi_1(self):
+        devices = [1] * len(cables.SOCKETS)
+
+        def outlet(socket, kind=cec.SOUND_BAR, gate=optical.RETURN):
+            wire = SimpleNamespace(devices=[SimpleNamespace(kind=kind)] * 5)
+            report = self.core.report(**{**AC3, "STATE": 0x16 | gate})
+            return optical.outlet(socket, dict(sockets=dict(cables=dict(devices=devices, cec=wire)), optical=report))
+
+        self.assertEqual(outlet(0), "HDMI return channel")
+        self.assertEqual([outlet(1), outlet(0, cec.PLAYER), outlet(0, gate=0)], [""] * 3)
+        self.assertEqual(outlet(cables.OPTICAL, gate=0), "Optical output")
 
     def test_nothing_happens_without_a_file(self):
         def cancelled():

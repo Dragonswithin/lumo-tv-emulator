@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SX7 register storage shared only between the three isolated CPU models.
- * LUMO_SX7B_BOARD builds answer the read-only SoC model word here for both
- * CPUs (lumo-model.h). lumo-locks.h owns the locks between processors. */
+ * The read-only SoC model word is answered here for all of them
+ * (lumo-model.h). lumo-locks.h owns the locks between processors. */
 #ifndef LUMO_SX7_BUS_H
 #define LUMO_SX7_BUS_H
 
@@ -11,9 +11,7 @@
 #include "qemu/error-report.h"
 #include "system/hostmem.h"
 #include "hw/misc/lumo-locks.h"
-#ifdef LUMO_SX7B_BOARD
 #include "hw/misc/lumo-model.h"
-#endif
 
 #define SX7_IO_BYTES (256 * MiB)
 
@@ -55,11 +53,9 @@ static inline uint8_t *sx7_registers(void)
  * QEMU breaks unaligned accesses into naturally aligned power-of-two pieces. */
 static inline uint32_t sx7_get(uint8_t *bus, uint32_t reg, unsigned size)
 {
-#ifdef LUMO_SX7B_BOARD
-    if (sx7b_model_register(reg)) {
-        return sx7b_model_read(reg, size);
+    if (sx7_model_register(reg)) {
+        return sx7_model_read(reg, size);
     }
-#endif
     uint32_t offset = reg & (SX7_IO_BYTES - 1);
     uint8_t *p = bus + offset;
     if (size == 4 && sx7_lock_cell(offset)) {
@@ -79,11 +75,9 @@ static inline uint32_t sx7_get(uint8_t *bus, uint32_t reg, unsigned size)
 
 static inline void sx7_put(uint8_t *bus, uint32_t reg, unsigned size, uint32_t value)
 {
-#ifdef LUMO_SX7B_BOARD
-    if (sx7b_model_register(reg)) {
+    if (sx7_model_register(reg)) {
         return;
     }
-#endif
     uint32_t offset = reg & (SX7_IO_BYTES - 1);
     uint8_t *p = bus + offset;
     if (size == 4 && sx7_lock_cell(offset)) {

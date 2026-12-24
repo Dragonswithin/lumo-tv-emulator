@@ -12,6 +12,10 @@
  * flags, and two for multiple samples. Their names follow Mesa Lima's
  * lima_job.c. The flags follow the settings the stock driver makes.
  *
+ * The driver has two uses for averaging (WB_HALF): a mipmap level, and an
+ * EGL surface with 16 samples. That one is drawn twice as wide and high in
+ * a pass with four samples, so each pixel is the mean of 16.
+ *
  * The last two are a bit for each sample and the distance in bytes between
  * their images. Mesa sets four bits for an image that keeps its samples, and
  * none for a plain one, which then gets their mean. Any other set is
@@ -279,10 +283,10 @@ static inline uint32_t sx7_average(const uint32_t *a, const uint32_t *b)
     return (rb >> 2 & mask) | (ag >> 2 & mask) << 8;
 }
 
-/* The driver draws a mipmap level at full size and stores the next one.
- * A tile becomes 8x8 pixels of a tiled image that is half as large. */
+/* A tile becomes 8x8 pixels of an image that is half as wide and high. The
+ * pitch is in the unit's own words, blocks if tiled and else eight bytes. */
 static bool sx7_half_tile(SX7Memory *mem, const SX7Pass *pass, unsigned tile,
-                          uint32_t offset, unsigned columns, bool swap, uint32_t color)
+                          uint32_t offset, unsigned pitch, bool tiled, bool swap, uint32_t color)
 {
     unsigned left = tile % pass->columns * 8, top = tile / pass->columns * 8;
     for (unsigned y = top; y < top + 8 && y < pass->height / 2; ++y) {
@@ -293,7 +297,8 @@ static bool sx7_half_tile(SX7Memory *mem, const SX7Pass *pass, unsigned tile,
                 p = sx7_average(src, src + pass->width);
                 p = swap ? sx7_swap_rb(p) : p;
             }
-            uint32_t at = offset + 4 * ((y / 16 * columns + x / 16) * 256 + sx7_texel(x, y));
+            uint32_t at = offset + (tiled ? 4 * ((y / 16 * pitch + x / 16) * 256 + sx7_texel(x, y))
+                                          : 8 * pitch * y + 4 * x);
             if (!mem->store(mem->opaque, pass->mapping[at >> 12] + (at & 4095), p, 1)) {
                 return false;
             }
@@ -312,7 +317,7 @@ static bool map_color(SX7Memory *mem, SX7Pass *pass, const uint32_t *pp, const u
     uint32_t first = wb[1] & 4095, width = pass->width, height = pass->height;
 #ifdef LUMO_SX7A_488
     if (wb[3]) {
-        if (wb[3] != WB_HALF || wb[4] != 2 || ((width | height) & 1)) {
+        if (wb[3] != WB_HALF || ((width | height) & 1)) {
             return false;
         }
         width /= 2;
@@ -330,7 +335,7 @@ static bool map_color(SX7Memory *mem, SX7Pass *pass, const uint32_t *pp, const u
     }
     uint32_t pitch = wb[5] * 8;
     pass->target[0] = NULL;
-    bool direct = pass->pixels && !tiled && mem->target && !((first | pitch) & 63);
+    bool direct = pass->pixels && !tiled && !wb[3] && mem->target && !((first | pitch) & 63);
     *size = tiled ? columns * rows * 1024 : pitch * (height - 1) + 4 * width;
 #else
 #ifdef LUMO_SX7B_DRAW
@@ -417,7 +422,7 @@ static bool store_tile(SX7Memory *mem, const SX7Pass *pass, const uint32_t *pp, 
     if (wb[0] && (!(wb[6] & WB_SKIP_UNTOUCHED) || (pass->pixels && pass->touched[i]))) {
         uint32_t first = wb[1] & 4095;
         bool swap = wb[6] & WB_SWAP;
-        if (!(wb[3] ? sx7_half_tile(mem, pass, i, first, wb[5], swap, color)
+        if (!(wb[3] ? sx7_half_tile(mem, pass, i, first, wb[5], wb[4] == 2, swap, color)
                     : sx7_color_tile(mem, pass, i, first, wb[5] * 8, wb[4] == 2, swap, color))) {
             return false;
         }

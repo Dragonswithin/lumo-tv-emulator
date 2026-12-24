@@ -15,9 +15,9 @@
  * kill does in other shader instruction sets.
  *
  * A program is refused if it has a field without a known meaning. That
- * includes function calls, whose encoding neither source describes, and a
- * cube coordinate that is kept in a register. The caller owns the bundles.
- * Nothing here blocks or allocates. */
+ * includes function calls, whose encoding neither source describes and which
+ * the stock compiler never makes, and a cube coordinate that is kept in a
+ * register. The caller owns the bundles. Nothing here blocks or allocates. */
 #ifndef LUMO_PIXEL_DECODE_H
 #define LUMO_PIXEL_DECODE_H
 

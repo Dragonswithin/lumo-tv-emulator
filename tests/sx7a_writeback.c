@@ -242,16 +242,20 @@ static void linear_pages(void)
     }
 }
 
-/* The driver stores a mipmap level by averaging the level above it. */
+/* The driver averages 2x2 pixels for a mipmap level, and for the image of a
+ * surface with 16 samples. The first is tiled, a window is linear. */
 static void half_size(void)
 {
-    enum { W = 38, H = 34, OUT = 0x4400, FILL = 0x31 };
+    enum { W = 38, H = 34, OUT = 0x4400, PITCH = 80, FILL = 0x31 };
     uint32_t pp[256] = {[0] = TEX, [64] = 2, [65] = OUT, [66] = 3, [67] = 0x1100, [68] = 2, [69] = 2};
     for (unsigned i = 0; i < W * H; ++i) {
         pixels[i] = i * 2654435761u;
     }
-    for (unsigned swap = 0; swap < 2; ++swap) {
+    for (unsigned i = 0; i < 4; ++i) {
+        bool swap = i & 1, linear = i & 2;
         begin(W, H, FILL);
+        pp[68] = linear ? 0 : 2;
+        pp[69] = linear ? PITCH / 8 : 2;
         pp[70] = 4 * swap;
         uint32_t expected[2048];
         memset(expected, FILL, sizeof(expected));
@@ -265,17 +269,19 @@ static void half_size(void)
                     }
                     p |= sum / 4 << lane;
                 }
-                unsigned at = (OUT + 4 * ((y / 16 * 2 + x / 16) * 256 + sx7_texel(x, y))) ^ 4096;
+                unsigned at = (OUT + (linear ? PITCH * y + 4 * x
+                                             : 4 * ((y / 16 * 2 + x / 16) * 256 + sx7_texel(x, y)))) ^ 4096;
                 expected[(at - 0x4000) / 4] = swap ? sx7_swap_rb(p) : p;
             }
         }
-        /* The pitch belongs to the small image. Other factors, a linear
-         * output and an odd size are not known to occur. */
-        const unsigned bad[][3] = {{69, 3, 2}, {67, 0x100, 0x1100}, {67, 0x2200, 0x1100}, {68, 0, 2}};
-        for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
-            pp[bad[i][0]] = bad[i][1];
+        /* The pitch belongs to the small image. Other factors and an odd
+         * size are not known to occur. */
+        const unsigned bad[][3] = {{69, linear ? 9 : 3, pp[69]}, {67, 0x100, 0x1100}, {67, 0x2200, 0x1100},
+                                   {68, 1, pp[68]}};
+        for (unsigned k = 0; k < sizeof(bad) / sizeof(*bad); ++k) {
+            pp[bad[k][0]] = bad[k][1];
             assert(!clear_tiles(&mem, &pass, ROOT, pp));
-            pp[bad[i][0]] = bad[i][2];
+            pp[bad[k][0]] = bad[k][2];
         }
         pass.width = W - 1;
         assert(!clear_tiles(&mem, &pass, ROOT, pp));
@@ -288,6 +294,7 @@ static void half_size(void)
     begin(32, 32, FILL);
     pass.pixels = NULL;
     pp[6] = pp[7] = pp[8] = pp[9] = 0x80402010;
+    pp[68] = 2;
     pp[69] = 1;
     assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
     for (unsigned i = 0; i < 2048; ++i) {

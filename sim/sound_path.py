@@ -8,10 +8,13 @@ back to their source and lists the stages in the order of the sound, with
 their settings.
 
 Volume, trims, delay lines and the tone control (hardware/lumo-tone.h) are
-applied to the sound that the computer gets. The parametric equalizers are
-shown only: they correct the TV's own speakers, which the computer lacks, and
-the unit of their quality is not known. SRS stages are programs that the
-firmware loads, so they appear as an unnamed source and end the list.
+applied to the sound that the computer gets. So are leveling and the surround
+effects, as an approximation (hardware/lumo-srs.h). The parametric equalizers
+are shown only: they correct the TV's own speakers, which the computer lacks,
+and the unit of their quality is not known.
+
+A mixer adds up to three sources. The list follows the one that leads to the
+AV core's output 1, where a program's sound comes from, or else the first.
 
 The firmware can also process the sound itself with DTS settings, before the
 samples reach these stages. A stock guest did not (docs/HARDWARE.md).
@@ -29,6 +32,8 @@ CLOCK = 48768  # samples of a delay line in one second
 SPEAKERS, OPTICAL, MODE = 0x20, 0x0d, 0x34
 BANDS = "100 Hz", "300 Hz", "1 kHz", "3 kHz", "10 kHz"  # as the TV's equalizer page names them
 TONE, FIRST_EQ, SECOND_EQ = "Tone control", "Parametric EQ 1", "Parametric EQ 2"
+LEVELING, EFFECTS = "Volume leveling", "Surround effects"
+PROGRAM = "AV core output 1"
 
 
 class Stage(NamedTuple):
@@ -39,6 +44,7 @@ class Stage(NamedTuple):
     shift: int = 8
     trim: int = 0  # its gain register
     line: int | None = None
+    pairs: int = 1  # sources that it adds, in every second register
 
 
 STAGES = (
@@ -47,10 +53,11 @@ STAGES = (
     Stage(0x62, 2, "Speaker trim", 0x8052, 0, 0x52), Stage(0x69, 2, "Optical volume", 0x8059, 0, 0x59),
     Stage(0x72, 2, TONE, 0x8062, 0), Stage(0x98, 2, FIRST_EQ, 0x90), Stage(0x9a, 2, SECOND_EQ, 0x96),
     Stage(0x80, 6, "Surround decoder", 0x77), Stage(0x86, 6, "Surround", 0x7c), Stage(0x5a, 6, "Voice", 0x168),
+    Stage(0xac, 2, LEVELING, 0x10f), Stage(0xa6, 6, EFFECTS, 0x10c),
+    Stage(0x7a, 2, "Mixer 1", 0x8071, 0, pairs=3), Stage(0x7c, 2, "Mixer 2", 0x8100, 0, pairs=3),
 )
-SOURCES = ((0x3a, 8, "AV core output 1"), (0x42, 8, "AV core output 2"), (0x4a, 2, "AV core output 3"),
-           (0x16, 8, "HDMI 1 to 4"), (0x36, 2, "S/PDIF receiver 1"), (0x38, 2, "HDMI 5"),
-           (0x7a, 2, "Mixer 1"), (0x7c, 2, "Mixer 2"))
+SOURCES = ((0x3a, 8, PROGRAM), (0x42, 8, "AV core output 2"), (0x4a, 2, "AV core output 3"),
+           (0x16, 8, "HDMI 1 to 4"), (0x36, 2, "S/PDIF receiver 1"), (0x38, 2, "HDMI 5"))
 # Enable or overall gain, then the five bands of the left channel and the registers of their quality.
 EQUALIZERS = {FIRST_EQ: (0x8090, range(0x91, 0x96), range(0x8091, 0x8096)),
               SECOND_EQ: (0x8096, range(0x97, 0x9c), range(0x8097, 0x809c))}
@@ -78,17 +85,21 @@ def read(video):
 
 def path(registers, route):
     """The name of what feeds this output and its stages, first to last."""
-    found, source = [], registers.get(route, 0) >> 8
-    while source:
-        stage = next((s for s in STAGES if s.first <= source < s.first + s.outputs), None)
-        if stage is None:
-            name = next((name for first, size, name in SOURCES if first <= source < first + size), None)
-            return name or f"Source {source:#04x}", found[::-1]
-        if stage in found:
-            return "Loop", found[::-1]
-        found.append(stage)
-        source = registers.get(stage.register, 0) >> stage.shift & 0xff
-    return "Nothing connected", found[::-1]
+    return _origin(registers, registers.get(route, 0) >> 8, ())
+
+
+def _origin(registers, source, later):
+    if not source:
+        return "Nothing connected", list(later)
+    stage = next((s for s in STAGES if s.first <= source < s.first + s.outputs), None)
+    if stage is None:
+        name = next((name for first, size, name in SOURCES if first <= source < first + size), None)
+        return name or f"Source {source:#04x}", list(later)
+    if stage in later:
+        return "Loop", list(later)
+    sources = [registers.get(stage.register + 2 * k, 0) >> stage.shift & 0xff for k in range(stage.pairs)]
+    ways = [_origin(registers, s, (stage, *later)) for s in sources if s] or [("Nothing connected", [stage, *later])]
+    return next((way for way in ways if way[0] == PROGRAM), ways[0])
 
 
 def _signed(byte):
@@ -108,6 +119,10 @@ def _setting(state, stage):
         return f"{state.lengths[stage.line] * 1000 / CLOCK:.1f} ms" if running(state, stage.line) else "Stopped"
     if stage.trim:
         return " / ".join(f"{_gain(state.registers.get(stage.trim + k, 0)):g}" for k in range(2)) + " dB"
+    if stage.name == LEVELING:
+        return "On, approximated" if state.registers.get(0xe107, 0) & 1 else "Off"
+    if stage.name == EFFECTS:
+        return "Off" if state.registers.get(0xe205, 0) & 0x8000 else "On, approximated"
     if stage.name in EQUALIZERS:
         _, bands, _ = EQUALIZERS[stage.name]
         words = [state.registers.get(r, 0) for r in bands]

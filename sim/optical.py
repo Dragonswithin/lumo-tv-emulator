@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""What a receiver on the TV's optical socket gets, in words and as a recording.
+"""What a receiver on the TV's optical socket or HDMI return channel gets, in words and as a recording.
 
 The AV core's model publishes the frames that leave the socket and the state
 of its two transmitters (hardware/lumo-spdif.h). read() takes one Report.
 signal(), summary() and lines() word it for the event list, the Ports page
 and the board monitor. Whether a receiver is connected is the caller's to
-know, because the TV sends either way.
+know, because the TV sends either way. The audio return channel carries the
+same signal to a sound bar at HDMI 1. outlet() names the way by which the
+device at a socket gets it.
 
 Recorder writes the frames to a WAV file: PCM at the TV's optical volume, or
 the bursts of compressed sound unchanged. FFmpeg can decode such a file, so
@@ -24,13 +26,14 @@ import struct
 from typing import NamedTuple
 import wave
 
-from . import sx7a_cables as cables
+from . import sx7a_cables as cables, sx7a_cec as cec
 from .sound import Samples, Switch
 
 PAGE, RING = 0xf000, 0x10000
 LAYOUT = struct.Struct("<2I2hI4H4I2HI2HI2HI")
 DELAY = LAYOUT.size - 4  # offset of the last word
-TRANSMITTER, PRESENT, MUTED = 0xf, 0x10, 0x20
+TRANSMITTER, PRESENT, MUTED, RETURN = 0xf, 0x10, 0x20, 0x40
+RETURN_SOCKET = 0  # HDMI 1
 PCM, BITSTREAM, HDMI = 3, 6, (4, 7, 11)
 
 RATES = tuple(int(base * factor) for base in (32000, 44100, 48000) for factor in (.5, 1, 2, 4))
@@ -72,6 +75,18 @@ def read(video):
     """The latest report, or None while the AV core is not running."""
     report = Report(*LAYOUT.unpack(os.pread(video, LAYOUT.size, PAGE)))
     return report if report.state & PRESENT else None
+
+
+def outlet(socket, data):
+    """How the device at this socket gets the signal, or "" if it does not."""
+    ports = data["sockets"]["cables"]
+    if not ports["devices"][socket]:
+        return ""
+    if socket == cables.OPTICAL:
+        return "Optical output"
+    report, wire = data.get("optical"), ports.get("cec")
+    hears = socket == RETURN_SOCKET and report and report.state & RETURN and wire
+    return "HDMI return channel" if hears and wire.devices[socket].kind == cec.SOUND_BAR else ""
 
 
 def nominal(rate):
@@ -198,7 +213,8 @@ def lines(report, connected):
             f"Source route  {report.route:#06x}",
             f"Control       {report.control:#06x}",
             f"PCM volume    {report.left_gain / 4:g} / {report.right_gain / 4:g} dB",
-            f"Mute pin      {'On' if report.state & MUTED else 'Off'}"]
+            f"Mute pin      {'On' if report.state & MUTED else 'Off'}",
+            f"HDMI return   {'Open' if report.state & RETURN else 'Closed'}"]
 
 
 class Recorder:
@@ -211,7 +227,8 @@ class Recorder:
 
     MOST_BYTES = 2**32 - 2**16  # A WAV file counts its bytes in 32 bits.
 
-    def __init__(self, video, path):
+    def __init__(self, video, path, source="Optical output"):
+        self.source = source
         self.samples = Samples(video, PAGE, RING, Samples.FRAMES * 3 // 4, DELAY)
         self.name, self.rate, self.frames = Path(path).name, 0, 0
         self.file = wave.open(str(path), "wb")
@@ -229,7 +246,7 @@ class Recorder:
             self.rate = rate
             self.file.setframerate(rate)
         if rate != self.rate:
-            raise RuntimeError(f"Recording ended. The optical output changed to {_khz(rate)}.")
+            raise RuntimeError(f"Recording ended. The sound changed to {_khz(rate)}.")
         if frames * Samples.WIDTH > self.MOST_BYTES:
             raise RuntimeError("Recording ended. A WAV file cannot be larger.")
         self.file.writeframes(data)
@@ -240,22 +257,23 @@ class Recorder:
         self.file.close()
         length = f"{self.frames / self.rate:.1f} s" if self.rate else "nothing"
         lost = f" · {self.samples.lost:,} frames lost" if self.samples.lost else ""
-        return f"Optical output · {length} recorded in {self.name}{lost}"
+        return f"{self.source} · {length} recorded in {self.name}{lost}"
 
 
 class Recording(Switch):
-    """The button that records while a receiver is connected.
+    """The button that records while the device at a socket gets the signal.
 
-    choose() asks for the file and may run its own event loop, in which the
+    socket() is asked once, when a recording starts. choose() asks for the file and may run its own event loop, in which the
     window goes on polling. Nothing is recorded before it returns a path.
     """
 
     TIP = "Save what the receiver gets as a WAV file. Compressed sound stays as it is."
     TEXTS = "Record…", "Stop recording"
 
-    def __init__(self, button, report, choose):
+    def __init__(self, button, report, choose, socket=lambda: cables.OPTICAL):
         super().__init__(button, report)
-        self.choose, self.path = choose, None
+        self.choose, self.path, self.socket = choose, None, socket
+        self.origin, self.source = cables.OPTICAL, "Optical output"
         button.setText(self.TEXTS[False])
         button.toggled.connect(self.toggled)
 
@@ -263,15 +281,18 @@ class Recording(Switch):
         self.action.setText(self.TEXTS[on])
         self.path = None
         if on:
+            self.origin = self.socket()
             path = self.choose()
             if path and self.action.isChecked():
                 self.path = path
-                self.report(f"Optical output · recording to {Path(path).name}")
+                self.report(f"{self.source} · recording to {Path(path).name}")
             else:
                 self.action.setChecked(False)
 
     def poll(self, board, data):
-        if not data["sockets"]["cables"]["devices"][cables.OPTICAL]:
+        source = outlet(self.origin if self.action.isChecked() else self.socket(), data)
+        self.source = source or self.source
+        if not source:
             self.action.setChecked(False)
         super().poll(board, data)
 
@@ -279,7 +300,7 @@ class Recording(Switch):
         if not self.path:
             return
         try:
-            self.player = self.player or Recorder(board.video, self.path)
+            self.player = self.player or Recorder(board.video, self.path, self.source)
             self.player.poll(data["optical"])
         except OSError as exc:
             raise RuntimeError(f"Could not write the recording. {exc.strerror}") from exc

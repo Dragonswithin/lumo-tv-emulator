@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* What the M60-D1 sends from its optical S/PDIF socket, for the host only.
+/* What the M60-D1 sends from its optical S/PDIF socket and through the audio
+ * return channel of HDMI 1, for the host only.
  *
  * The audio processor connects one of several transmitters to the socket.
  * The stock software uses two of them for sound that the models produce:
@@ -22,10 +23,15 @@
  * this page. The cable is known to sim/sx7a_cables.py alone, because the TV
  * sends with or without a receiver. The guest sees none of the page.
  *
+ * The return channel carries the same signal. The display processor opens it
+ * with SPD_GATE, and spd_report adds that as SPD_RETURN to the state.
+ *
  * Register numbers and their use come from the stock AV firmware and the
  * TV's platform library, the preambles from IEC 61937-1. What the numbers 3
  * and 6 stand for is inferred from the names of the stock sound paths that
- * set them. Assumptions: the socket is dark while the mute register holds a
+ * set them. That the return channel carries the socket's signal is inferred
+ * too: the AV firmware's handler for it is empty. Assumptions: the mute
+ * register silences both, the socket is dark while the mute register holds a
  * one, PCM leaves at the rate of output 1, and the enable bit covers the
  * processor's own transmitter alone. Not modeled: PCM from
  * HDMI through transmitters 4, 7 and 11, and a second decoder (stream 2) that
@@ -62,6 +68,7 @@ enum {                    /* words at SPD_PAGE, the first two as at SND_PAGE */
 };
 #define SPD_PRESENT 0x10u /* the AV core runs */
 #define SPD_MUTED   0x20u /* by the mute register */
+#define SPD_RETURN  0x40u /* the return channel is open */
 
 /* Audio processor registers. The transmitter is in bits 11:8 of the first.
  * A route names one source per channel, left on top. Bit 7 of the control
@@ -76,6 +83,8 @@ enum { SPD_OWN = 3, SPD_AV = 6 };
 
 #define SPD_MUTE   0x1500ee14u /* 16 bits, written by the ARM side */
 #define SPD_CSBITS 0x11002078u /* channel status of output 4, bit 0 on top */
+
+#define SPD_GATE   0x19c000a7u /* bit 0 opens the return channel */
 
 #define SPD_LOST   8192u       /* longer than the period of any burst in use */
 #define SPD_WINDOW 4096u       /* frames that one peak covers */
@@ -234,7 +243,8 @@ static inline void spd_report(SX7Spdif *s, uint8_t *bus, uint32_t pcm, uint32_t 
     }
     const uint32_t words[] = {
         [SPD_GAINS] = gains[0] | gains[1] << 16,
-        [SPD_STATE] = sender | SPD_PRESENT | (sx7_get(bus, SPD_MUTE, 2) & 1 ? SPD_MUTED : 0),
+        [SPD_STATE] = sender | SPD_PRESENT | (sx7_get(bus, SPD_MUTE, 2) & 1 ? SPD_MUTED : 0) |
+                      (sx7_get(bus, SPD_GATE, 1) & 1 ? SPD_RETURN : 0),
         [SPD_PATH] = processor[SPD_SELECT] | (uint32_t)processor[SPD_ROUTE] << 16,
         [SPD_FORM] = processor[SPD_CONTROL] | (uint32_t)processor[SPD_CATEGORY] << 16,
         [SPD_STATUS] = sx7_get(bus, SPD_CSBITS, 4),

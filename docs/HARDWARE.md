@@ -10,10 +10,10 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
 | Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs and broadcast input are missing. No protected playback. |
 | Controller | C52 code uploaded by the guest on a [core of its own](#standby-controller), keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
-| Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No function calls in pixel programs and no 16x multisampling. A chart does not exercise the entire GPU. |
+| Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No function calls in pixel programs, which the stock compiler never makes. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), sound status and a [test tone](#hdmi-sound) in PCM, AC-3 or E-AC-3 | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
-| HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket. The stock software finds and controls both | The audio return channel is negotiated but carries no sound. Needs CPU mode. |
+| HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket. The stock software finds and controls both | That the [audio return channel](#optical-output) carries the optical signal is inferred. Needs CPU mode. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The meter scales a register. |
 | Panel backlight | [Overall brightness](#panel-backlight) from the level, picture mode, light sensor, HDR state and Clear Action, and the panel's off state. [Local dimming](#panel-backlight) in 64 zones. The viewer dims with both | How the hardware measures the picture is not known. No extra current for HDR peaks. |
 | Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
@@ -1129,7 +1129,9 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   register component below zero. Mesa only discards unconditionally. The
   model took these forms for jumps to the same place, which never end. A
   discard can name several components and happens if any of them is below
-  zero, which is inferred. Function calls are refused.
+  zero, which is inferred. Function calls are refused. The stock driver's
+  compiler builds every function into its caller, and nothing in the driver
+  turns that off. Test programs with nested functions came out without calls.
 - **Scaled sums.** The adder can scale its result by 2, 4, 8, ⅛, ¼ or ½,
   as the multiplier can. Mesa never uses that and does not list it. The
   stock compiler folds such a factor into the sum. Apple TV's start screen
@@ -1219,7 +1221,9 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   gives the right angle.
 - **Multisampling.** [lumo-multisample.h](../hardware/lumo-multisample.h)
   draws a pass once for each of four samples if a draw asks for it or masks
-  some of them. The write-back stores four images or their mean. The places
+  some of them. The write-back stores four images or their mean. For sixteen
+  samples the stock driver draws a window twice as wide and high with four
+  samples each, and the write-back halves it. The places
   of the samples, their mean and the rule for alpha to coverage are not
   measured. The [multisample checks](../tests/sx7a_multisample.c) cover this.
 
@@ -1234,8 +1238,7 @@ and the first tiles faded out.
 No stock screen has used the features from culled meshes to multisampling
 yet, and none was compared with a TV. Still rejected, because no public
 source gives their encoding or meaning, are function calls in pixel
-programs, multisampling with sixteen samples, a plain depth image from a
-pass with samples, a program that writes only the stencil, and volume
+programs, a plain depth image from a pass with samples, a program that writes only the stencil, and volume
 textures. The board monitor counts rejections. Programs over 65,536 steps
 per quad stop.
 
@@ -1608,7 +1611,7 @@ has a register that names its source. The settings files for speaker type
 
 | Output | Stages after the AV core |
 | --- | --- |
-| Speakers | With surround: SRS TruVolume, surround and voice. Then always: tone control, two parametric equalizers, a trim per channel, delay line 0 |
+| Speakers | With surround: SRS TruVolume, SRS TheaterSound HD4, a mixer and voice. Then always: tone control, two parametric equalizers, a trim per channel, delay line 0 |
 | Optical PCM | The same surround stages if selected, a volume per channel, delay line 1 |
 
 **Board → Sound processing** follows the routes that the guest really set.
@@ -1619,11 +1622,15 @@ has a register that names its source. The settings files for speaker type
 | Delay lines | [Applied](../hardware/lumo-delay.h). A change starts with silence, because the firmware restarts the line. The firmware counts 48.768 samples per millisecond and never sets fewer than 100. In a stock guest **Lip Sync** 0 to 5 gave the speakers 94 to 394 ms and the optical PCM 14 to 314 ms, 60 ms per step |
 | Tone control: the **Equalizer** page, or bass and treble | [Applied](../hardware/lumo-tone.h) to the speaker sound. The page names its bands 100 Hz, 300 Hz, 1, 3 and 10 kHz, and one of its steps is four units of the register |
 | Parametric equalizers | Shown only. They correct the TV's own speakers, for example with +12 dB at 120 Hz, and would be wrong for other speakers. **Surround Sound** and **Volume Leveling** change them |
-| SRS TruVolume and surround | Not modeled. They are programs for the audio processor with a hidden algorithm, so **Surround Sound** and **Volume Leveling** make no difference in the emulator |
+| SRS TruVolume and TheaterSound HD4: **Volume Leveling** and **Surround Sound** | [Approximated](../hardware/lumo-srs.h) on the speaker sound. Their switches, levels and place in the route are the stock software's. The programs are scrambled, so the effects are the emulator's own and will sound different from a TV |
 
 These points are assumptions: a line that is stopped passes its sound on
 at once, a unit of the tone control is an eighth of a decibel, and the
 shape of its filters.
+
+In a stock guest with the HDMI test tone, **Surround Sound** raised the
+separate left and right tones by 2.6 dB and let some of each into the other
+channel. The home screen's own sound goes past both effects.
 
 ### Optical output
 
@@ -1656,6 +1663,13 @@ The rest comes from standards. IEC 61937 defines the preamble `F872 4E1F`,
 the type and length words after it, and the distance between bursts: 1,536
 frames for AC-3, 512 or 1,024 for DTS, and 6,144 for E-AC-3, which runs at
 four times the sample rate. IEC 60958-3 defines the channel status.
+
+**HDMI return channel.** The sound bar at HDMI 1 gets the same signal over
+the HDMI cable once the stock software opens the channel, with bit 0 of
+`0x19c000a7`. The switch comes from the display firmware, which picks it by
+the chip number at `0x1500e000`. That the channel carries the optical signal
+is inferred. The Ports page and **Board → Optical output** show whether it
+is open.
 
 To see it, attach the **Optical receiver** under **Hardware → Ports →
 Optical out**. The page names the format and the frame rate on the wire,
@@ -1701,8 +1715,8 @@ second decoder that some programs mix into the PCM is not modeled.
 With AC-3 on an HDMI input and the setting on **Auto**, the firmware sends
 the same AC-3 through transmitter 6. With E-AC-3 it decodes the sound for the
 speakers but leaves its bitstream output off, on **Auto**, **Dolby D** and
-**Bitstream** alike, so the socket is dark. **PCM** works. Whether a real TV
-does the same is not known. Transmitters 4, 7 and 11 would pass on HDMI's
+**Bitstream** alike, so the socket is dark. **PCM** works. On a real TV
+a sound bar played AC-3 and was silent with E-AC-3. That agrees, but the bar may also have received a stream that it cannot decode. Transmitters 4, 7 and 11 would pass on HDMI's
 compressed sound unchanged. They are modeled, but the stock software did not
 select them in any of these cases.
 

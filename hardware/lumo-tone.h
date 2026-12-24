@@ -3,9 +3,8 @@
  * and treble, applied to the host's copy of the speaker sound only.
  *
  * hardware/lumo-sound.h calls ton_setup before each run of frames and then
- * ton_apply for every sample. ton_setup follows the routes from the speakers
- * back to the AV core, as sim/sound_path.py does, and turns the filters off
- * when the tone control is not in the way. A new setting takes effect at
+ * ton_apply for every sample. ton_setup turns the filters off when the tone
+ * control is not in the speakers' route (hardware/lumo-route.h). A new setting takes effect at
  * once and keeps the filters' memory, so it does not click.
  *
  * Registers, limits and modes come from the stock firmware. The TV's own
@@ -24,6 +23,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "lumo-route.h"
+
 #define TON_BANDS 5u
 #define TON_MODE  0x8066u   /* bit 0: bands, not bass and treble */
 #define TON_BASS  0x0063u   /* bass on top, treble below */
@@ -41,28 +42,6 @@ typedef struct {
     int8_t gain[TON_BANDS];  /* units */
     SX7Biquad band[TON_BANDS];
 } SX7Tone;
-
-/* Does the sound of this route register pass the tone control? */
-static inline bool ton_routed(const uint16_t *processor, unsigned route)
-{
-    static const struct { uint8_t first, outputs, shift; uint16_t input; } stages[] = {
-        {0x2e, 8, 8, 0x0036},                       /* delay line 0 */
-        {0x62, 2, 0, 0x8052},                       /* trims of the speakers */
-        {0x98, 2, 8, 0x0090}, {0x9a, 2, 8, 0x0096}, /* parametric equalizers */
-    };
-    unsigned source = processor[route] >> 8;
-    for (unsigned step = 0; step < 8 && source - 0x72 >= 2; ++step) {
-        unsigned i = 0;
-        while (i < 4 && source - stages[i].first >= stages[i].outputs) {
-            ++i;
-        }
-        if (i == 4) {
-            return false;
-        }
-        source = processor[stages[i].input] >> stages[i].shift & 255;
-    }
-    return source - 0x72 < 2;
-}
 
 /* A peaking filter, or a shelf below (-1) or above (1) the frequency. The
  * formulas are those of Robert Bristow-Johnson's equalizer cookbook. */
@@ -92,7 +71,7 @@ static inline void ton_setup(SX7Tone *t, const uint16_t *processor, unsigned rou
     static const double hertz[TON_BANDS] = {100, 300, 1000, 3000, 10000};
     int8_t gain[TON_BANDS] = {0};
     bool graphic = processor[TON_MODE] & 1;
-    if (ton_routed(processor, route)) {
+    if (rou_passes(processor, route, ROU_TONE)) {
         for (unsigned i = 0; graphic && i < TON_BANDS; ++i) {
             gain[i] = processor[TON_BAND + i / 2] >> (i & 1 ? 0 : 8);
         }

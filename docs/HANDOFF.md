@@ -1,4 +1,4 @@
-# M60-D1 emulator handoff · December 23, 2026
+# M60-D1 emulator handoff · December 24, 2026
 
 This file is for whoever continues the M60-D1 work in this checkout. It
 gives the state of the models, what is still open and how to repeat the
@@ -53,7 +53,7 @@ to look.
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Late lines on HDMI 1 to 4 | `sim/sx7a_line_start.py` | [Green bars](HARDWARE.md#green-bars-without-game-low-latency) |
-| Sound | `hardware/lumo-{audio,audio-in,coded,delay,hdmi-audio,sound,spdif,tone}.h`, `sim/{sound,sound_path,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
+| Sound | `hardware/lumo-{audio,audio-in,coded,delay,hdmi-audio,route,sound,spdif,srs,tone}.h`, `sim/{sound,sound_path,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | HDMI-CEC devices | `hardware/lumo-{cec,cec-wire,cec-device,cec-link}.h`, `sim/sx7a_cec.py` | [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | Converter, backlight and light sensor | `hardware/lumo-{frcx,backlight}.h`, `sim/{backlight,dimming}.py` | [Panel backlight](HARDWARE.md#panel-backlight), [ambient light](STARTUP.md#ambient-light) |
@@ -113,10 +113,17 @@ Four rules cost time to learn.
    emulator and after 12.7 s [on a TV](STARTUP.md#speed-beside-a-tv). The
    reason is not known. The network may play a part.
 5. **E-AC-3 from HDMI leaves the optical output dark.** The stock software
-   selects no sender for it. A TV was not compared.
+   selects no sender for it. A sound bar on a TV was [silent
+   too](HARDWARE.md#optical-output).
 6. **Graphics gaps** that no stock screen has used so far are
    [listed](HARDWARE.md#general-pixel-programs-and-primitives) with the
    model. The board monitor's rejection counters show when one matters.
+7. **An invalid EDID on HDMI 1, seen once.** In one stock boot on December
+   24, 2026 the port stayed at **Failed check Extension layout**, so a sound
+   bar there waited for hot plug. The cause is not known. The next twelve
+   short boots gave four valid EDIDs each.
+8. **Approximated sound.** [Surround Sound, Volume Leveling and the equalizer
+   curves](HARDWARE.md#sound-processing) need a measured TV to become exact.
 
 ### Experiments that were not adopted
 
@@ -180,12 +187,12 @@ A guest needs about 10 GiB of memory. Run one at a time.
 
 ## Last checks
 
-Run on December 23, 2026, with the engines that belong to these sources.
+Run on December 24, 2026, with the engines that belong to these sources.
 
 | Check | Result |
 | --- | --- |
 | `make engines` for both boards | Pass |
-| `make check` | Pass, 383 tests and all model programs |
+| `make check` | Pass, 385 tests and all model programs |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
 | `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer and later changes, which leave the ARM engine alone |
@@ -202,6 +209,8 @@ The stock image ran with them at normal speed:
   left the optical output.
 - An equalizer preset changed the recorded speaker tone. Lip Sync 0 to 5
   moved the delay by 300 ms.
+- Surround Sound and Volume Leveling changed the recorded speaker tone from
+  HDMI 2. The sound bar at HDMI 1 opened the return channel.
 - Panel backlight with Auto Brightness on and off. The **Session** switch, HDR
   and Clear Action were not tried there.
 - A CEC player on HDMI 2 that turned the TV off and woke it again.

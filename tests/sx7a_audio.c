@@ -4,7 +4,8 @@
  * of its samples and volume in hardware/lumo-sound.h, and format detection,
  * routing, ring and tone of the HDMI capture in hardware/lumo-audio-in.h,
  * with its compressed bursts from hardware/lumo-coded.h, and the
- * gains of the tone control in hardware/lumo-tone.h.
+ * gains of the tone control in hardware/lumo-tone.h and of the effects in
+ * hardware/lumo-srs.h.
  * Register contents and samples are made up. No QEMU or firmware is
  * involved. */
 #include <assert.h>
@@ -544,6 +545,54 @@ static void check_tone(void)
     }
 }
 
+/* The peak of the left channel in the sixth second of a tone. */
+static int effect(SX7Srs *s, int left, int right, double hertz)
+{
+    int peak = 0;
+    for (unsigned n = 0; n < 288000; ++n) {
+        double wave = sin(6.283185307 * hertz * n / 48000);
+        int16_t frame[2] = {(int16_t)lrint(left * wave), (int16_t)lrint(right * wave)};
+        srs_apply(s, frame);
+        peak = n > 240000 && frame[0] > peak ? frame[0] : peak;
+    }
+    return peak;
+}
+
+/* Leveling brings loud and quiet sound together. Surround widens a stereo
+ * sound more than it raises a middle one. The routes are a stock guest's:
+ * the optical output has neither. */
+static void check_effects(void)
+{
+    static uint16_t registers[65536];
+    static const uint16_t stock[][2] = {
+        {0x20, 0x2e2f}, {0x36, 0x6263}, {0x8052, 0x98}, {0x90, 0x9a9b}, {0x96, 0x7273}, {0x8062, 0x5c},
+        {0x168, 0x7c7d}, {0x8100, 0x4a}, {0x8102, 0x86}, {0x7c, 0xa6a7}, {0x10c, 0x8081}, {0x77, 0xacad},
+        {0x10f, 0x3a3b}, {0x0d, 0xaeaf}, {0x4d, 0x696a}, {0x8059, 0x3a}, {0xe00a, 0xaa}, {0xe10a, 0xaa},
+        {0xe00d, 0x800}, {0xe205, 0x8000}, {0xe209, 0x1333}, {0xe20d, 0x3fff}, {0xe20e, 0x555}, {0xe210, 0x5fff},
+    };
+    for (unsigned i = 0; i < sizeof(stock) / sizeof(*stock); ++i) {
+        registers[stock[i][0]] = stock[i][1];
+    }
+    SX7Srs srs = {0};
+    srs_setup(&srs, registers, 0x20, 48000);
+    assert(effect(&srs, 8000, -8000, 1000) == 8000);
+    registers[SRS_LEVEL_ON] = 1;
+    srs_setup(&srs, registers, 0x0d, 48000);
+    assert(!srs.leveling);
+    srs_setup(&srs, registers, 0x20, 48000);
+    int loud = effect(&srs, 30000, 30000, 1000), quiet = effect(&srs, 1500, 1500, 1000);
+    assert(abs(loud - quiet) < 250 && loud > 3500 && loud < 4700);
+    registers[SRS_LEVEL_ON] = 0;
+    registers[SRS_ENABLE] = 0xb00;
+    srs_setup(&srs, registers, 0x20, 48000);
+    int wide = effect(&srs, 8000, -8000, 1000), middle = effect(&srs, 8000, 8000, 1000);
+    assert(!srs.leveling && wide > 11000 && middle > 8000 && middle < 9500);
+    assert(effect(&srs, 8000, 8000, 40) > 13000);
+    registers[0x7c] = 0; /* a stage that nothing leads to */
+    srs_setup(&srs, registers, 0x20, 48000);
+    assert(!srs.surround);
+}
+
 static void check_capture(void)
 {
     check_source();
@@ -567,5 +616,6 @@ int main(void)
     check_registers();
     check_capture();
     check_tone();
+    check_effects();
     return 0;
 }

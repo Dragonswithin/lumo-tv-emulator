@@ -78,9 +78,8 @@ the physical TV does.
    the [local API certificate](HARDWARE.md#local-api-certificate-not-emulated).
 4. **Graphics.** Home, the settings, the media player and the apps no
    longer draw anything that the models reject. Function calls in pixel
-   programs and 16x multisampling remain, because no public source describes
-   them. Add them when the rejection counters show a stock draw that needs
-   one. Keep checksums and
+   programs stay refused, because the stock compiler never makes one. Look
+   at the rejection counters for anything else. Keep checksums and
    mapped-memory tests for each operation.
 5. **Sound.** PCM from files, apps, live channels and all five HDMI
    inputs [reaches the speakers](HARDWARE.md#hdmi-sound) with the stock
@@ -88,9 +87,11 @@ the physical TV does.
    sends PCM or the AC-3, E-AC-3 and DTS bursts that the stock firmware
    packs. A stock guest sends PCM and AC-3 there, and turns E-AC-3 into AC-3.
    DTS was not tried. Its assumptions still need a real receiver.
-   AC-3 and E-AC-3 from HDMI play on the speakers. Compare a TV's optical
-   socket while E-AC-3 comes in, because the emulated one is dark. The
-   audio processor's [SRS effects](HARDWARE.md#sound-processing) are missing.
+   AC-3 and E-AC-3 from HDMI play on the speakers. While E-AC-3 comes in,
+   the optical socket is dark. A sound bar on a TV was silent too, which does
+   not show whether that socket was dark. The audio processor's [SRS
+   effects](HARDWARE.md#sound-processing) and equalizer curves are
+   approximations until somebody measures a TV.
    The converter's reply for HDMI 5 gives only whole kHz.
 6. **USB and converter.** The stock player [plays files](STARTUP.md#usb-media)
    from a drive on EHCI0 or xHCI. The combined Broadcom radio stays on
@@ -101,8 +102,8 @@ the physical TV does.
    chroma, bit depth and HDR declarations for each input. Stock panel
    output, HDR metadata processing and tone mapping still need evidence.
 8. **Other peripherals.** The stock software finds and controls the [virtual
-   HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire). Its audio return channel
-   carries no sound yet. Look for physical
+   HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire). Its audio return
+   channel carries the optical signal, which is inferred. Look for physical
    evidence of the [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far
    rests on the stock software's board table. The [backlight
    model](HARDWARE.md#panel-backlight) needs measured light from a panel, and

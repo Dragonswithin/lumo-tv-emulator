@@ -51,6 +51,15 @@ class SoundPath(unittest.TestCase):
         self.assertIn("Bass          +2 dB", lines)
         self.assertEqual(sound_path.lines(None), ["Waiting for the AV core"])
 
+    def test_follows_a_program_through_the_mixer(self):
+        # As in a stock guest. The mixer's first source is the sound of the menus.
+        routes = {0x8062: 0x5c, 0x168: 0x7c7d, 0x8100: 0x4a, 0x8102: 0x86, 0x7c: 0xa6a7, 0x10c: 0x8081,
+                  0x77: 0xacad, 0x10f: 0x3a3b, 0xe205: 0x8000, 0xe107: 1}
+        lines = sound_path.lines(self.state(**{f"r{number:x}": value for number, value in routes.items()}))
+        self.assertEqual(lines[1:9], [
+            "  AV core output 1", "  Volume leveling   On, approximated", "  Surround decoder", "  Surround effects  Off",
+            "  Surround", "  Mixer 2", "  Voice", "  Tone control"])
+
     def test_survives_odd_routes(self):
         self.assertEqual(sound_path.path({0x20: 0x2e2f, 0x36: 0x2e2f}, 0x20)[0], "Loop")
         self.assertEqual(sound_path.path({0x20: 0xe0e1}, 0x20), ("Source 0xe0", []))
@@ -59,9 +68,9 @@ class SoundPath(unittest.TestCase):
     def test_every_register_is_published(self):
         table = re.search(r"snd_stages\[\] = \{(.*?)\};", HEADER, re.S)[1]
         published = {int(n, 16) for n in re.findall(r"0x[0-9a-f]+", table)} | {sound_path.SPEAKERS, sound_path.MODE}
-        used = {0x8066, 0x8064, 0x62, 0x63, 0x64, 0x65, 0x66, 0x50, sound_path.OPTICAL}
+        used = {0xe107, 0xe205, 0x8066, 0x8064, 0x62, 0x63, 0x64, 0x65, 0x66, 0x50, sound_path.OPTICAL}
         for stage in sound_path.STAGES:
-            used |= {stage.register} | ({stage.trim, stage.trim + 1} if stage.trim else set())
+            used |= {stage.register + 2 * k for k in range(stage.pairs)} | ({stage.trim, stage.trim + 1} if stage.trim else set())
         for overall, bands, quality in sound_path.EQUALIZERS.values():
             used |= {overall, *bands, *quality}
         self.assertLessEqual(used, published)

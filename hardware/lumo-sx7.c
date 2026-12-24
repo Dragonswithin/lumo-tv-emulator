@@ -279,11 +279,6 @@ static uint64_t sx7_read(void *opaque, hwaddr offset, unsigned size)
     if (reg == 0xf5030014) {
         return 0xffff; /* MDIO bus pulled high, no physical PHY or network */
     }
-#ifndef LUMO_SX7B_BOARD
-    if (reg == 0xf500e000) {
-        return 0x9700; /* HiDTVPro SX7 SoC model */
-    }
-#endif
     uint32_t word = reg;
 #ifdef LUMO_SX7A_488
     word &= ~3u;

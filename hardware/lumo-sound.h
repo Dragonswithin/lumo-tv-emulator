@@ -16,13 +16,13 @@
  * that many frames ahead of the count, which leaves the reader less room.
  *
  * On the TV these samples still pass through the audio processor on their
- * way to the amplifier. snd_play applies its tone control, the viewer's
- * equalizer, with hardware/lumo-tone.h. snd_volume adds the processor's
+ * way to the amplifier. snd_play applies an approximation of its surround
+ * sound and volume leveling with hardware/lumo-srs.h, then its tone control,
+ * the viewer's equalizer, with hardware/lumo-tone.h. snd_volume adds the processor's
  * volume and the balance in its two trims to the header, for the host to
- * apply. snd_report publishes the registers of these stages and of those
- * that are not applied for sim/sound_path.py, which shows them: the
- * parametric equalizers, which correct the TV's own speakers, and the SRS
- * programs that the firmware loads. Register meanings come from the stock
+ * apply. snd_report publishes the registers of these stages for
+ * sim/sound_path.py, which shows them, and of the parametric equalizers. Those
+ * are not applied because they correct the TV's own speakers. Register meanings come from the stock
  * firmware's module table.
  *
  * Samples of 3 or 4 bytes are assumed to be left-justified. Only the first
@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "lumo-delay.h"
+#include "lumo-srs.h"
 #include "lumo-tone.h"
 
 #define SND_PAGE   0x40000u          /* words, see below */
@@ -58,13 +59,15 @@ enum {                               /* words at SND_PAGE */
 #define SND_ROUTE   0x0020u          /* sources of the speakers, left on top */
 
 /* What snd_report publishes: the routes of both outputs, the inputs of each
- * stage that a route can lead back to, and the settings of the tone control
- * and the parametric equalizers. sim/sound_path.py names them. */
+ * stage that a route can lead back to, and the settings of the tone control,
+ * the SRS programs and the parametric equalizers. sim/sound_path.py names them. */
 static const uint16_t snd_stages[] = {
     SND_ROUTE, 0x000d, DLY_MODE, 0x0036, 0x004d, 0x004e, 0x004f,
     0x0050, 0x0052, 0x0053, 0x0059, 0x005a, 0x8052, 0x8053, 0x8059, 0x805a,
     0x8062, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x8064, 0x8066,
     0x0077, 0x007c, 0x0168,
+    0x8071, 0x8073, 0x8075, 0x8100, 0x8102, 0x8104,
+    0x010c, 0xe205, 0x010f, 0xe107,
     0x0090, 0x8090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095,
     0x8091, 0x8092, 0x8093, 0x8094, 0x8095,
     0x0096, 0x8096, 0x0097, 0x0098, 0x0099, 0x009a, 0x009b,
@@ -75,6 +78,7 @@ typedef struct {
     const uint8_t *ram;              /* the first 256 MiB of guest RAM */
     uint8_t *page;                   /* sx7video, or NULL */
     SX7Delay delay;                  /* both as applied to the copy */
+    SX7Srs srs;
     SX7Tone tone;
 } SX7Sound;
 
@@ -134,7 +138,7 @@ static inline void snd_report(const SX7Sound *s, uint8_t *bus, const uint16_t *p
 }
 
 /* Copy a run whose frames leave the speakers this many samples later. The
- * tone control applies if the audio processor's registers are given. */
+ * effects apply if the audio processor's registers are given. */
 static inline void snd_play(SX7Sound *s, const SX7AudioRun *r, const uint16_t *processor, uint32_t delay)
 {
     if (!s->page || !snd_valid(r)) {
@@ -143,15 +147,21 @@ static inline void snd_play(SX7Sound *s, const SX7AudioRun *r, const uint16_t *p
     uint32_t *head = (uint32_t *)(s->page + SND_PAGE), count = head[SND_COUNT];
     uint8_t *ring = s->page + SND_RING;
     if (processor) {
+        srs_setup(&s->srs, processor, SND_ROUTE, r->rate);
         ton_setup(&s->tone, processor, SND_ROUTE, r->rate);
     }
     uint32_t ahead = dly_ahead(&s->delay, delay, r->rate, ring, SND_FRAMES, count);
     for (uint32_t i = 0; i < r->frames; ++i, ++count) {
         uint8_t *out = ring + 4 * ((count + ahead) % SND_FRAMES);
+        int16_t frame[2];
         for (unsigned k = 0; k < 2; ++k) {
             /* The top two bytes of a little-endian sample. */
             unsigned sample = i * r->channels + (k && r->channels > 1);
-            uint16_t value = ton_apply(&s->tone, k, snd_half(s->ram, r, sample * r->bytes + r->bytes - 2));
+            frame[k] = snd_half(s->ram, r, sample * r->bytes + r->bytes - 2);
+        }
+        srs_apply(&s->srs, frame);
+        for (unsigned k = 0; k < 2; ++k) {
+            uint16_t value = ton_apply(&s->tone, k, frame[k]);
             out[2 * k] = value;
             out[2 * k + 1] = value >> 8;
         }

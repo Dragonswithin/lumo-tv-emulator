@@ -2,8 +2,9 @@
 /* The optical socket in hardware/lumo-spdif.h, driven through the outputs of
  * hardware/lumo-audio.h: IEC 61937 bursts and their loss, PCM with its own
  * volume and level, the registers that choose a transmitter or mute the
- * socket, and the delay lines of hardware/lumo-delay.h before both copies. The rings are filled the way the stock firmware's driver lays them
- * out, with made-up payloads. No QEMU or firmware is involved. */
+ * socket, the gate of the HDMI return channel, and the delay lines of
+ * hardware/lumo-delay.h before both copies. The rings are filled the way the
+ * stock firmware's driver lays them out, with made-up payloads. No QEMU or firmware is involved. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -14,7 +15,7 @@
 #define CORE 0x100000u /* the ring of output 4 */
 #define PCM  0x200000u /* the ring of output 1 */
 
-static uint8_t bus[0x5000], mute[4];
+static uint8_t bus[0x5000], mute[4], gate[4];
 
 static uint8_t *cell(uint8_t *base, uint32_t reg, unsigned size)
 {
@@ -22,6 +23,10 @@ static uint8_t *cell(uint8_t *base, uint32_t reg, unsigned size)
     if (reg == 0x1500ee14) {
         assert(size == 2);
         return mute;
+    }
+    if (reg == 0x19c000a7) {
+        assert(size == 1);
+        return gate;
     }
     assert(size == 4 && !(reg & 3) && reg - BUS < sizeof(bus));
     return bus + (reg - BUS);
@@ -305,6 +310,13 @@ static void check_socket(void)
     play(1000000);
     assert(report(SPD_COUNT) >= sent + 191 && report(SPD_COUNT) <= sent + 193);
     assert(report(SPD_RATE) == 192000 && report(SPD_STATE) == (SPD_AV | SPD_PRESENT));
+
+    /* The gate of the HDMI return channel, and no other bit. */
+    for (unsigned i = 0; i < 4; ++i) {
+        sx7_put(bus, SPD_GATE, 1, i);
+        play(1000000);
+        assert(report(SPD_STATE) == (SPD_AV | SPD_PRESENT | (i & 1 ? SPD_RETURN : 0)));
+    }
 
     /* The count goes on past 2^32. The ring's length divides that. */
     ((uint32_t *)(page + SPD_PAGE))[SPD_COUNT] = 0xffffffff;
