@@ -499,8 +499,8 @@ static void edid(void)
     e[127]--;
     ext[127]++;
     assert(ask(FRCX_SET_EDID, data, sizeof(data), reply) == 0);
-    assert(sx7_get(board.video, SX7A_HDMI5_DISPLAY, 4) == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM));
-    assert(!board.frcx.caps.vic[1] && !board.frcx.caps.vic[3]);
+    /* The converter refuses a wrong checksum and keeps the table it has. */
+    assert(board.frcx.caps.flags == (valid | SX7A_EDID_UHD60 | SX7A_EDID_PQ));
     ext[7] = 0xff;
     checksum(ext);
     assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_BLOCK_ERROR));

@@ -130,8 +130,8 @@ Four rules cost time to learn.
 10. **Approximated colors.** [Picture settings](HARDWARE.md#picture-settings)
     follow the converter's curves, but how strongly its hardware acts on them
     was not measured.
-11. **Start of the converter.** It takes between 1.0 and 5.3 s on a TV. The
-    model waits 5 s. A closer measurement is left to a Lumo TV trial.
+11. **Start of the converter.** The model uses the 4685 ms of one start on a
+    TV. How much it varies is not known.
 12. **A cold start on HDMI 5 with a YCbCr source.** The stock software then
     names RGB, which the model shows as
     [wrong colors](HARDWARE.md#picture-settings) unless the signal returns

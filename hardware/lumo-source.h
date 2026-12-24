@@ -132,7 +132,7 @@ static inline void sx7a_avi(SX7Capture *c, uint32_t word)
     p[5] = (color ? (m->height <= 576 ? 0x40 : 0x80) : 0) |
            (m->width == 4096 ? 0 : narrow ? 0x10 : 0x20) | 8;
     p[7] = code < 128 ? code : 0;
-    p[8] = m->width == 1440;
+    p[8] = m->width == 1440 && (m->flags & 1);
     unsigned sum = 0;
     for (unsigned i = 0; i < sizeof(c->avi); ++i) {
         sum += p[i];

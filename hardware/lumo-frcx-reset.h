@@ -11,8 +11,7 @@
  * host is gone except those that frcx_save() has put into the controller
  * link. The panel has power again. For FRCX_START_NS the
  * converter takes commands on the bus and loses them, and its status byte
- * reads 0. On a TV a command 1.0 s after the release was lost and one after
- * 5.3 s was answered. The model waits near the end of that span.
+ * reads 0. A TV needed 4685 ms, measured from the main processor.
  * The transfer counters and the master's FIFOs belong to the SX7's side of
  * the bus and go on. The plugged cable and its signal stay outside, so
  * frcx_input() sees the receiver switched off and lets the signal go. */
@@ -22,7 +21,7 @@
 #include "lumo-frcx.h"
 
 #define FRCX_RESET_PIN 0x400u  /* port 1 pin 2 in SX7Link.ports */
-#define FRCX_START_NS INT64_C(5000000000)
+#define FRCX_START_NS INT64_C(4685000000)
 
 /* Start with what an earlier start of this session has saved. */
 static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)

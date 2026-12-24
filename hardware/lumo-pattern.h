@@ -170,7 +170,7 @@ static void sx7a_pattern_row(uint32_t *out, unsigned w, unsigned line, bool hd)
  * raster. The static image weaves both fields without interpolation. */
 static inline unsigned sx7a_active_width(const SX7Timing *m)
 {
-    return m->width == 1440 ? 720 : m->width;
+    return m->width == 1440 && (m->flags & 1) ? 720 : m->width;
 }
 
 static bool sx7a_pattern(uint32_t *out, size_t capacity, unsigned port, uint32_t word)

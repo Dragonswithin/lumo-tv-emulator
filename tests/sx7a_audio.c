@@ -318,7 +318,7 @@ static void check_detection(uint8_t *ram)
     /* No source: no lock, but the stream runs on with silence. */
     record(ram);
     assert(ain_tick(&heard, &audio, bus, 0, 10000000) && !audio.output && audio.bridge);
-    assert(!get(AIN_STATUS) && !processor[AIN_PROCESSOR] && processor[AIN_PROCESSOR + 1] == 0xffff);
+    assert(!get(AIN_STATUS) && !processor[0x800a] && processor[0x800a + 1] == 0xffff);
     assert(heard.position == 480 * 4 && ram[RING + 480 * 4] == 0xee);
     for (unsigned i = 0; i < 480 * 4; ++i) {
         assert(!ram[RING + i]);
@@ -346,14 +346,17 @@ static void check_detection(uint8_t *ram)
     put(AIN_CONTROL, 0);
     for (unsigned i = 0; i < 2; ++i) {
         uint8_t sound = i ? 0 : 0x38;
-        processor[AIN_LISTEN] = 0x8000;
-        assert(ain_tick(&heard, &audio, bus, sound, 200000000));
-        assert(get(AIN_STATUS) == (sound ? 0x80 : 0) && processor[0x800a] == get(AIN_STATUS));
+        processor[0x0008] = 0x8000;
+        int64_t start = 200000000 + 100000000 * i;
+        assert(ain_tick(&heard, &audio, bus, sound, start));
+        assert(get(AIN_STATUS) == (sound ? 0x2000200 : 0) && !processor[0x800a]);
         assert(get(AUD_OUTPUT) == AIN_CHANGED && aud_pending(&audio, bus) == 1u << 23);
         put(AIN_STATUS, 0x3f); /* read only */
-        assert(get(AIN_STATUS) == (sound ? 0x80 : 0));
+        assert(get(AIN_STATUS) == (sound ? 0x2000200 : 0));
         put(AUD_OUTPUT, AIN_CHANGED);
-        assert(!ain_tick(&heard, &audio, bus, sound, 300000000) && !get(AUD_OUTPUT));
+        assert(!sound || ain_deadline(&heard, bus, start + 100000000) == start + AIN_SETTLE_NS);
+        assert(!ain_tick(&heard, &audio, bus, sound, start + AIN_SETTLE_NS) && !get(AUD_OUTPUT));
+        assert(processor[0x800a] == (sound ? 0x80 : 0) && !processor[0x8006]);
     }
 
     /* Nothing reaches a stream that is stopped or takes packed data or
@@ -366,6 +369,7 @@ static void check_detection(uint8_t *ram)
         put(AIN_CONTROL, cases[i][0]);
         put(AIN_FORMAT, cases[i][1]);
         put(AIN_STREAM + AUD_CONFIG, cases[i][2]);
+        processor[0x0004] = processor[0x0008] = 0;
         ain_tick(&heard, &audio, bus, 0x16, 100000000);
         assert(!heard.position && ram[RING] == 0xee && !audio.bridge);
         assert(ain_deadline(&heard, bus, 200000000) == 200000000);
@@ -453,7 +457,7 @@ static void check_recording(uint8_t *ram)
     assert(ain_sine(60) == 4096);
 }
 
-static void check_source(void)
+static void check_source(uint8_t *ram)
 {
     /* HDMI 1 to 4: a locked source with a PCM format. The mode alone is
      * only the host's wish. */
@@ -462,16 +466,27 @@ static void check_source(void)
     assert(!ain_source(video));
     sx7_put(video, SX7A_AUDIO_REPORT + 4, 4, 0x18010);
     assert(ain_source(video) == 0x16);
+    sx7_put(video, SX7A_RX_CLOCK, 4, 0x18010);
     /* On HDMI 5 a receiver that stays locked behind it does not count.
      * The converter reports color 1 and 48 kHz. */
     sx7_put(video, SX7A_FRC_SOURCE, 4, 6);
-    sx7_put(video, SX7A_HDMI5_STATUS, 4, 0x10000010);
+    sx7_put(video, SX7A_HDMI5_STATUS, 4, 0);
     assert(!ain_source(video));
+    sx7_put(video, SX7A_HDMI5_STATUS, 4, 0x10000010);
+    assert(ain_source(video) == (AIN_QUIET | 0x38));
     sx7_put(video, SX7A_HDMI5_STATUS, 4, 0x93078010);
     assert(ain_source(video) == 0x38);
     sx7_put(video, SX7A_FRC_SOURCE, 4, 5);
     sx7_put(video, SX7A_AUDIO_REPORT + 8, 4, 0);
-    assert(!ain_source(video));
+    assert(ain_source(video) == (AIN_QUIET | 0x16));
+    /* Such a device has a status of its own, at both receivers. */
+    record(ram);
+    processor[0x0004] = processor[0x0008] = 0xf000;
+    ain_tick(&heard, &audio, bus, ain_source(video), heard.last);
+    ain_tick(&heard, &audio, bus, ain_source(video), heard.last + AIN_SETTLE_NS);
+    assert(get(AIN_STATUS) == 0x1000100 && processor[0x800a] == 0x40 && processor[0x8006] == 0x40);
+    processor[0x0004] = 0;
+    sx7_put(video, SX7A_RX_CLOCK, 4, 0);
 }
 
 /* AC-3 and E-AC-3 arrive on stream 1 as whole bursts at their distance,
@@ -479,8 +494,8 @@ static void check_source(void)
 static void check_coded(uint8_t *ram)
 {
     static const struct { uint16_t source; uint32_t status, burst, period, rate; const uint8_t *data; } cases[] = {
-        {0x116, 0xe1, 3072u << 16 | 1, 1536, 48000, cod_ac3},
-        {0x1538, 0xf5, 384u << 16 | 21, 6144, 192000, cod_eac3},
+        {0x116, 0x2010201, 3072u << 16 | 1, 1536, 48000, cod_ac3},
+        {0x1538, 0x2150215, 384u << 16 | 21, 6144, 192000, cod_eac3},
     };
     const uint32_t size = 65536;
     for (unsigned i = 0; i < 2; ++i) {
@@ -492,9 +507,9 @@ static void check_coded(uint8_t *ram)
         put(COD_STREAM + AUD_LENGTH, 0x18);
         put(COD_STREAM + AUD_CONFIG, 0x2407);
         put(AIN_CONTROL, 0);
-        processor[AIN_LISTEN] = i ? 0x8000 : 0xf000;
+        processor[0x0008] = i ? 0x8000 : 0xf000;
         ain_tick(&heard, &audio, bus, cases[i].source, 1);
-        assert(get(AIN_STATUS) == cases[i].status && processor[0x800a] == cases[i].status);
+        assert(get(AIN_STATUS) == cases[i].status && !(processor[0x800a] & AIN_CODED));
         put(AUD_OUTPUT, get(AUD_OUTPUT));
         int64_t due = ain_deadline(&heard, bus, 1000000000);
         assert(due > 1 && llabs(due - 96 * 1000000000ll / cases[i].rate) < 10);
@@ -502,6 +517,7 @@ static void check_coded(uint8_t *ram)
         assert(get(AUD_OUTPUT) == COD_SYNCED && get(COD_SYNC) == 1 && get(COD_BURST) == cases[i].burst);
 
         ain_tick(&heard, &audio, bus, cases[i].source, 70000000); /* two periods and more */
+        assert(get(AIN_STATUS) == (cases[i].status | 0x200020) && processor[0x800a] == (0xa0 | cases[i].source >> 8));
         for (unsigned n = 0; n < 2; ++n) {
             const uint8_t *at = ram + RING + n * cases[i].period * 4, *data = cases[i].data + n * COD_BYTES;
             assert(!memcmp(at, (uint8_t[]){0x72, 0xf8, 0x1f, 0x4e}, 4));
@@ -512,14 +528,14 @@ static void check_coded(uint8_t *ram)
         }
         /* A receiver that listens to the other line, or is off, hears nothing. */
         for (unsigned n = 0; n < 2; ++n) {
-            uint16_t own = processor[AIN_LISTEN];
-            processor[AIN_LISTEN] = n ? own & 0x7fff : own ^ 0x7000;
+            uint16_t own = processor[0x0008];
+            processor[0x0008] = n ? own & 0x7fff : own ^ 0x7000;
             put(AUD_OUTPUT, get(AUD_OUTPUT));
             uint32_t place = heard.coded.position;
             ain_tick(&heard, &audio, bus, cases[i].source, 72000000 + 4000000 * n);
             assert(get(AUD_OUTPUT) == AIN_CHANGED && !get(COD_SYNC) && !get(AIN_STATUS) && !processor[0x800a]);
             assert(heard.coded.position == place);
-            processor[AIN_LISTEN] = own;
+            processor[0x0008] = own;
             ain_tick(&heard, &audio, bus, cases[i].source, 74000000 + 4000000 * n);
             assert(get(AIN_STATUS) == cases[i].status);
             ain_tick(&heard, &audio, bus, cases[i].source, 74000000 + 4000000 * n);
@@ -614,9 +630,9 @@ static void check_effects(void)
 
 static void check_capture(void)
 {
-    check_source();
     uint8_t *ram = calloc(1, RING + 65536 + 4096);
     assert(ram);
+    check_source(ram);
     check_detection(ram);
     check_recording(ram);
     check_coded(ram);

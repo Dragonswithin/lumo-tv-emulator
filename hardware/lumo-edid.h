@@ -112,6 +112,15 @@ static inline void sx7a_edid_audio(SX7Edid *out, const uint8_t *p, unsigned len)
  * Post no partial mode list if either checksum or any length fails.
  * A Y420 capability map indexes the regular short video descriptors,
  * whereas the Y420-only block contains VICs directly. */
+static inline bool sx7a_edid_sums(const uint8_t *e)
+{
+    uint8_t sums[2] = {0};
+    for (unsigned i = 0; i < 256; ++i) {
+        sums[i / 128] += e[i];
+    }
+    return !sums[0] && !sums[1];
+}
+
 static inline uint32_t sx7a_edid(SX7Edid *out, const uint8_t *e)
 {
     memset(out, 0, sizeof(*out));

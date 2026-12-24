@@ -45,42 +45,44 @@ static void check_console(void)
     assert(sx7a_console_status(0xffffffff) == 0x0440ffff);
 }
 
-/* Input 30 of the interrupt controller. The three timing events that the
+/* Input 30 of the interrupt controller, or 32 for the right half's unit. The three timing events that the
  * display firmware enables arrive with the panel's frame, but only while both
  * halves of their timing word are set. */
-static void check_timing_events(void)
+static void check_timing_events(uint32_t unit)
 {
+    const uint64_t line = 1ULL << (unit ? 32 : 30);
+    active = 0;
     SX7Media m = { .registers = cells, .video = video };
-    assert(!panel_ack_register(DETN_STATUS) && !panel_ack_register(DETN_TIMING));
-    control(&m, DETN_CONTROL, 0x10015);
-    sx7_put(cells, DETN_TIMING, 4, 0x0112c896);
+    assert(!panel_ack_register(DETN_STATUS + unit) && !panel_ack_register(DETN_TIMING + unit));
+    control(&m, DETN_CONTROL + unit, 0x10015);
+    sx7_put(cells, DETN_TIMING + unit, 4, 0x0112c896);
     panel_tick(&m, 0);
     assert(panel_pending(&m) == 0);
     active = 1;
-    sx7_put(cells, DETN_TIMING, 4, 0x01120000);
+    sx7_put(cells, DETN_TIMING + unit, 4, 0x01120000);
     panel_tick(&m, 16666667);
     assert(panel_pending(&m) == PANEL_LINE);
-    sx7_put(cells, DETN_TIMING, 4, 0x0112c896);
+    sx7_put(cells, DETN_TIMING + unit, 4, 0x0112c896);
     panel_tick(&m, 33333333);
     assert(panel_pending(&m) == PANEL_LINE);
     /* An unrelated status byte must survive capture and clear. */
-    sx7_put(cells, DETN_STATUS, 4, 0xf0a50100);
+    sx7_put(cells, DETN_STATUS + unit, 4, 0xf0a50100);
     panel_tick(&m, 33533334);
     assert(sx7_get(cells, PROC_A + 0x68, 4) == 13333333);
     assert(sx7_get(cells, 0x19a00864, 4) == 13333333);
     assert(m.panel.next == 50000000);
-    assert(panel_pending(&m) == (DETN_LINE | PANEL_LINE));
-    assert(sx7_get(cells, DETN_STATUS, 4) == 0xf0a50115);
-    control(&m, DETN_CONTROL, 0x10015 | (1u << 17));
-    assert(sx7_get(cells, DETN_STATUS, 1) == 0x14);
-    control(&m, DETN_CONTROL, 0x10001);
+    assert(panel_pending(&m) == (line | PANEL_LINE));
+    assert(sx7_get(cells, DETN_STATUS + unit, 4) == 0xf0a50115);
+    control(&m, DETN_CONTROL + unit, 0x10015 | (1u << 17));
+    assert(sx7_get(cells, DETN_STATUS + unit, 1) == 0x14);
+    control(&m, DETN_CONTROL + unit, 0x10001);
     assert(panel_pending(&m) == PANEL_LINE);
     panel_tick(&m, 50000000);
-    assert(panel_pending(&m) == (DETN_LINE | PANEL_LINE));
-    control(&m, DETN_CONTROL, 0x10015 | (0x15u << 17));
+    assert(panel_pending(&m) == (line | PANEL_LINE));
+    control(&m, DETN_CONTROL + unit, 0x10015 | (0x15u << 17));
     assert(panel_pending(&m) == PANEL_LINE);
-    assert(sx7_get(cells, DETN_STATUS, 4) == 0xf0a50100);
-    control(&m, DETN_CONTROL, 0x15);
+    assert(sx7_get(cells, DETN_STATUS + unit, 4) == 0xf0a50100);
+    control(&m, DETN_CONTROL + unit, 0x15);
     panel_tick(&m, 66666667);
     assert(panel_pending(&m) == PANEL_LINE);
     control(&m, PANEL_CONTROL, 1u << 24);
@@ -478,7 +480,8 @@ int main(void)
 {
     check_wakeups();
     check_console();
-    check_timing_events();
+    check_timing_events(0);
+    check_timing_events(DETN_UNIT_B);
     check_panel_deadlines();
     check_video_stamps();
     check_independent_edges();

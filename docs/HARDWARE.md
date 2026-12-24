@@ -667,6 +667,9 @@ registers that the stock software writes, read by
    writes 320 again, although the blocks stay bypassed. Each unit now starts
    its lines 314 columns too late.
 
+Each unit has a frame interrupt, 30 for A and 32 for B. The display firmware
+queues register writes for a unit and carries them out there.
+
 Bit 0 of register `0x1840` tells whether the blocks are in use. The software
 sets it in unit A only. In unit B it writes no more than the sizes in the
 same word. The emulator therefore reads unit A's bit for both.
@@ -798,11 +801,11 @@ The [reset model](../hardware/lumo-frcx-reset.h) follows the pin. A held
 converter does not answer on I²C and the player reports the screen as off.
 After the release every setting from the guest is gone, the count of
 `0x0106` starts again and a panel that `0x0127` switched off has power.
-Only what `0x0102` saved is left. For five seconds the converter takes
+Only what `0x0102` saved is left. For 4.7 seconds the converter takes
 commands on the bus and loses them, and its status byte reads 0. After that
 it answers, and `0x0105` gives 2 for a finished start. On a TV a command
 1.0 s after the release was lost and the next one, after 5.3 s, was
-answered. The five seconds are the model's choice within that span.
+answered. Another start took 4685 ms, which the model uses.
 
 **Panel output** shows whether the converter is held and how many
 **Resets** it has had since the main board started. One is normal, because
@@ -1756,14 +1759,16 @@ that part, yet every HDMI input stayed silent in the stock software.
 
 1. The audio processor finds out what the source sends. The AV firmware
    polls the answer in register `0x800a`, which it reaches through the
-   ports at `0x11004000`. Bit 7 means locked, bit 6 valid and bit 5 a
-   compressed burst, whose type is in bits 4:0. The output block repeats
-   the byte at `0x11002010`. The byte belongs to the second of two S/PDIF
-   receivers. Register `0x0008` turns that one on (bit 15) and chooses its
+   ports at `0x11004000`. On a TV it was `0x80` with PCM, `0x40` for a
+   device without sound and `0xa1` with AC-3: bit 5 marks a compressed
+   burst, whose type is in bits 4:0. The output block has its own word at
+   `0x11002010`: `0x02000200`, `0x01000100` and `0x02210221`. It is up to
+   33 ms earlier, and first leaves out bit 5. The byte belongs to the
+   second of two S/PDIF receivers. Register `0x0008` turns that one on (bit 15) and chooses its
    line in bits 14:12: 7 for HDMI 1 to 4 and 0 for the converter behind
    HDMI 5. On another line it hears nothing, compressed sound included. Lumo
    TV was silent on the TV with the wrong line. The first receiver, register
-   `0x0004` with its status at `0x8006`, is not modeled.
+   `0x0004` with its status at `0x8006`, works the same way.
 2. Until it sees a lock, the firmware opens the input for compressed sound
    and waits in its AC-3 decoder. When the byte says PCM it tells the ARM
    side, which closes that path and opens a PCM one.
@@ -1786,7 +1791,7 @@ stays at 48 kHz with 16 bits while the receiver reports the chosen format.
 bursts of IEC 61937. [lumo-coded.h](../hardware/lumo-coded.h) models their
 way through the TV:
 
-- The status byte becomes `0xe1` for AC-3 and `0xf5` for E-AC-3.
+- The status byte becomes `0xa1` for AC-3 and `0xb5` for E-AC-3.
 - The AV core's second S/PDIF input finds the preamble, latches the burst's
   type and length at `0x11002050` and interrupts. The firmware then expects
   the next burst one period later.

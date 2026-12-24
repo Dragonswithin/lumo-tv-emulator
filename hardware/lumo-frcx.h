@@ -556,11 +556,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         /* The main chip feeds the panel at 60 Hz. HDMI 5 brings its rate. */
         data[0] = frcx_latency(f->route == 6 && f->hdmi.stable ? frcx_rate(f->hdmi.stable) : 60);
     } else if (command == FRCX_SET_EDID) {
-        if (memcmp(f->edid + 4, parameters + 4, 256)) {
+        /* A table with a wrong checksum, or the present one, changes nothing. */
+        if (sx7a_edid_sums(parameters + 4) && memcmp(f->edid, parameters, sizeof(f->edid))) {
             f->drive_at = 0;
+            memcpy(f->edid, parameters, sizeof(f->edid));
+            sx7a_edid(&f->caps, f->edid + 4);
         }
-        memcpy(f->edid, parameters, sizeof(f->edid));
-        sx7a_edid(&f->caps, f->edid + 4);
     } else if (command == FRCX_GET_EDID) {
         memcpy(data, f->edid, sizeof(f->edid));
     } else if (command == BACKLIGHT_READ && f->backlight.tables) {

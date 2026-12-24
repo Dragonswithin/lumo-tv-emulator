@@ -109,21 +109,35 @@ static void receiver_tick(SX7Media *s, int64_t now)
 #define DETN_CONTROL 0x1960401cu
 #define DETN_STATUS  0x1960403cu
 #define DETN_IRQ 30
+/* The unit for the right half has the same registers and an input of its own.
+ * Its handler carries out the register writes that the firmware has queued for
+ * this unit. */
+#define DETN_UNIT_B 0x80000u
+#define DETN_IRQ_B 32
 
-static uint8_t detn_enabled(SX7Media *s)
+static uint8_t detn_enabled(SX7Media *s, uint32_t unit)
 {
-    uint32_t ctrl = sx7_get(s->registers, DETN_CONTROL, 4);
+    uint32_t ctrl = sx7_get(s->registers, DETN_CONTROL + unit, 4);
     return ctrl & 0x10000 ? ctrl & 0x15 : 0;
 }
 
 static void detn_tick(SX7Media *s)
 {
-    uint32_t timing = sx7_get(s->registers, DETN_TIMING, 4);
-    uint8_t events = detn_enabled(s);
-    if (events && timing >> 16 && (timing & 0xffff)) {
-        uint8_t saved = sx7_get(s->registers, DETN_STATUS, 1);
-        sx7_put(s->registers, DETN_STATUS, 1, saved | events);
+    for (uint32_t unit = 0; unit <= DETN_UNIT_B; unit += DETN_UNIT_B) {
+        uint32_t timing = sx7_get(s->registers, DETN_TIMING + unit, 4);
+        uint8_t events = detn_enabled(s, unit);
+        if (events && timing >> 16 && (timing & 0xffff)) {
+            uint8_t saved = sx7_get(s->registers, DETN_STATUS + unit, 1);
+            sx7_put(s->registers, DETN_STATUS + unit, 1, saved | events);
+        }
     }
+}
+
+/* The same register of unit A for one of unit B's. */
+static inline uint32_t detn_register(uint32_t reg)
+{
+    uint32_t a = reg - DETN_UNIT_B;
+    return a == DETN_CONTROL || a == DETN_TIMING || a == DETN_STATUS ? a : reg;
 }
 #endif
 
@@ -309,8 +323,8 @@ static bool sx7a_panel_register(uint32_t reg, uint32_t intc)
         reg == PANEL_CONTROL || reg == PANEL_ENABLE || reg == PANEL_STATUS ||
         reg == PANEL_TIMING || reg - (PANEL_RASTER + 0x64) < 16 ||
         reg == (PANEL_PLL_FAMILY & ~3u) || reg == (PANEL_PLL_SELECT & ~3u) ||
-        reg == DETN_CONTROL || reg == DETN_TIMING || reg == DETN_STATUS ||
-        reg == PROC_A + 8 || reg - (PROC_A + 0x64) < 16) {
+        detn_register(reg) == DETN_CONTROL || detn_register(reg) == DETN_TIMING ||
+        detn_register(reg) == DETN_STATUS || reg == PROC_A + 8 || reg - (PROC_A + 0x64) < 16) {
         return true;
     }
     /* Both processor banks have the same mask and status registers. */
@@ -375,7 +389,7 @@ static inline int64_t sx7a_panel_deadline(const SX7Media *s, int64_t now, int64_
 static bool panel_ack_register(uint32_t reg)
 {
 #ifdef LUMO_SX7A_488
-    if (reg == DETN_CONTROL || reg == SX7A_CAP_CLEAR) {
+    if (detn_register(reg) == DETN_CONTROL || reg == SX7A_CAP_CLEAR) {
         return true;
     }
 #endif
@@ -396,9 +410,10 @@ static void panel_ack(SX7Media *s, uint32_t reg, uint32_t value)
         sx7_put(s->registers, SX7A_CAP_STATUS, 4, next);
         return;
     }
-    if (reg == DETN_CONTROL) {
-        uint8_t saved = sx7_get(s->registers, DETN_STATUS, 1);
-        sx7_put(s->registers, DETN_STATUS, 1, saved & ~(value >> 17));
+    if (detn_register(reg) == DETN_CONTROL) {
+        uint32_t status = reg - DETN_CONTROL + DETN_STATUS;
+        uint8_t saved = sx7_get(s->registers, status, 1);
+        sx7_put(s->registers, status, 1, saved & ~(value >> 17));
         return;
     }
 #endif
@@ -444,8 +459,11 @@ static uint64_t panel_pending(SX7Media *s)
     if ((sx7_get(s->registers, SX7A_CAP_STATUS, 4) >> 24) & sx7a_cap_enabled(s)) {
         sources |= 1ULL << SX7A_CAP_IRQ;
     }
-    if (detn_enabled(s) & sx7_get(s->registers, DETN_STATUS, 1)) {
+    if (detn_enabled(s, 0) & sx7_get(s->registers, DETN_STATUS, 1)) {
         sources |= 1ULL << DETN_IRQ;
+    }
+    if (detn_enabled(s, DETN_UNIT_B) & sx7_get(s->registers, DETN_STATUS + DETN_UNIT_B, 1)) {
+        sources |= 1ULL << DETN_IRQ_B;
     }
 #endif
     if (sx7_get(s->registers, PANEL_STATUS, 4) & 0xff00) {
