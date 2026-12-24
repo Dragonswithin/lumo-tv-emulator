@@ -697,7 +697,6 @@ static void input_timing(void)
     sx7_put(board.video, SX7A_SOURCE(4), 4, hd);
     assert(ask(FRCX_PLL, NULL, 0, reply) == 1 && !reply[0]);
     assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
-    assert(!ask(FRCX_HDMI_ON, NULL, 0, reply));
     i2c_tick(&board, now);
     assert(board.frcx.drive_at && !board.frcx.hdmi.requested);
     now = board.frcx.drive_at;
@@ -901,10 +900,14 @@ static void check_monitor(void)
     i2c_tick(&board, now);
     now += 100000000;
     i2c_tick(&board, now);
-    assert(board.frcx.hdmi.stable && monitor[0] == 2);
+    assert(!board.frcx.hdmi.stable && monitor[0] == 2);
     assert(!ask(FRCX_VIDEO_BLANK, black, 4, reply));
     input[0] = 6;
     assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
+    for (unsigned i = 0; i < 3; i++) {
+        i2c_tick(&board, now += 50000000);
+    }
+    assert(board.frcx.hdmi.stable);
     assert(!sx7_get(board.video, SX7A_FRC_SIZE, 4));
     assert(!ask(FRCX_VIDEO_BLANK, clear, 4, reply));
     assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
@@ -957,6 +960,35 @@ static void check_monitor(void)
     assert(!sx7_get(board.video, SX7A_FRC_SOURCE, 4));
     board.frcx.monitor = NULL;
     free(monitor);
+}
+
+/* The receiver of HDMI 5 runs while it is shown, and behind another source
+ * for 5 s after a wake command, which unplugs the device for 0.8 s. */
+static void hidden_input(void)
+{
+    uint8_t reply[FRCX_REPLY];
+    SX7Frcx *f = &board.frcx;
+    sx7_put(board.video, SX7A_CABLES, 4, SX7A_HDMI5_5V);
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
+    for (unsigned i = 0; i < 3; i++) {
+        i2c_tick(&board, now);
+        now += SX7A_PLUG_NS;
+    }
+    assert(f->hdmi.stable);
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){5, 0, 0, 0, 0}, 5, reply));
+    i2c_tick(&board, now);
+    assert(!f->hdmi.stable);
+    assert(!ask(FRCX_HDMI_ON, NULL, 0, reply));
+    int64_t woken = f->wake_until - FRCX_WAKE_NS;
+    i2c_tick(&board, now = woken + FRCX_UNPLUG_NS);
+    assert(!f->hdmi.requested);
+    i2c_tick(&board, now += SX7A_PLUG_NS);
+    i2c_tick(&board, now += SX7A_PLUG_NS);
+    assert(f->hdmi.stable);
+    i2c_tick(&board, now = woken + FRCX_WAKE_NS);
+    assert(!f->hdmi.stable && !f->hdmi_on);
+    sx7_put(board.video, SX7A_CABLES, 4, 0);
+    i2c_tick(&board, now);
 }
 
 /* With the main chip shown, 0x0506 describes the raster that it sends to the
@@ -1366,6 +1398,7 @@ int main(void)
     check_monitor();
     check_picture();
     test_light();
+    hidden_input();
     main_timing();
     check_panel_power();
     check_reset();

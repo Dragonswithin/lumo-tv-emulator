@@ -503,7 +503,7 @@ The C52 decodes the infrared command. The ARM guest selects the video
 path over I²C. The display MIPS handles HDMI 1–4 through a shared
 receiver. HDMI 5 uses the separate converter. When both receivers hold
 a signal, **Board → HDMI capture** shows both, with the routed input
-first. Only the selected picture appears behind the graphics. Use
+first. HDMI 5 has none while [another input is shown](#hdmi-5-cable-events). Only the selected picture appears behind the graphics. Use
 **1∶1** to inspect source pixels without the graphics, then click
 it again to see the composed picture. This demo uses a small synthetic
 EDID. Its advertised modes do not establish a physical TV's capabilities.
@@ -957,6 +957,12 @@ The [converter model](../hardware/lumo-frcx.h) announces changes of the 5 V
 supply and of the signal on HDMI 5 through the [input
 pins](../hardware/lumo-gpio.h). The stock library also knows events for
 latency, a blue screen and the panel link. The model sends none of them.
+
+Its receiver runs while `0x050e` shows HDMI 5. For another input,
+`0x051d` wakes it for five seconds and takes hot plug away for 0.8 s, so that
+the device there reads a new EDID. Afterwards the receiver is off, whatever is
+on the screen then. This was read from the converter's program. That a hidden
+HDMI 5 reports no signal changes is an assumption.
 
 Without this wire the stock guest saw a new cable only when it next looked by
 itself, up to 15 s later. With it, a stock guest at half speed fetched the

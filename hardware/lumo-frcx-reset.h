@@ -52,7 +52,7 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     f->polls = f->lamps = f->pending = f->announced = 0;
     f->sampled = 0;
     f->status_left = f->timing_left = 0;
-    f->drive_at = 0;
+    f->drive_at = f->wake_until = 0;
     memset(f->edid, 0, sizeof(f->edid));
     memset(&f->caps, 0, sizeof(f->caps));
     memset(f->checksum, 0, sizeof(f->checksum));

@@ -1271,8 +1271,9 @@ at 576i50.
 ### HDMI 5 and the background receiver
 
 The panel converter selects the main chip with `FrcSetMPSource` 5
-and its own HDMI receiver with 6. Both receivers can stay locked at
-once. On the initialized HDMI 1 card at half speed, the desktop
+and its own HDMI receiver with 6. The receiver of HDMI 1 to 4 can stay
+locked behind HDMI 5. The converter switches its own off when it shows the
+main chip. On the initialized HDMI 1 card at half speed, the desktop
 matched the 1080p chart on every visit to HDMI 5. With both cables
 connected, the display processor reported 58.250 Hz and counted
 about 59.2 panel edges per second on HDMI 5. Changing the converter

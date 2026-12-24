@@ -452,7 +452,6 @@ converter_input:
     strb    r11, [r0, #76]       /* release the main receiver selection */
     send    converter_video
     send    converter_sink
-    send    converter_on
     send    reveal
 converter_poll:
     subs    r11, r11, #1
@@ -682,9 +681,6 @@ reveal_end:
 converter_video:
     .byte 2,0xfe,5,14,5,6,0, 6,0,0,0,0, 36
 converter_video_end:
-converter_on:
-    .byte 2,0xfe,4,29,5,1,0, 39
-converter_on_end:
 converter_timing:
     .byte 2,0xfe,6,6,5,2,0, 0, 19
 converter_timing_end:

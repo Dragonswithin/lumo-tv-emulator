@@ -92,6 +92,8 @@
 #define FRCX_SSR 0x052eu
 #define FRCX_PLL 0x051cu
 #define FRCX_HDMI_ON 0x051du
+#define FRCX_WAKE_NS INT64_C(5000000000)
+#define FRCX_UNPLUG_NS INT64_C(800000000) /* hot plug low after FRCX_HDMI_ON */
 #define FRCX_HDMI5_VOLTAGE 0x053fu
 #define FRCX_SET_EDID 0x0514u
 #define FRCX_GET_EDID 0x0515u
@@ -167,6 +169,7 @@ typedef struct {
     unsigned status_left, timing_left;
     SX7Receiver hdmi;
     int64_t drive_at;
+    int64_t wake_until; /* the end of a FRCX_HDMI_ON, or 0 */
     uint8_t edid[260];
     SX7Edid caps;
     SX7Backlight backlight;
@@ -207,15 +210,21 @@ static void frcx_cable(SX7Frcx *f, bool powered)
 static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
 {
     uint32_t before = f->hdmi.stable;
-    bool connected = f->hdmi_on && f->cable_power && (f->caps.flags & SX7A_EDID_VALID);
-    if (!sx7a_drive(&f->drive_at, connected, now)) {
+    bool connected = f->cable_power && (f->caps.flags & SX7A_EDID_VALID);
+    if (f->wake_until && now >= f->wake_until) {
+        f->hdmi_on = false;
+        f->wake_until = 0;
+    }
+    if (!sx7a_drive(&f->drive_at, connected, now) || !f->hdmi_on) {
         source = 0;
     }
     if (sx7a_sample(&f->hdmi, 4, source, now) != before) {
         f->sampled = 0;
         f->timing_left = 0;
         f->named = f->route == 6 ? 0 : f->named;
-        frcx_event(f, FRCX_SIGNAL, 0);
+        if (f->route == 6) { /* its program watches the shown source */
+            frcx_event(f, FRCX_SIGNAL, 0);
+        }
     }
 }
 
@@ -453,11 +462,17 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
      * firmware selects 5 for the main chip, 6 for the HDMI 5 receiver.
      * Retain only the enumerated input for a known routing command. */
     if (command == FRCX_MP_SOURCE) {
+        uint8_t before = f->route;
         f->route = size == 5 && !memcmp(parameters + 1, "\0\0\0\0", 4) &&
                    (parameters[0] == 5 || parameters[0] == 6) ? parameters[0] : 0;
         f->main_requests += f->route == 5;
         f->hdmi5_requests += f->route == 6;
         f->accepted = f->ssr_size = f->named = 0;
+        /* A new choice switches the receiver of HDMI 5 by itself. */
+        if (f->route != before) {
+            f->hdmi_on = f->route == 6;
+            f->wake_until = 0;
+        }
     }
     /* It overrules what the converter knows, until the next choice of a
      * source or a new signal. Nothing changes for a format already in use. */
@@ -514,7 +529,11 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     } else if (command == FRCX_HDMI5_VOLTAGE) {
         data[0] = f->cable_power;
     } else if (command == FRCX_HDMI_ON && !size) {
+        /* Wake the receiver, meant for a hidden HDMI 5, so that the device
+         * there reads a new EDID. The timer does not ask what is shown. */
         f->hdmi_on = true;
+        f->wake_until = now + FRCX_WAKE_NS;
+        f->drive_at = f->drive_at ? now + FRCX_UNPLUG_NS + SX7A_PLUG_NS : 0;
     } else if (command == FRCX_PLL) {
         data[0] = !!f->hdmi.stable;
     } else if (command == FRCX_HDMI_STATUS && !size && f->hdmi.stable) {
