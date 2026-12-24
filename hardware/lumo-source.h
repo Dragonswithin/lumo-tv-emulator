@@ -43,6 +43,14 @@ typedef struct {
     uint8_t packet[14], frequency, next, acr_next, sampled;
 } SX7Audio;
 
+/* The source's copy protection request, see lumo-hdcp.h. */
+typedef struct {
+    int64_t due;
+    uint32_t locked, asked;
+    uint8_t kind, port, state, next;
+    bool sent;
+} SX7Hdcp;
+
 typedef struct {
     SX7Receiver rx;
     SX7Audio audio;
@@ -50,6 +58,7 @@ typedef struct {
     uint32_t measured, read_mask;
     uint8_t avi[17], avi_next;
     bool detect_pending;
+    SX7Hdcp hdcp;
 } SX7Capture;
 
 #define SX7A_ALT        0x0100u

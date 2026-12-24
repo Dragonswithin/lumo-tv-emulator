@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* SX7A input capture. The switch and timing counters feed the MIPS
- * firmware. HDMI 5 has its own receiver in the FRCX. No protected input.
+ * firmware. HDMI 5 has its own receiver in the FRCX. A source can ask
+ * for copy protection (lumo-hdcp.h), but nothing is encrypted.
  * Decoded video reaches the same capture interrupt through lumo-feed.h. */
 #ifndef LUMO_RECEIVER_H
 #define LUMO_RECEIVER_H
@@ -26,6 +27,7 @@
 #define SX7A_CAP_EVENTS 0x83u
 
 #include "lumo-feed.h"
+#include "lumo-hdcp.h"
 #include "lumo-hdmi-audio.h"
 
 /* The display CPU reads the reciprocal clock as four little-endian
@@ -79,6 +81,7 @@ static void sx7a_measure(SX7Media *s, uint32_t word)
 static inline uint32_t sx7a_packet_read(SX7Media *s, unsigned reg, uint32_t value)
 {
     SX7Capture *c = &s->capture;
+    value = hdcp_read(s, reg, value);
     if (reg == SX7A_RX_FS) {
         return (value & 0x8f) | sx7a_audio_register(s, reg);
     }
@@ -118,6 +121,7 @@ static inline uint32_t sx7a_packet_read(SX7Media *s, unsigned reg, uint32_t valu
  * memory would permanently report every kind of packet as received. */
 static inline uint32_t sx7a_receiver_write(SX7Media *s, unsigned reg, uint32_t value)
 {
+    value = hdcp_write(s, reg, value);
     if (reg == SX7A_RX_PACKET) {
         if (s->capture.avi_next < sizeof(s->capture.avi)) {
             s->capture.avi_next = 0;
@@ -253,6 +257,7 @@ static void sx7a_receiver(SX7Media *s, unsigned lines, int64_t now)
         sx7_put(s->registers, SX7A_RX_STATUS, 1, status);
     }
     sx7a_audio_sync(s, channel, changed);
+    hdcp_tick(s, measured, now);
     if (sx7a_edge(&c->rx, now)) {
         sx7a_capture_edge(s, c->rx.last);
         changed = true;

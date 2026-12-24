@@ -52,8 +52,8 @@ static inline uint32_t sx7a_console_status(uint32_t control)
 
 /* The 488 display processor starts its local
  * initialization before checking for a source. Complete that command on
- * the next media tick, independently of panel timing. No protected
- * input or authentication is modeled. No other bits change. */
+ * the next media tick, independently of panel timing. No other bits
+ * change. */
 #define SX7A_RX_CONTROL 0x19c0001du
 #define SX7A_RX_INIT    0x19c00093u
 #define SX7A_RX_SENSE   0x19c00360u

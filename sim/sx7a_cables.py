@@ -4,7 +4,7 @@
 `Cables` holds the cables and each HDMI port's picture and sound source and
 writes them to the sx7video file (hardware/lumo-connectors.h). It also holds
 the HDMI-CEC device at each HDMI port, which sim/sx7a_cec.py passes to the
-controller. All of them survive a power cycle of the board. `status` collects
+controller, and the copy protection that a source asks for (sim/sx7a_hdcp.py). All of them survive a power cycle of the board. `status` collects
 what the receivers, the controller and the converter report about them,
 without identity data. The host writes nothing but its own selections. A
 report that a model is just changing is read again, up to READ_ATTEMPTS
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import os
 import struct
 
-from . import sx7a_cec, sx7a_signals as signals
+from . import sx7a_cec, sx7a_hdcp, sx7a_signals as signals
 
 
 # hardware/lumo-connectors.h. The desktop drives cable power and five
@@ -242,7 +242,7 @@ def audio_packet(port, mode):
 class Cables:
     """Cables and sources survive a simulated main-board power cycle."""
 
-    def __init__(self, devices=EMPTY, audio=SILENT, cec=NO_CEC):
+    def __init__(self, devices=EMPTY, audio=SILENT, cec=NO_CEC, hdcp=sx7a_hdcp.OPEN):
         if len(devices) != len(SOCKETS):
             raise ValueError("Incomplete M60-D1 cable configuration")
         for i, device in enumerate(devices):
@@ -252,16 +252,19 @@ class Cables:
         for i, mode in enumerate(audio):
             audio_packet(i, mode)
         sx7a_cec.check(cec)
+        sx7a_hdcp.check(hdcp)
         self.devices = list(devices)
         self.audio = list(audio)
         self.cec = list(cec)
+        self.hdcp = list(hdcp)
 
     def copy(self):
         """The same selections for another board."""
-        return Cables(tuple(self.devices), tuple(self.audio), tuple(self.cec))
+        return Cables(tuple(self.devices), tuple(self.audio), tuple(self.cec), tuple(self.hdcp))
 
     def publish(self, video):
         self.publish_audio(video)
+        sx7a_hdcp.select(video, self.hdcp)
         sources = GENERATORS.pack(*(v if v > 1 else 0 for v in self.devices[:5]))
         if os.pwrite(video, sources, SOURCES) != len(sources):
             raise ValueError("Incomplete HDMI source selection")
@@ -354,6 +357,9 @@ class Cables:
                 if report := converter_read(video, clock5, self.audio[4]):
                     result["converter_status"] = report
             route, size, active = ROUTING.unpack(os.pread(video, ROUTING.size, FRC))
+            if any(self.hdcp):
+                result["hdcp"] = [(kind, *report) for kind, report in
+                                  zip(self.hdcp, sx7a_hdcp.read(video), strict=True)]
             result["route"] = {5: "main", 6: "converter"}.get(route)
             port = (active >> 16) - 1
             # A host disconnect immediately hides stale pictures. Observe

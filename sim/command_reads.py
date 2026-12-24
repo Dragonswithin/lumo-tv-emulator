@@ -15,7 +15,7 @@ import time
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 
-from . import commands, sx7a_cables as cables, sx7a_signals as signals, sx7b_display as planes
+from . import commands, sx7a_cables as cables, sx7a_hdcp, sx7a_signals as signals, sx7b_display as planes
 from .commands import FAILED, NOT_READY, Answer, CommandError, invalid
 
 PNG_BYTES = 2_000_000  # A larger capture is sent as JPEG.
@@ -67,6 +67,9 @@ def connections(window):
                            "locked": bool(wire.get("clock") and wire["clock"][i]), "shown": wire.get("active") == i + 1}
         else:
             found[port] = {"device": names[device]}
+        if i < sx7a_hdcp.PORTS and device > 1 and (asks := board.cables.hdcp[i]):
+            found[port]["hdcp"] = commands.HDCP[asks]
+            found[port]["hdcp_state"] = sx7a_hdcp.STATES[wire["hdcp"][i][1]] if "hdcp" in wire else "off"
         if i < len(cables.HDMI) and board.cables.cec[i]:
             found[port]["cec"] = commands.CEC_DEVICES[board.cables.cec[i]]
     if not board.driver:

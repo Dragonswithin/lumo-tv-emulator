@@ -56,6 +56,7 @@ AUDIO = ("off", *(f"{rate / 1000:g}khz-{bits}bit" for rate, bits in cables.PCM),
          *(name.lower() for name, _, _ in cables.CODED))
 SIGNAL = ("resolution", "refresh", "color", "aspect", "audio")
 CEC_DEVICES = ("none", "playback", "sound-bar")  # the order of sx7a_cec.KINDS
+HDCP = ("none", "1.4", "2.2")  # the order of sx7a_hdcp.KINDS
 CEC_ACTIONS = {"play": sx7a_cec.PLAY, "standby": sx7a_cec.STANDBY}
 
 
@@ -205,10 +206,13 @@ COMMANDS = {command.name: command for command in (
              "color": _choice(COLORS, "For a pattern"), "aspect": _choice(ASPECTS, "For a pattern"),
              "audio": _choice(AUDIO, "Test tone of a pattern"),
              "cec": _choice(CEC_DEVICES, "HDMI-CEC device at an HDMI socket. The default keeps the present one."),
+             "hdcp": _choice(HDCP, "For a pattern on hdmi1 to hdmi4 of a TV with processors: the source sends no "
+                                   "picture before the TV answers its request for copy protection. 2.2 only checks "
+                                   "that the TV reads the first message. The default keeps the present one."),
              "cec_action": _choice(tuple(CEC_ACTIONS), "Press a button on the HDMI-CEC device that is already "
                                                        "there. play makes a playback device wake the TV and ask "
                                                        "for its input. standby sends the TV to standby too.")},
-            optional=(*SIGNAL, "cec", "cec_action"), repeatable=True),
+            optional=(*SIGNAL, "cec", "cec_action", "hdcp"), repeatable=True),
     Command("emulator_set_light", "Set the ambient light",
             "Set the raw level that the TV's light sensor measures. Only the hardware bench can attach the sensor "
             "or take it off.",

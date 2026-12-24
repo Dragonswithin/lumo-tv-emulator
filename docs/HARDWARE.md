@@ -1579,6 +1579,26 @@ The identity words describe a G2 with VP9 and a largest picture of
 3840 × 2160. The size is that of the firmware's own frame memory, not a
 measured property of the chip.
 
+### HDCP requests
+
+A test source at HDMI 1 to 4 can ask for copy protection, as players, sticks
+and consoles do. It sends no picture until the TV has answered, so the panel
+stays black for a system that forgets this part of the receiver's setup.
+Choose it under **Ports**, or with `hdcp` in `emulator_connect`. **Board → HDMI
+capture** says whether the TV answered.
+
+| Version | Who answers on the TV | The source is content when |
+| --- | --- | --- |
+| 1.4 | The receiver hardware | The display firmware has loaded the receiver's keys and enabled them |
+| 2.2 | A service in the display firmware | That service has read the source's whole first message |
+
+The [model](../hardware/lumo-hdcp.h) has no key and no cipher, and nothing is
+encrypted. The stock display firmware answers both. Version 2.2 goes no
+further than its first message, because the rest needs a key from the TV's
+fuses. A pass therefore does not show that a real player would show its
+picture. HDMI 5 has its own receiver program, which does not run here, so its
+sources never ask.
+
 ### HDMI sound
 
 HDMI sound passes through a separate audio processor before the AV core

@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, QTimer
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWidget
 
-from . import backlight, board_counters, hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
+from . import backlight, board_counters, hdmi, network, profile, sx7a_line_start as line_start, sx7a_hdcp, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
 from .sound import Switch
 from . import sx7a_signals as signals, sx7b_display as planes
@@ -465,6 +465,11 @@ class Window(QMainWindow):
             return False
         return not self.panel.pattern.isNull() and sx7a_window.unset(self.board.bus)
 
+    def hdcp_waits(self):
+        """Whether the source sends no picture because the TV has not answered its request for copy protection."""
+        port = self.current[0] - 1 if self.main_source() else sx7a_hdcp.PORTS
+        return port < sx7a_hdcp.PORTS and sx7a_hdcp.waiting(self.board.video, port, self.board.cables.hdcp[port])
+
     def late_source(self):
         """What the panel still shows of a source whose lines start too late."""
         if not self.main_source():
@@ -473,10 +478,11 @@ class Window(QMainWindow):
         return line_start.pieces(line_start.read(self.board.bus, mode.width), mode.width, mode.height)
 
     def source_cover(self):
-        """The color that the guest puts over the source, by its converter or its display processor."""
+        """The color that covers the source, by the guest's converter or display processor, or black without a picture."""
         if self.board.cover or not self.main_source():
             return self.board.cover
-        return sx7a_window.FILL if sx7a_window.covered(self.board.bus) or self.scaler_unset() else None
+        black = sx7a_window.covered(self.board.bus) or self.scaler_unset() or self.hdcp_waits()
+        return sx7a_window.FILL if black else None
 
     def show_source(self):
         """Place the source under the graphics. Report bars that a viewer could take for an emulator fault."""
@@ -556,6 +562,8 @@ class Window(QMainWindow):
                 behind = " covers " if status in ("Black overlay", "Black primary") else "  ·  "
                 if self.scaler_unset():
                     status = "No picture  ·  The TV software has not set up its scaler"
+                elif self.hdcp_waits():
+                    status = f"No picture  ·  HDMI {active} waits for the TV's {sx7a_hdcp.KINDS[self.board.cables.hdcp[active - 1]]} answer"
                 elif cover := self.source_cover():
                     status += behind + planes.FRCX_COLORS[cover] + " fill"
                 elif self.panel.native:

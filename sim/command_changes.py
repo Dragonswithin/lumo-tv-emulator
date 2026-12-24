@@ -17,7 +17,7 @@ import time
 
 from PySide6.QtWidgets import QApplication
 
-from . import access, commands, light, sx7a_cables as cables, sx7a_keypad as contacts
+from . import access, commands, light, sx7a_cables as cables, sx7a_hdcp, sx7a_keypad as contacts
 from . import sx7a_remote as infrared
 from .command_reads import connections, encode, kind, picture, state
 from .commands import BUSY, FAILED, FORBIDDEN, NOT_READY, CommandError, invalid
@@ -202,7 +202,7 @@ def check_cec(desk, port, device, kind, action):
                                       "shows when it has one.")
 
 
-def connect(desk, port, device, audio=None, cec=None, cec_action=None, **wanted):
+def connect(desk, port, device, audio=None, cec=None, cec_action=None, hdcp=None, **wanted):
     board, inputs = desk.board, desk.window.inputs
     if port in commands.USB_PORTS:
         index = commands.USB_PORTS.index(port)
@@ -218,6 +218,11 @@ def connect(desk, port, device, audio=None, cec=None, cec_action=None, **wanted)
                       "moving-pattern.")
     if cec or cec_action:
         check_cec(desk, port, device, cec, cec_action)
+    if hdcp:
+        if device not in commands.PATTERNS or port not in commands.HDMI_PORTS[:sx7a_hdcp.PORTS]:
+            raise invalid("hdcp belongs to a pattern on hdmi1 to hdmi4.")
+        if board.driver:
+            raise CommandError(NOT_READY, "The hardware bench has no HDMI receiver that could answer.")
     seen = desk.window.panel.pictures
     if port in commands.USB_PORTS:
         try:
@@ -229,7 +234,8 @@ def connect(desk, port, device, audio=None, cec=None, cec_action=None, **wanted)
         word = choose_signal(inputs.source(index), port, wanted) if device in commands.PATTERNS else None
         inputs.connect_port(index, offered.index(device), word=word,
                             audio=None if audio is None else commands.AUDIO.index(audio),
-                            cec=None if cec is None else commands.CEC_DEVICES.index(cec))
+                            cec=None if cec is None else commands.CEC_DEVICES.index(cec),
+                            hdcp=None if hdcp is None else commands.HDCP.index(hdcp))
         if cec_action and not inputs.ask_cec(index, commands.CEC_ACTIONS[cec_action]):
             raise CommandError(BUSY, "The HDMI-CEC device has not finished the last request.")
     desk.record(" · ".join([port, device, *(f"CEC {word}" for word in (cec, cec_action) if word)]))

@@ -620,6 +620,51 @@ static void check_decoder_edges(void)
     assert(panel_pending(&m) == input && m.capture.rx.posted == 1);
 }
 
+/* A source with HDCP 1.4 needs the receiver's keys loaded and enabled. One
+ * with HDCP 2.2 needs the firmware to read its whole message. */
+static void check_hdcp(void)
+{
+    memset(cells, 0, sizeof(cells));
+    memset(video, 0, sizeof(video));
+    SX7Media m = { .registers = cells, .video = video };
+    const uint32_t lock = 2u << 16 | 0x8010, state = SX7A_HDCP + 4 + 4;
+    const int64_t second = 1000000000;
+    hdcp_tick(&m, lock, 0);
+    assert(!sx7_get(video, state, 4));
+    sx7_put(video, SX7A_HDCP, 4, 1u << 8);
+    hdcp_tick(&m, lock, 1);
+    assert(sx7_get(video, state, 4) == (HDCP_ASKED | 1u << 8));
+    hdcp_tick(&m, lock, second);
+    assert((sx7_get(video, state, 4) & 255) == HDCP_FAILED);
+    sx7_put(cells, SX7A_RX_INIT, 1, 0xc1);
+    sx7_put(cells, SX7A_RX_CONTROL, 1, 0x20);
+    hdcp_tick(&m, lock, 3 * second);
+    assert(sx7_get(video, state, 4) == (HDCP_ASKED | 2u << 8));
+    hdcp_tick(&m, lock, 4 * second);
+    assert((sx7_get(video, state, 4) & 255) == HDCP_ANSWERED);
+    sx7_put(cells, SX7A_RX_CONTROL, 1, 0);
+    hdcp_tick(&m, lock, 7 * second);
+    assert((sx7_get(video, state, 4) & 255) == HDCP_FAILED);
+
+    sx7_put(video, SX7A_HDCP, 4, 2u << 8);
+    hdcp_tick(&m, lock, 8 * second);
+    assert((sx7_get(video, state, 4) & 255) == HDCP_ASKED && !sx7_get(cells, HDCP_RECEIVED, 1));
+    sx7_put(cells, HDCP_CONTROL, 1, 4);
+    hdcp_tick(&m, lock, 8 * second + 1);
+    assert(sx7_get(cells, HDCP_RECEIVED, 1) == 1 && sx7_get(cells, HDCP_LENGTH, 1) == 12);
+    sx7_put(cells, HDCP_RECEIVED, 1, sx7a_receiver_write(&m, HDCP_RECEIVED, 1));
+    assert(!sx7_get(cells, HDCP_RECEIVED, 1));
+    for (unsigned i = 0; i < 12; ++i) {
+        assert((sx7_get(video, state, 4) & 255) == HDCP_ASKED);
+        assert(sx7a_packet_read(&m, HDCP_DATA, 0xee) == hdcp_init[i]);
+    }
+    assert((sx7_get(video, state, 4) & 255) == HDCP_ANSWERED);
+    hdcp_tick(&m, lock, 20 * second);
+    assert((sx7_get(video, state, 4) & 255) == HDCP_ANSWERED);
+    hdcp_tick(&m, 0, 21 * second);
+    assert(!sx7_get(video, state, 4));
+}
+
 int main(void)
 {
     check_receiver_setup();
@@ -630,5 +675,6 @@ int main(void)
     check_capture_deadlines();
     check_hdmi_audio();
     check_decoder_edges();
+    check_hdcp();
     return 0;
 }

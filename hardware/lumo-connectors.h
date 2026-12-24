@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Host side of the M60-D1 cable harness in sx7video. This page is
- * never mapped into guest memory. The desktop owns CABLES, SOURCE and AUDIO_MODE.
+ * never mapped into guest memory. The desktop owns CABLES, SOURCE, AUDIO_MODE
+ * and the first word of HDCP.
  * The display and converter models each own separate observations. */
 #ifndef LUMO_CONNECTORS_H
 #define LUMO_CONNECTORS_H
@@ -28,7 +29,8 @@
 #define SX7A_AUDIO_MODE(i)  (0x6150u + 4u * (i)) /* physical socket order */
 #define SX7A_HDMI5_STATUS   0x6164u
 #define SX7A_AUDIO_REPORT   0x6170u
-#define SX7A_HARNESS_END    0x61b0u
+#define SX7A_HDCP           0x61b0u /* a kind per byte for HDMI 1 to 4, then a report word each */
+#define SX7A_HARNESS_END    0x61c4u
 
 /* The four SX7 switch channels are wired to HDMI 2, 3, 1, 4, in
  * that order. HDMI 5 is on the FRCX, outside this register. */

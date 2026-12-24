@@ -16,7 +16,7 @@ import struct
 from unittest import mock
 
 from sim import board_counters, light, machine, pcm, sx7_controller as controller, sx7a_cables as cables
-from sim import sx7a_mixer, sx7a_signals as signals, sx7a_timing as timing, sx7a_window, sx7b_display as planes
+from sim import sx7a_hdcp, sx7a_mixer, sx7a_signals as signals, sx7a_timing as timing, sx7a_window, sx7b_display as planes
 
 
 def check_video_stamps(first, last, hz):
@@ -129,6 +129,11 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
             with mock.patch.object(board_counters, "converter_osd", return_value=off):
                 wait(lambda: pixel(.5, .5) != seen, "picture without the graphics")
             wait(lambda: pixel(.5, .5) == seen, "graphics back")
+            # This guest never loads the receiver's keys, so a source with HDCP keeps its picture back.
+            window.inputs.set_hdcp(port, 1)
+            wait(lambda: pixel(.1, .25) == "#000000" and wire()["hdcp"][port][1] == sx7a_hdcp.FAILED, "HDCP refusal")
+            window.inputs.set_hdcp(port, 0)
+            wait(lambda: pixel(.1, .25) != "#000000", "picture without HDCP")
         picture(port, signal)
         assert abs(rx["cadence"]["hz"] - float(signal.hz)) < .001, rx
         stamp = machine.read32(board.ram, 0x10230)

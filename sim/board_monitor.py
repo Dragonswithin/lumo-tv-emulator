@@ -9,7 +9,7 @@ polls a guest driver or keeps guest memory.
 """
 from typing import NamedTuple
 
-from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_signals as signals
+from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_hdcp, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -473,6 +473,8 @@ def _input(data, port, report):
         lines.append("Clock locked · awaiting read")
     if selected and sockets.get("screen_off"):
         lines.append("Screen off")
+    if port <= sx7a_hdcp.PORTS and "hdcp" in wire:
+        lines.append(sx7a_hdcp.line(*wire["hdcp"][port - 1]))
     if devices := wire.get("devices"):
         if signal := signals.SOURCES[port - 1].get(devices[port - 1]):
             profiles = wire.get("profiles")

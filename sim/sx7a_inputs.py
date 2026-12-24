@@ -18,7 +18,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QPlainTextEdit, QScrollArea, QSizePolicy, QSlider,
                                QStackedWidget, QWidget)
 
-from . import board_monitor, events, light, optical, sx7a_cables as cables
+from . import board_monitor, events, light, optical, sx7a_cables as cables, sx7a_hdcp
 from .stereo import StereoTest
 from .sx7a_cec import press_button
 from .sx7a_devices import CecDevice, Checks, Source
@@ -100,6 +100,13 @@ class Inputs(QFrame):
             source.audio_changed.connect(lambda i=i: self.audio(i))
             self.sources.addWidget(source)
         box.addWidget(self.sources)
+        self.hdcp = Choice("Copy protection", {i: name if i else "No copy protection"
+                                               for i, name in enumerate(sx7a_hdcp.KINDS)})
+        self.hdcp.setObjectName("port")
+        self.hdcp.setToolTip("The source sends no picture before the TV has answered its HDCP request. It has no "
+                             "real key, and nothing is encrypted.")
+        self.hdcp.activated.connect(lambda _: self.set_hdcp(self.port.currentIndex(), self.hdcp.currentData()))
+        box.addWidget(self.hdcp)
         self.route = button("Select HDMI 1", "input")
         self.route.setToolTip("Send a discrete infrared input key")
         self.route.clicked.connect(lambda: board.remote.submit(f"hdmi{self.port.currentIndex()+1}"))
@@ -253,6 +260,9 @@ class Inputs(QFrame):
         self.stereo.setVisible(show)
         self.info.setVisible(not show)
         self.sources.setVisible(pattern)
+        self.hdcp.setVisible(pattern and i < sx7a_hdcp.PORTS and not self.board.driver)
+        if i < sx7a_hdcp.PORTS:
+            self.hdcp.setCurrentIndex(self.board.cables.hdcp[i])
         self.route.setVisible(i < 5)
         self.recorder.setVisible(self.receiving())
         restyle(self.plug, "connected", bool(self.plug.currentData()))
@@ -294,7 +304,7 @@ class Inputs(QFrame):
         if self.board.cables.devices[i] != device:
             self.set_device(i, device)
 
-    def connect_port(self, i, kind, *, word=None, audio=None, cec=None):
+    def connect_port(self, i, kind, *, word=None, audio=None, cec=None, hdcp=None):
         """Set a port that these controls need not show, with a signal and tone for an HDMI
         pattern and a device on the CEC wire."""
         if word is not None:
@@ -306,6 +316,8 @@ class Inputs(QFrame):
             self.audio(i)
         if cec is not None:
             self.set_cec(i, cec)
+        if hdcp is not None:
+            self.set_hdcp(i, hdcp)
         if i == self.port.currentIndex():
             self.change_port()
 
@@ -324,6 +336,10 @@ class Inputs(QFrame):
         self.board.cables.cec[i] = kind
         self.board.cables.publish_cec(self.board.link)
         self.show_cec(self.port.currentIndex())
+
+    def set_hdcp(self, i, kind):
+        self.board.cables.hdcp[i] = kind
+        self.board.cables.publish(self.board.video)
 
     def ask_cec(self, i, button):
         """Press a button on the CEC device. False while the controller has not taken the last one."""
