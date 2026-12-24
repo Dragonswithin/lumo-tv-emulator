@@ -110,7 +110,7 @@ def overlay_visibility():
 
 
 def video_window():
-    """Draw half of a two-color source into the guest's scaler window."""
+    """Draw half of a two-color source into the guest's scaler window, then stretch its left side."""
     from PySide6.QtGui import QColor, QImage
     from sim.desktop import Panel
     from sim.sx7a_window import Window as Placement
@@ -128,9 +128,11 @@ def video_window():
     panel.place(Placement((0, 0, .5, 1), (.5, 0, .5, .5)))
     assert colors(*corners, (330, 170), (310, 170), (330, 190)) == [
         "#000000", "#ff0000", "#000000", "#000000", "#ff0000", "#000000", "#000000"]
+    panel.place(Placement((0, 0, 1, 1), (0, 0, 1, 1), ((0, .5, 0, .8), (.5, .5, .8, .2))))
+    assert colors((20, 20), (490, 340), (530, 20), (620, 340)) == ["#ff0000", "#ff0000", "#0000ff", "#0000ff"]
     panel.place(None)
     assert colors(*corners) == ["#ff0000", "#0000ff"] * 2
-    print("PASS  Video window, source crop and aspect fit without a window")
+    print("PASS  Video window, source crop, uneven stretch and aspect fit without a window")
 
 
 def late_lines():

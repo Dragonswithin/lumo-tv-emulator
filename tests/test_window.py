@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check the video window decoder against synthetic scaler registers.
+"""Check the video window decoder against scaler registers.
 
-Covers sim/sx7a_window.py: full panel, clipped and inset windows at both
-panel timings, sources wide enough for two scaler paths, formats that
-change before the crop, the fill over the video, and values that must be
-refused. Drawing through the window is in tests/desktop_check.py.
+Covers sim/sx7a_window.py. ORDERS are register words that the stock display
+firmware wrote in the emulator, each beside the part of the source and the
+place on the panel that were asked of it. Other tests change one word of
+them. Drawing through the window is in tests/desktop_check.py.
 """
 
 import os
@@ -16,92 +16,121 @@ from sim import media, sx7a_timing as timing, sx7a_window as window
 
 UHD = (4640, 2200, 3840, 2160)
 HD = (2200, 1125, 1920, 1080)
+WORDS = (window.CROP, window.ZONES + 8, window.STEPS, window.LINES, window.COLUMN, window.COLUMNS,
+         window.INPUT, window.START, window.END, window.WIDE_START, window.TAKEN)
+# (source size, panel raster, words, left, right, top and bottom of the
+# visible source, then of the panel). HDMI unless noted.
+WHOLE = (0x00f00437, 0x43010000, 0x4c010000, 0x04480010, 0x00fc0780, 0x00000780, 0x003804a8, 0x003a0140, 0x830707ba,
+         0x07700013, 0x043a0784)
+ORDERS = {
+    "1080p whole": ((1920, 1080), HD, WHOLE, (0, 1920, 0, 1080), (0, 1920, 0, 1080)),
+    "720p whole": ((1280, 720), HD, (0x00a002d0, 0x3200aaaa, 0x4c00aaaa, 0x04480010, 0x00fc0780, 0x780, 0x003804a8,
+                   0x003a0140, 0x8307053a, 0x04f6000d, 0x02d20504), (0, 1280, 0, 720), (0, 1920, 0, 1080)),
+    "480i, overscan, 4:3": ((720, 480), HD, (0x005561c4, 0x32007855, 0x4c006af1, 0x04480010, 0x01ec05a0, 0x5a0,
+                            0x003804a9, 0x004c01a9, 0x840702f8, 0x02cc0007, 0x01d802d4),
+                            (21.5, 698.5, 14.4, 465.6), (240, 1680, 0, 1080)),
+    "2160p whole": ((3840, 2160), UHD, (0x00f2086f, 0x43010000, 0x4c010000, 0x08800010, 0x00fc0f00, 0xf00, 0x003804a8,
+                    0x00380140, 0x830707c8, 0x078c0014, 0x08700794), (0, 3840, 0, 2160), (0, 3840, 0, 2160)),
+    "decoded 720p, small": ((1280, 720), HD, (0x00a002d0, 0x33004a33, 0x4c004999, 0x01050036, 0x03830172, 0x172,
+                            0x003804ac, 0x00380140, 0x03070538, 0x04f2000d, 0x02d00500),
+                            (0, 1280, 0, 720), (647, 1017, 38, 245)),
+    "decoded 1080p": ((1920, 1080), HD, (0x00f00437, 0x43010000, 0x4c010000, 0x04480010, 0x00fc0780, 0x780, 0x003804ac,
+                      0x00380140, 0x030707b8, 0x076c0013, 0x04380780), (0, 1920, 0, 1080), (0, 1920, 0, 1080)),
+}
 
 
 class Scaler(unittest.TestCase):
     def setUp(self):
         self.bus = self.enterContext(media.trial_disk("sx7io", 256 << 20))
 
-    def program(self, x, y, w, h, crop=(1920, 1080), raster=UHD):
-        double = raster is UHD
+    def put(self, at, word):
+        os.pwrite(self.bus, struct.pack("<I", word), at)
+
+    def program(self, words=WHOLE, raster=HD):
         os.pwrite(self.bus, timing.RASTER.pack(*raster), timing.RASTER_AT)
-        for at, word in ((window.CROP, crop[0] << 13 | crop[1]),
-                         (window.LINES, (16 + y + h) << 16 | 16 + y),
-                         (window.COLUMN, (252 + x) << 16 | w >> double),
-                         (window.COLUMNS, double << 18 | w)):
-            os.pwrite(self.bus, struct.pack("<I", word), at)
+        for at, word in zip(WORDS, words, strict=True):
+            self.put(at, word)
 
-    def check(self, got, source, panel):
-        for ours, theirs in zip(got.source + got.panel, source + panel, strict=True):
-            self.assertAlmostEqual(ours, theirs, places=6)
+    def check(self, size, raster, source, panel, slack=.6):
+        got = window.read(self.bus, size)
+        for part, wanted, full in ((got.source, source, size), (got.panel, panel, raster[2:])):
+            for axis in (0, 1):
+                self.assertAlmostEqual(part[axis] * full[axis], wanted[2 * axis], delta=slack)
+                self.assertAlmostEqual((part[axis] + part[axis + 2]) * full[axis], wanted[2 * axis + 1], delta=slack)
+        return got
 
-    def test_nothing_programmed(self):
+    def test_orders_come_back(self):
+        for name, (size, raster, words, source, panel) in ORDERS.items():
+            with self.subTest(name):
+                self.program(words, raster)
+                self.assertEqual(self.check(size, raster, source, panel).bands, ())
+
+    def test_a_cut_on_one_side(self):
+        # Parts of a 1080p source, 2000 parts wide, drawn over the whole
+        # panel. Two more columns are taken on a side that is cut.
+        for start, end, source in ((0x00980140, 0x830707ba, (96, 1920)), (0x00680140, 0x8307078c, (48, 1872)),
+                                   (0x003a0140, 0x8307075c, (0, 1824))):
+            count = (end & 0xffff) - (start >> 16)
+            self.program((count << 13 | 1079, 0x3200f333, *WHOLE[2:7], start, end, *WHOLE[9:]))
+            self.check((1920, 1080), HD, (*source, 0, 1080), (0, 1920, 0, 1080))
+
+    def test_wide_source_cut_on_one_side(self):
+        _, raster, words, *_ = ORDERS["2160p whole"]
+        self.program((0x00e6086f, 0x3200f333, *words[2:9], 0x084c00d4, 0x08700854), raster)
+        self.check((3840, 2160), UHD, (192, 3840, 0, 2160), (0, 3840, 0, 2160))
+        # 4096 columns are reduced to 3840 before the scaler.
+        self.assertAlmostEqual(window.read(self.bus, (4096, 2160)).source[0], .05, places=3)
+
+    def test_uneven_stretch(self):
+        _, raster, words, *_ = ORDERS["480i, overscan, 4:3"]
+        words = list(words)
+        words[1], words[4], words[5] = 0x32004634, 0x00fc0780, 0x780
+        self.program(words, raster)
+        for index, word in ((0, 0x03c98000), (1, 0x081003c9), (3, 0x0007efdc), (4, 0xfffffde7), (5, 0x0100643f),
+                            (8, 0x0500643f), (10, 0xfffffde7)):
+            self.put(window.ZONES + 4 * index, word)
+        self.put(window.TOTAL, 0x00012792)
+        bands = self.check((720, 480), HD, (21, 699, 14.4, 465.6), (0, 1920, 0, 1080), slack=1).bands
+        shares = [band[1] for band in bands]
+        self.assertAlmostEqual(sum(shares), 1)
+        self.assertEqual(shares[:24], sorted(shares[:24]))
+        self.assertAlmostEqual(shares[0], shares[-1], places=3)
+        self.assertGreater(shares[24], 1.3 * shares[0])
+
+    def test_reset_values(self):
+        self.program((0, 0x00010000, 0x4c010000, 0x04480010, 0x00fa0f00, 0x00030f00, 0x003804a8, 0x00380049, 0x830707b8,
+                      0, 0))
+        self.assertTrue(window.unset(self.bus))
         self.assertIsNone(window.read(self.bus, (1920, 1080)))
-        os.pwrite(self.bus, timing.RASTER.pack(*UHD), timing.RASTER_AT)
-        self.assertIsNone(window.read(self.bus, (1920, 1080)))
-        self.program(0, 0, 3840, 2160)
+        self.program()
+        self.assertFalse(window.unset(self.bus))
         self.assertIsNone(window.read(self.bus, (0, 0)))
 
-    def test_full_panel_at_both_timings(self):
-        for raster in (UHD, HD):
-            self.program(0, 0, *raster[2:], raster=raster)
-            self.assertEqual(window.read(self.bus, (1920, 1080)), window.Window(window.FULL, window.FULL))
-
-    def test_window_inside_the_panel(self):
-        self.program(1000, 200, 1920, 1080)
-        self.check(window.read(self.bus, (1920, 1080)), window.FULL,
-                   (1000 / 3840, 200 / 2160, .5, .5))
-
-    def test_clipped_window_loses_the_side_beyond_the_edge(self):
-        # 2000 columns wide from 2840, and from -1000: half of each remains.
-        self.program(2840, 0, 1000, 1000, crop=(960, 1080))
-        self.check(window.read(self.bus, (1920, 1080)), (0, 0, .5, 1), (2840 / 3840, 0, 1000 / 3840, 1000 / 2160))
-        self.program(0, 0, 1000, 1000, crop=(960, 1080))
-        self.check(window.read(self.bus, (1920, 1080)), (.5, 0, .5, 1), (0, 0, 1000 / 3840, 1000 / 2160))
-        self.program(400, 1660, 1000, 500, crop=(1920, 540))
-        self.check(window.read(self.bus, (1920, 1080)), (0, 0, 1, .5), (400 / 3840, 1660 / 2160, 1000 / 3840, 500 / 2160))
-
-    def test_overscan_is_centered(self):
-        self.program(0, 0, 3840, 2160, crop=(696, 552))
-        self.check(window.read(self.bus, (720, 576)), (12 / 720, 12 / 576, 696 / 720, 552 / 576), window.FULL)
-
-    def test_wide_source_uses_two_paths(self):
-        # Each path takes half of a line and 16 columns beyond the middle.
-        for width in (3840, 2560):
-            self.program(0, 0, 3840, 2160, crop=(width // 2 + 16, 2160))
-            self.check(window.read(self.bus, (width, 2160)), window.FULL, window.FULL)
-        self.program(0, 0, 3840, 2160, crop=(1840 + 16, 2070))
-        self.check(window.read(self.bus, (3840, 2160)),
-                   (80 / 3840, 45 / 2160, 3680 / 3840, 2070 / 2160), window.FULL)
-        self.program(2840, 0, 1000, 1000, crop=(960 + 16, 2160))
-        self.check(window.read(self.bus, (3840, 2160)), (0, 0, .5, 1), (2840 / 3840, 0, 1000 / 3840, 1000 / 2160))
-
     def test_crop_of_an_earlier_format_is_ignored(self):
-        self.program(0, 0, 3840, 2160)
-        self.assertEqual(window.read(self.bus, (3840, 2160)).source, window.FULL)
-        for crop in ((720, 576), (1920, 1088), (0, 0)):
-            self.program(0, 0, 3840, 2160, crop=crop)
-            self.assertEqual(window.read(self.bus, (1920, 1080)).source, window.FULL)
+        self.program()
+        for size in ((3840, 2160), (1280, 720), (720, 576)):
+            self.assertEqual(window.read(self.bus, size).source, window.FULL)
 
     def test_window_beyond_the_panel_is_refused(self):
-        for place in ((8, 0, 3840, 2160), (0, 8, 3840, 2160), (0, 0, 0, 2160), (0, 0, 3840, 0)):
-            self.program(*place)
+        for at, word in ((window.COLUMN, 0x01040780), (window.LINES, 0x04500018), (window.COLUMNS, 0),
+                         (window.LINES, 0x00100010), (window.COLUMN, 0x00640780)):
+            self.program()
+            self.put(at, word)
             self.assertIsNone(window.read(self.bus, (1920, 1080)))
-        self.program(0, 0, 3842, 2160)  # rounding by the scaler
+        self.program()
+        self.put(window.LINES, 0x0447000f)  # a cut above and below starts one line higher
         self.assertIsNotNone(window.read(self.bus, (1920, 1080)))
-        os.pwrite(self.bus, struct.pack("<I", 100 << 16 | 1920), window.COLUMN)
-        self.assertIsNone(window.read(self.bus, (1920, 1080)))
 
     def test_fill_over_the_main_video(self):
         # Words of a shown picture, then of input, format and latency changes.
         for word, covered in ((0, False), (0x8000002e, False), (0x8000000e, False), (0x8000002c, True),
                               (0x8000000c, True)):
-            os.pwrite(self.bus, struct.pack("<I", word), window.VIDEO)
+            self.put(window.VIDEO, word)
             self.assertEqual(window.covered(self.bus), covered, hex(word))
 
     def test_changing_registers_are_refused(self):
-        self.program(0, 0, 3840, 2160)
-        words = iter(range(1, 9))
+        self.program()
+        words = iter(range(1, 99))
         with patch.object(window, "_word", side_effect=lambda *_: next(words)):
             self.assertIsNone(window.read(self.bus, (1920, 1080)))
 

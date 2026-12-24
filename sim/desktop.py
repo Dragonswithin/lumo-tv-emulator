@@ -445,8 +445,8 @@ class Window(QMainWindow):
             self.panel.set_pattern(None)
 
     def scaler_window(self):
-        """The guest's scaler window for the source or frame now in the panel."""
-        if self.panel.pattern.isNull() or self.board.driver:
+        """The guest's scaler window for the source or frame now in the panel. HDMI 5 does not pass the scaler."""
+        if self.panel.pattern.isNull() or self.board.driver or self.current and not self.main_source():
             return None
         if self.current:
             mode = signals.SOURCES[self.current[0] - 1][self.current[1]].mode
@@ -456,6 +456,12 @@ class Window(QMainWindow):
     def main_source(self):
         """Whether a guest shows HDMI 1 to 4, which pass its display processor. HDMI 5 does not."""
         return self.current is not None and self.current[0] < 5 and not self.board.driver
+
+    def scaler_unset(self):
+        """Whether a guest shows a picture without having set up its scaler. What a TV shows then is not known."""
+        if self.board.driver or self.board.demo or not (self.main_source() or self.frame and not self.current):
+            return False
+        return not self.panel.pattern.isNull() and sx7a_window.unset(self.board.bus)
 
     def late_source(self):
         """What the panel still shows of a source whose lines start too late."""
@@ -468,7 +474,7 @@ class Window(QMainWindow):
         """The color that the guest puts over the source, by its converter or its display processor."""
         if self.board.cover or not self.main_source():
             return self.board.cover
-        return sx7a_window.FILL if sx7a_window.covered(self.board.bus) else None
+        return sx7a_window.FILL if sx7a_window.covered(self.board.bus) or self.scaler_unset() else None
 
     def show_source(self):
         """Place the source under the graphics. Report bars that a viewer could take for an emulator fault."""
@@ -546,7 +552,9 @@ class Window(QMainWindow):
                 self.render_planes()
                 status = self.layers
                 behind = " covers " if status in ("Black overlay", "Black primary") else "  ·  "
-                if cover := self.source_cover():
+                if self.scaler_unset():
+                    status = "No picture  ·  The TV software has not set up its scaler"
+                elif cover := self.source_cover():
                     status += behind + planes.FRCX_COLORS[cover] + " fill"
                 elif self.panel.native:
                     status = f"HDMI {active}  ·  Source pixels 1∶1"

@@ -5,17 +5,16 @@ The stock display firmware turns every picture size choice, overscan and
 application window into scaler registers. read() reports the result from
 the shared register file as fractions of the source and of the panel, so
 sim/desktop.py can draw the source there under the guest's graphics.
+unset() tells that nothing has set the scaler up since its reset.
 covered() reports the black fill that hides the main video while the
 firmware changes inputs, formats or Game Low Latency. Nothing here writes
-registers or scales pixels.
+registers or scales pixels. HDMI 5 does not pass this scaler.
 
-The fields were matched to live requests on the M60-D1's own firmware: a
-1920 x 1080 trailer at 2814 x 1584 from column 1146 (clipped by the panel
-edge) and at 1986 x 1116 from column 1854, the full panel at both panel
-timings, and an inset picture one line lower. The two panel offsets are
-the values that those runs gave for column and line zero. A 3840 x 2160
-video gave 1936 source columns: see _crop(). The registers with the crop's
-origin are not known, see _origin().
+The fields come from comparing orders with registers: 120 orders in ten
+HDMI formats, the stock picture sizes and decoded video, all on the genuine
+display firmware in the emulator. The rule in _axis() gives those orders
+back within 1.7 source samples. No TV was compared. What the hardware does
+with a scaler that nothing set up is not known.
 """
 
 import os
@@ -33,17 +32,38 @@ FIRST_LINE = 16
 FIRST_COLUMN = 252
 SLACK = 4             # panel pixels lost to the scaler's rounding
 PATH = (1920, 1080)   # the largest source that takes one path through the scaler
+WIDEST = 3840         # a wider source is reduced to this before the scaler
 MARGIN = 16           # columns that each of two paths reads beyond the middle
+# The input of the scaler, in the line unit and after it.
+INPUT = 0x09600000    # MEMORY, INTERLACED
+START = 0x09600014    # first column in the upper half
+END = 0x09600018      # column after the last one in the lower half
+WIDE_START = 0x09560260  # first column of a source that takes two paths
+TAKEN = 0x09601490    # line after the last one, then the columns of one path's input
+INTERLACED, MEMORY = 1 << 0, 1 << 2
+# Steps in source samples per panel pixel, 16.16, or the inverse where the
+# picture gets smaller. The stretch may change along a line: see _bands().
+STEPS = 0x09303064
+ZONES = 0x09303028    # the seven words after it, and TOTAL, belong to the columns
+TOTAL = 0x09303054    # panel columns that the scaler makes, margins included
+STEP = 0x1ffff
+BANDS = 48            # pieces of a line with an uneven stretch
 VIDEO = 0x09560000    # mixer control of the main video
 RUNNING, SHOWN = 1 << 31, 1 << 1
 FILL = "#000000"      # what hides the video while SHOWN is clear
 
 
 class Window(NamedTuple):
-    """Two rectangles as (left, top, width, height) fractions."""
+    """Two rectangles as (left, top, width, height) fractions.
+
+    An uneven stretch also has bands: for each piece of the line its first
+    column and width in the source, then on the panel, as fractions of
+    these rectangles.
+    """
 
     source: tuple
     panel: tuple
+    bands: tuple = ()
 
 
 FULL = (0.0, 0.0, 1.0, 1.0)
@@ -66,53 +86,118 @@ def covered(bus):
     return bool(word & RUNNING) and not word & SHOWN
 
 
-def _crop(word, width, height):
-    """Source columns and lines that the scaler uses.
+def unset(bus):
+    """Whether the scaler still holds the values of its reset.
 
-    A wide source is split. Each path scales half of every line and also
-    reads a margin on the other side of the middle. The crop changes later
-    than the source at a new signal. Less than half of a dimension, or more
-    than all of it, belongs to an earlier format, and so does a crop for one
-    path when the source needs two. The whole source counts until then.
+    The firmware leaves it so until the first request for a picture size.
     """
-    columns, lines = word >> 13, word & 0xfff
-    if width > PATH[0]:
-        if columns <= PATH[0] and lines <= PATH[1]:
-            return width, height
-        columns = 2 * (columns - MARGIN)
-    if width / 2 <= columns <= width and height / 2 <= lines <= height:
-        return columns, lines
-    return width, height
+    return not _word(bus, CROP)
 
 
-def _origin(removed, start, end, limit):
-    """Infer which side lost the cropped samples. A window that touches one
-    panel edge was cut there. Otherwise both sides lose the same amount."""
-    first, last = start <= SLACK, end >= limit - SLACK
-    return removed / 2 if first == last else removed if first else 0
+def _axis(first, count, step, shown, size):
+    """First sample and number of samples that reach the panel, or None.
+
+    The scaler takes a few more samples for its filter on each side that is
+    cut, and sometimes counts one line too few. The step and the size on the
+    panel tell what is really shown. An uncut side starts at the edge.
+    """
+    if not step or first < -SLACK or first + count > size + SLACK:
+        return None
+    samples = min(shown * step, shown / step, key=lambda n: abs(n - count))
+    if abs(samples - count) > max(2 * SLACK, count / 100):
+        return None
+    before, after = first > 0, first + count < size
+    if not before and not after:
+        return 0, size
+    if before == after:
+        start = first + (count - samples) / 2
+    else:
+        start = size - samples if before else 0
+    return start, samples
+
+
+def _signed(word):
+    return word - (1 << 32) if word >> 31 else word
+
+
+def _bands(zones, total, shown):
+    """Pieces of a line whose stretch changes from the edge to the middle.
+
+    Each of three zones has a first step, a slope and a curvature. The two
+    latter count in 1 / 2^31. A calculation over whole zones gives the
+    source samples that the crop register holds. Returns the samples that
+    reach the panel and the bands of a Window, or None for an even stretch.
+    """
+    if not (zones[3] or zones[4] or zones[9] or zones[10]):
+        return None
+    middle, last, total = zones[0] >> 16, zones[1] & 0xffff, total & 0xfff
+    if not 0 < middle <= last <= total or not 0 < shown <= total:
+        return None
+    table = ((0, middle, zones[2], zones[3], zones[4]), (middle, last, zones[5], zones[6], zones[7]),
+             (last, total, zones[8], zones[9], zones[10]))
+    sums = []  # source samples before each zone
+
+    def within(n, step, slope, curve):
+        fine = _signed(slope) * n * (n - 1) / 2 + _signed(curve) * n * (n - 1) * (n - 2) / 6
+        return n * (step & STEP) / 65536 + fine / (1 << 31)
+
+    for first, end, *steps in table:
+        sums.append((sums[-1] if sums else 0) + (within(before[1] - before[0], *before[2:]) if sums else 0))
+        before = first, end, *steps
+
+    def sample(column):
+        index = 0 if column < middle else 1 if column < last else 2
+        return sums[index] + within(column - table[index][0], *table[index][2:])
+
+    left = (total - shown) / 2
+    edges = [sample(left + shown * i / BANDS) for i in range(BANDS + 1)]
+    whole = edges[-1] - edges[0]
+    if whole <= 0 or any(b <= a for a, b in zip(edges, edges[1:])):
+        return None
+    return whole, tuple(((a - edges[0]) / whole, (b - a) / whole, i / BANDS, 1 / BANDS)
+                        for i, (a, b) in enumerate(zip(edges, edges[1:])))
 
 
 def read(bus, size):
     """Placement of a source with this (width, height), or None.
 
     None means that the registers hold no usable window: the scaler is not
-    programmed yet, a value is changing, or the window leaves the panel.
+    programmed yet, a value is changing, or the window leaves the panel. A
+    crop that belongs to an earlier format counts as the whole source.
     """
     def sample():
-        return tuple(_word(bus, at) for at in (CROP, LINES, COLUMN, COLUMNS))
+        return tuple(_word(bus, at) for at in (CROP, LINES, COLUMN, COLUMNS, INPUT, START, END, WIDE_START, TAKEN,
+                                               STEPS, TOTAL, *range(ZONES, ZONES + 44, 4)))
 
     mode, words = timing.raster(bus), sample()
     width, height = size
     if mode is None or not width or not height or words != sample():
         return None
-    crop, lines, column, columns = words
+    crop, lines, column, columns, source, start, end, wide_start, taken, line_step, total, *zones = words
     x, w = (column >> 16) - FIRST_COLUMN, columns & 0xffff
     y, h = (lines & 0xffff) - FIRST_LINE, (lines >> 16) - (lines & 0xffff)
-    if (x < 0 or y < 0 or w <= 0 or h <= 0 or
+    if (not crop or x < 0 or y < -1 or w <= 0 or h <= 0 or
             x + w > mode.width + SLACK or y + h > mode.height + SLACK):
         return None
     panel = (x / mode.width, y / mode.height, w / mode.width, h / mode.height)
-    used, rows = _crop(crop, width, height)
-    return Window((_origin(width - used, x, x + w, mode.width) / width,
-                   _origin(height - rows, y, y + h, mode.height) / height,
-                   used / width, rows / height), panel)
+    # The line unit counts the columns of HDMI from 58 and those of a decoded
+    # picture from 56. TAKEN ends a few lines later for HDMI. Its columns are
+    # those of the source, or end the first of two paths.
+    memory = source & MEMORY
+    width, rows = min(width, WIDEST), crop & 0xfff
+    if width > PATH[0]:
+        across, first, extra = 2 * ((crop >> 13) - MARGIN), (wide_start & 0xffff) - 20, 0
+        expected = width / 2 + 20 + first
+    else:
+        base = 56 if memory else 58
+        first, across = (start >> 16) - base, (end & 0xffff) - (start >> 16)
+        extra = 0 if memory else 6 if source & INTERLACED else 2
+        expected = width
+    stretch = _bands(zones, total, w)
+    step = stretch[0] / w if stretch else (zones[2] & STEP) / 65536
+    seen = _axis(first, across, step, w, width)
+    down = _axis((taken >> 16) - rows - extra, rows, (line_step & STEP) / 65536, h, height)
+    if abs((taken & 0xffff) - expected) > 2 * SLACK or not seen or not down:
+        return Window(FULL, panel)
+    return Window((seen[0] / width, down[0] / height, seen[1] / width, down[1] / height), panel,
+                  stretch[1] if stretch else ())

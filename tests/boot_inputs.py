@@ -15,7 +15,7 @@ import os
 import struct
 
 from sim import board_counters, light, machine, pcm, sx7_controller as controller, sx7a_cables as cables
-from sim import sx7a_mixer, sx7a_signals as signals, sx7a_timing as timing, sx7b_display as planes
+from sim import sx7a_mixer, sx7a_signals as signals, sx7a_timing as timing, sx7a_window, sx7b_display as planes
 
 
 def check_video_stamps(first, last, hz):
@@ -117,6 +117,12 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
         rx, sound = data["receiver"], data["audio"]
         assert data["switch"] == port + 1 and signal.matches_avi(rx["avi"]), rx
         assert data["active"] == port + 1 and data["route"] == "main"
+        if port == 0:
+            # The guest never sets up the scaler. Its picture stays black until this test marks it as set up.
+            assert window.scaler_unset()
+            wait(lambda: pixel(.1, .25) == "#000000", "no picture without a scaler")
+            os.pwrite(board.bus, b"\1", sx7a_window.CROP)
+            wait(lambda: pixel(.1, .25) != "#000000", "picture with the scaler")
         picture(port, signal)
         assert abs(rx["cadence"]["hz"] - float(signal.hz)) < .001, rx
         stamp = machine.read32(board.ram, 0x10230)

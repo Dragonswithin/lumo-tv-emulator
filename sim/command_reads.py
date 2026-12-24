@@ -111,6 +111,8 @@ def layers(window):
                   overlay_on_top=panel.direct, cover=planes.FRCX_COLORS.get(window.source_cover()),
                   flips=dict(zip(("primary", "overlay"), window.inputs.observations["graphics"]["flips"], strict=True)),
                   waiting_for=window.mixer.visibility.waiting)
+    if window.scaler_unset():
+        answer["scaler"] = "not set up"  # sim/sx7a_window.py. The panel stays black.
     if panel.placed and source:
         answer["source_window"] = {name: round(value, 4) for name, value in
                                    zip(("left", "top", "width", "height"), panel.placed.panel, strict=True)}

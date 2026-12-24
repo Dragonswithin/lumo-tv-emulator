@@ -380,7 +380,7 @@ class Panel(QWidget):
             # programs the scaler, use a reference aspect fit.
             source = QRectF(self.pattern.rect())
             if self.placed:
-                (left, top, wide, high), (x, y, pw, ph) = self.placed
+                (left, top, wide, high), (x, y, pw, ph) = self.placed.source, self.placed.panel
                 source = QRectF(left * source.width(), top * source.height(),
                                 wide * source.width(), high * source.height())
                 target = QRectF(rect.x() + x * w, rect.y() + y * h, pw * w, ph * h)
@@ -388,10 +388,24 @@ class Panel(QWidget):
                 pw = min(w, h * self.aspect)
                 ph = pw / self.aspect
                 target = QRectF((width - pw) / 2, (height - ph) / 2, pw, ph)
-            self.draw_source(p, target, source)
+            p.save()
+            p.setClipRect(rect)
+            if self.placed and self.placed.bands:
+                self.draw_bands(p, target, source)
+            else:
+                self.draw_source(p, target, source)
+            p.restore()
         order = (self.draw_primary, self.draw_overlay)
         for draw in order if self.direct else reversed(order):
             draw(p, rect)
+
+    def draw_bands(self, p, target, source):
+        """Draw an uneven stretch piece by piece, in whole pixels so that no seam shows."""
+        for first, share, left, width in self.placed.bands:
+            x, end = (round(target.x() + at * target.width()) for at in (left, left + width))
+            self.draw_source(p, QRectF(x, target.y(), end - x, target.height()),
+                             QRectF(source.x() + first * source.width(), source.y(),
+                                    share * source.width(), source.height()))
 
     def draw_source(self, p, target, source):
         """Scale the source, or what late lines leave of it, into the scaler's window."""

@@ -17,7 +17,7 @@ import time
 from . import (backlight, board_counters, board_monitor, decoder, firmware, light, media, network, optical, process,
                profile, qmp)
 from . import sound_path, sx7_controller as controller, usb
-from . import sx7a_mixer, sx7a_timing as timing
+from . import sx7a_mixer, sx7a_timing as timing, sx7a_window
 from .board import Board
 from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
@@ -382,6 +382,7 @@ class Machine(Board):
         data["sound"] = sound_path.read(self.video)
         data["panel"] = board_counters.panel_activity(self.video, self.link)
         data["backlight"] = backlight.read(self.video)
+        data["scaler_unset"] = sx7a_window.unset(self.bus)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)
         data["gate_activity"] = sx7a_mixer.gate_activity(self.video)
         data["missing_i2c"] = board_counters.missing_starts(self.video)

@@ -123,7 +123,7 @@ def _controller(data, stopped=False):
     return lines
 
 
-def _panel(panel, sockets, controls=None, gates=None, light=None):
+def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
     overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
     wire = sockets["cables"]
@@ -136,6 +136,8 @@ def _panel(panel, sockets, controls=None, gates=None, light=None):
              f'HDMI routed   {active or "—"}',
              f"Video cover   {panel.cover_name}",
              f"Cover count   {panel.cover >> 8:,}"]
+    if unset is not None:
+        lines.append(f'Main scaler   {"Not set up" if unset else "Set up"}')
     if controls is not None:
         for name, index, state in (("Primary", 0 if controls.direct else 2, controls.primary),
                                    ("Overlay", 1, controls.overlay)):
@@ -692,7 +694,7 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         if data.get("standby"):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
-                      data.get("gate_activity"), data.get("backlight"))
+                      data.get("gate_activity"), data.get("backlight"), data.get("scaler_unset"))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":

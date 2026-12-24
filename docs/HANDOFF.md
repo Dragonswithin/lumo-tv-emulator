@@ -51,7 +51,7 @@ to look.
 | Standby controller | `hardware/lumo-{c52,8052}.h`, `native/controller.cpp`, `sim/sx7_controller.py` | [Standby controller](HARDWARE.md#standby-controller) |
 | Video decoders | `hardware/avd-*.{h,c}` in a process of their own, `hardware/lumo-{avd,vdsp,g2,window}.h`, `sim/decoder.py` | [De-interlacer](HARDWARE.md#de-interlacer), [video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
-| Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
+| Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Picture placement](HARDWARE.md#picture-placement) |
 | Late lines on HDMI 1 to 4 | `sim/sx7a_line_start.py` | [Green bars](HARDWARE.md#green-bars-without-game-low-latency) |
 | Sound | `hardware/lumo-{audio,audio-in,coded,delay,hdmi-audio,route,sound,spdif,srs,tone}.h`, `sim/{sound,sound_path,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
@@ -122,7 +122,10 @@ Four rules cost time to learn.
    24, 2026 the port stayed at **Failed check Extension layout**, so a sound
    bar there waited for hot plug. The cause is not known. The next twelve
    short boots gave four valid EDIDs each.
-8. **Approximated sound.** [Surround Sound, Volume Leveling and the equalizer
+8. **A USB drive pulled out during a full-screen film.** On December 24, 2026
+   the guest was reset by its watchdog afterwards, once in one try. It is not
+   known whether a TV does the same.
+9. **Approximated sound.** [Surround Sound, Volume Leveling and the equalizer
    curves](HARDWARE.md#sound-processing) need a measured TV to become exact.
 
 ### Experiments that were not adopted
@@ -192,7 +195,7 @@ Run on December 24, 2026, with the engines that belong to these sources.
 | Check | Result |
 | --- | --- |
 | `make engines` for both boards | Pass |
-| `make check` | Pass, 385 tests and all model programs |
+| `make check` | Pass, 384 tests and all model programs |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
 | `make check-stress` | Pass, one million rounds on each of the four ARM cores. Not repeated for the de-interlacer and later changes, which leave the ARM engine alone |

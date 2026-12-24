@@ -1427,12 +1427,8 @@ stock software. Each one depended on something the emulator had left out:
    place, and the display firmware never saw a signal.
 2. The display firmware reports the picture size to Android. The browser
    then opens a transparent hole in its page and asks for a video window.
-3. The scaler registers hold that window. The desktop app reads it from
-   `0x0930305c`, `0x09560250`, `0x095603a4` and `0x095603ac` (offsets on
-   the media bus) and draws the picture there. The field meanings come
-   from comparing them with the windows that the browser logs. A source
-   wider than 1,920 columns takes two paths through the scaler, and each
-   path reads 16 columns beyond the middle.
+3. The scaler registers hold that window. The desktop app
+   [reads them](#picture-placement) and draws the picture there.
 4. The capture block raises its vertical events for each decoded field,
    as it does for HDMI. The firmware sets the limits of its panel frame
    lock from those events alone. Without them the limits stayed zero. A
@@ -1459,6 +1455,34 @@ cover 8 to 192 kHz, repeated bursts, the error word and the read pointer
 the firmware uses as its audio clock. The
 [optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
 socket through both transmitters.
+
+#### Picture placement
+
+[sx7a_window.py](../sim/sx7a_window.py) turns the scaler's registers into
+a part of the source and a place on the panel, for HDMI 1 to 4 and for
+decoded video. Offsets are on the media bus:
+
+| Registers | Meaning |
+| --- | --- |
+| `0x09560250`, `0x095603a4`, `0x095603ac` | Place on the panel |
+| `0x0930305c` | Columns and lines that the scaler takes |
+| `0x09600014`, `0x09600018` | First and last column of a source up to 1,920 wide. HDMI counts from 58, decoded video from 56 |
+| `0x09560260` | First column of a wider source, plus 20. It takes two paths, and each reads 16 columns beyond the middle |
+| `0x09601490` | Last line, plus 2 for progressive and 6 for interlaced HDMI up to 1080 lines. The lower half holds the width of the source |
+| `0x09303030`, `0x09303064` | Source samples per panel pixel as 16.16, or the inverse in a picture smaller than its source |
+| `0x09303028` to `0x09303054` | Three zones of a line with a step, slope and curvature each, for the **Panoramic** picture size |
+
+The scaler takes about two more samples for its filter on a side that is cut.
+They do not reach the panel, so the steps decide what is visible. 120
+requests in ten HDMI formats came back within 1.7 source samples. A source
+with 4,096 columns is reduced to 3,840 before the scaler.
+
+Until the first request for a picture size the registers keep their reset
+values. What a TV shows then is not known, so the panel stays black, the
+status line says so and **Board → Panel output** has **Main scaler: Not set up**.
+All of this comes from the genuine display firmware in the emulator. No TV was
+compared. HDMI 5 does not pass this scaler, so its picture keeps the shape of
+its signal.
 
 #### De-interlacer
 
