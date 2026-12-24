@@ -46,6 +46,7 @@ enum { COD_AC3 = 1, COD_EAC3 = 21 };  /* burst types */
 typedef struct {
     uint8_t type;      /* of the bursts that arrive, or 0 */
     bool synced;       /* the input has found one */
+    bool deaf;         /* the input listens to another line. Set by the owner */
     uint64_t phase;    /* progress towards the next frame, below 10^9 */
     uint32_t frame;    /* place in the loop of bursts */
     uint32_t position; /* bytes written since the start of the ring */
@@ -102,7 +103,7 @@ static inline void cod_publish(const SX7Coded *c, uint8_t *bus)
  * type is what the selected HDMI input receives, or 0. */
 static inline void cod_tick(SX7Coded *c, uint8_t *ram, SX7AudioOut *out, uint8_t *bus, unsigned type, uint64_t gone)
 {
-    bool running = cod_running(bus);
+    bool running = cod_running(bus) && !c->deaf;
     if (c->synced && (!running || type != c->type)) {
         out->output |= running ? COD_SYNCED : 0; /* a stopped input reports nothing */
         c->synced = false;
@@ -144,7 +145,7 @@ static inline void cod_tick(SX7Coded *c, uint8_t *ram, SX7AudioOut *out, uint8_t
 static inline int64_t cod_wait(const SX7Coded *c, uint8_t *bus)
 {
     uint32_t length = (sx7_get(bus, COD_STREAM + AUD_LENGTH, 4) & 0xffffff) << 4;
-    if (!c->type || !cod_running(bus) || length <= c->since) {
+    if (!c->type || c->deaf || !cod_running(bus) || length <= c->since) {
         return 0;
     }
     uint64_t frames = (length - c->since + 3) / 4, rate = cod_rate(c->type);

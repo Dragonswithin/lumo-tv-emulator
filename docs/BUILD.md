@@ -53,7 +53,7 @@ starts. A session that a client starts for itself does not use it.
 | --- | --- |
 | `emulator_status` | Reports the state, speed, network state, input, light, cables and USB devices. |
 | `emulator_read_board` | Reads up to four board monitor topics, live or from the last boot. Picture layers, rejection counters and recent events are topics too. |
-| `emulator_capture` | Returns the TV's own 1920 × 1080 picture without the window around it. |
+| `emulator_capture` | Returns the TV's own 1920 × 1080 picture without the window around it. `colors` adds the [picture settings](HARDWARE.md#picture-settings). |
 | `emulator_wait` | Waits up to 120 seconds for standby, power on, a new picture, a still picture or an HDMI source. |
 | `emulator_press_keys` | Presses up to ten remote keys, holds one key for about five TV seconds, or types text. |
 | `emulator_hold_buttons` | Holds buttons on the TV itself, also together. |

@@ -346,6 +346,7 @@ static void check_detection(uint8_t *ram)
     put(AIN_CONTROL, 0);
     for (unsigned i = 0; i < 2; ++i) {
         uint8_t sound = i ? 0 : 0x38;
+        processor[AIN_LISTEN] = 0x8000;
         assert(ain_tick(&heard, &audio, bus, sound, 200000000));
         assert(get(AIN_STATUS) == (sound ? 0x80 : 0) && processor[0x800a] == get(AIN_STATUS));
         assert(get(AUD_OUTPUT) == AIN_CHANGED && aud_pending(&audio, bus) == 1u << 23);
@@ -491,6 +492,7 @@ static void check_coded(uint8_t *ram)
         put(COD_STREAM + AUD_LENGTH, 0x18);
         put(COD_STREAM + AUD_CONFIG, 0x2407);
         put(AIN_CONTROL, 0);
+        processor[AIN_LISTEN] = i ? 0x8000 : 0xf000;
         ain_tick(&heard, &audio, bus, cases[i].source, 1);
         assert(get(AIN_STATUS) == cases[i].status && processor[0x800a] == cases[i].status);
         put(AUD_OUTPUT, get(AUD_OUTPUT));
@@ -508,9 +510,26 @@ static void check_coded(uint8_t *ram)
             }
             assert(!at[8 + COD_BYTES] && !at[cases[i].period * 4 - 1]);
         }
+        /* A receiver that listens to the other line, or is off, hears nothing. */
+        for (unsigned n = 0; n < 2; ++n) {
+            uint16_t own = processor[AIN_LISTEN];
+            processor[AIN_LISTEN] = n ? own & 0x7fff : own ^ 0x7000;
+            put(AUD_OUTPUT, get(AUD_OUTPUT));
+            uint32_t place = heard.coded.position;
+            ain_tick(&heard, &audio, bus, cases[i].source, 72000000 + 4000000 * n);
+            assert(get(AUD_OUTPUT) == AIN_CHANGED && !get(COD_SYNC) && !get(AIN_STATUS) && !processor[0x800a]);
+            assert(heard.coded.position == place);
+            processor[AIN_LISTEN] = own;
+            ain_tick(&heard, &audio, bus, cases[i].source, 74000000 + 4000000 * n);
+            assert(get(AIN_STATUS) == cases[i].status);
+            ain_tick(&heard, &audio, bus, cases[i].source, 74000000 + 4000000 * n);
+        }
+        while (!get(COD_SYNC)) {
+            ain_tick(&heard, &audio, bus, cases[i].source, heard.last + 1000000);
+        }
         /* The end of the sound is reported once. */
         put(AUD_OUTPUT, get(AUD_OUTPUT));
-        ain_tick(&heard, &audio, bus, 0, 80000000);
+        ain_tick(&heard, &audio, bus, 0, heard.last + 1000000);
         assert(get(AUD_OUTPUT) == (COD_SYNCED | AIN_CHANGED) && !get(COD_SYNC) && !get(AIN_STATUS));
     }
 }

@@ -27,6 +27,17 @@ TV: a checksum over the same file took 0.085 s in the emulator and 0.21 s on
 the TV, whose main processor runs at 800 MHz. The emulator does not slow it
 down, so an animation that is smooth here can stutter on the TV.
 
+Lumo TV was timed once on the TV against the emulator. These also differ:
+
+| Action | TV | Emulator |
+| --- | --- | --- |
+| One 64-bit write to the memory of the screen layer | 150 ns, so about 155 ms for a full 1080p page by calculation | 11 to 13 ns |
+| Most calls to the display and AV processors | 0.2 to 0.5 ms | 20 to 40 ms |
+
+A few calls take long on the TV as well: choosing the main source up to
+616 ms, Game Low Latency 270 ms, and stopping or connecting sound 16 to
+31 ms.
+
 ## Reading the bench
 
 **Signal locked** means the receiver sees a stable source. The chart is a
@@ -89,7 +100,7 @@ No physical calibration or automatic brightness curve is assumed.
 | ARM interrupts | How often the ARM cores accepted each interrupt line since the boot, with the board's time. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
-| Panel output | Latched graphics slots, HDMI routing, video cover, [backlight](#panel-backlight), converter traffic, C52 panel bus and dimming SPI counts. |
+| Panel output | Latched graphics slots, HDMI routing, video cover, the source's color format, [backlight](#panel-backlight), [picture settings](#picture-settings), converter traffic, C52 panel bus and dimming SPI counts. |
 | HDMI capture | Receiver lock, guest reads, panel route, vertical rate, sampled edges, interrupt posts and clears. Includes PCM format and read status on HDMI 1–4. |
 | HDMI-CEC | The virtual devices with their addresses and states, counts from the wire and the last 16 messages by name. |
 | Amplifier | TAS5707 gain, mute, shutdown, serial format, oscillator trim and transfer counts. |
@@ -787,8 +798,11 @@ The [reset model](../hardware/lumo-frcx-reset.h) follows the pin. A held
 converter does not answer on I²C and the player reports the screen as off.
 After the release every setting from the guest is gone, the count of
 `0x0106` starts again and a panel that `0x0127` switched off has power.
-Only what `0x0102` saved is left. `0x0105` answers 0 for one second and
-then 2, for a finished start. That second is an assumption.
+Only what `0x0102` saved is left. For five seconds the converter takes
+commands on the bus and loses them, and its status byte reads 0. After that
+it answers, and `0x0105` gives 2 for a finished start. On a TV a command
+1.1 s after the release was lost and the next one, after 5.4 s, was
+answered. The five seconds are the model's choice within that span.
 
 **Panel output** shows whether the converter is held and how many
 **Resets** it has had since the main board started. One is normal, because
@@ -883,6 +897,50 @@ These parts are choices of the model:
 
 Missing are the treatment of black bars, the extra LED current for HDR
 peaks and the glow of black, since the panel's contrast is not known.
+
+### Picture settings
+
+The converter also applies most of the Picture menu to the video. The
+[picture model](../hardware/lumo-picture.h) turns the guest's commands into
+register values with the curves that were read from the converter's own
+database, and the [viewer](../sim/picture_color.py) recolors the source:
+
+| Command | Setting |
+| --- | --- |
+| `0x100a`, `0x100c`, `0x100e`, `0x1010` | Contrast, Brightness, Color and Tint, 0 to 100 |
+| `0x1007`, `0x102a` | White balance: gain and offset of red, green and blue, all or one of them. A color that is switched off has gain 0 |
+| `0x1026` | Color Tuner, one value or a list |
+| `0x1029` | Gamma and the 11-point white balance |
+
+**Session > Picture settings** turns them off in the window. Captures for
+assistants leave them out unless `emulator_capture` gets `colors`. **Panel
+output** lists the values. In a stock guest, Standard mode with Color 63
+showed stronger colors, and red switched off in the Color Tuner took red out
+of the picture while the menu kept its colors.
+
+How strongly the converter's hardware acts on these values was not measured,
+so the colors are an approximation:
+
+- The settings change the video and not menus or other graphics.
+- An offset counts in 1/4095 of the full output. The end of the Tint scale
+  turns the colors by 45°, up toward green.
+- The largest hue of the Color Tuner moves a color half the way to the next
+  of the six.
+- Gamma 2.2 leaves the picture alone. Between the 11 points the change is
+  linear, while the converter uses a smooth curve.
+- Sharpness, noise reduction and the readback of these settings are not
+  modeled.
+
+**Wrong color format.** `0x0503` names the color format of the source on the
+screen and overrules what HDMI 5 found itself, until the guest chooses a
+source again or its signal returns. The stock software sends it for the main
+processor's picture, and with RGB for HDMI 5 at a cold start there. On a TV,
+4:2:0 from a PC at HDMI 5 turned purple after a program named RGB: dark gray
+became about (165, 0, 185) and white stayed white. The viewer and every
+capture repeat that for YCbCr used as RGB, with a strength taken from one
+photo. White loses some green here. Other wrong pairs were not seen on a TV
+and appear only as **Color format** in Panel output, for example "YCbCr
+4:2:0 · used as YCbCr 4:2:2".
 
 ### HDMI 5 cable events
 
@@ -1670,7 +1728,12 @@ that part, yet every HDMI input stayed silent in the stock software.
    polls the answer in register `0x800a`, which it reaches through the
    ports at `0x11004000`. Bit 7 means locked, bit 6 valid and bit 5 a
    compressed burst, whose type is in bits 4:0. The output block repeats
-   the byte at `0x11002010`.
+   the byte at `0x11002010`. The byte belongs to the second of two S/PDIF
+   receivers. Register `0x0008` turns that one on (bit 15) and chooses its
+   line in bits 14:12: 7 for HDMI 1 to 4 and 0 for the converter behind
+   HDMI 5. On another line it hears nothing, compressed sound included. Lumo
+   TV was silent on the TV with the wrong line. The first receiver, register
+   `0x0004` with its status at `0x8006`, is not modeled.
 2. Until it sees a lock, the firmware opens the input for compressed sound
    and waits in its AC-3 decoder. When the byte says PCM it tells the ARM
    side, which closes that path and opens a PCM one.
@@ -2069,8 +2132,9 @@ any I²C master.
 
 | Aspect | Basis |
 | --- | --- |
-| The chip is fitted | The stock software's board table. No board photo or bus read confirms it |
+| The chip is fitted | The stock software's board table. A read of register `0x90` on a TV confirms it |
 | Address, bus, registers `0x02` and `0x90` | The stock driver's own transfers |
+| Other bits of `0x90` | `c4` and `c2` were read on a TV while a source started. The model gives the second without a clock, also with no source |
 | Other registers | Not known. Each reads back its last write and starts at zero |
 | Standby | Clears the clock bit. The model does not interrupt the picture |
 

@@ -9,7 +9,8 @@
  *
  * This endpoint keeps the bytes the host writes and answers the clock bit
  * from SX7A_CLOCKS, which lumo-receiver.h publishes for the connected
- * sources. Standby clears the bit but does not interrupt the picture. Every
+ * sources. The other bits are those that were read
+ * on a TV. Standby clears the clock bit but does not interrupt the picture. Every
  * other register reads back its last write and starts at zero, since the
  * chip's own defaults are not known. Only the transfers of the stock driver
  * are accepted: a register number alone, a number with one byte, and a read
@@ -32,7 +33,8 @@
 #define RETIMER_POWER 0x02u
 #define RETIMER_STANDBY 0x04u
 #define RETIMER_STATUS 0x90u
-#define RETIMER_CLOCK 0x04u
+#define RETIMER_CLOCK 0xc4u    /* as read on a TV while a source started */
+#define RETIMER_NO_CLOCK 0xc2u /* likewise */
 #define RETIMER_CHANNEL (1u << 2) /* HDMI 1 in the receiver's switch order. */
 
 typedef struct {
@@ -103,7 +105,7 @@ static inline uint8_t retimer_pop(const SX7Retimer *r, uint8_t *video)
         return r->registers[r->pointer];
     }
     bool clock = sx7_get(video, SX7A_CLOCKS, 4) & RETIMER_CHANNEL;
-    return clock && !(r->registers[RETIMER_POWER] & RETIMER_STANDBY) ? RETIMER_CLOCK : 0;
+    return clock && !(r->registers[RETIMER_POWER] & RETIMER_STANDBY) ? RETIMER_CLOCK : RETIMER_NO_CLOCK;
 }
 
 #endif

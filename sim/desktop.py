@@ -63,7 +63,7 @@ class Window(QMainWindow):
         self.mixer_boot = None
         self.overlay_hidden = False
         self.graphics_off = False  # by the panel converter
-        self.backlight = None
+        self.backlight = self.colors = None
         self.last = None
         self.layers = "Waiting for scanout"
         self.setWindowTitle(TITLE)
@@ -91,7 +91,7 @@ class Window(QMainWindow):
         self.end_session = None
         self.session_menu = None
         self.sound = None
-        self.lit = None
+        self.lit = self.tinted = None
         self.load_card = load_card
         if load_card is not None:
             self.setAcceptDrops(True)
@@ -112,6 +112,12 @@ class Window(QMainWindow):
             self.lit.setChecked(True)
             self.lit.setToolTip("Dim the view as the TV's backlight would. Clear to see the picture at full light.")
             self.lit.toggled.connect(self.show_backlight)
+            self.tinted = menu.addAction("Picture settings")
+            self.tinted.setCheckable(True)
+            self.tinted.setChecked(True)
+            self.tinted.setToolTip("Apply the TV's own picture settings, such as contrast, color and white balance. "
+                                   "Clear to see the source as it is.")
+            self.tinted.toggled.connect(self.show_colors)
             self.cold_boot = menu.addAction("Cold boot · Standby required")
             self.cold_boot.setEnabled(False)
             self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
@@ -499,6 +505,9 @@ class Window(QMainWindow):
         else:
             self.panel.shade(0)
 
+    def show_colors(self):
+        self.panel.set_colors(self.colors if self.tinted and self.tinted.isChecked() else None)
+
     def render_board(self, data):
         board = self.board
         sockets = data["sockets"]
@@ -581,6 +590,10 @@ class Window(QMainWindow):
         self.panel.blank(board.screen_off or board.standby)
         self.backlight = data.get("backlight")
         self.show_backlight()
+        self.colors = data.get("colors")
+        self.show_colors()
+        formats = data.get("color_format")
+        self.panel.set_misread(bool(formats and formats.misread))
         if board.demo:
             if board.standby:
                 text = "Remote or TV  ·  Press Power to wake"

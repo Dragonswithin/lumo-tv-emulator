@@ -14,8 +14,8 @@ import shutil
 import tempfile
 import time
 
-from . import (backlight, board_counters, board_monitor, decoder, firmware, light, media, network, optical, process,
-               profile, qmp)
+from . import (backlight, board_counters, board_monitor, decoder, firmware, light, media, network, optical,
+               picture_color, process, profile, qmp)
 from . import sound_path, sx7_controller as controller, usb
 from . import sx7a_mixer, sx7a_timing as timing, sx7a_window
 from .board import Board
@@ -384,6 +384,8 @@ class Machine(Board):
         data["sound"] = sound_path.read(self.video)
         data["panel"] = board_counters.panel_activity(self.video, self.link)
         data["backlight"] = backlight.read(self.video)
+        data["colors"] = picture_color.read(self.video)
+        data["color_format"] = picture_color.color_format(self.video)
         data["panel_power"] = board_counters.panel_power(self.video)
         data["scaler_unset"] = sx7a_window.unset(self.bus)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)

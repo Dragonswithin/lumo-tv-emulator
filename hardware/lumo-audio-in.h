@@ -18,8 +18,12 @@
  * converter (hardware/lumo-frcx.h) leave in the sx7video page.
  *
  * One status byte says what arrives. Bit 7 means locked, bit 6 not fit to
- * play as PCM and bit 5 compressed, with the burst type in bits 4:0. The firmware polls it in register 0x800a
- * of the audio processor. The output block repeats it at AIN_STATUS and
+ * play as PCM and bit 5 compressed, with the burst type in bits 4:0. The
+ * firmware polls it in register 0x800a of the audio processor. It belongs to
+ * the second of two S/PDIF receivers, which hears only the line that
+ * AIN_LISTEN chooses, and so does stream 1. A TV with the wrong line there
+ * stayed silent. The first receiver (register 4, status 0x8006) is not
+ * modeled. The output block repeats the byte at AIN_STATUS and
  * latches AIN_CHANGED in its own status word. Until the firmware sees the
  * lock it only listens to stream 1, so PCM would stay silent.
  *
@@ -44,6 +48,9 @@
 #define AIN_LOCKED    0x80u        /* linear PCM: no format bits */
 #define AIN_CODED     0x60u
 #define AIN_PROCESSOR 0x800au      /* the status byte in the audio processor */
+/* Bit 15 turns the second receiver on. Bits 14:12 choose its line: 7 is the
+ * receiver of HDMI 1 to 4 and 0 the converter behind HDMI 5. */
+#define AIN_LISTEN    0x0008u
 #define AIN_ROUTE     0x0130u      /* there too: a source per channel, left on top */
 #define AIN_MAIN      0x16u        /* HDMI 1 to 4, left. The right is one more */
 #define AIN_HDMI5     0x38u        /* the converter's S/PDIF, likewise */
@@ -64,6 +71,7 @@ typedef struct {
     unsigned tone;       /* frames into the tone, below AIN_PERIOD */
     uint16_t source;     /* AIN_MAIN or AIN_HDMI5 while it brings sound, or 0.
                             The upper byte holds a compressed one's burst type */
+    uint16_t heard;      /* `source` while the second receiver listens to it, or 0 */
     SX7Coded coded;
     uint8_t *ram;        /* the first 256 MiB. This and the next: set by the owner */
     uint16_t *processor; /* the audio processor's 65536 registers */
@@ -107,11 +115,16 @@ static inline bool ain_running(uint8_t *bus)
            aud_ring(bus, AIN_STREAM) && (sx7_get(bus, AIN_STREAM + AUD_CONFIG, 4) >> 8 & 7) == 2;
 }
 
+static inline bool ain_listens(const SX7AudioIn *in)
+{
+    return in->processor[AIN_LISTEN] >> 12 == ((in->source & 255) == AIN_HDMI5 ? 8 : 15);
+}
+
 static inline void ain_publish(const SX7AudioIn *in, uint8_t *bus)
 {
     uint32_t start = sx7_get(bus, AIN_STREAM + AUD_START, 4) & 0xffffff;
     sx7_put(bus, AIN_STREAM + AIN_WRITE, 4, start + (in->position >> 4));
-    unsigned type = in->source >> 8, status = !in->source ? 0 : type ? AIN_LOCKED | AIN_CODED | type : AIN_LOCKED;
+    unsigned type = in->heard >> 8, status = !in->heard ? 0 : type ? AIN_LOCKED | AIN_CODED | type : AIN_LOCKED;
     sx7_put(bus, AIN_STATUS, 4, status);
     in->processor[AIN_PROCESSOR] = status;
 }
@@ -124,8 +137,10 @@ static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint
     uint32_t output = out->output, bridge = out->bridge;
     uint64_t gone = now > in->last ? now - in->last : 0;
     in->last = now;
-    if (source != in->source) {
-        in->source = source;
+    in->source = source;
+    source = ain_listens(in) ? source : 0;
+    if (source != in->heard) {
+        in->heard = source;
         out->output |= AIN_CHANGED;
     }
     if (ain_running(bus)) {
@@ -147,7 +162,8 @@ static inline bool ain_tick(SX7AudioIn *in, SX7AudioOut *out, uint8_t *bus, uint
         }
         in->since = length ? (in->since + bytes) % length : 0;
     }
-    cod_tick(&in->coded, in->ram, out, bus, source >> 8, gone < 1000000000 ? gone : 1000000000);
+    in->coded.deaf = in->source && !in->heard;
+    cod_tick(&in->coded, in->ram, out, bus, in->source >> 8, gone < 1000000000 ? gone : 1000000000);
     ain_publish(in, bus);
     sx7_put(bus, AUD_OUTPUT, 4, out->output);
     sx7_put(bus, AUD_BRIDGE_ST, 4, out->bridge);

@@ -7,8 +7,9 @@
  *
  * This protocol endpoint runs no FRCX firmware
  * and drives no panel, SPI port or reset line,
- * though lumo-backlight.h works out how bright the panel would be lit,
- * and it reports its own boot as finished from the first transfer. It
+ * though lumo-backlight.h works out how bright the panel would be lit
+ * and lumo-picture.h which picture settings apply,
+ * and it reports its own boot as finished as soon as it answers. It
  * answers the echo, boot status, poll counter, HDMI 5 voltage and
  * events, programmable EDID, input timing and parameter queries. It
  * announces the events in the host's mask on an input pin of the SX7
@@ -42,6 +43,7 @@
 #include "lumo-edid.h"
 #include "lumo-pattern.h"
 #include "lumo-backlight.h"
+#include "lumo-picture.h"
 #include "lumo-link.h"
 #include "lumo-format.h"
 #include "lumo-frcx-timing.h"
@@ -81,6 +83,7 @@
 #define FRCX_CHECKSUM 0x031cu
 #define FRCX_OSD_PLANE 0x0413u
 #define FRCX_OSD_BLANK 0x0418u
+#define FRCX_DATA_FORMAT 0x0503u
 #define FRCX_INPUT 0x0506u
 #define FRCX_MP_SOURCE 0x050eu
 #define FRCX_OSD_SOURCE 0x050fu
@@ -114,6 +117,11 @@
  * reset. Bits 15:8: the picture rate that the guest named for the lamps, 0
  * for none. Bits 31:16: releases from reset. */
 #define FRCX_PANEL (FRCX_BACKLIGHT + 4u * BACKLIGHT_REPORT)
+#define FRCX_PICTURE (FRCX_PANEL + 4u)
+/* The color format that the guest has named for the shown source, 0 for
+ * none, and in bits 15:8 the one that the source at HDMI 5 has. Both count
+ * as frcx_encoding() does. */
+#define FRCX_NAMED (FRCX_PICTURE + 4u * PICTURE_REPORT)
 
 typedef struct {
     uint16_t command, argument, size;
@@ -162,6 +170,8 @@ typedef struct {
     uint8_t edid[260];
     SX7Edid caps;
     SX7Backlight backlight;
+    SX7Picture settings;
+    uint8_t named; /* FRCX_NAMED */
     uint8_t checksum[4];        /* of the backlight settings, as the guest calculated it */
     SX7ConverterFlash *flash;   /* NULL without a controller link */
 } SX7Frcx;
@@ -203,8 +213,15 @@ static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
     if (sx7a_sample(&f->hdmi, 4, source, now) != before) {
         f->sampled = 0;
         f->timing_left = 0;
+        f->named = f->route == 6 ? 0 : f->named;
         frcx_event(f, FRCX_SIGNAL, 0);
     }
+}
+
+/* The format of the source at HDMI 5, 0 while it is not shown. */
+static unsigned frcx_own_format(const SX7Frcx *f)
+{
+    return f->route == 6 && f->hdmi.stable ? SX7A_COLOR(f->hdmi.stable) + 1 : 0;
 }
 
 /* FrcGetHDMIStatus and the main receiver populate the same host structure.
@@ -352,6 +369,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
 {
     const uint8_t *m = f->frame;
     f->status_left = f->timing_left = 0;
+    if (now < f->ready_at) {
+        return; /* the program is not running yet. The status stays 0 */
+    }
     if (f->oversized || f->length < 6 || m[0] != FRCX_HEAD) {
         frcx_ignore(f);
         return;
@@ -431,7 +451,15 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
                    (parameters[0] == 5 || parameters[0] == 6) ? parameters[0] : 0;
         f->main_requests += f->route == 5;
         f->hdmi5_requests += f->route == 6;
-        f->accepted = f->ssr_size = 0;
+        f->accepted = f->ssr_size = f->named = 0;
+    }
+    /* It overrules what the converter knows, until the next choice of a
+     * source or a new signal. Nothing changes for a format already in use. */
+    if (command == FRCX_DATA_FORMAT && size == 1 && f->route) {
+        unsigned used = f->named ? f->named : frcx_own_format(f);
+        if (frcx_encoding(parameters[0], false) != used) {
+            f->named = frcx_encoding(parameters[0], f->route == 6);
+        }
     }
     /* Last two uint16 arguments of FrcSetPictureSSRMode. The guest
      * sends these downstream of capture. Zero values also occur, e.g.
@@ -441,6 +469,7 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
                       (parameters[8] << 16) | ((uint32_t)parameters[9] << 24);
     }
     backlight_command(&f->backlight, command, parameters, size);
+    picture_command(&f->settings, command, parameters, size);
     bool lookup = command == FRCX_PARAMETERS && size == 2;
     unsigned argument = lookup ? parameters[0] | parameters[1] << 8 : 0;
     SX7FrcxSlot *slot = frcx_slot(f, command, argument, true);
@@ -456,7 +485,7 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     unsigned bytes = frcx_reply_size(command);
     memset(data, 0, FRCX_REPLY);
     if (command == FRCX_BOOT_STATUS) {
-        data[0] = now < f->ready_at ? 0 : FRCX_BOOT_OVER;
+        data[0] = FRCX_BOOT_OVER; /* before that nothing is answered */
     } else if (command == FRCX_DISPLAY && size == 1 && parameters[0] <= 1) {
         /* FrcOnOffDisplay controls the whole display, downstream of the
          * video and OSD mixer. Retain both planes while the light is off.
@@ -603,6 +632,8 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
         sx7_put(page, FRCX_OSD + 4 + sizeof(osd), 4, seq);
     }
     backlight_report(&f->backlight, page, FRCX_BACKLIGHT);
+    picture_report(&f->settings, page, FRCX_PICTURE);
+    sx7_put(page, FRCX_NAMED, 4, f->named | frcx_own_format(f) << 8);
     for (unsigned i = 0; i < FRCX_SLOTS && f->slots[i].count; i++) {
         uint32_t record = FRCX_COUNT + 32 + FRCX_RECORD * i;
         sx7_put(page, record, 2, f->slots[i].command);

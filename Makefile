@@ -10,7 +10,7 @@ unexport PYTHONPATH
 
 bench: build/bench.so
 
-build/bench.so: native/bench.c $(wildcard hardware/lumo-*.h) Makefile
+build/bench.so: native/bench.c native/color.h $(wildcard hardware/lumo-*.h) Makefile
 	mkdir -p build
 	$(CC) -std=c17 -shared -fPIC $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-unused-function $< $(LDFLAGS) -lm -o $@.tmp
 	mv -f -- $@.tmp $@

@@ -3,7 +3,9 @@
 
 `Panel` draws the TV's picture for the window. `Panel.capture` returns the
 same picture alone for an assistant, and `Panel.pictures` counts its changes.
-The backlight (sim/backlight.py, sim/dimming.py) changes only the window's view.
+The backlight (sim/backlight.py, sim/dimming.py) changes only the window's view,
+and so do the converter's picture settings (sim/picture_color.py) unless a
+capture asks for them.
 """
 
 import itertools
@@ -15,7 +17,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QBoxLayout, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from . import dimming, profile, sx7_display, sx7a_keypad as keys, sx7a_line_start, sx7b_display as planes
+from . import dimming, picture_color, profile, sx7_display, sx7a_keypad as keys, sx7a_line_start, sx7b_display as planes
 
 
 MINT = "#68e4c1"
@@ -154,6 +156,9 @@ class Panel(QWidget):
         self.image = QImage()
         self.direct = False
         self.pattern = QImage()
+        self.colors = picture_color.Colors()
+        self.misread = picture_color.Colors()  # for a wrong color format, below the settings
+        self.recolored = {}  # self.pattern as source() returns it, without and with the settings
         self.placed = None
         self.late = ()
         self.aspect = 16 / 9
@@ -211,10 +216,30 @@ class Panel(QWidget):
         """Move the LED zones one step toward the present picture. Repeat until they settle."""
         if not self.dimming or self.slate or self.screen_off:
             return
-        settled = self.dimming.step(dimming.reduce(self.capture(480)), self.hdr)
+        settled = self.dimming.step(dimming.reduce(self.capture(480, colors=True)), self.hdr)
         self.update()
         if not settled:
             self.meter.start()
+
+    def set_colors(self, settings):
+        """Show the source with the converter's picture settings. None shows it as it is."""
+        if self.colors.set(settings):
+            self.recolored = {}
+            if self.dimming and not self.meter.isActive():
+                self.meter.start()
+            self.update()
+
+    def set_misread(self, wrong):
+        """Show the source as the converter does if it takes YCbCr for RGB. Captures have it too."""
+        if self.misread.set(None, wrong):
+            self.recolored = {}
+            self.changed()
+
+    def source(self, colors=True):
+        if colors not in self.recolored:
+            image = self.misread.apply(self.pattern)
+            self.recolored[colors] = self.colors.apply(image) if colors else image
+        return self.recolored[colors]
 
     def set_cover(self, color):
         if self.color != color:
@@ -223,6 +248,7 @@ class Panel(QWidget):
 
     def set_pattern(self, data, mode=None):
         self.changed()
+        self.recolored = {}
         if data is None:
             self.pattern = QImage()
             self.inspect(False)
@@ -237,6 +263,7 @@ class Panel(QWidget):
         """Show one decoded frame as the source picture. Its pixels count as
         square until place() has the guest's own window."""
         self.pattern = QImage(data, width, height, width * 4, QImage.Format_RGB32).copy()
+        self.recolored = {}
         self.aspect = width / height
         self.changed()
 
@@ -259,6 +286,7 @@ class Panel(QWidget):
                 or self.pattern.bytesPerLine() != mode.image_width * 4 or len(data) != size):
             raise ValueError("Unexpected target dimensions")
         self.pattern.bits()[offset:offset + size] = data
+        self.recolored = {}
         self.changed()
 
     def inspect(self, active):
@@ -346,19 +374,22 @@ class Panel(QWidget):
             if self.slate:
                 self.draw_slate(p)
             elif self.native and not self.color and not self.pattern.isNull():
-                p.drawImage(self.source_rect(), self.pattern)
+                p.drawImage(self.source_rect(), self.source(False))
             else:
-                self.draw_picture(p, self.width(), self.height())
+                self.draw_picture(p, self.width(), self.height(), self.source())
                 if self.dimming:
                     self.dimming.draw(p, self.picture_rect(self.width(), self.height()))
                 p.fillRect(self.rect(), QColor.fromRgbF(0, 0, 0, self.dark))
 
-    def capture(self, width):
-        """The TV's own 16:9 picture, regardless of the window's size, the 1:1 view and the backlight."""
+    def capture(self, width, colors=False):
+        """The TV's own 16:9 picture, regardless of the window's size, the 1:1 view and the backlight.
+
+        `colors` adds the converter's picture settings if the window shows them.
+        """
         image = QImage(width, round(width * 9 / 16), QImage.Format_RGB32)
         image.fill(Qt.black)
         with QPainter(image) as p:
-            self.draw_picture(p, image.width(), image.height())
+            self.draw_picture(p, image.width(), image.height(), self.source(colors))
         return image
 
     @staticmethod
@@ -368,8 +399,8 @@ class Panel(QWidget):
         h = w * 9 / 16
         return QRectF((width - w) / 2, (height - h) / 2, w, h)
 
-    def draw_picture(self, p, width, height):
-        """Compose the source and both graphics layers in picture_rect()."""
+    def draw_picture(self, p, width, height, image):
+        """Compose the source `image` and both graphics layers in picture_rect()."""
         rect = self.picture_rect(width, height)
         w, h = rect.width(), rect.height()
         if self.color:
@@ -391,27 +422,27 @@ class Panel(QWidget):
             p.save()
             p.setClipRect(rect)
             if self.placed and self.placed.bands:
-                self.draw_bands(p, target, source)
+                self.draw_bands(p, target, source, image)
             else:
-                self.draw_source(p, target, source)
+                self.draw_source(p, target, source, image)
             p.restore()
         order = (self.draw_primary, self.draw_overlay)
         for draw in order if self.direct else reversed(order):
             draw(p, rect)
 
-    def draw_bands(self, p, target, source):
+    def draw_bands(self, p, target, source, image):
         """Draw an uneven stretch piece by piece, in whole pixels so that no seam shows."""
         for first, share, left, width in self.placed.bands:
             x, end = (round(target.x() + at * target.width()) for at in (left, left + width))
             self.draw_source(p, QRectF(x, target.y(), end - x, target.height()),
                              QRectF(source.x() + first * source.width(), source.y(),
-                                    share * source.width(), source.height()))
+                                    share * source.width(), source.height()), image)
 
-    def draw_source(self, p, target, source):
+    def draw_source(self, p, target, source, image):
         """Scale the source, or what late lines leave of it, into the scaler's window."""
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         if not self.late:
-            p.drawImage(target, self.pattern, source)
+            p.drawImage(target, image, source)
             return
         size = (self.pattern.width(), self.pattern.height()) * 2
         def area(part):
@@ -428,7 +459,7 @@ class Panel(QWidget):
             if part is None:
                 p.fillRect(area(shown), Qt.black)
             else:
-                p.drawImage(area(shown), self.pattern, area(part))
+                p.drawImage(area(shown), image, area(part))
         p.restore()
 
     def draw_primary(self, p, rect):

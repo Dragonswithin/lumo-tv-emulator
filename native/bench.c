@@ -2,6 +2,7 @@
  * Offline M60-D1 hardware exerciser. In place of a guest, a test driver
  * selects a receiver, reads timing and packet registers and routes video.
  * Device models and shared page layouts are the ones the CPU engines use.
+ * The library also carries lumo_color() for every kind of session (color.h).
  */
 #include <stdlib.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include "../hardware/lumo-clock.h"
 #include "../hardware/lumo-source.h"
 #include "../hardware/lumo-demo-sink.h"
+#include "color.h"
 #define PANEL_STATUS 0x19a00358u
 #define PANEL_CONTROL 0x19a00134u
 #define PANEL_ENABLE 0x19a00130u

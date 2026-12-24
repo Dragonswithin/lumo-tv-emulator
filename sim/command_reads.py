@@ -175,18 +175,18 @@ def encode(image, form="PNG", quality=-1):
     return bytes(data)
 
 
-def picture(window, width=1920):
+def picture(window, width=1920, colors=False):
     """The TV's own picture. The window's idle screen and a dark panel are not one."""
     board, panel = window.board, window.panel
     if board.standby or board.screen_off:
         raise CommandError(NOT_READY, "The TV is in standby." if board.standby else "The TV has turned its screen off.")
     if panel.slate:
         raise CommandError(NOT_READY, f"The TV shows no picture. The window says: {panel.slate[0]}.")
-    return panel.capture(width)
+    return panel.capture(width, colors)
 
 
-def capture(desk, width=1920):
-    image = picture(desk.window, width)
+def capture(desk, width=1920, colors=False):
+    image = picture(desk.window, width, colors)
     data, form = encode(image), "image/png"
     if len(data) > PNG_BYTES:
         data, form = encode(image, "JPEG", 90), "image/jpeg"

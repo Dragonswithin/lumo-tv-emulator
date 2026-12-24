@@ -577,6 +577,44 @@ static void edid(void)
     assert(sx7a_edid(&cap, e) == (SX7A_EDID_WRITTEN | SX7A_EDID_CTA_CHECKSUM) && !cap.stereo);
 }
 
+static int32_t picture_value(unsigned index)
+{
+    frcx_report(&board.frcx, board.video);
+    return (int32_t)sx7_get(board.video, FRCX_PICTURE + 8 + 4 * index, 4);
+}
+
+/* Messages as the stock picture menus send them, against the curves' ends. */
+static void pictures(void)
+{
+    uint8_t reply[FRCX_REPLY], list[PICTURE_LONGEST] = {[2] = 24}, points[7 + 8 * 12] = {[3] = 4, [4] = 12, [6] = 5};
+
+    assert(!ask(PICTURE_CONTRAST, (uint8_t[]){0, 100, 0}, 3, reply) && picture_value(0) == 1248);
+    assert(!ask(PICTURE_SATURATION, (uint8_t[]){0, 0, 0}, 3, reply) && picture_value(1) == -64);
+    assert(!ask(PICTURE_TINT, (uint8_t[]){0, 100, 0}, 3, reply) && picture_value(2) == -256);
+    assert(!ask(PICTURE_BRIGHTNESS, (uint8_t[]){0, 0, 0}, 3, reply) && picture_value(3) == -320 && picture_value(5) == -320);
+    /* The Color Tuner switches red off, then raises blue's offset. */
+    assert(!ask(PICTURE_WHITE_ONE, (uint8_t[]){0, 0, 0, 0}, 4, reply) && picture_value(6) == -2048);
+    assert(!ask(PICTURE_WHITE_ONE, (uint8_t[]){0, 0xff, 3, 5}, 4, reply) && picture_value(11) == 2047);
+    assert(!ask(PICTURE_TUNER, (uint8_t[]){0, 0xf6, 0xff, 21}, 4, reply) && picture_value(14 + 15) == -40);
+    assert(!ask(PICTURE_TUNER, (uint8_t[]){0, 100, 0, 9}, 4, reply) && picture_value(7) == 952);
+    for (unsigned i = 0; i < 24; i++) {
+        static const uint8_t order[24] = {0, 3, 1, 4, 2, 5, 0, 1, 2, 5, 6, 7, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+        list[4 + 4 * i] = order[i];
+        list[7 + 4 * i] = i < 6 ? 2 : 0;
+    }
+    list[6 + 4 * 7] = 3;
+    assert(!ask(PICTURE_TUNER, list, sizeof(list), reply));
+    assert(!picture_value(6) && !picture_value(7) && !picture_value(11) && !picture_value(29) && picture_value(15) == 12);
+    points[7 + 2 * 1] = 40;
+    points[7 + 2 * 3] = 40;
+    points[7 + 24 + 2 * 3] = 40; /* green, which the mask leaves out */
+    points[7 + 72 + 2 * 3] = 0xcc;
+    assert(!ask(PICTURE_GAMMA, points, sizeof(points), reply) && picture_value(12) == 2 && picture_value(13) == 12);
+    assert(picture_value(32 + 3) == 0xcc && picture_value(44 + 1) == 10 && picture_value(44 + 3) == 40 && !picture_value(56 + 3));
+    assert(!ask(PICTURE_GAMMA, (uint8_t[]){0, 0, 0, 3, 0, 0, 7}, 7, reply) && !picture_value(12) && !picture_value(44 + 3));
+    assert(!ask(PICTURE_GAMMA, points, 20, reply) && !picture_value(12));
+}
+
 static uint32_t backlight_word(unsigned index)
 {
     return sx7_get(board.video, FRCX_BACKLIGHT + 4 * index, 4);
@@ -869,6 +907,19 @@ static void check_monitor(void)
     assert(monitor[0] == 3 && monitor[1] == hdmi5);
     assert(monitor[3] && monitor[3] == board.frcx.hdmi.edges);
     assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == hdmi5);
+    /* The guest names another color format than the source has, until it
+     * chooses a source again. The format in use changes nothing. */
+    uint32_t own = frcx_own_format(&board.frcx);
+    assert(own == SX7A_COLOR(hdmi5) + 1 && sx7_get(board.video, FRCX_NAMED, 4) == own << 8);
+    static const uint8_t formats[][3] = {{6, 0, 1}, {1, 2, 2}, {2, 3, 3}, {3, 4, 1}, {4, 1, 1}, {4, 0, 1}};
+    for (unsigned i = 0; i < 6; i++) {
+        ask(FRCX_DATA_FORMAT, formats[i], 1, reply);
+        assert(!formats[i][1] || (sx7_get(board.video, FRCX_NAMED, 4) & 255) == formats[i][2]);
+    }
+    assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
+    assert(sx7_get(board.video, FRCX_NAMED, 4) == own << 8);
+    assert(ask(FRCX_INPUT, clear, 1, reply) == 13);
+    i2c_tick(&board, now);
     /* HDMI 5 enters the converter behind the capture block. */
     capture_route = SX7A_CAP_DECODER << 16;
     i2c_tick(&board, now);
@@ -1107,7 +1158,10 @@ static void check_reset(void)
     assert(frcx_reset_line(f, ~0u, board.video, now) && !f->slots[0].count);
     frcx_report(f, board.video);
     assert(sx7_get(board.video, FRCX_PANEL, 4) == 1u << 16 && !sx7_get(board.video, FRCX_SCREEN, 4));
-    assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] != FRCX_BOOT_OVER);
+    /* Before the start is over a command is taken on the bus and lost. */
+    uint32_t frames = f->frames;
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_DISPLAY, (uint8_t[]){0}, 1));
+    assert(!status() && f->frames == frames && !f->screen_off);
     now += FRCX_START_NS;
     assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] == FRCX_BOOT_OVER);
     assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 1);
@@ -1275,6 +1329,7 @@ int main(void)
     edid();
     input_timing();
     backlight();
+    pictures();
     check_monitor();
     check_picture();
     test_light();

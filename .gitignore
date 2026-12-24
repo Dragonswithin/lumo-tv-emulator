@@ -29,6 +29,7 @@
 !/hardware/sx7*.patch
 !/native/
 !/native/bench.c
+!/native/color.h
 !/native/controller.cpp
 !/native/gpu_bench.c
 !/native/router.c

@@ -146,21 +146,21 @@ int main(void)
         board.irq[i] = i;
     }
     /* Only the clock of switch channel 2, the HDMI 1 socket, counts. */
-    assert(load(0x90) == 0);
+    assert(load(0x90) == 0xc2);
     sx7_put(board.video, clocks, 4, 1 | 2 | 8);
-    assert(load(0x90) == 0);
+    assert(load(0x90) == 0xc2);
     sx7_put(board.video, clocks, 4, 4);
-    assert(load(0x90) == 4);
+    assert(load(0x90) == 0xc4);
     /* The recovery sequence: standby, then normal operation. */
     store(2, 4);
-    assert(load(0x90) == 0 && load(2) == 4);
+    assert(load(0x90) == 0xc2 && load(2) == 4);
     store(2, 0xc0);
-    assert(load(0x90) == 4);
+    assert(load(0x90) == 0xc4);
     store(2, 0);
-    assert(load(0x90) == 4 && load(2) == 0);
+    assert(load(0x90) == 0xc4 && load(2) == 0);
     /* The status is an input. Other registers keep their own byte. */
     store(0x90, 0xff);
-    assert(load(0x90) == 4);
+    assert(load(0x90) == 0xc4);
     store(0xd0, 0x20);
     store(0xd1, 0x55);
     assert(load(0xd0) == 0x20 && load(0xd1) == 0x55 && load(0xd2) == 0);

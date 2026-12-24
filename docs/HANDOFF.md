@@ -56,7 +56,7 @@ to look.
 | Sound | `hardware/lumo-{audio,audio-in,coded,delay,hdmi-audio,route,sound,spdif,srs,tone}.h`, `sim/{sound,sound_path,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | HDMI-CEC devices | `hardware/lumo-{cec,cec-wire,cec-device,cec-link}.h`, `sim/sx7a_cec.py` | [CEC wire](HARDWARE.md#hdmi-cec-wire) |
-| Converter, backlight and light sensor | `hardware/lumo-{frcx,backlight}.h`, `sim/{backlight,dimming}.py` | [Panel backlight](HARDWARE.md#panel-backlight), [ambient light](STARTUP.md#ambient-light) |
+| Converter, backlight and light sensor | `hardware/lumo-{frcx,backlight,picture}.h`, `native/color.h`, `sim/{backlight,dimming,picture_color}.py` | [Panel backlight](HARDWARE.md#panel-backlight), [picture settings](HARDWARE.md#picture-settings), [ambient light](STARTUP.md#ambient-light) |
 | Input pins and second SD host | `hardware/lumo-{gpio,slot}.h` | [HDMI 5 cable events](HARDWARE.md#hdmi-5-cable-events), [second SD host](HARDWARE.md#second-sd-host) |
 | Interrupt counts | `hardware/lumo-arm-irqs.h`, `hardware/sx7a-arm-irqs.patch`, `sim/board_counters.py` | [Interrupts beside a TV](STARTUP.md#interrupts-beside-a-tv) |
 | Internet uplink | `native/router-policy.h` | [Network choice](BUILD.md#network-uplink) |
@@ -127,9 +127,15 @@ Four rules cost time to learn.
    known whether a TV does the same.
 9. **Approximated sound.** [Surround Sound, Volume Leveling and the equalizer
    curves](HARDWARE.md#sound-processing) need a measured TV to become exact.
-10. **Color settings of the converter.** White balance, the Color Tuner and the
-    measured color curve (`0x1026`, `0x1029`, `0x102a`) are accepted but do not
-    change the viewer's picture.
+10. **Approximated colors.** [Picture settings](HARDWARE.md#picture-settings)
+    follow the converter's curves, but how strongly its hardware acts on them
+    was not measured.
+11. **Start of the converter.** It takes between 1.1 and 5.4 s on a TV. The
+    model waits 5 s. A closer measurement is left to a Lumo TV trial.
+12. **A cold start on HDMI 5 with a YCbCr source.** The stock software then
+    names RGB, which the model shows as
+    [wrong colors](HARDWARE.md#picture-settings) unless the signal returns
+    afterwards. This start was not tried here, nor compared with a TV.
 
 ### Experiments that were not adopted
 

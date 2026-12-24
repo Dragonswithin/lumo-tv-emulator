@@ -72,4 +72,17 @@ static unsigned frcx_latency(unsigned rate)
     return rate ? 900 / rate + (rate == 50 ? 10 : 0) : 0;
 }
 
+/* Color format that command 0x0503 stands for, as SX7A_COLOR() counts them
+ * plus 1: RGB, 4:2:2, 4:4:4, 4:2:0. The converter compares the picture with
+ * the main processor's list, also when HDMI 5 has the shorter one. */
+static inline unsigned frcx_encoding(unsigned value, bool hdmi5)
+{
+    if (hdmi5) {
+        return value == 1 ? 2 : value == 2 ? 3 : value == 4 ? 4 : 1;
+    }
+    return value == 1 || (value >= 8 && value <= 10) ? 2
+         : value == 2 || (value >= 11 && value <= 13) ? 3
+         : value == 3 || (value >= 14 && value <= 16) ? 4 : 1;
+}
+
 #endif

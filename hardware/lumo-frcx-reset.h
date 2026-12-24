@@ -9,8 +9,10 @@
  * A held converter answers nothing: lumo-frcx.h refuses its address on the
  * bus, and the screen is dark. After the release every setting from the
  * host is gone except those that frcx_save() has put into the controller
- * link. The panel has power again and the boot status reads as unfinished
- * for FRCX_START_NS. How long the TV's converter takes is not known.
+ * link. The panel has power again. For FRCX_START_NS the
+ * converter takes commands on the bus and loses them, and its status byte
+ * reads 0. On a TV a command 1.1 s after the release was lost and one after
+ * 5.4 s was answered. The model waits near the end of that span.
  * The transfer counters and the master's FIFOs belong to the SX7's side of
  * the bus and go on. The plugged cable and its signal stay outside, so
  * frcx_input() sees the receiver switched off and lets the signal go. */
@@ -20,7 +22,7 @@
 #include "lumo-frcx.h"
 
 #define FRCX_RESET_PIN 0x400u  /* port 1 pin 2 in SX7Link.ports */
-#define FRCX_START_NS INT64_C(1000000000)
+#define FRCX_START_NS INT64_C(5000000000)
 
 /* Start with what an earlier start of this session has saved. */
 static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)
@@ -35,7 +37,7 @@ static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)
 
 static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
 {
-    uint32_t changes = f->backlight.changes + 1;
+    uint32_t changes = f->backlight.changes + 1, colors = f->settings.changes + 1;
 
     f->status = 0;
     f->length = f->size = f->position = 0;
@@ -56,6 +58,9 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     memset(f->checksum, 0, sizeof(f->checksum));
     memset(&f->backlight, 0, sizeof(f->backlight));
     f->backlight.changes = changes;
+    memset(&f->settings, 0, sizeof(f->settings));
+    f->settings.changes = colors;
+    f->named = 0;
     if (f->flash) {
         frcx_restore(f, f->flash);
     }

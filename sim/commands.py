@@ -155,8 +155,11 @@ COMMANDS = {command.name: command for command in (
             "Return the virtual TV's own 1920 x 1080 picture as an image, without the window around it. "
             "It can show anything that the TV shows, including private data on the user's card.",
             {"width": {"type": "integer", "minimum": 320, "maximum": 1920,
-                       "description": "Width in pixels for a smaller image. The height follows at 16:9."}},
-            optional=("width",), reads=True),
+                       "description": "Width in pixels for a smaller image. The height follows at 16:9."},
+             "colors": {"type": "boolean",
+                        "description": "true applies the TV's own picture settings, such as contrast and white "
+                                       "balance, as the window shows them. The default leaves them out."}},
+            optional=("width", "colors"), reads=True),
     Command("emulator_wait", "Wait for the TV",
             "Wait for a condition instead of a fixed delay. standby and on wait for that state. new-picture "
             "waits for a change since the picture number in after. still-picture waits for one TV second "

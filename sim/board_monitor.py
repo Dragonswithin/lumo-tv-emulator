@@ -4,12 +4,12 @@
 `describe` formats a topic from readings that were already taken, and
 `snapshot` keeps the formatted text of a boot that has ended. The readings
 come from sim/machine.py, sim/board_counters.py and the device modules.
-sim/optical.py and sim/backlight.py word their own readings. Nothing here
+sim/optical.py, sim/backlight.py and sim/picture_color.py word their own readings. Nothing here
 polls a guest driver or keeps guest memory.
 """
 from typing import NamedTuple
 
-from . import backlight, optical, pcm, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
+from . import backlight, optical, pcm, picture_color, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -125,7 +125,8 @@ def _controller(data, stopped=False):
     return lines
 
 
-def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, power=None, cut=False):
+def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, power=None, cut=False,
+           colors=None, formats=None):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
     overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
     wire = sockets["cables"]
@@ -136,6 +137,7 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, po
              f"Overlay       {overlay}",
              f"Input path    {route}",
              f'HDMI routed   {active or "—"}',
+             picture_color.format_line(formats),
              f"Video cover   {panel.cover_name}",
              f"Cover count   {panel.cover >> 8:,}"]
     if unset is not None:
@@ -166,7 +168,7 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, po
         for cpu, row in gates.items():
             lines.append(f"{cpu:<10}{row.full_global:,} / {row.full_local:,} · "
                          f"{row.full_on:,} / {row.full_off:,}")
-    lines += ["", "Backlight", *backlight.lines(light)]
+    lines += ["", "Backlight", *backlight.lines(light), "", "Picture settings", *picture_color.lines(colors)]
     lines += ["", "Panel converter",
               f"Commands      {panel.commands:,}",
               f"Echoes        {panel.echoes:,}",
@@ -710,7 +712,8 @@ def describe(topic, data, usb, *, stopped_divisor=None):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
                       data.get("gate_activity"), data.get("backlight"), data.get("scaler_unset"),
-                      data.get("panel_power"), data.get("power_cut", False))
+                      data.get("panel_power"), data.get("power_cut", False), data.get("colors"),
+                      data.get("color_format"))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":
