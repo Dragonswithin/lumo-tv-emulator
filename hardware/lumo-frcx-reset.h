@@ -11,8 +11,8 @@
  * host is gone except those that frcx_save() has put into the controller
  * link. The panel has power again. For FRCX_START_NS the
  * converter takes commands on the bus and loses them, and its status byte
- * reads 0. On a TV a command 1.1 s after the release was lost and one after
- * 5.4 s was answered. The model waits near the end of that span.
+ * reads 0. On a TV a command 1.0 s after the release was lost and one after
+ * 5.3 s was answered. The model waits near the end of that span.
  * The transfer counters and the master's FIFOs belong to the SX7's side of
  * the bus and go on. The plugged cable and its signal stay outside, so
  * frcx_input() sees the receiver switched off and lets the signal go. */

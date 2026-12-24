@@ -391,6 +391,18 @@ static void check_delay(void)
     play(110000000);
     assert(report(SPD_DELAY) == 4800 && !wire(from) && !wire(from + 4799) && wire(from + 4800));
 
+    /* So does PCM after compressed sound from HDMI, even a single frame. */
+    processor[0x0003] = 4 << 8;
+    from = report(SPD_COUNT);
+    spd_pass(&audio.optical, bus, 0xf872, 0x4e1f);
+    assert(report(SPD_COUNT) == from + 1 && wire(from) == 0x4e1ff872);
+    processor[0x0003] = SPD_OWN << 8;
+    play(110000000);
+    for (uint32_t n = 1; n <= 4800; ++n) {
+        assert(!wire(from + n));
+    }
+    assert(report(SPD_DELAY) == 4800 && wire(from + 4801));
+
     /* A stopped line, a disabled unit, and a route around the line. */
     for (unsigned i = 0; i < 3; ++i) {
         put(DLY_CONTROL, i ? 0xf0000000 : 0xc0000000);

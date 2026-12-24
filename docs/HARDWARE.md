@@ -801,7 +801,7 @@ After the release every setting from the guest is gone, the count of
 Only what `0x0102` saved is left. For five seconds the converter takes
 commands on the bus and loses them, and its status byte reads 0. After that
 it answers, and `0x0105` gives 2 for a finished start. On a TV a command
-1.1 s after the release was lost and the next one, after 5.4 s, was
+1.0 s after the release was lost and the next one, after 5.3 s, was
 answered. The five seconds are the model's choice within that span.
 
 **Panel output** shows whether the converter is held and how many
@@ -1701,7 +1701,10 @@ also with nothing plugged into HDMI 5: number `0x9f` for 1080p, `0x61` for
 that the guest programs. This follows the converter's program. One reading on
 a TV fits it. Before any choice the model reports no signal. A change shows
 at once, because the converter's own measuring time is not known, and the
-number of lanes is not checked. Bytes 1, 2 and 9 to 12 stay 0, while a TV had
+number of lanes is not checked. In one trial on a TV the first question,
+2.9 s after `0x053a`, already had the full answer for HDMI 1. HDMI 5 with a
+PC at 2160p60 had it 3.4 and 4.9 s after `0x050e` chose it, with about a
+second of "still measuring" before. The model does not follow these times. Bytes 1, 2 and 9 to 12 stay 0, while a TV had
 other values in some of them.
 
 HDMI 5 also takes PC sizes. The converter reports them with their size but

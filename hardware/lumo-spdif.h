@@ -34,7 +34,9 @@
  * too: the AV firmware's handler for it is empty. Assumptions: the mute
  * register silences both, the socket is dark while the mute register holds a
  * one, PCM leaves at the rate of its output, and the enable bit covers the
- * processor's own transmitter alone. Not modeled: PCM from
+ * processor's own transmitter alone. PCM after another transmitter starts with
+ * a silent delay line, because a line with a clock of its own would have run
+ * empty by then. Not modeled: PCM from
  * HDMI through transmitters 4, 7 and 11, and a second decoder (stream 2) that
  * some paths mix in, where a
  * mixer adds several outputs. */
@@ -211,6 +213,7 @@ static inline void spd_pass(SX7Spdif *s, uint8_t *bus, uint16_t left, uint16_t r
     if (sender != 4 && sender != 7 && sender != 11) {
         return;
     }
+    s->delay = (SX7Delay){0}; /* PCM starts afresh later, as in spd_play */
     uint32_t *head = (uint32_t *)(s->page + SPD_PAGE), count = head[SPD_COUNT];
     uint8_t *out = s->page + SPD_RING + 4 * (count % SND_FRAMES);
     out[0] = left;
