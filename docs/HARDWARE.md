@@ -11,7 +11,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs, compressed HDMI sound and broadcast input are missing. No protected playback. |
 | Controller | C52 code uploaded by the guest, keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
-| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
+| HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
 | HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket | Not yet tried with the stock software. The audio return channel is negotiated but carries no sound. Needs CPU mode. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
@@ -600,6 +600,79 @@ Rates describe fields per second for interlaced signals. RGB and YCbCr
 The EDID line is independent. A forced signal can pass the virtual circuit
 even when its EDID omits that format. A passing result does not establish
 firmware acceptance, physical panel support, HDR or protected playback.
+
+### Green bars without Game Low Latency
+
+The stock software of the M60-D1 has a fault. Choose picture mode Computer,
+or a custom mode based on it, for an RGB or YCbCr 4:4:4 signal on HDMI 1 to
+4 and switch **Game Low Latency** off. The picture moves to the left, and
+green bars appear. The emulator shows the same picture, and the event list
+says why. Switching Game Low Latency on ends it.
+
+The bars are not a drawing that waits for these settings. They follow from
+registers that the stock software writes, read by
+[sx7a_line_start.py](../sim/sx7a_line_start.py):
+
+1. HDMI 1 to 4 pass the line units of the display processor. Unit A at
+   `0x19600000` takes a picture of up to 1,920 columns or the left half of a
+   wider one, unit B at `0x19680000` the right half. HDMI 5 uses neither.
+2. The picture blocks in this path delay every line by 314 columns. The
+   low 13 bits of register `0x14` tell a unit in which column to start:
+   320 with the blocks and 6 with Game Low Latency, which skips the wait.
+3. A 4:4:4 picture bypasses the blocks. The software therefore switches Game
+   Low Latency on with it. Once the user switches it off, the software
+   writes 320 again, although the blocks stay bypassed. Each unit now starts
+   its lines 314 columns too late.
+
+Bit 0 of register `0x1840` tells whether the blocks are in use. The software
+sets it in unit A only. In unit B it writes no more than the sizes in the
+same word. The emulator therefore reads unit A's bit for both.
+
+The software also has a lock for the setting, meant for 4:4:4 pictures. It
+remembers such a picture only while the signal is HDR, so in SDR the setting
+stays free. It did on the TV in every mode that was tried.
+
+| Game Low Latency off | Line start | Picture blocks | Picture |
+| --- | --- | --- | --- |
+| Mode Standard | 320 | In use | Whole |
+| Mode Computer, 2160p60 in 4:2:0 | 320 | In use | Whole |
+| Mode Computer, 4:4:4 | 320 | Bypassed | 314 columns late |
+
+A whole line has 2,200 columns. The late start cuts off its first 314, and
+its end shows what follows the picture. The columns below count from the
+first one of the picture, or of the 1,936 that a unit takes at 2160p.
+
+| Columns | 1080p | Each half at 2160p |
+| --- | --- | --- |
+| After the picture | Black up to 2,142 | One held sample up to 2,144 |
+| Zero samples, green | 2,142 to 2,198 | 2,144 to 2,200 |
+| Next line | From 2,200, after two black columns | From 2,200 |
+
+In the emulator the stock software also ended the state by itself and stored
+On again: after another input, after a new signal, and in a mode that uses
+4:4:4 after one that does not. One change of mode does the opposite. A
+custom mode keeps one value for all inputs. Store Off in it where that does
+no harm, on HDMI 5 or with a 4:2:0 signal. Then choose it on HDMI 1 to 4
+while Computer shows a 4:4:4 signal. The bars appear although nobody
+touched the setting. These changes were not tried on a TV.
+
+The units were compared with a real M60-D1 on December 23, 2026. A computer
+on HDMI 4 showed a labeled test picture, and the TV was photographed with
+Game Low Latency off. Bars appeared at 1080p120 in RGB, 1080p60 in YCbCr
+4:4:4 and 2160p30 in RGB, but not at 2160p60 in 4:2:0. HDMI 5 stayed
+normal in every mode. After correcting the camera's view, both the edges
+and the width of the bars agree with the registers within two columns.
+
+Three details are not in a register that is understood. They come from the
+photos: the picture is also about seven lines late, zero samples appear as
+the green of BT.601, and unit B holds the start of a line instead of its
+end. Other widths follow the same rule but were not compared. A source with
+4,096 columns is cropped before the units and shown whole.
+
+The stock software hides HDMI 1 to 4 behind black while it changes inputs,
+formats or Game Low Latency. It clears bit 1 of `0x19560000`, and the line
+start can hold any value until then. The desktop app follows this bit, so
+the picture appears five to seven guest seconds after an input key.
 
 ### HDMI-CEC wire
 

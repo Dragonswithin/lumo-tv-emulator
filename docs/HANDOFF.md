@@ -93,6 +93,7 @@ to look.
 | Video decoders | `hardware/avd-*.{h,c}` in a process of their own, `hardware/lumo-{avd,vdsp,g2,window}.h`, `sim/decoder.py` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
+| Late lines on HDMI 1 to 4 | `sim/sx7a_line_start.py` | [Green bars](HARDWARE.md#green-bars-without-game-low-latency) |
 | Sound | `hardware/lumo-{audio,audio-in,hdmi-audio,sound,spdif}.h`, `sim/{sound,optical}.py` | [HDMI sound](HARDWARE.md#hdmi-sound), [optical output](HARDWARE.md#optical-output) |
 | HDMI | `hardware/lumo-{retimer,connectors,receiver,edid,ddc}.h` | [Retimer](HARDWARE.md#hdmi-1-retimer), [CEC wire](HARDWARE.md#hdmi-cec-wire) |
 | HDMI-CEC devices | `hardware/lumo-{cec,cec-wire,cec-device,cec-link}.h`, `sim/sx7a_cec.py` | [CEC wire](HARDWARE.md#hdmi-cec-wire) |

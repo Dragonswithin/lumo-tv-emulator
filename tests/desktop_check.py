@@ -33,7 +33,7 @@ def overlay_visibility():
         panel.pattern.fill(0xff00ff00)
         view = SimpleNamespace(board=board, panel=panel, mixer=board.history, last=None,
                                current=board.picture, inputs=SimpleNamespace(record=[].append),
-                               layers="", overlay_hidden=False)
+                               layers="", overlay_hidden=False, source_cover=lambda: board.cover)
         os.pwrite(board.ram, bytes((0, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
         def gates(global_on, local_on, expected, primary=0):
             os.pwrite(board.bus, bytes([global_on << 1 | primary << 2]), display.PLANE + 0x1803)
@@ -131,6 +131,42 @@ def video_window():
     panel.place(None)
     assert colors(*corners) == ["#ff0000", "#0000ff"] * 2
     print("PASS  Video window, source crop and aspect fit without a window")
+
+
+def late_lines():
+    """Draw a source whose left half starts 16 columns late, as at 2160p, and whose right half does not."""
+    from sim.desktop import Panel
+    from sim.sx7a_line_start import Line, pieces
+
+    panel = Panel()
+    panel.present(None, None)
+    red, blue, white = b"\0\0\xff\xff", b"\xff\0\0\xff", b"\xff\xff\xff\xff"
+    names = {(255, 0, 0): "R", (0, 0, 255): "B", (255, 255, 255): "W", (0, 0, 0): "-", (0, 135, 0): "G"}
+    # In floating point 58 / 112 * 112 + 1 / 112 * 112 is more than 59, so
+    # the held white column also tests that nothing of the next blends in.
+    panel.set_frame((red * 56 + blue * 2 + white + blue * 53) * 63, 112, 63)
+    def colors(*columns, row=0):
+        image = panel.capture(560)
+        def name(x):
+            seen = image.pixelColor(round(5 * x + 2), 5 * row + 2).getRgb()
+            return next((name for color, name in names.items() if max(abs(a - b) for a, b in zip(seen, color)) < 9), "?")
+        return "".join(map(name, columns))
+    assert colors(0, 55, 56, 58, 59, 111) == colors(0, 55, 56, 58, 59, 111, row=62) == "RRBWBB"
+    lines = Line(0, 0, 56, 16, 59, 58, 64, 68, 68), Line(52, 56, 112, 0, 60, 3, 64, 68, 68)
+    before = panel.pictures
+    panel.start_late(pieces(lines, 112, 63))
+    panel.start_late(pieces(lines, 112, 63))
+    assert panel.pictures == before + 1
+    # The picture, its held column, zero samples, the next line, then the
+    # right half. The last seven lines of the left half are empty.
+    assert colors(0, 39, 40, 42, 43, 45, 47.4, 48, 51, 52, 55, 56, 58, 59, 111) == "RRBWWWWGGRRBWBB"
+    assert colors(0, 47.4, 55, 56, row=55) == "RWGB" and colors(0, 47, 55, 56, row=56) == "GGGB"
+    # A single unit fills the rest with black.
+    panel.start_late(pieces((Line(0, 0, 112, 16, 112, None, 118, 122, 124),), 112, 63))
+    assert colors(0, 95, 96, 101, 102, 105, 106, 107, 108, 111) == "RB--GG--RR"
+    panel.start_late(())
+    assert colors(0, 55, 56, 58, 59, 111) == "RRBWBB"
+    print("PASS  Late lines, held samples, green bars and an unaffected half")
 
 
 def model_switch(session):
@@ -442,6 +478,7 @@ def main(*, profiles=False, hdmi=False, library=False):
         app = application()
         overlay_visibility()
         video_window()
+        late_lines()
         if profiles:
             second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)
             missing = replace(profile.DEFAULT, code="LAB-3", brand="Test", backend="unavailable")

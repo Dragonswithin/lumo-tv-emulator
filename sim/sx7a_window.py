@@ -5,7 +5,9 @@ The stock display firmware turns every picture size choice, overscan and
 application window into scaler registers. read() reports the result from
 the shared register file as fractions of the source and of the panel, so
 sim/desktop.py can draw the source there under the guest's graphics.
-Nothing here writes registers or scales pixels.
+covered() reports the black fill that hides the main video while the
+firmware changes inputs, formats or Game Low Latency. Nothing here writes
+registers or scales pixels.
 
 The fields were matched to live requests on the M60-D1's own firmware: a
 1920 x 1080 trailer at 2814 x 1584 from column 1146 (clipped by the panel
@@ -32,6 +34,9 @@ FIRST_COLUMN = 252
 SLACK = 4             # panel pixels lost to the scaler's rounding
 PATH = (1920, 1080)   # the largest source that takes one path through the scaler
 MARGIN = 16           # columns that each of two paths reads beyond the middle
+VIDEO = 0x09560000    # mixer control of the main video
+RUNNING, SHOWN = 1 << 31, 1 << 1
+FILL = "#000000"      # what hides the video while SHOWN is clear
 
 
 class Window(NamedTuple):
@@ -47,6 +52,18 @@ FULL = (0.0, 0.0, 1.0, 1.0)
 def _word(bus, offset):
     raw = os.pread(bus, 4, offset)
     return struct.unpack("<I", raw)[0] if len(raw) == 4 else 0
+
+
+def covered(bus):
+    """Whether the firmware hides the main video behind FILL.
+
+    The stock driver calls this a blue screen. It clears one bit of a
+    control word that is otherwise in use, and leaves the color at zero. A
+    word that nothing programmed yet hides no picture. HDMI 5 takes another
+    path, on which the bit stays clear.
+    """
+    word = _word(bus, VIDEO)
+    return bool(word & RUNNING) and not word & SHOWN
 
 
 def _crop(word, width, height):

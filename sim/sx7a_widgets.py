@@ -14,7 +14,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QBoxLayout, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from . import profile, sx7_display, sx7a_keypad as keys, sx7b_display as planes
+from . import profile, sx7_display, sx7a_keypad as keys, sx7a_line_start, sx7b_display as planes
 
 
 MINT = "#68e4c1"
@@ -154,6 +154,7 @@ class Panel(QWidget):
         self.direct = False
         self.pattern = QImage()
         self.placed = None
+        self.late = ()
         self.aspect = 16 / 9
         self.native = False
         self.drag = None
@@ -211,6 +212,12 @@ class Panel(QWidget):
         """Set the guest's scaler window (sim/sx7a_window.py). None restores the aspect fit."""
         if self.placed != window:
             self.placed = window
+            self.changed()
+
+    def start_late(self, pieces):
+        """Show only these parts of the source (sim/sx7a_line_start.py). Empty shows it whole."""
+        if self.late != pieces:
+            self.late = pieces
             self.changed()
 
     def update_target(self, data, mode):
@@ -340,11 +347,34 @@ class Panel(QWidget):
                 pw = min(w, h * self.aspect)
                 ph = pw / self.aspect
                 target = QRectF((width - pw) / 2, (height - ph) / 2, pw, ph)
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(target, self.pattern, source)
+            self.draw_source(p, target, source)
         order = (self.draw_primary, self.draw_overlay)
         for draw in order if self.direct else reversed(order):
             draw(p, rect)
+
+    def draw_source(self, p, target, source):
+        """Scale the source, or what late lines leave of it, into the scaler's window."""
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        if not self.late:
+            p.drawImage(target, self.pattern, source)
+            return
+        size = (self.pattern.width(), self.pattern.height()) * 2
+        def area(part):
+            # Whole columns have to stay whole. Qt mixes in the next one
+            # for the smallest fraction, which shows when one is stretched.
+            return QRectF(*(round(share * full, 6) for share, full in zip(part, size, strict=True)))
+        p.save()
+        p.setClipRect(target)
+        p.fillRect(target, QColor(sx7a_line_start.ZERO))
+        p.translate(target.topLeft())
+        p.scale(target.width() / source.width(), target.height() / source.height())
+        p.translate(-source.topLeft())
+        for part, shown in self.late:
+            if part is None:
+                p.fillRect(area(shown), Qt.black)
+            else:
+                p.drawImage(area(shown), self.pattern, area(part))
+        p.restore()
 
     def draw_primary(self, p, rect):
         if not self.image.isNull():

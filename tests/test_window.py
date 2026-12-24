@@ -3,8 +3,8 @@
 
 Covers sim/sx7a_window.py: full panel, clipped and inset windows at both
 panel timings, sources wide enough for two scaler paths, formats that
-change before the crop, and values that must be refused. Drawing through
-the window is in tests/desktop_check.py.
+change before the crop, the fill over the video, and values that must be
+refused. Drawing through the window is in tests/desktop_check.py.
 """
 
 import os
@@ -91,6 +91,13 @@ class Scaler(unittest.TestCase):
         self.assertIsNotNone(window.read(self.bus, (1920, 1080)))
         os.pwrite(self.bus, struct.pack("<I", 100 << 16 | 1920), window.COLUMN)
         self.assertIsNone(window.read(self.bus, (1920, 1080)))
+
+    def test_fill_over_the_main_video(self):
+        # Words of a shown picture, then of input, format and latency changes.
+        for word, covered in ((0, False), (0x8000002e, False), (0x8000000e, False), (0x8000002c, True),
+                              (0x8000000c, True)):
+            os.pwrite(self.bus, struct.pack("<I", word), window.VIDEO)
+            self.assertEqual(window.covered(self.bus), covered, hex(word))
 
     def test_changing_registers_are_refused(self):
         self.program(0, 0, 3840, 2160)

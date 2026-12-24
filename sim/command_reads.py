@@ -108,12 +108,14 @@ def layers(window):
     if board.driver:
         return answer
     answer.update(primary=primary is not None, overlay=overlay is not None and not window.overlay_hidden,
-                  overlay_on_top=panel.direct, cover=planes.FRCX_COLORS.get(board.cover),
+                  overlay_on_top=panel.direct, cover=planes.FRCX_COLORS.get(window.source_cover()),
                   flips=dict(zip(("primary", "overlay"), window.inputs.observations["graphics"]["flips"], strict=True)),
                   waiting_for=window.mixer.visibility.waiting)
     if panel.placed and source:
         answer["source_window"] = {name: round(value, 4) for name, value in
                                    zip(("left", "top", "width", "height"), panel.placed.panel, strict=True)}
+    if panel.late and source:
+        answer["lines_start_late"] = True  # sim/sx7a_line_start.py
     return answer
 
 

@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, QTimer
 from PySide6.QtGui import QIcon, QShortcut
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWidget
 
-from . import hdmi, network, profile, sx7a_mixer, sx7a_window
+from . import hdmi, network, profile, sx7a_line_start as line_start, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
 from .sound import Switch
 from . import sx7a_signals as signals, sx7b_display as planes
@@ -446,6 +446,31 @@ class Window(QMainWindow):
             return sx7a_window.read(self.board.bus, (mode.width, mode.height))
         return sx7a_window.read(self.board.bus, self.panel.pattern.size().toTuple())
 
+    def main_source(self):
+        """Whether a guest shows HDMI 1 to 4, which pass its display processor. HDMI 5 does not."""
+        return self.current is not None and self.current[0] < 5 and not self.board.driver
+
+    def late_source(self):
+        """What the panel still shows of a source whose lines start too late."""
+        if not self.main_source():
+            return ()
+        mode = signals.SOURCES[self.current[0] - 1][self.current[1]].mode
+        return line_start.pieces(line_start.read(self.board.bus, mode.width), mode.width, mode.height)
+
+    def source_cover(self):
+        """The color that the guest puts over the source, by its converter or its display processor."""
+        if self.board.cover or not self.main_source():
+            return self.board.cover
+        return sx7a_window.FILL if sx7a_window.covered(self.board.bus) else None
+
+    def show_source(self):
+        """Place the source under the graphics. Report bars that a viewer could take for an emulator fault."""
+        self.panel.place(self.scaler_window())
+        late = () if self.source_cover() else self.late_source()
+        if late and not self.panel.late:
+            self.inputs.record(f"HDMI {self.current[0]} · Green bars as on the TV · 4:4:4 without Game Low Latency")
+        self.panel.start_late(late)
+
     def render_board(self, data):
         board = self.board
         sockets = data["sockets"]
@@ -480,7 +505,7 @@ class Window(QMainWindow):
         self.render_source(picture)
         if not board.driver:
             self.render_frame()
-        self.panel.place(self.scaler_window())
+        self.show_source()
         self.native.setEnabled(self.current is not None)
         status = "Standby" if board.standby else ""
         if board.driver:
@@ -507,8 +532,8 @@ class Window(QMainWindow):
                 self.render_planes()
                 status = self.layers
                 behind = " covers " if status in ("Black overlay", "Black primary") else "  ·  "
-                if board.cover:
-                    status += behind + planes.FRCX_COLORS[board.cover] + " fill"
+                if cover := self.source_cover():
+                    status += behind + planes.FRCX_COLORS[cover] + " fill"
                 elif self.panel.native:
                     status = f"HDMI {active}  ·  Source pixels 1∶1"
                 elif self.current:
@@ -543,7 +568,7 @@ class Window(QMainWindow):
         if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden
                                    or direct != self.panel.direct):
             visible = (layers[0], None) if hidden else layers
-            self.panel.present(visible[0], self.board.cover, visible[1], direct=direct)
+            self.panel.present(visible[0], self.source_cover(), visible[1], direct=direct)
             self.overlay_hidden = hidden
             self.last = layers
             status = planes.layer_status(*visible, direct=direct)
@@ -551,7 +576,7 @@ class Window(QMainWindow):
                 self.layers = status
                 self.inputs.record(status)
         else:
-            self.panel.set_cover(self.board.cover)
+            self.panel.set_cover(self.source_cover())
 
     def event(self, e):
         if e.type() == QEvent.WindowDeactivate and hasattr(self, "keys"):

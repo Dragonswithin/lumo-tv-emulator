@@ -157,6 +157,13 @@ repository.
 - **HTTP 400 answers** from the local API and `errorCode:101` in
   WatchFree+ come from optional requests and have no effect.
 - **No Signal** counts down and returns to Home by design.
+- **Green bars** appear on HDMI 1 to 4 in some picture modes [without Game
+  Low Latency](HARDWARE.md#green-bars-without-game-low-latency). The physical
+  TV shows the same.
+- **HDMI 1 without a valid profile** after some starts comes from [a race in
+  the stock software](HARDWARE.md#hdmi-checks). A new start repairs it.
+- **`storaged` keeps almost a whole processor busy**, on the physical TV as
+  well. The web shell draws about 48 times a second even if nothing moves.
 - **Video files list a length of 00:00:00.** The player asks the TV's
   FFmpeg library for a function that it does not contain.
 
