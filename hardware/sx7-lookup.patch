@@ -1,0 +1,730 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-23.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+A block that ends with an indirect jump finds the next one in the jump cache
+of its core. Browsers do that so often that it took a third of their time.
+
+- The key of an entry now holds everything that decides which block is the
+  right one: program counter, address space, and a number for the state that
+  the block was translated for. For AArch32 code the translator knows most of
+  it, so one comparison is enough.
+- The cache has four times as many entries. Blocks that use the FPU state
+  "off" and "on" have separate places, because Linux runs the same code with
+  both.
+- When a block becomes invalid, only its own entries are removed. Before,
+  every core lost its whole cache.
+- Entering a block needs no memory barrier if the host has membarrier(2).
+  Then the rare removal makes all cores pass one.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -42,6 +42,7 @@
+ #include "exec/helper-proto-common.h"
+ #include "tcg-accel-ops.h"
+ #include "tb-jmp-cache.h"
++#include "exec/tb-flush.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
+ #include "tb-internal.h"
+@@ -229,13 +230,73 @@ static inline void tb_jmp_cache_add(CPUState *cpu, uint32_t hash, vaddr pc,
+                                     TranslationBlock *tb, bool global)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
++    uint64_t key = pc | (uint64_t)tb->jmp_state << TB_JMP_STATE_SHIFT;
+ 
+     tb_jmp_region_use(pc);
+     if (!global || tb_page_addr1(tb) != -1) {
+-        pc |= cpu->tb_jmp_space;
++        key |= cpu->tb_jmp_space;
++    }
++    qatomic_set(&jc->array[hash].code, tb->tc.ptr);
++    qatomic_set(&jc->array[hash].key, key);
++    /*
++     * Another CPU may be invalidating the block. Either it finds this entry,
++     * or CF_INVALID is seen here. Pairs with tb_jmp_cache_inval_barrier().
++     */
++    tb_jmp_cache_add_barrier();
++    if (unlikely(tb_cflags(tb) & CF_INVALID)) {
++        qatomic_set(&jc->array[hash].key, TB_JMP_KEY_INVALID);
+     }
+-    jc->array[hash].pc = pc;
+-    qatomic_set(&jc->array[hash].tb, tb);
++}
++
++/*
++ * Number the states that blocks were translated for. There are few of them,
++ * so a list is enough. It only grows. If it is full, helper_lookup_tb_key()
++ * does not find further states and falls back to a complete lookup.
++ */
++unsigned tb_jmp_state_index(uint32_t flags, uint64_t cs_base, uint32_t cflags)
++{
++    static struct {
++        uint64_t cs_base;
++        uint32_t flags, cflags;
++    } states[TB_JMP_STATES];
++    static unsigned used = 1;
++    static QemuSpin lock;
++    unsigned i, n = qatomic_load_acquire(&used);
++    bool locked = false;
++
++    if (target_long_bits() != 32) {
++        return 0;
++    }
++    for (i = 1; ; ++i) {
++        if (i == n) {
++            if (!locked) {
++                qemu_spin_lock(&lock);
++                locked = true;
++                n = used;
++            }
++            if (i == n) {
++                break;
++            }
++        }
++        if (states[i].flags == flags && states[i].cs_base == cs_base &&
++            states[i].cflags == cflags) {
++            break;
++        }
++    }
++    if (i == n) {
++        if (n < TB_JMP_STATES) {
++            states[n].cs_base = cs_base;
++            states[n].flags = flags;
++            states[n].cflags = cflags;
++            qatomic_store_release(&used, n + 1);
++        } else {
++            i = 0;
++        }
++    }
++    if (locked) {
++        qemu_spin_unlock(&lock);
++    }
++    return i;
+ }
+ 
+ /**
+@@ -256,23 +317,25 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+     TranslationBlock *tb;
+     CPUJumpCache *jc;
+     uint32_t hash;
+-    vaddr space;
++    uint64_t key, space;
+     bool global;
+ 
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s->cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s->pc);
++    hash = tb_jmp_cache_slot(s->pc, s->jmp_half);
+     jc = cpu->tb_jmp_cache;
+ 
+-    tb = qatomic_read(&jc->array[hash].tb);
+-    space = jc->array[hash].pc ^ s->pc;
+-    if (likely(tb &&
+-               (space == 0 || space == cpu->tb_jmp_space) &&
+-               tb->cs_base == s->cs_base &&
+-               tb->flags == s->flags &&
+-               tb_cflags(tb) == s->cflags)) {
+-        goto hit;
++    key = qatomic_read(&jc->array[hash].key);
++    space = (key & tb_jmp_key_place) ^ s->pc;
++    if (likely((space == 0 || space == cpu->tb_jmp_space) &&
++               key != TB_JMP_KEY_INVALID)) {
++        tb = tb_jmp_code_to_tb(jc->array[hash].code);
++        if (likely(tb->cs_base == s->cs_base &&
++                   tb->flags == s->flags &&
++                   tb_cflags(tb) == s->cflags)) {
++            goto hit;
++        }
+     }
+ 
+     tb = tb_htable_lookup(cpu, s, &global);
+@@ -283,7 +346,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ 
+ hit:
+     /*
+-     * As long as tb is not NULL, the contents are consistent.  Therefore,
++     * As long as the key is valid, the contents are consistent.  Therefore,
+      * the virtual PC has to match for non-CF_PCREL translations.
+      */
+     assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s->pc);
+@@ -432,6 +495,30 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     return tb->tc.ptr;
+ }
+ 
++/**
++ * helper_lookup_tb_key: quicker check for the next tb
++ * @env: current cpu state
++ * @key: the program counter, and above TB_JMP_STATE_SHIFT the jmp_state that
++ *       a block for the current state has
++ *
++ * Like helper_lookup_tb_ptr, for a target that knows the state after a block
++ * when it translates it. Breakpoints need no check here, because inserting
++ * one empties the jump cache, and the blocks in its page have no jmp_state.
++ */
++const void *HELPER(lookup_tb_key)(CPUArchState *env, uint64_t key)
++{
++    CPUState *cpu = env_cpu(env);
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    uint32_t hash = tb_jmp_cache_slot((uint32_t)key,
++                                      key >> TB_JMP_HALF_SHIFT & 1);
++    uint64_t space = qatomic_read(&jc->array[hash].key) ^ key;
++
++    if (likely(space == cpu->tb_jmp_space || space == 0)) {
++        return jc->array[hash].code;
++    }
++    return HELPER(lookup_tb_ptr)(env);
++}
++
+ /* Return the current PC from CPU, which may be cached in TB. */
+ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
+ {
+@@ -1004,7 +1091,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  * We add the TB in the virtual pc hash table
+                  * for the fast lookup
+                  */
+-                tb_jmp_cache_add(cpu, tb_jmp_cache_hash_func(s.pc), s.pc,
++                tb_jmp_cache_add(cpu, tb_jmp_cache_slot(s.pc, s.jmp_half), s.pc,
+                                  tb, false);
+             }
+ 
+@@ -1094,6 +1181,7 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     }
+ 
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++    tcg_flush_jmp_cache(cpu);
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -159,23 +159,28 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+     vaddr mask = TARGET_PAGE_MASK;
++    uint64_t key;
+     int i, i0;
+ 
+     if (unlikely(!jc) || !tb_jmp_region_used(page_addr)) {
+         return;
+     }
+ 
+-    if (cpu->tb_jmp_space) {
+-        /* The number of the address space is in the high half. */
++    if (target_long_bits() == 32) {
++        /* Above it are the number of the address space and the state. */
+         mask &= UINT32_MAX;
+     }
+     i0 = tb_jmp_cache_hash_page(page_addr);
+-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+-        if (((jc->array[i0 + i].pc ^ page_addr) & mask) == 0 &&
+-            qatomic_read(&jc->array[i0 + i].tb)) {
+-            qatomic_set(&jc->array[i0 + i].tb, NULL);
++    do {
++        for (i = i0; i < i0 + TB_JMP_PAGE_SIZE; i++) {
++            key = qatomic_read(&jc->array[i].key);
++            if (((key ^ page_addr) & mask) == 0 &&
++                key != TB_JMP_KEY_INVALID) {
++                qatomic_set(&jc->array[i].key, TB_JMP_KEY_INVALID);
++            }
+         }
+-    }
++        i0 ^= TB_JMP_HALF;
++    } while (i0 != tb_jmp_cache_hash_page(page_addr));
+ }
+ 
+ /**
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -31,7 +31,7 @@
+ /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+    addresses on the same page.  The top bits are the same.  This allows
+    TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
++#define TB_JMP_PAGE_BITS 8
+ #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+ #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+ #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+@@ -61,6 +61,14 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ 
+ #endif /* CONFIG_SOFTMMU */
+ 
++/* The jump cache slot of a block for a state with this jmp_half. */
++#define TB_JMP_HALF (TB_JMP_CACHE_SIZE / 2)
++
++static inline unsigned int tb_jmp_cache_slot(vaddr pc, bool half)
++{
++    return tb_jmp_cache_hash_func(pc) ^ (half ? TB_JMP_HALF : 0);
++}
++
+ static inline
+ uint32_t tb_hash_func(tb_page_addr_t phys_pc, vaddr pc,
+                       uint32_t flags, uint64_t flags2, uint32_t cf_mask)
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,29 +12,66 @@
+ #include "qemu/bitops.h"
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
++#include "exec/target_page.h"
++#include "exec/translation-block.h"
+ #include "exec/vaddr.h"
++#include "qemu/cacheinfo.h"
++#include "tcg/tcg.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 14
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*
+- * Invalidated in parallel; all accesses to 'tb' must be atomic.
+- * A valid entry is read/written by a single CPU, therefore there is
+- * no need for qatomic_rcu_read() and pc is always consistent with a
+- * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
+- * CF_PCREL, but it's used always for simplicity.
++ * 'key' is the program counter combined with
++ * - tb_jmp_space of the CPU, for code that belongs to one address space only
++ * - the jmp_state of the block
++ * A target can compute the key of the next block in generated code and find
++ * 'code' with one comparison, see helper_lookup_tb_key().
+  *
+- * If the CPU has a tb_jmp_space, then pc is combined with it for code that
+- * belongs to that address space only.
++ * Only the CPU that owns the cache enters blocks. Others invalidate entries
++ * in parallel by setting an invalid key, so all accesses to 'key' and 'code'
++ * from there must be atomic. While 'key' is valid, 'code' belongs to it.
+  */
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
+     struct {
+-        TranslationBlock *tb;
+-        vaddr pc;
+-    } array[TB_JMP_CACHE_SIZE];
++        uint64_t key;
++        const void *code;
++    } array[TB_JMP_CACHE_SIZE] QEMU_ALIGNED(16);
+ } CPUJumpCache;
+ 
++/* No block has this key, because jmp_state has fewer bits. */
++#define TB_JMP_KEY_INVALID UINT64_MAX
++
++/* The bits of a key that hold the program counter and tb_jmp_space. */
++extern uint64_t tb_jmp_key_place;
++
++/* tcg_tb_alloc() places a block directly before its code. */
++static inline TranslationBlock *tb_jmp_code_to_tb(const void *code)
++{
++    return tcg_splitwx_to_rw(code) -
++           ROUND_UP(sizeof(TranslationBlock), qemu_icache_linesize);
++}
++
++/*
++ * tb_jmp_cache_add() stores an entry and then reads CF_INVALID of its block.
++ * tb_jmp_cache_inval_tb() stores CF_INVALID and then reads the entries. At
++ * least one of them must see what the other one stored. The first runs more
++ * than a million times per second and the second is rare. If the host allows
++ * it, the second therefore makes every CPU pass a barrier, and the first gets
++ * by without one.
++ */
++extern bool tb_jmp_remote_barrier;
++
++static inline void tb_jmp_cache_add_barrier(void)
++{
++    if (likely(tb_jmp_remote_barrier)) {
++        barrier();
++    } else {
++        smp_mb();
++    }
++}
++
+ /*
+  * The 64 KiB regions of the low 4 GiB from which some CPU has ever cached a
+  * jump. Guests often invalidate pages that never held code, and need not
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -26,6 +26,7 @@
+ #include "exec/mmap-lock.h"
+ #include "exec/tb-flush.h"
+ #include "exec/target_page.h"
++#include "qemu/target-info.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "tb-internal.h"
+@@ -42,6 +43,11 @@
+ #include "system/runstate.h"
+ #endif
+ #include "trace.h"
++#if defined(CONFIG_LINUX) && __has_include(<linux/membarrier.h>)
++#include <linux/membarrier.h>
++#include <sys/syscall.h>
++#define TB_JMP_MEMBARRIER
++#endif
+ 
+ /* List iterators for lists of tagged pointers in TranslationBlock. */
+ #define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
+@@ -65,8 +71,19 @@ static bool tb_cmp(const void *ap, const void *bp)
+             tb_page_addr1(a) == tb_page_addr1(b));
+ }
+ 
++bool tb_jmp_remote_barrier;
++uint64_t tb_jmp_key_place;
++
+ void tb_htable_init(void)
+ {
++    tb_jmp_key_place = target_long_bits() == 32 ?
++                       MAKE_64BIT_MASK(0, TB_JMP_STATE_SHIFT) : UINT64_MAX;
++#ifdef TB_JMP_MEMBARRIER
++    tb_jmp_remote_barrier =
++        syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
++                0) == 0;
++#endif
++
+     unsigned int mode = QHT_MODE_AUTO_RESIZE;
+ 
+     qht_init(&tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
+@@ -892,23 +909,55 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+     qemu_spin_unlock(&dest->jmp_lock);
+ }
+ 
++/* CF_INVALID is set. Pairs with tb_jmp_cache_add_barrier(). */
++static void tb_jmp_cache_inval_barrier(void)
++{
++#ifdef TB_JMP_MEMBARRIER
++    if (tb_jmp_remote_barrier) {
++        if (syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0)) {
++            /* The registration ensures that this cannot fail. */
++            perror("membarrier");
++            abort();
++        }
++        return;
++    }
++#endif
++    smp_mb();
++}
++
+ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+ {
++    const void *code = tb->tc.ptr;
++    unsigned h, step = TB_JMP_HALF;
+     CPUState *cpu;
+ 
++    tb_jmp_cache_inval_barrier();
++
+     if (tb_cflags(tb) & CF_PCREL) {
+-        /* A TB may be at any virtual address */
++#ifdef CONFIG_USER_ONLY
+         CPU_FOREACH(cpu) {
+             tcg_flush_jmp_cache(cpu);
+         }
++        return;
++#else
++        /*
++         * A TB may be at any virtual address, but only with this offset in
++         * its page, so that it has one possible slot for each hash of a page.
++         */
++        h = tb_jmp_cache_hash_func(tb_page_addr0(tb) & ~TARGET_PAGE_MASK) &
++            TB_JMP_ADDR_MASK;
++        step = TB_JMP_PAGE_SIZE;
++#endif
+     } else {
+-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
++        h = tb_jmp_cache_hash_func(tb->pc) & (TB_JMP_HALF - 1);
++    }
+ 
+-        CPU_FOREACH(cpu) {
+-            CPUJumpCache *jc = cpu->tb_jmp_cache;
++    CPU_FOREACH(cpu) {
++        CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
+-            if (qatomic_read(&jc->array[h].tb) == tb) {
+-                qatomic_set(&jc->array[h].tb, NULL);
++        for (unsigned i = h; jc && i < TB_JMP_CACHE_SIZE; i += step) {
++            if (qatomic_read(&jc->array[i].code) == code) {
++                qatomic_set(&jc->array[i].key, TB_JMP_KEY_INVALID);
+             }
+         }
+     }
+--- a/accel/tcg/tcg-runtime.h
++++ b/accel/tcg/tcg-runtime.h
+@@ -21,6 +21,7 @@ DEF_HELPER_FLAGS_1(ctpop_i32, TCG_CALL_NO_RWG_SE, i32, i32)
+ DEF_HELPER_FLAGS_1(ctpop_i64, TCG_CALL_NO_RWG_SE, i64, i64)
+ 
+ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++DEF_HELPER_FLAGS_2(lookup_tb_key, TCG_CALL_NO_WG_SE, cptr, env, i64)
+ 
+ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
+ 
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -308,6 +308,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     tb->cs_base = s.cs_base;
+     tb->flags = s.flags;
+     tb->cflags = s.cflags;
++    tb->jmp_state = 0;
+     tb_set_page_addr0(tb, phys_pc);
+     tb_set_page_addr1(tb, -1);
+     if (phys_pc != -1) {
+@@ -634,6 +635,6 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+     }
+ 
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
++        qatomic_set(&jc->array[i].key, TB_JMP_KEY_INVALID);
+     }
+ }
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -20,6 +20,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
+ #include "exec/cpu-common.h"
++#include "exec/tb-flush.h"
+ #include "hw/core/cpu.h"
+ #include "qemu/lockable.h"
+ #include "trace/trace-root.h"
+@@ -429,6 +430,9 @@ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
+         *breakpoint = bp;
+     }
+ 
++    /* A cached jump could miss the new breakpoint. */
++    tcg_flush_jmp_cache(cpu);
++
+     trace_breakpoint_insert(cpu->cpu_index, pc, flags);
+     return 0;
+ }
+--- a/include/accel/tcg/tb-cpu-state.h
++++ b/include/accel/tcg/tb-cpu-state.h
+@@ -22,6 +22,11 @@ typedef struct TCGTBCPUState {
+     uint64_t cs_base;
+     uint32_t flags;
+     uint32_t cflags;
++    /*
++     * Optional: one bit of the state that often differs between two runs of
++     * the same code. It selects the half of the jump cache that is searched.
++     */
++    bool jmp_half;
+ } TCGTBCPUState;
+ 
+ #endif
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -96,6 +96,12 @@ struct TranslationBlock {
+     uint16_t size;
+     uint16_t icount;
+ 
++    /*
++     * Optional: the state that the block was translated for as a number, so
++     * that helper_lookup_tb_key() can find the block. 0 if it cannot.
++     */
++    uint16_t jmp_state;
++
+     struct tb_tc tc;
+ 
+     /*
+@@ -215,4 +221,27 @@ static inline void tb_set_page_addr1(TranslationBlock *tb,
+ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+                               tb_page_addr_t last);
+ 
++/*
++ * The key of a block in the jump cache has jmp_state above this bit. Below it
++ * are 32 bits of the program counter and the number of the address space.
++ *
++ * Bit 0 of jmp_state is up to the target. Bit 1 is TCGTBCPUState.jmp_half.
++ * The rest is a tb_jmp_state_index(), which is less than TB_JMP_STATES.
++ */
++#define TB_JMP_STATE_SHIFT 50
++#define TB_JMP_HALF_SHIFT (TB_JMP_STATE_SHIFT + 1)
++#define TB_JMP_INDEX_SHIFT 2
++#define TB_JMP_STATES 1024
++
++/**
++ * tb_jmp_state_index: number a state that blocks are translated for
++ * @flags, @cs_base: from the target's get_tb_cpu_state(), without the bits
++ *                   that the target handles separately
++ * @cflags: compile flags
++ *
++ * Returns an index from 1 to TB_JMP_STATES - 1, or 0 if there are too many or
++ * the key has no room for a state because program counters have 64 bits.
++ */
++unsigned tb_jmp_state_index(uint32_t flags, uint64_t cs_base, uint32_t cflags);
++
+ #endif /* EXEC_TRANSLATION_BLOCK_H */
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -85,6 +85,14 @@ void tcg_gen_goto_tb(unsigned idx);
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
+ 
++/**
++ * tcg_gen_lookup_key_and_goto_ptr() - the same with a prepared key
++ * @key: the program counter combined with the jmp_state of the next block
++ *
++ * Only if the state after this block is known, see helper_lookup_tb_key().
++ */
++void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 key);
++
+ void tcg_gen_plugin_cb(unsigned from);
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+ 
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -750,5 +750,10 @@ TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs)
+         .pc = pc,
+         .flags = flags.flags,
+         .cs_base = flags.flags2,
++        /*
++         * An operating system that switches VFP registers lazily runs the
++         * same code with and without access to them.
++         */
++        .jmp_half = env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30),
+     };
+ }
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -1307,9 +1307,26 @@ void write_neon_element64(TCGv_i64 src, int reg, int ele, MemOp memop)
+     }
+ }
+ 
+-static void gen_goto_ptr(void)
++/*
++ * Continue at cpu_R[15], where the state is still that of this block, except
++ * for the Thumb bit. If so, the next block is found by one key.
++ */
++static void gen_goto_ptr(DisasContext *s)
+ {
+-    tcg_gen_lookup_and_goto_ptr();
++    TCGv_i64 key;
++    TCGv_i32 state;
++
++    if (!s->jmp_state || s->condexec_mask) {
++        tcg_gen_lookup_and_goto_ptr();
++        return;
++    }
++    state = tcg_temp_new_i32();
++    tcg_gen_ld8u_i32(state, tcg_env, offsetof(CPUARMState, thumb));
++    tcg_gen_ori_i32(state, state, s->jmp_state);
++    tcg_gen_shli_i32(state, state, TB_JMP_STATE_SHIFT - 32);
++    key = tcg_temp_new_i64();
++    tcg_gen_concat_i32_i64(key, cpu_R[15], state);
++    tcg_gen_lookup_key_and_goto_ptr(key);
+ }
+ 
+ /* This will end the TB but doesn't guarantee we'll return to
+@@ -1337,7 +1354,7 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+         tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
+     } else {
+         gen_update_pc(s, diff);
+-        gen_goto_ptr();
++        gen_goto_ptr(s);
+     }
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -1374,7 +1391,7 @@ static void gen_jmp_tb(DisasContext *s, int64_t diff, int tbno)
+          * and don't chain to another TB.
+          */
+         gen_update_pc(s, diff);
+-        gen_goto_ptr();
++        tcg_gen_lookup_and_goto_ptr();
+         s->base.is_jmp = DISAS_NORETURN;
+         break;
+     default:
+@@ -6381,6 +6398,42 @@ static bool insn_crosses_page(CPUARMState *env, DisasContext *s)
+     return !thumb_insn_is_16bit(s, s->base.pc_next, insn);
+ }
+ 
++/*
++ * What a block depends on is known in advance for the next one: instructions
++ * that change it end their block with a complete lookup or in the main loop.
++ * The exceptions are the Thumb bit, which has a place of its own, and
++ * CONDEXEC. A block that starts with a part of an IT block is not entered
++ * often enough to give it a number.
++ *
++ * Leave out M-profile, because it has flags for the next block alone, all
++ * unusual ways to run a block, and logging of each block.
++ */
++static void arm_tr_init_jmp_state(DisasContext *dc, CPUARMTBFlags flags)
++{
++    TranslationBlock *tb = dc->base.tb;
++    uint32_t thumb = EX_TBFLAG_AM32(flags, THUMB);
++    uint32_t condexec = EX_TBFLAG_AM32(flags, CONDEXEC);
++    uint32_t usual = CF_PARALLEL | CF_PCREL | CF_CLUSTER_MASK;
++
++    dc->jmp_state = 0;
++    if (arm_dc_feature(dc, ARM_FEATURE_M) || dc->ss_active ||
++        (tb_cflags(tb) & ~usual) ||
++        qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        return;
++    }
++    DP_TBFLAG_AM32(flags, THUMB, 0);
++    DP_TBFLAG_AM32(flags, CONDEXEC, 0);
++    dc->jmp_state = tb_jmp_state_index(flags.flags, flags.flags2,
++                                       tb_cflags(tb)) << TB_JMP_INDEX_SHIFT;
++    if (dc->jmp_state) {
++        /* arm_get_tb_cpu_state() has the same bit in jmp_half. */
++        dc->jmp_state |= EX_TBFLAG_A32(flags, VFPEN) << 1;
++        if (!condexec) {
++            tb->jmp_state = dc->jmp_state | thumb;
++        }
++    }
++}
++
+ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -6472,6 +6525,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     dc->ss_active = EX_TBFLAG_ANY(tb_flags, SS_ACTIVE);
+     dc->pstate_ss = EX_TBFLAG_ANY(tb_flags, PSTATE__SS);
+     dc->is_ldex = false;
++    arm_tr_init_jmp_state(dc, tb_flags);
+ 
+     dc->page_start = dc->base.pc_first & TARGET_PAGE_MASK;
+ 
+@@ -6900,9 +6954,10 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             break;
+         case DISAS_UPDATE_NOCHAIN:
+             gen_update_pc(dc, curr_insn_len(dc));
+-            /* fall through */
++            tcg_gen_lookup_and_goto_ptr();
++            break;
+         case DISAS_JUMP:
+-            gen_goto_ptr();
++            gen_goto_ptr(dc);
+             break;
+         case DISAS_UPDATE_EXIT:
+             gen_update_pc(dc, curr_insn_len(dc));
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -57,6 +57,11 @@ typedef struct DisasContext {
+      * longer possible.
+      */
+     vaddr pc_save;
++    /*
++     * AArch32: jmp_state of the block after this one, without its Thumb bit,
++     * or 0 if it needs a complete lookup.
++     */
++    unsigned jmp_state;
+     vaddr page_start;
+     uint32_t insn;
+     /* Nonzero if this instruction has been conditionally skipped.  */
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -2640,3 +2640,19 @@ void tcg_gen_lookup_and_goto_ptr(void)
+     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
+     tcg_temp_free_ptr(ptr);
+ }
++
++void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 key)
++{
++    TCGv_ptr ptr;
++
++    if (tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR) {
++        tcg_gen_exit_tb(NULL, 0);
++        return;
++    }
++
++    plugin_gen_disable_mem_helpers();
++    ptr = tcg_temp_ebb_new_ptr();
++    gen_helper_lookup_tb_key(ptr, tcg_env, key);
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++    tcg_temp_free_ptr(ptr);
++}

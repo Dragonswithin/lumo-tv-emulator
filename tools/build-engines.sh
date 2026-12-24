@@ -87,7 +87,6 @@ cp /board/lumo-*.h include/hw/misc/
 sed -i '1i#define LUMO_SX7B_DRAW 1' include/hw/misc/lumo-{2d,utgard}.h
 if [[ $BOARD == m60 ]]; then
     patch --silent -p1 -F0 -f < /board/sx7a-sector.patch
-    patch --silent -p1 -F0 -f < /board/sx7a-event.patch
     # The define follows each file's license line.
     sed -i '1a#define LUMO_SX7A_488 1' hw/arm/lumo-sx7.c hw/mips/lumo-media.c
     sed -i '1i#define LUMO_SX7A_488 1' include/hw/misc/lumo-keys.h
@@ -96,6 +95,10 @@ else
 fi
 echo CONFIG_USB_HID=y >> configs/devices/arm-softmmu/sx7.mak
 for name in sx7b-page sx7b-keys sx7a-clock sx7b-timers sx7a-mixer-irq sx7a-arm-irqs sx7a-usb sx7-execution; do
+    patch --silent -p1 -F0 -f < "/board/$name.patch"
+done
+# sx7-execution.patch goes by line numbers alone, so later changes follow it.
+for name in sx7-speed sx7-tlbi sx7-locks sx7-asid sx7-lookup; do
     patch --silent -p1 -F0 -f < "/board/$name.patch"
 done
 # The WLAN control endpoint needs room for an 8 KiB BCDC response.

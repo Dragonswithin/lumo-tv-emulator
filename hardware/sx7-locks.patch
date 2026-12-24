@@ -1,0 +1,356 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-23.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+The cores no longer queue for QEMU's one big lock (BQL) where they do not
+change anything that they share:
+
+- System calls, undefined instructions and aborts of an AArch32 kernel.
+- The return from an exception.
+- SEV. Linux sends an event after every spin_unlock(). An event is one bit
+  for each core, so a core that has one already needs nothing more, and the
+  lock is only taken to wake a core that sleeps in WFE.
+- Registers whose memory region sets lockless_io. lumo-sx7.c does so for
+  the clock register that Linux reads for the time, and for the L2 cache
+  controller.
+
+A hook for a change of the exception level takes the lock itself if it
+needs it.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -729,9 +729,12 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+     if (replay_exception()) {
+         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-        bql_lock();
+-        tcg_ops->do_interrupt(cpu);
+-        bql_unlock();
++        if (!tcg_ops->do_local_exception ||
++            !tcg_ops->do_local_exception(cpu)) {
++            bql_lock();
++            tcg_ops->do_interrupt(cpu);
++            bql_unlock();
++        }
+         cpu->exception_index = -1;
+ 
+         if (unlikely(cpu_single_stepping(cpu))) {
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1974,6 +1974,10 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
++                               type, ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+@@ -2488,6 +2492,10 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
++    if (mr->lockless_io) {
++        return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
++                               ra, mr, mr_offset);
++    }
+     BQL_LOCK_GUARD();
+     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -3040,6 +3040,7 @@ static void gicv3_cpuif_el_change_hook(ARMCPU *cpu, void *opaque)
+ {
+     GICv3CPUState *cs = opaque;
+ 
++    BQL_LOCK_GUARD();
+     gicv3_cpuif_update(cs);
+     /*
+      * Because vLPIs are only pending in NonSecure state,
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -171,6 +171,14 @@ struct TCGCPUOps {
+ #else
+     /** @do_interrupt: Callback for interrupt handling.  */
+     void (*do_interrupt)(CPUState *cpu);
++    /**
++     * @do_local_exception: Take an exception without the BQL
++     *
++     * Optional. Called without the BQL for a pending exception. If taking it
++     * only changes the state of @cpu, do so and return true. Otherwise
++     * change nothing and return false: @do_interrupt follows, with the BQL.
++     */
++    bool (*do_local_exception)(CPUState *cpu);
+     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
+     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
+     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */
+--- a/target/arm/cpregs-pmu.c
++++ b/target/arm/cpregs-pmu.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "exec/icount.h"
+ #include "hw/core/irq.h"
+@@ -628,6 +629,7 @@ static bool pmu_all_stopped(CPUARMState *env)
+ void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
+ {
+     if (!pmu_all_stopped(&cpu->env)) {
++        BQL_LOCK_GUARD();
+         pmu_op_start(&cpu->env);
+     }
+ }
+@@ -635,6 +637,7 @@ void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
+ void pmu_post_el_change(ARMCPU *cpu, void *ignored)
+ {
+     if (!pmu_all_stopped(&cpu->env)) {
++        BQL_LOCK_GUARD();
+         pmu_op_finish(&cpu->env);
+     }
+ }
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -157,7 +157,8 @@ static bool arm_cpu_has_work(CPUState *cs)
+     /*
+      * A wake-up event should only wake us if we are halted on a WFE
+      */
+-    if (cpu->env.halt_reason == HALT_WFE && cpu->env.event_register) {
++    if (cpu->env.halt_reason == HALT_WFE &&
++        qatomic_read(&cpu->env.event_register)) {
+         return true;
+     }
+ 
+@@ -2607,6 +2608,7 @@ static const TCGCPUOps arm_tcg_ops = {
+     .cpu_exec_halt = arm_cpu_exec_halt,
+     .cpu_exec_reset = cpu_reset,
+     .do_interrupt = arm_cpu_do_interrupt,
++    .do_local_exception = arm_cpu_do_local_exception,
+     .do_transaction_failed = arm_cpu_do_transaction_failed,
+     .do_unaligned_access = arm_cpu_do_unaligned_access,
+     .adjust_watchpoint_address = arm_adjust_watchpoint_address,
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1247,6 +1247,7 @@ uint64_t arm_build_mp_affinity(int idx, uint8_t clustersz);
+ extern const VMStateDescription vmstate_arm_cpu;
+ 
+ void arm_cpu_do_interrupt(CPUState *cpu);
++bool arm_cpu_do_local_exception(CPUState *cpu);
+ void arm_v7m_cpu_do_interrupt(CPUState *cpu);
+ 
+ typedef struct ARMGranuleProtectionConfig {
+@@ -2658,6 +2659,10 @@ static inline AddressSpace *arm_addressspace(CPUState *cs, MemTxAttrs attrs)
+  * passed a pointer to the ARMCPU and the opaque data pointer passed
+  * to this function when the hook was registered.
+  *
++ * The BQL may or may not be held. A hook that needs it must take it with
++ * BQL_LOCK_GUARD(), and only when it has something to do: these hooks run
++ * twice for every system call, interrupt and abort of every CPU.
++ *
+  * Note that if a pre-change hook is called, any registered post-change hooks
+  * are guaranteed to subsequently be called.
+  */
+@@ -2668,7 +2673,8 @@ void arm_register_pre_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
+  * Register a hook function which will be called immediately after this
+  * CPU changes exception level or mode. The hook function will be
+  * passed a pointer to the ARMCPU and the opaque data pointer passed
+- * to this function when the hook was registered.
++ * to this function when the hook was registered. For the BQL see
++ * arm_register_pre_el_change_hook().
+  *
+  * Note that any registered hooks registered here are guaranteed to be called
+  * if pre-change hooks have been.
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1416,6 +1416,7 @@ void gt_rme_post_el_change(ARMCPU *cpu, void *ignored)
+      * happen when switching EL, can change the effective value of CNTHCTL_EL2
+      * mask bits. Update the IRQ state accordingly.
+      */
++    BQL_LOCK_GUARD();
+     gt_update_irq(cpu, GTIMER_VIRT);
+     gt_update_irq(cpu, GTIMER_PHYS);
+ }
+@@ -9618,6 +9619,61 @@ static void tcg_handle_semihosting(CPUState *cs)
+ }
+ #endif
+ 
++/* Enter the handler of an exception. Needs no BQL for an AArch32 handler. */
++static void arm_cpu_take_exception(CPUState *cs)
++{
++    ARMCPU *cpu = ARM_CPU(cs);
++    CPUARMState *env = &cpu->env;
++
++    /*
++     * A task that is interrupted between its TLB invalidations and their
++     * DSB may go on to execute that DSB on another CPU.
++     */
++    if (tcg_enabled()) {
++        arm_tlbi_is_complete(env);
++    }
++
++    arm_call_pre_el_change_hook(cpu);
++
++    assert(!excp_is_internal(cs->exception_index));
++    if (arm_el_is_aa64(env, env->exception.target_el)) {
++        arm_cpu_do_interrupt_aarch64(cs);
++    } else {
++        arm_cpu_do_interrupt_aarch32(cs);
++    }
++
++    arm_call_el_change_hook(cpu);
++}
++
++/*
++ * System calls, undefined instructions and aborts, which an AArch32 CPU
++ * takes by changing its own registers only. A guest kernel sees many of
++ * them on all CPUs at once, so they must not queue for the BQL.
++ */
++bool arm_cpu_do_local_exception(CPUState *cs)
++{
++    CPUARMState *env = cpu_env(cs);
++    uint64_t last_pc;
++
++    switch (cs->exception_index) {
++    case EXCP_UDEF:
++    case EXCP_SWI:
++    case EXCP_PREFETCH_ABORT:
++    case EXCP_DATA_ABORT:
++        break;
++    default:
++        return false;
++    }
++    if (arm_el_is_aa64(env, env->exception.target_el) ||
++        qemu_loglevel_mask(CPU_LOG_INT)) {
++        return false;
++    }
++    last_pc = cs->cc->get_pc(cs);
++    arm_cpu_take_exception(cs);
++    arm_do_plugin_vcpu_discon_cb(cs, last_pc);
++    return true;
++}
++
+ /*
+  * Handle a CPU exception for A and R profile CPUs.
+  * Do any appropriate logging, handle PSCI calls, and then hand off
+@@ -9667,36 +9723,9 @@ void arm_cpu_do_interrupt(CPUState *cs)
+     }
+ #endif
+ 
+-    /*
+-     * Hooks may change global state so BQL should be held, also the
+-     * BQL needs to be held for any modification of
+-     * cs->interrupt_request.
+-     */
++    /* The caller has the BQL. TCG does not chain blocks over an exception. */
+     g_assert(bql_locked());
+-
+-    /*
+-     * A task that is interrupted between its TLB invalidations and their
+-     * DSB may go on to execute that DSB on another CPU.
+-     */
+-    if (tcg_enabled()) {
+-        arm_tlbi_is_complete(env);
+-    }
+-
+-    arm_call_pre_el_change_hook(cpu);
+-
+-    assert(!excp_is_internal(cs->exception_index));
+-    if (arm_el_is_aa64(env, new_el)) {
+-        arm_cpu_do_interrupt_aarch64(cs);
+-    } else {
+-        arm_cpu_do_interrupt_aarch32(cs);
+-    }
+-
+-    arm_call_el_change_hook(cpu);
+-
+-    if (tcg_enabled()) {
+-        cpu_set_interrupt(cs, CPU_INTERRUPT_EXITTB);
+-    }
+-
++    arm_cpu_take_exception(cs);
+     arm_do_plugin_vcpu_discon_cb(cs, last_pc);
+ }
+ #endif /* !CONFIG_USER_ONLY */
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -473,16 +473,35 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
+ #endif
+ }
+ 
++/*
++ * Linux sends an event after every spin_unlock(), whether or not a CPU waits
++ * for one. Nearly always all of them still have the previous event pending,
++ * so read before writing: this must not take the BQL, nor even take the
++ * event registers away from the caches of the other CPUs.
++ *
++ * The barrier pairs with the exchange in WFE. If this CPU still finds an
++ * event that another one is about to consume, then that one goes on to see
++ * everything this CPU wrote before the SEV, such as a released lock.
++ */
+ void HELPER(sev)(CPUARMState *env)
+ {
+     CPUState *cs;
+ 
+-    BQL_LOCK_GUARD();
+-
++    smp_mb();
+     CPU_FOREACH(cs) {
+-        ARMCPU *target_cpu = ARM_CPU(cs);
+-        target_cpu->env.event_register = true;
+-        if (!qemu_cpu_is_self(cs)) {
++        CPUARMState *other = cpu_env(cs);
++
++        if (qatomic_read(&other->event_register) ||
++            qatomic_xchg(&other->event_register, true)) {
++            continue;
++        }
++        /*
++         * Wake a CPU that sleeps in WFE. One that is not halted yet finds
++         * the event before it sleeps: it looks for it with the BQL held.
++         * Sleeping releases the BQL, so taking it here cannot fall between.
++         */
++        if (qatomic_read(&cs->halted) && !qemu_cpu_is_self(cs)) {
++            BQL_LOCK_GUARD();
+             qemu_cpu_kick(cs);
+         }
+     }
+@@ -641,6 +660,8 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+     env->halt_reason = HALT_WFE;
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
++    /* Pairs with the exchange in SEV: one of the two sees the other. */
++    smp_mb();
+     cpu_loop_exit(cs);
+ #endif
+ }
+@@ -736,6 +757,8 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
+     env->halt_reason = HALT_WFE;
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
++    /* Pairs with the exchange in SEV: one of the two sees the other. */
++    smp_mb();
+     cpu_loop_exit(cs);
+ #endif
+ }
+@@ -801,9 +824,7 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
+ {
+     uint32_t mask;
+ 
+-    bql_lock();
+     arm_call_pre_el_change_hook(env_archcpu(env));
+-    bql_unlock();
+ 
+     mask = aarch32_cpsr_valid_mask(env->features, &env_archcpu(env)->isar);
+     cpsr_write(env, val, mask, CPSRWriteExceptionReturn);
+@@ -820,9 +841,7 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
+     env->regs[15] &= (env->thumb ? ~1 : ~3);
+     arm_rebuild_hflags(env);
+ 
+-    bql_lock();
+     arm_call_el_change_hook(env_archcpu(env));
+-    bql_unlock();
+ }
+ 
+ /* Access to user mode registers from privileged modes.  */

@@ -26,8 +26,9 @@ def common(*, single_thread=False) -> list[str]:
 
 
 def shared(name: str, fd: int, mib: int) -> list[str]:
+    """Map a memory file. Linux can only use its 2 MiB pages where the address is aligned like the file."""
     file = writable_path(fd, name, mib * p.MIB)
-    return ["-object", f"memory-backend-file,id={name},mem-path={file},size={mib}M,share=on"]
+    return ["-object", f"memory-backend-file,id={name},mem-path={file},size={mib}M,share=on,align=2M"]
 
 
 def stop(proc: subprocess.Popen):

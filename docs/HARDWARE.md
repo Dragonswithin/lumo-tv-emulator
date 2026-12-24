@@ -888,6 +888,37 @@ The generated HDMI guest measures both rules. It counts how often a woken
 core overtakes the release in 2,048 wake-ups, and it reads every free lock
 twice. The [wake-up](../tests/sx7a_wakeup.c) and [lock](../tests/sx7a_locks.c)
 tests cover the details without a guest.
+### ARM engine
+
+QEMU translates the guest's ARM code for the host and keeps the TLB in
+software. With the stock software most of the host's time went into the work
+around the translated code. Five patches reduce that work. They are meant to
+change nothing for the guest but the speed.
+
+| Patch | Host work that it saves |
+| --- | --- |
+| [sx7-speed](../hardware/sx7-speed.patch) | Performance counters that are stopped, and TLB tables without entries |
+| [sx7-tlbi](../hardware/sx7-tlbi.patch) | Stopping all cores once for each page of a range that the kernel invalidates |
+| [sx7-locks](../hardware/sx7-locks.patch) | Waiting for QEMU's one big lock at system calls, aborts, returns from exceptions, `SEV` and the clock register |
+| [sx7-asid](../hardware/sx7-asid.patch) | Emptying the TLB at every change of the address space, and stopping the other cores for a page that none of them holds |
+| [sx7-lookup](../hardware/sx7-lookup.patch) | Finding the next block after an indirect jump, which browsers do all the time |
+
+A stress program for four bare cores remaps, rewrites and runs pages at
+random and compares the results with what they should be. It is not part of
+this repository. It found three faults that QEMU 11.1.4 has without these
+patches as well. In each of them a core went on with code that had been
+replaced:
+
+- After an invalidation in a 1 MiB mapping, QEMU forgot the cached jumps to
+  one 4 KiB page of it, and not those to the rest.
+- In two places QEMU asked whether a page holds translated code before it
+  took the lock of the TLB. If another core translated the first code of that
+  page at this moment, later writes to it went unnoticed.
+
+`sx7-asid` repairs all three. One limit of QEMU remains: if a core rewrites
+an instruction while another core runs it, the old one can stay in use. For
+most instructions the architecture allows any result in that case.
+
 
 ### Antialiased solid fills
 

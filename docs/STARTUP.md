@@ -1956,7 +1956,7 @@ kept the same controller clock and watchdog intervals throughout.
 
 A Cortex-A9 `SEV` sets one pending event on each core. Repeating it
 before `WFE` consumes the event still leaves one pending bit. The
-[M60-D1 engine](../hardware/sx7a-event.patch) atomically sets that
+[engine](../hardware/sx7-locks.patch) atomically sets that
 bit and asks QEMU to wake a remote core on the first transition only.
 After consumption the next event can wake the same core again. The
 guest still has four ARM CPUs, the same timer rates and the original
@@ -2002,5 +2002,6 @@ current. The 32-CPU order was reversed.
 
 The observed ranges overlap. Board delay varied between 12.153 and
 65.240 s across the runs. With this variation, the trials do not
-establish a repeatable benefit. The extra check stayed in a temporary
-engine.
+establish a repeatable benefit. The current engine has such a check. It
+takes the lock only to wake a core that sleeps, which pays off together with
+the [other changes](HARDWARE.md#arm-engine).

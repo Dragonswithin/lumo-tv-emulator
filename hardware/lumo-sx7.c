@@ -481,9 +481,27 @@ static const MemoryRegionOps sx7_uart_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/* Every register access takes QEMU's global lock, except the free-running
+ * counter. Linux reads it about 35,000 times a second, from all four cores.
+ * It is the virtual clock itself, which any thread may read. */
+static uint64_t sx7_io_read(void *opaque, hwaddr offset, unsigned size)
+{
+    if (offset == CLOCK_BASE + 4 - IO_BASE && size == 4) {
+        return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
+    }
+    BQL_LOCK_GUARD();
+    return sx7_read(opaque, offset, size);
+}
+
+static void sx7_io_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    BQL_LOCK_GUARD();
+    sx7_write(opaque, offset, value, size);
+}
+
 static const MemoryRegionOps sx7_ops = {
-    .read = sx7_read,
-    .write = sx7_write,
+    .read = sx7_io_read,
+    .write = sx7_io_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
@@ -737,7 +755,11 @@ static void sx7_common(MachineState *ms, bool installer)
         sysbus_connect_irq(cluster, i + n * 3, qdev_get_gpio_in(cpu, ARM_CPU_VFIQ));
     }
     wakeup_connect(cluster, n);
-    sysbus_create_varargs("l2x0", PRIVATE_BASE + 0x2000, NULL);
+    /* Linux cleans and invalidates the L2 cache line by line, on all cores at
+     * once. Those writes do nothing here, and the other registers are single
+     * words, so accesses need no global lock. */
+    cluster = SYS_BUS_DEVICE(sysbus_create_varargs("l2x0", PRIVATE_BASE + 0x2000, NULL));
+    memory_region_enable_lockless_io(sysbus_mmio_get_region(cluster, 0));
 
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, tick, s);
     s->registers = sx7_registers();
@@ -790,6 +812,7 @@ static void sx7_common(MachineState *ms, bool installer)
     mail_tick(s);
     s->traced = g_hash_table_new(g_direct_hash, g_direct_equal);
     memory_region_init_io(&s->io, OBJECT(ms), &sx7_ops, s, "sx7.io", 208 * MiB);
+    memory_region_enable_lockless_io(&s->io);
     memory_region_add_subregion_overlap(space, IO_BASE, &s->io, -1);
     serial_mm_init(space, 0xfb005100, 0, s->irq[85 - 32], 115200, serial_hd(1), DEVICE_LITTLE_ENDIAN);
     serial_mm_init(space, 0xfb005200, 0, s->irq[86 - 32], 115200, NULL, DEVICE_LITTLE_ENDIAN);
@@ -824,6 +847,11 @@ static void sx7_machine(MachineClass *mc)
     mc->desc = "Experimental TRIX-SX7";
     mc->init = sx7_init;
     mc->max_cpus = 4;
+    /* The Cortex-A9 maps nothing smaller than 4 KiB. Without this QEMU
+     * keeps the 1 KiB pages of ARMv5: one guest page then takes up to four
+     * TLB entries, and because each counts as part of a larger page, the
+     * guest's page flushes empty the whole TLB. */
+    mc->minimum_page_bits = 12;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
     mc->default_ram_size = 2560 * MiB;
     mc->default_ram_id = "sx7.ram";

@@ -1,0 +1,253 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-23.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+A broadcast TLB invalidation by address (TLBIMVAIS, TLBIMVAAIS) takes
+effect on the other cores at the issuing core's next DSB or exception,
+which the architecture allows. QEMU stops all cores for every single one,
+and Linux invalidates a range page by page before it executes one DSB.
+Adjacent pages now share one stop. They are only found adjacent with
+4 KiB target pages (minimum_page_bits in lumo-sx7.c).
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -675,10 +675,10 @@
+      * TODO: Perhaps allow bits to be a few bits less than the size.
+      * For now, just flush the entire TLB.
+      *
+-     * If @len is larger than the tlb size, then it will take longer to
+-     * test all of the entries in the TLB than it will to flush it all.
++     * If @len has more pages than the tlb has entries, then it will take
++     * longer to test them all than it will to flush the whole TLB.
+      */
+-    if (mask < f->mask || len > f->mask) {
++    if (mask < f->mask || len / TARGET_PAGE_SIZE > tlb_n_entries(f)) {
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                   midx, addr, mask, len);
+@@ -687,11 +687,11 @@
+     }
+ 
+     /*
+-     * Check if we need to flush due to large pages.
+-     * Because large_page_mask contains all 1's from the msb,
+-     * we only need to test the end of the range.
++     * Check if we need to flush due to large pages: whether any of the
++     * range is in the area that covers all of them.
+      */
+-    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
++    if (addr <= (d->large_page_addr | ~d->large_page_mask) &&
++        addr + len - 1 >= d->large_page_addr) {
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, d->large_page_addr, d->large_page_mask);
+@@ -720,7 +720,7 @@
+ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+                                               TLBFlushRangeData d)
+ {
+-    int mmu_idx;
++    MMUIdxMap work;
+ 
+     assert_cpu_is_self(cpu);
+ 
+@@ -728,10 +728,8 @@
+               d.addr, d.bits, d.len, d.idxmap);
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        if ((d.idxmap >> mmu_idx) & 1) {
+-            tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+-        }
++    for (work = d.idxmap & cpu->neg.tlb.c.dirty; work != 0; work &= work - 1) {
++        tlb_flush_range_locked(cpu, ctz32(work), d.addr, d.len, d.bits);
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -769,6 +769,14 @@
+      */
+     bool event_register;
+ 
++    /*
++     * Pages that this CPU has told all CPUs to invalidate, but that the
++     * others may still hold: tlbi_is_len bytes at tlbi_is_addr. They let
++     * go at this CPU's next DSB or exception. See arm_tlbi_is_complete().
++     */
++    uint64_t tlbi_is_addr;
++    uint64_t tlbi_is_len;
++
+     /* Fields up to this point are cleared by a CPU reset */
+     struct {} end_reset_fields;
+ 
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1872,6 +1872,12 @@
+ 
+ /* Add the cpreg definitions for TLBI instructions */
+ void define_tlb_insn_regs(ARMCPU *cpu);
++/*
++ * Have all CPUs perform the broadcast invalidations that this one has
++ * collected (tlbi_is_len). They do so before this CPU starts its next
++ * translation block. Does nothing if there are none.
++ */
++void arm_tlbi_is_complete(CPUARMState *env);
+ /* Add the cpreg definitions for AT instructions */
+ void define_at_insn_regs(ARMCPU *cpu);
+ /* Add the cpreg definitions for PM cpregs */
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -653,6 +653,15 @@
+     return CP_ACCESS_OK;
+ }
+ 
++/* The block ends after the CP15 DSB, so the other CPUs are done in time. */
++static void dsb_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                      uint64_t value)
++{
++    if (tcg_enabled()) {
++        arm_tlbi_is_complete(env);
++    }
++}
++
+ static const ARMCPRegInfo v6_cp_reginfo[] = {
+     /* prefetch by MVA in v6, NOP in v7 */
+     { .name = "MVA_prefetch",
+@@ -666,7 +675,7 @@
+     { .name = "ISB", .cp = 15, .crn = 7, .crm = 5, .opc1 = 0, .opc2 = 4,
+       .access = PL0_W, .type = ARM_CP_NO_RAW, .writefn = arm_cp_write_ignore },
+     { .name = "DSB", .cp = 15, .crn = 7, .crm = 10, .opc1 = 0, .opc2 = 4,
+-      .access = PL0_W, .type = ARM_CP_NOP },
++      .access = PL0_W, .type = ARM_CP_NO_RAW, .writefn = dsb_write },
+     { .name = "DMB", .cp = 15, .crn = 7, .crm = 10, .opc1 = 0, .opc2 = 5,
+       .access = PL0_W, .type = ARM_CP_NOP },
+     { .name = "IFAR", .cp = 15, .crn = 6, .crm = 0, .opc1 = 0, .opc2 = 2,
+@@ -9665,6 +9674,14 @@
+      */
+     g_assert(bql_locked());
+ 
++    /*
++     * A task that is interrupted between its TLB invalidations and their
++     * DSB may go on to execute that DSB on another CPU.
++     */
++    if (tcg_enabled()) {
++        arm_tlbi_is_complete(env);
++    }
++
+     arm_call_pre_el_change_hook(cpu);
+ 
+     assert(!excp_is_internal(cs->exception_index));
+--- a/target/arm/tcg/helper-defs.h
++++ b/target/arm/tcg/helper-defs.h
+@@ -62,6 +62,7 @@
+ DEF_HELPER_2(pre_smc, void, env, i32)
+ DEF_HELPER_1(vesb, void, env)
+ DEF_HELPER_1(sev, void, env)
++DEF_HELPER_FLAGS_1(dsb_tlbi, TCG_CALL_NO_WG, void, env)
+ 
+ DEF_HELPER_3(cpsr_write, void, env, i32, i32)
+ DEF_HELPER_2(cpsr_write_eret, void, env, i32)
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -7,12 +7,14 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
++#include "accel/tcg/cpu-loop.h"
+ #include "exec/cputlb.h"
+ #include "exec/target_page.h"
+ #include "cpu.h"
+ #include "internals.h"
+ #include "cpu-features.h"
+ #include "cpregs.h"
++#include "exec/helper-proto.h"
+ 
+ /* Check for traps from EL1 due to HCR_EL2.TTLB. */
+ static CPAccessResult access_ttlb(CPUARMState *env, const ARMCPRegInfo *ri,
+@@ -63,20 +65,70 @@
+     tlb_flush_all_cpus_synced(cs);
+ }
+ 
+-static void tlbimva_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+-                             uint64_t value)
++void arm_tlbi_is_complete(CPUARMState *env)
++{
++    vaddr len = env->tlbi_is_len;
++
++    if (len) {
++        env->tlbi_is_len = 0;
++        tlb_flush_range_by_mmuidx_all_cpus_synced(env_cpu(env),
++                                                  env->tlbi_is_addr, len,
++                                                  (1 << NB_MMU_MODES) - 1, 32);
++    }
++}
++
++/*
++ * TLBIMVAIS and TLBIMVAAIS. The architecture lets the other CPUs keep using
++ * the page until this CPU's next DSB. To make them stop, all CPUs have to
++ * leave translated code and wait for each other. A guest invalidates a range
++ * with one instruction for each page, so collect adjacent pages and stop the
++ * CPUs once, at the DSB. This CPU drops its own entry at once.
++ */
++static void tlbi_is_page(CPUARMState *env, uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    vaddr page = value & TARGET_PAGE_MASK;
+ 
+-    tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
++    if (arm_feature(env, ARM_FEATURE_AARCH64)) {
++        /* Only the AArch32 DSB looks for collected pages. */
++        tlb_flush_page_all_cpus_synced(cs, page);
++        return;
++    }
++    tlb_flush_page(cs, page);
++    if (page != env->tlbi_is_addr + env->tlbi_is_len) {
++        arm_tlbi_is_complete(env);
++    }
++    if (!env->tlbi_is_len) {
++        env->tlbi_is_addr = page;
++    }
++    env->tlbi_is_len += TARGET_PAGE_SIZE;
+ }
+ 
+-static void tlbimvaa_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
++/*
++ * DSB. With invalidations outstanding, leave translated code to have all
++ * CPUs perform them, then come back and execute the DSB again.
++ */
++void HELPER(dsb_tlbi)(CPUARMState *env)
++{
++    if (unlikely(env->tlbi_is_len)) {
++        CPUState *cs = env_cpu(env);
++
++        arm_tlbi_is_complete(env);
++        cs->exception_index = -1;
++        cpu_loop_exit_restore(cs, GETPC());
++    }
++}
++
++static void tlbimva_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+ {
+-    CPUState *cs = env_cpu(env);
++    tlbi_is_page(env, value);
++}
+ 
+-    tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
++static void tlbimvaa_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                             uint64_t value)
++{
++    tlbi_is_page(env, value);
+ }
+ 
+ /*
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -5988,4 +5988,8 @@
+     }
+     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
++    if (a) {
++        /* Not a DMB: this also completes broadcast TLB invalidations. */
++        gen_helper_dsb_tlbi(tcg_env);
++    }
+     return true;
+ }
