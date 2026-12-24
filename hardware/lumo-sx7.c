@@ -804,6 +804,7 @@ static void sx7_common(MachineState *ms, bool installer)
 #endif
     s->mailbox = timer_new_ns(QEMU_CLOCK_VIRTUAL, mail_tick, s);
 #ifdef LUMO_SX7A_488
+    s->frcx.bus = s->registers;
     if (object_resolve_path("/objects/sx7pattern", NULL)) {
         s->frcx.monitor = sx7_backend("/objects/sx7pattern", SX7A_PATTERN_MIB * MiB);
         __atomic_store_n(s->frcx.monitor, 0, __ATOMIC_SEQ_CST);

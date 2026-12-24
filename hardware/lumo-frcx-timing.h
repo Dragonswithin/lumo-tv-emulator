@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* What the panel converter says about the signal at its own input, HDMI 5.
+/* What the panel converter says about the signal of the source that it shows:
+ * its own input, HDMI 5, or the main chip.
  *
  * lumo-frcx.h fills its reply to 0x0506 here. The format numbers, the
  * states without a signal and the delay formula follow the converter's
  * program. A size without a number, such as every PC size, is reported with
  * the number 0 and its real size and rate, so a host must not take 0 for "no
- * signal". The signal comes from lumo-source.h, with its nominal rate. */
+ * signal". HDMI 5 comes from lumo-source.h, with its nominal rate, and the
+ * main chip's picture from lumo-panel-raster.h. Bytes 1, 2 and 9 to 12 stay
+ * 0. A TV had other values in some of them, whose meaning is not known. */
 #ifndef LUMO_FRCX_TIMING_H
 #define LUMO_FRCX_TIMING_H
 
 #include "lumo-source.h"
+#include "lumo-panel-raster.h"
 
 #define FRCX_NO_SIGNAL 0x7fu
 #define FRCX_UNSURE_WIDTH 0x0affu
@@ -62,6 +66,25 @@ static void frcx_timing(uint8_t *data, uint32_t stable, uint32_t requested)
     data[5] = lines;
     data[6] = lines >> 8;
     data[7] = 1;
+}
+
+/* The same record for the main chip's picture. The converter has one number
+ * for each of its two sizes. A rate between the usual ones is a signal that
+ * it still measures. It needs some equal measurements in a row before it
+ * reports a change, which is not modeled because their pace is not known. */
+static void frcx_main_timing(uint8_t *data, SX7PanelSignal signal)
+{
+    if (!signal.width || !signal.rate) {
+        frcx_timing(data, 0, signal.width);
+        return;
+    }
+    data[0] = signal.width == 1920 ? 0x9f : 0x61;
+    data[3] = signal.width & 255;
+    data[4] = signal.width >> 8;
+    data[5] = signal.height & 255;
+    data[6] = signal.height >> 8;
+    data[7] = 1;
+    data[8] = signal.rate;
 }
 
 /* The converter's own delay in ms: its frame delay divided by the rate, and

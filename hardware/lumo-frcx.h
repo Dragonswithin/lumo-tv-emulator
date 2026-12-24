@@ -22,7 +22,7 @@
  * Turning the display on or off (0x011c) also opens or closes the video
  * cover, and 0x0127 takes the panel's power until the converter starts
  * again. lumo-frcx-reset.h follows its reset line, and
- * lumo-frcx-timing.h describes the signal at HDMI 5.
+ * lumo-frcx-timing.h describes the signal of the shown source.
  * The number of V-by-One lanes that the guest names (0x050d) changes
  * nothing: the TV's converter can also find it out by itself, and what a
  * wrong number shows is not known.
@@ -172,6 +172,7 @@ typedef struct {
     SX7Backlight backlight;
     SX7Picture settings;
     uint8_t named; /* FRCX_NAMED */
+    uint8_t *bus;  /* registers of the main chip. Set by the owner */
     uint8_t checksum[4];        /* of the backlight settings, as the guest calculated it */
     SX7ConverterFlash *flash;   /* NULL without a controller link */
 } SX7Frcx;
@@ -520,9 +521,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         data[6] = (f->hdmi_status >> 28) & 7;
         f->status_left = 4 + bytes;
     } else if (command == FRCX_INPUT && size == 1 && !parameters[0]) {
-        frcx_timing(data, f->hdmi.stable, f->hdmi.requested);
-        if (f->hdmi.stable) {
-            f->timing_left = 4 + bytes;
+        /* The source that 0x050e chose, whatever is plugged in at HDMI 5. */
+        if (f->route == 6) {
+            frcx_timing(data, f->hdmi.stable, f->hdmi.requested);
+            f->timing_left = f->hdmi.stable ? 4 + bytes : 0;
+        } else {
+            frcx_main_timing(data, f->route == 5 && f->bus ? sx7a_panel_signal(f->bus) : (SX7PanelSignal){0});
         }
     } else if (command == FRCX_LATENCY) {
         /* The main chip feeds the panel at 60 Hz. HDMI 5 brings its rate. */

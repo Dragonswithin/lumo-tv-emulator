@@ -398,7 +398,7 @@ static void check_progressive_rates(void)
         set_totals(rows, inputs[i].lines, columns);
         for (unsigned select = 0; select < 32; select += 8) {
             pll[1] = select;
-            assert((sx7a_panel_line(&m) != 0) == (output == 2 ? select == 0 : select != 0));
+            assert((sx7a_panel_line(m.registers) != 0) == (output == 2 ? select == 0 : select != 0));
         }
         pll[1] = outputs[output].select;
         assert(panel_frame(&m, 0) == (PANEL_EDGE | PROC_EDGE));

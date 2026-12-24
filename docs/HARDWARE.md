@@ -1694,6 +1694,16 @@ InfoFrame. The stock software then reports HDR to the panel converter, which
 **Panel output** lists under **Backlight**. HDMI 5 has no HDR10 source because
 the converter's program has no code for that InfoFrame.
 
+The converter answers `0x0506` for the source that `0x050e` chose. With the
+main chip shown it describes the picture on the lines between the two chips,
+also with nothing plugged into HDMI 5: number `0x9f` for 1080p, `0x61` for
+2160p, with the rate of the [panel raster](../hardware/lumo-panel-raster.h)
+that the guest programs. This follows the converter's program. One reading on
+a TV fits it. Before any choice the model reports no signal. A change shows
+at once, because the converter's own measuring time is not known, and the
+number of lanes is not checked. Bytes 1, 2 and 9 to 12 stay 0, while a TV had
+other values in some of them.
+
 HDMI 5 also takes PC sizes. The converter reports them with their size but
 with the format number 0. The stock library looks up only the number, so the
 stock software shows **No Signal** for them.

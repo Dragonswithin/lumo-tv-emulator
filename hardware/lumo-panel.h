@@ -33,6 +33,7 @@
 #include "lumo-connectors.h"
 
 #include "lumo-frame-stats.h"
+#include "lumo-panel-raster.h"
 
 static void panel_add(SX7Media *s, uint32_t word, uint32_t n)
 {
@@ -136,8 +137,6 @@ static void proc_tick(SX7Media *s, uint32_t base)
 }
 
 #ifdef LUMO_SX7A_488
-#define PANEL_PLL_FAMILY 0x1500e87bu
-#define PANEL_PLL_SELECT 0x1500e892u
 #define PANEL_RASTER 0x19a00800u
 
 /* The time between two vertical edges at the capture input, as a number of
@@ -163,21 +162,6 @@ static bool sx7a_input(SX7Media *s, uint64_t *pixels, uint32_t *hz)
     return true;
 }
 
-/* The duration of one panel line in units of SX7Scan. The stock firmware
- * sends 4,400 pixels per line at 594 MHz for 2160p. For 1080p it sends
- * 2,208, at 297 MHz for 100 and 120 Hz and at 148.5 MHz below that. Zero
- * for anything else, such as a new raster before its clock is selected. */
-static uint32_t sx7a_panel_line(SX7Media *s)
-{
-    uint32_t pixels = (sx7_get(s->registers, PANEL_TIMING, 4) & 65535) + 1;
-    unsigned selector = sx7_get(s->registers, PANEL_PLL_SELECT, 1) >> 3 & 3;
-    if ((sx7_get(s->registers, PANEL_PLL_FAMILY, 1) & 127) != 98 ||
-        pixels != (selector ? 2208 : 4400)) {
-        return 0;
-    }
-    return pixels * sx7a_pixel_units(selector);
-}
-
 /* The periods of both programmed rasters. False while processor A has none.
  * It always has 2,200 columns. The firmware changes the totals by single
  * lines to follow an input, and gives a film two panel frames for each frame
@@ -195,7 +179,7 @@ static bool sx7a_scan_program(SX7Media *s, uint64_t *proc, uint64_t *panel)
         rows < 1080 || rows > 12600) {
         return false;
     }
-    uint32_t line = sx7a_panel_line(s);
+    uint32_t line = sx7a_panel_line(s->registers);
     unsigned lines = (sx7_get(s->registers, PANEL_TIMING, 4) >> 16) + 1;
     unsigned scale = line == 4400 * sx7a_pixel_units(0) ? 2 : 1;
     bool valid = line && lines >= 1080 * scale && lines <= 2900 * scale;
@@ -214,7 +198,7 @@ static bool sx7a_scan_program(SX7Media *s, uint64_t *proc, uint64_t *panel)
 static void sx7a_proc_frame(SX7Media *s, int64_t edge, uint64_t previous)
 {
     uint32_t stamp = sx7a_video_stamp(edge);
-    uint32_t line = sx7a_panel_line(s);
+    uint32_t line = sx7a_panel_line(s->registers);
     uint32_t captured = 0, hz;
     uint64_t pixels;
     if (previous && sx7a_input(s, &pixels, &hz)) {

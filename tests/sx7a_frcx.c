@@ -34,6 +34,7 @@ static SX7 board;
 static int64_t now = 1;
 static bool lines[160];
 static uint32_t capture_route; /* the display processor's capture block */
+static uint32_t panel_total, panel_family, panel_select; /* its panel raster */
 
 static int64_t qemu_clock_get_ns(int kind)
 {
@@ -72,6 +73,9 @@ static uint8_t *checked(uint8_t *bus, uint32_t address, unsigned size)
     assert(bus == board.registers);
     if (address == SX7A_CAP_ROUTE && size == 4) {
         return (uint8_t *)&capture_route;
+    }
+    if (address == PANEL_TIMING || address == PANEL_PLL_FAMILY || address == PANEL_PLL_SELECT) {
+        return (uint8_t *)(address == PANEL_TIMING ? &panel_total : address == PANEL_PLL_FAMILY ? &panel_family : &panel_select);
     }
     assert(size == 1 && address - I2C_BASE < sizeof(board.registers));
     return bus + (address - I2C_BASE);
@@ -689,6 +693,7 @@ static void input_timing(void)
     uint32_t hd = SX7A_SOURCE_ON | 16, uhd = SX7A_SOURCE_ON | (3 << 9) | 97;
     sx7_put(board.video, SX7A_SOURCE(4), 4, hd);
     assert(ask(FRCX_PLL, NULL, 0, reply) == 1 && !reply[0]);
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
     assert(!ask(FRCX_HDMI_ON, NULL, 0, reply));
     i2c_tick(&board, now);
     assert(board.frcx.drive_at && !board.frcx.hdmi.requested);
@@ -949,6 +954,27 @@ static void check_monitor(void)
     assert(!sx7_get(board.video, SX7A_FRC_SOURCE, 4));
     board.frcx.monitor = NULL;
     free(monitor);
+}
+
+/* With the main chip shown, 0x0506 describes the raster that it sends to the
+ * converter and not HDMI 5. PLL selector and family as the firmware sets them. */
+static void main_timing(void)
+{
+    static const struct { uint32_t lines, columns; uint8_t selector, answer[13]; } cases[] = {
+        {1121, 2208, 2, {0x9f, 0, 0, 128, 7, 56, 4, 1, 60}}, {1121, 2208, 1, {0x9f, 0, 0, 128, 7, 56, 4, 1, 120}},
+        {1345, 2208, 2, {0x9f, 0, 0, 128, 7, 56, 4, 1, 50}}, {2250, 4400, 0, {0x61, 0, 0, 0, 15, 112, 8, 1, 60}},
+        {1210, 2208, 2, {0, 0, 0, 0xff, 10, 0xff, 2, 1}}, {2250, 4400, 2, {FRCX_NO_SIGNAL}},
+    };
+    uint8_t reply[FRCX_REPLY], input = 0;
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){5, 0, 0, 0, 0}, 5, reply));
+    board.frcx.bus = board.registers;
+    panel_family = 98;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        panel_total = (cases[i].lines - 1) << 16 | (cases[i].columns - 1);
+        panel_select = cases[i].selector << 3;
+        assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, cases[i].answer, 13));
+    }
+    board.frcx.bus = NULL;
 }
 
 static void check_picture(void)
@@ -1333,6 +1359,7 @@ int main(void)
     check_monitor();
     check_picture();
     test_light();
+    main_timing();
     check_panel_power();
     check_reset();
     return 0;
