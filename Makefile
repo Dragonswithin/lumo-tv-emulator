@@ -5,7 +5,7 @@ CFLAGS ?= -O2
 export PYTHONDONTWRITEBYTECODE := 1
 unexport PYTHONPATH
 
-.PHONY: bench run demo test check check-models check-hdmi check-uhd check-ui check-boot check-offscreen check-preview gpu-bench fetch engines rebuild-engines install uninstall preview clean
+.PHONY: bench run demo test check check-models check-hdmi check-uhd check-ui check-boot check-offscreen check-preview check-stress gpu-bench fetch engines rebuild-engines install uninstall preview clean
 .DELETE_ON_ERROR:
 
 bench: build/bench.so
@@ -46,6 +46,10 @@ check-ui: bench
 
 check-boot:
 	$(PYTHON) -B -m tests.boot_check
+
+# Four bare ARM cores against the built engine, for a new QEMU or a changed patch. Not part of check.
+check-stress:
+	$(PYTHON) -B -m tests.stress_check
 
 # Keep automated desktop and guest checks away from the user's display.
 # Only these tests inherit the offscreen settings. Run one guest at a time.

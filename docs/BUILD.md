@@ -211,6 +211,12 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   SX7B comparison board and once with the M60-D1 profile 488 define.
 - `make gpu-bench` times the M60-D1 graphics kernels and checks each
   result. It is not part of `make check`.
+- `make check-stress` lets [four bare ARM cores](../demo/sx7_stress.c) remap
+  pages, rewrite code and switch address spaces at random on the built
+  engine, and checks every result. Run it for a new QEMU version or a changed
+  patch `hardware/sx7-*.patch`. It took two minutes on a busy 16-core
+  computer, needs Clang and LLD, and is not part of `make check`. For another
+  order of events use `python3 -B -m tests.stress_check --seed 2`.
 - `make check` runs these Python and native checks.
 - `make check-hdmi` sweeps every generated timing and color format on
   all five sockets with audio off and at each of the nine PCM settings.

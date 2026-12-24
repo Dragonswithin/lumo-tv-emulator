@@ -927,11 +927,11 @@ change nothing for the guest but the speed.
 | [sx7-asid](../hardware/sx7-asid.patch) | Emptying the TLB at every change of the address space, and stopping the other cores for a page that none of them holds |
 | [sx7-lookup](../hardware/sx7-lookup.patch) | Finding the next block after an indirect jump, which browsers do all the time |
 
-A stress program for four bare cores remaps, rewrites and runs pages at
-random and compares the results with what they should be. It is not part of
-this repository. It found three faults that QEMU 11.1.4 has without these
-patches as well. In each of them a core went on with code that had been
-replaced:
+[A stress program](../demo/sx7_stress.c) for four bare cores remaps, rewrites
+and runs pages at random and compares the results with what they should be.
+Run it with `make check-stress`. It found three faults that QEMU 11.1.4 has
+without these patches as well. In each of them a core went on with code that
+had been replaced:
 
 - After an invalidation in a 1 MiB mapping, QEMU forgot the cached jumps to
   one 4 KiB page of it, and not those to the rest.

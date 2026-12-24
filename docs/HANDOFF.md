@@ -81,7 +81,8 @@ Four rules cost time to learn.
 - **Take the newest engine patch out first.** If the ARM side misbehaves,
   remove one patch at a time, from `sx7-lookup` over `sx7-asid`,
   `sx7-locks` and `sx7-tlbi` to `sx7-speed`, then the 2 MiB alignment in
-  `sim/process.py`.
+  `sim/process.py`. For a new QEMU version or a changed patch run
+  `make check-stress`. QEMU without `sx7-asid` fails it within seconds.
 
 ## Open, in this order
 
@@ -183,10 +184,8 @@ Run on December 23, 2026, with the engines that belong to these sources.
 | `make check` | Pass, 373 tests and 54 model programs. The first run failed once: a test of the video decoder laid out new pointers without halting the old decoder first. The test now does |
 | `make check-hdmi`, `make check-uhd` | Pass |
 | `make check-offscreen` | Pass, including the generated boots with HDMI, USB, Ethernet and pause |
+| `make check-stress` | Pass, one million rounds on each of the four ARM cores |
 | `git diff --check` and the links between documents | Clean |
-
-A stress program for four bare ARM cores, which is not in this repository,
-ran 100,000 rounds per core on these engines without a wrong result.
 
 The stock image ran with them at normal speed:
 

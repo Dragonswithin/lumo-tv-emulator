@@ -47,10 +47,15 @@
 !/tests/ethernet_check.py
 !/tests/hdmi_check.py
 !/tests/preview_check.py
+!/tests/stress_check.py
 !/tests/boot_check.py
 !/tests/boot_inputs.py
 !/tests/boot_storage.py
 !/demo/
+!/demo/sx7_stress.c
+!/demo/sx7_stress_cpu.h
+!/demo/sx7_stress_memory.h
+!/demo/sx7_stress_start.S
 !/demo/sx7a_boot.S
 !/demo/sx7a_loader.S
 !/demo/sx7a_boot_ethernet.S
