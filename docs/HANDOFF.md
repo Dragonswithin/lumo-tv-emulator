@@ -97,15 +97,18 @@ Four rules cost time to learn.
    mixer runs at 59.940 Hz if the TV counts fields and at 60.023 Hz if it does
    not. A computer at 75 Hz would settle the second, with 60.023 Hz expected.
    It takes a read of `/proc/interrupts` and `/proc/timer_list`, nothing else.
-3. **Sound that stops while the picture goes on.** In the welcome video of
-   setup this happened twice in three plays, at reduced speed. Both times the
-   guest had fallen behind and delivered sound late just before. It has not
-   come back since. At normal speed a 60-second clip played with sound to its
-   end, and also after four jumps. The [fault after a
+3. **Sound that stops while the picture goes on.** Not reproduced since the
+   [ARM engine](HARDWARE.md#arm-engine) became faster, cause not proven. In the
+   welcome video of setup it happened twice in three plays at half speed, on
+   the engines before that. Both times the guest had fallen behind and the
+   sound had run dry just before. On December 23, 2026 a synthetic 60-second
+   clip played three times at half speed in the same player, once with a jump,
+   with sound to its end. The sound never ran dry in these plays, so they do
+   not show what would happen if it did. The [fault after a
    jump](HARDWARE.md#video-decoding-and-scan-out), which is fixed, is a
-   different one. The leading idea, not proven, is the stock software's own
-   answer to a late processor: it drops late sound without giving the space
-   back.
+   different one. The leading idea is the stock software's own answer to a late
+   processor: it drops late sound without giving the space back. Nothing more
+   is planned unless it comes back.
 4. **One late process of the web shell.** It starts after 26 to 33 s in the
    emulator and after 12.7 s [on a TV](STARTUP.md#speed-beside-a-tv). The
    reason is not known. The network may play a part.
