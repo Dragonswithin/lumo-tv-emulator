@@ -9,7 +9,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | --- | --- | --- |
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
 | Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs, compressed HDMI sound and broadcast input are missing. No protected playback. |
-| Controller | C52 code uploaded by the guest, keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
+| Controller | C52 code uploaded by the guest on a [core of its own](#standby-controller), keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
@@ -919,6 +919,29 @@ replaced:
 an instruction while another core runs it, the old one can stay in use. For
 most instructions the architecture allows any result in that case.
 
+### Standby controller
+
+The controller is an 8052 that runs the stock program all the time.
+[lumo-c52.h](../hardware/lumo-c52.h) has its instructions, memory, timers,
+serial transmitter and interrupts. [lumo-8052.h](../hardware/lumo-8052.h)
+adds the rest of the chip and the board, and
+[controller.cpp](../native/controller.cpp) runs both as a program that also
+sets the pace for the other processors. It needs about a seventh of a host
+processor at normal speed. Instructions take the machine cycles of Intel's
+data sheets. How long they take on the real chip is not known.
+
+Earlier versions used the uCsim simulator, which needed more than a whole
+processor. The core was compared with it after every instruction, over
+372,000 random programs with 1.26 billion instructions and over 285 s of
+recorded traffic between the stock program and the board. Both agree except
+where uCsim departs from the data sheets:
+
+- Bit instructions on RS0 and RS1 did not switch the register bank.
+- The program counter did not wrap at 64 KiB, and `MOVC` read beyond it.
+- Timer 1 also counted into the baud rate while Timer 2 supplied it.
+- The parity flag, `MOV A,ACC`, the order of waiting interrupts, interrupts
+  by level and the instruction after `RETI` or a write to IE or IP, during
+  which none is accepted, did not follow the rules.
 
 ### Antialiased solid fills
 

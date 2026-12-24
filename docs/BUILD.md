@@ -249,21 +249,22 @@ make fetch
 JOBS=4 make engines
 ```
 
-Only the explicit fetch step uses curl. It gets QEMU 11.1.4, SDCC
-4.5.0+dfsg with uCsim, and the Arch x86-64 dtc and libslirp 4.9.8
-packages. You can instead supply the four files under `sources/` using the
-[names and SHA-256 checksums](../tools/engines.sha256). The offline
-builder checks them, applies the patches and builds the ARM, MIPS and
-C52 programs and the optional [network uplink](#network-uplink) router.
+Only the explicit fetch step uses curl. It gets QEMU 11.1.4 and the Arch
+x86-64 dtc and libslirp 4.9.8 packages. You can instead supply the three
+files under `sources/` using the [names and SHA-256
+checksums](../tools/engines.sha256). The offline builder checks them,
+applies the patches to QEMU and builds the ARM and MIPS programs, the
+[standby controller](../native/controller.cpp) and the router of the
+optional [network uplink](#network-uplink).
 It checks the QEMU machine registrations and stores the programs and
 their checksums under `build/engines/programs/`.
 
 After a source update, run `make engines` in the checkout again. The
 command verifies the previous binaries and checks whether the hardware
 sources, patches, builder or dependency list changed. An older build
-without a source record or without the network router rebuilds once.
-Until then, booting a card reports that the engines need rebuilding. An unchanged build skips
-compilation. Use `make rebuild-engines` after changing your compiler
+without a source record or with other programs rebuilds once. Until then,
+booting a card reports that the engines need rebuilding. An unchanged build
+skips compilation. Use `make rebuild-engines` after changing your compiler
 or system libraries. Run `make fetch` first if an archive is missing.
 
 The builder stages the replacement separately and uses GNU
@@ -453,7 +454,7 @@ Timer 1 overflows first with its interrupt masked. Timer 0 must wake
 the CPU. The first resumed instruction reads a marker set by the Timer 0
 handler. The test checks that marker, the pending Timer 1 flag and
 the two timer counts. The handler stops the timers one cycle apart.
-Both must include the cycle the simulator spends entering the handler.
+Both must include the cycle that the C52 spends entering the handler.
 
 The guest C52 then copies a synthetic EDID into four DDC banks and raises the
 hot-plug pins. The display MIPS selects a powered socket and handles

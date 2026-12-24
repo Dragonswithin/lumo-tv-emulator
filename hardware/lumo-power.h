@@ -2,12 +2,13 @@
 /* What the M60-D1's controller does to the main board, recorded for the host:
  * supply drops, resets, starts and requests to its watchdog.
  *
- * lumo-8052.h calls this in the uCsim process. sample() finds the events in
- * the supply and reset pins, record() stores them with the controller's tick,
- * and pace() stores how far the simulation lags behind its deadline. The
- * report is part of SX7Link (lumo-link.h) and only written here. Its sequence
- * number is odd during a change. sim/sx7_controller.py reads it. Nothing here
- * changes a pin, a timer or the watchdog. */
+ * lumo-8052.h calls sample(), which finds the events in the supply and reset
+ * pins, and record(), which stores them with the controller's tick.
+ * native/controller.cpp calls pace() to store how far the simulation lags
+ * behind its deadline. The report is part of SX7Link (lumo-link.h) and only
+ * written here. Its sequence number is odd during a change.
+ * sim/sx7_controller.py reads it. Nothing here changes a pin, a timer or the
+ * watchdog. */
 #ifndef LUMO_POWER_H
 #define LUMO_POWER_H
 

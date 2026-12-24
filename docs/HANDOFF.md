@@ -90,6 +90,7 @@ to look.
 | Graphics | `hardware/lumo-{gpu-jobs,commands,vertex-job,general,pixel,pixel-decode,texture,depth,writeback,draw,raster}.h` | [Programs, lists and primitives](HARDWARE.md#general-pixel-programs-and-primitives), [write-back](HARDWARE.md#tile-write-back) |
 | 2D engine | `hardware/lumo-2d.h` | [Coverage table](HARDWARE.md#hardware-coverage) |
 | Processors | `hardware/lumo-{locks,wakeup}.h`, `hardware/sx7-{speed,tlbi,locks,asid,lookup}.patch` | [Locks and wake-ups](HARDWARE.md#locks-and-wake-ups-between-processors), [ARM engine](HARDWARE.md#arm-engine) |
+| Standby controller | `hardware/lumo-{c52,8052}.h`, `native/controller.cpp`, `sim/sx7_controller.py` | [Standby controller](HARDWARE.md#standby-controller) |
 | Video decoders | `hardware/avd-*.{h,c}` in a process of their own, `hardware/lumo-{avd,vdsp,g2,window}.h`, `sim/decoder.py` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Transport streams | `hardware/lumo-tsp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |
 | Picture window | `sim/sx7a_window.py`, `hardware/lumo-mpegdisp.h` | [Video decoding](HARDWARE.md#video-decoding-and-scan-out) |

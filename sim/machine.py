@@ -107,7 +107,7 @@ def uploaded(link):
     data = os.pread(link, loaded, controller.HEADER.size)
     if len(data) != loaded:
         raise ValueError("Controller code truncated")
-    return controller.intel_hex(data)
+    return data
 
 
 def read32(fd, offset):
@@ -182,7 +182,7 @@ class Machine(Board):
             os.link(dest.name, target)
 
     def launch(self, name, binary, arguments, descriptors, rom=None):
-        inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"rom.hex": rom}
+        inputs = {"libfdt.so.1": self.programs["libfdt.so.1"]} if rom is None else {"program.bin": rom}
         scope = self.controller_group if name == "mcu" else self.cpu
         with sandbox(self.programs[binary], inputs, arguments) as (cmd, fds):
             at = cmd.index("--")
@@ -408,10 +408,7 @@ class Machine(Board):
             if task.poll() is not None:
                 raise RuntimeError(f"{name} stopped with exit status {task.returncode}")
         if "mcu" not in self.tasks and (rom := uploaded(self.link)):
-            args = ["-q", "-b", "-R", "1", "-t", "C52", "-S", "out=/dev/stderr,raw", "/inputs/rom.hex"]
-            self.launch("mcu", "ucsim_51", args, [self.link, self.bus], rom)
-            if self.tasks["mcu"].stdin.write(b"run\n") != 4:
-                raise OSError("Controller failed to start")
+            self.launch("mcu", "lumo-controller", ["/inputs/program.bin"], [self.link, self.bus], rom)
         ready = "mcu" in self.tasks and controller.clock_ticks(self.link) > 0
         if ("arm" in self.tasks and "mcu" in self.tasks and not self.display
                 and read32(self.bus, 0x094C00D8) == 0xABC00000

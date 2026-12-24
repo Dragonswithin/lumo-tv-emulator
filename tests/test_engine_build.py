@@ -28,7 +28,7 @@ class EngineUpdate(unittest.TestCase):
         self.header = self.root / "hardware/lumo-light.h"
         for relative in ("hardware/lumo-light.h", "hardware/sx7-test.patch",
                          "tools/build-engines.sh", "tools/engines.sha256",
-                         "native/router.c", "native/router-policy.h"):
+                         "native/controller.cpp", "native/router.c", "native/router-policy.h"):
             path = self.root / relative
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_bytes(b"test input")
@@ -69,14 +69,16 @@ class EngineUpdate(unittest.TestCase):
         self.assertFalse(builder.build(self.root))
         self.assertNotEqual(engines.load(self.target / "programs"), original)
 
-    def test_build_without_uplink_is_replaced(self):
-        fixture(self.target, b"before router", engines.LEGACY_NAMES)
-        self.assertIsNotNone(builder.inspect(self.target))
-        with self.assertRaisesRegex(ValueError, "predates the network uplink"):
-            engines.load(self.target / "programs")
-        self.assertTrue(builder.build(self.root))
-        self.assertEqual(set(engines.load(self.target / "programs")), set(engines.ENGINE_NAMES))
-        self.assertFalse(builder.build(self.root))
+    def test_build_of_an_older_emulator_is_replaced(self):
+        for board, names in zip(builder.BOARDS, engines.LEGACY_NAMES, strict=True):
+            target = builder.target_folder(self.root, board)
+            fixture(target, b"older", names)
+            self.assertIsNotNone(builder.inspect(target))
+            with self.assertRaisesRegex(ValueError, "belongs to an older emulator"):
+                engines.load(target / "programs")
+            self.assertTrue(builder.build(self.root, board=board))
+            self.assertEqual(set(engines.load(target / "programs")), set(engines.ENGINE_NAMES))
+            self.assertFalse(builder.build(self.root, board=board))
 
     def test_boards_build_into_separate_folders(self):
         self.assertTrue(builder.build(self.root))
@@ -89,10 +91,11 @@ class EngineUpdate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown board"):
             builder.build(self.root, board="sx7c")
 
-    def test_router_source_change_triggers_rebuild(self):
+    def test_change_of_a_native_source_triggers_rebuild(self):
         builder.build(self.root)
-        (self.root / "native/router.c").write_bytes(b"new policy")
-        self.assertTrue(builder.build(self.root))
+        for name in ("controller.cpp", "router.c", "router-policy.h"):
+            (self.root / "native" / name).write_bytes(b"changed")
+            self.assertTrue(builder.build(self.root))
 
     def test_failure_keeps_previous_build(self):
         fixture(self.target, b"unchanged")
@@ -133,7 +136,7 @@ class EngineUpdate(unittest.TestCase):
             builder.build(self.root, force=True)
         self.assertEqual(marker.read_bytes(), b"preserve")
         marker.unlink()
-        program = self.target / "programs/ucsim_51"
+        program = self.target / "programs/lumo-controller"
         program.write_bytes(b"modified")
         with self.assertRaises(ValueError):
             builder.build(self.root)
@@ -163,8 +166,8 @@ class EngineUpdate(unittest.TestCase):
         builder.build(self.root)
         programs = self.target / "programs"
         blobs = engines.load(programs)
-        blobs["ucsim_51"] = b"custom"
-        (programs / "ucsim_51").write_bytes(blobs["ucsim_51"])
+        blobs["lumo-controller"] = b"custom"
+        (programs / "lumo-controller").write_bytes(blobs["lumo-controller"])
         (programs / "SHA256SUMS").write_bytes(engines.checksums(blobs))
         with self.assertRaisesRegex(ValueError, "record"):
             builder.build(self.root, force=True)

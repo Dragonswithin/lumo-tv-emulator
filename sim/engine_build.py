@@ -23,8 +23,6 @@ from . import engines, profile
 
 RECORD = "BUILD_ID"
 BOARDS = ("m60", "sx7b")
-FILES = {*engines.ENGINE_NAMES, "SHA256SUMS"}
-LEGACY_FILES = {*engines.LEGACY_NAMES, "SHA256SUMS"}
 
 
 def inputs(root, board="m60"):
@@ -33,7 +31,7 @@ def inputs(root, board="m60"):
     paths = [root / "tools" / name for name in ("build-engines.sh", "engines.sha256")]
     for pattern in ("lumo-*.c", "lumo-*.h", "lumo.mak", "sx7*.patch"):
         paths.extend(sorted((root / "hardware").glob(pattern)))
-    paths.extend(root / "native" / name for name in ("router.c", "router-policy.h"))
+    paths.extend(root / "native" / name for name in ("controller.cpp", "router.c", "router-policy.h"))
     for path in paths:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Expected a regular build input at {path}")
@@ -43,8 +41,8 @@ def inputs(root, board="m60"):
 
 
 def inspect(folder):
-    """Only accept the known build layout, including older builds without a record
-    or without the network uplink. Either kind is replaced by the next build."""
+    """Only accept the known build layouts, including older builds without a record
+    or with other programs. Either kind is replaced by the next build."""
     if folder.is_symlink():
         raise ValueError("The CPU build folder cannot be a link.")
     if not folder.exists():
@@ -54,9 +52,10 @@ def inspect(folder):
     if contents - {RECORD} != {"programs"} or programs.is_symlink():
         raise ValueError("Unexpected files in the CPU build. Move that folder aside before rebuilding.")
     present = {p.name for p in programs.iterdir()}
-    if present not in (FILES, LEGACY_FILES):
+    layouts = (engines.ENGINE_NAMES, *engines.LEGACY_NAMES)
+    names = next((names for names in layouts if present == {*names, "SHA256SUMS"}), None)
+    if names is None:
         raise ValueError("Unexpected files in the CPU build. Move that folder aside before rebuilding.")
-    names = engines.ENGINE_NAMES if present == FILES else engines.LEGACY_NAMES
     output = hashlib.sha256(engines.checksums(engines.load(programs, names), names)).hexdigest()
     source = None
     if RECORD in contents:

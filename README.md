@@ -122,9 +122,9 @@ the difference between a card and an update, and what gets checked.
 ## CPU emulation
 
 The first hardware profile combines four ARM Cortex-A9 cores and two MIPS media
-processors in QEMU with a C52 controller in uCsim. It can attempt a cold
-boot from a compatible card you have the right to use. The original file
-stays read-only. Closing the app discards the working copy.
+processors in QEMU with a program of its own for the C52 standby controller.
+It can attempt a cold boot from a compatible card you have the right to use.
+The original file stays read-only. Closing the app discards the working copy.
 
 After [building the engines](docs/BUILD.md#cpu-engines), choose
 **Firmware…** on the bench. You can select the guest speed and keep

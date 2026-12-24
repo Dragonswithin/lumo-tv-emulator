@@ -6,8 +6,7 @@ layout is SX7Link in hardware/lumo-link.h. This module reads it by offset:
 activity counts, power events with their times, watchdog requests and
 pacing. It writes only the button contacts and the request to hold the
 clock, and waits for that one's answer. A report that is being changed
-reads as None. tests/sx7a_link.c pins the offsets. `intel_hex` wraps the
-controller's program for uCsim.
+reads as None. tests/sx7a_link.c pins the offsets.
 """
 import os
 import select
@@ -195,15 +194,3 @@ def watchdog_requests(fd: int) -> int:
     if len(data) != 4:
         raise ValueError("Incomplete application watchdog counter")
     return struct.unpack("=I", data)[0]
-
-
-def intel_hex(code: bytes) -> bytes:
-    """Encode ROM at zero without changing a single byte of the program."""
-    if not 0 < len(code) <= 65536:
-        raise ValueError("Expected a nonempty 16-bit address space")
-    records = []
-    for start in range(0, len(code), 16):
-        part = code[start:start + 16]
-        record = struct.pack(">BHB", len(part), start, 0) + part
-        records.append(":" + (record + bytes([-sum(record) & 255])).hex().upper())
-    return ("\n".join(records) + "\n:00000001FF\n").encode("ascii")

@@ -1597,8 +1597,8 @@ and scaled host duration agreed within 0.2 ms across these samples.
 
 ### Controller clock
 
-The simulator counts the C52's time in ticks, twelve for each count of its
-timers. The model now runs at 144,000,000 ticks per second, which is 12
+The model counts the C52's time in ticks, twelve for each count of its
+timers. It runs at 144,000,000 ticks per second, which is 12
 timer counts per microsecond. The stock program is written for a 24 MHz
 crystal, and three of its numbers fit only this rate.
 
@@ -1634,32 +1634,18 @@ watchdog limits and the poll, used to last 4.2% too long.
 
 ### C52 idle and wake
 
-The C52 advances peripheral timers after executing each instruction.
-In IDLE the earlier simulator advanced an internal tick counter but
-never reached that peripheral update or the board's clock publication.
-A standalone generated Timer 0 check reached the interrupt handler
-in an ordinary loop. With the CPU idle, it showed no published tick
-or handler marker after 482 ms of host time.
+The [C52 core](../hardware/lumo-c52.h) advances its timers after each
+instruction. In IDLE it executes none and advances them by one machine
+cycle at a time, while the [board around it](../hardware/lumo-8052.h)
+keeps serving the remote, the EDID memories and the CEC wire. An eligible
+interrupt reaches its handler before the instruction after IDLE.
 
-The [M60-D1 controller](../hardware/sx7a-c52.patch) now advances
-peripherals and services external inputs during idle cycles. The
-controller clock and remote can keep running without adding CPU
-instructions. An eligible interrupt reaches its handler before
-the instruction after IDLE. In the generated check this worked at
-1×, 1/2×, 1/4× and 1/16×. At 1× and 1/4×, masking Timer 0 left
-the instruction count at ten while the clock advanced beyond 35 ms.
-An explicit host pause stopped the clock and resuming advanced it
-again.
-
-The [two-timer check](BUILD.md#firmware-free-boot-check) also exposed
-a difference between the peripheral and CPU clocks. At Timer 0 overflow
-both timer low bytes are zero. Interrupt entry advances the controller
-by one cycle outside the normal instruction loop. The first two handler
-instructions stop Timer 0 and then Timer 1. Previously their counts were
-0 and 1. Counting the entry cycle on the peripherals too gave 1 and 2
-at normal, half and quarter speed. This keeps the model internally
-consistent. These tests do not show whether the stock controller enters
-IDLE during startup or establish physical interrupt latency.
+Accepting an interrupt takes one cycle, which the timers count as well.
+The [two-timer check](BUILD.md#firmware-free-boot-check) shows it. At
+Timer 0 overflow both timer low bytes are zero. The first two handler
+instructions stop Timer 0 and then Timer 1, whose counts are then 1 and 2.
+This keeps the model internally consistent. It does not establish the
+interrupt latency of the physical part.
 
 ### ARM board timer
 

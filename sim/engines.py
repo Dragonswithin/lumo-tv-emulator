@@ -8,12 +8,17 @@ from . import firmware, profile
 
 PROGRAMS = profile.PROJECT / "build" / "engines" / "programs"
 # Order matches the SHA256SUMS lines written by tools/build-engines.sh.
-ENGINE_NAMES = ("libfdt.so.1", "libslirp.so.0", "lumo-router", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
+ENGINE_NAMES = ("libfdt.so.1", "libslirp.so.0", "lumo-controller", "lumo-router", "qemu-system-arm",
+                "qemu-system-mipsel")
 # Shared libraries are installed read-only; every other component is executable.
 LIBRARIES = frozenset({"libfdt.so.1", "libslirp.so.0"})
-# Builds made before the optional network uplink (native/router.c) lack its
-# router and libslirp. engine_build recognizes them so make engines replaces them.
-LEGACY_NAMES = ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51")
+# The programs of older builds, which engine_build recognizes so that make
+# engines replaces them. Their standby controller ran in uCsim, and the oldest
+# had no network uplink (native/router.c).
+LEGACY_NAMES = (
+    ("libfdt.so.1", "libslirp.so.0", "lumo-router", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51"),
+    ("libfdt.so.1", "qemu-system-arm", "qemu-system-mipsel", "ucsim_51"),
+)
 
 
 def setup_hint():
@@ -32,8 +37,8 @@ def checksums(programs, names=ENGINE_NAMES):
 def load(folder=PROGRAMS, names=ENGINE_NAMES):
     """Check the local build and hold the exact verified bytes used by the caller."""
     folder = Path(folder)
-    if names == ENGINE_NAMES and not (folder / "lumo-router").exists() and (folder / "SHA256SUMS").exists():
-        raise ValueError("Rebuild the CPU engines with make engines. This build predates the network uplink.")
+    if names == ENGINE_NAMES and not (folder / "lumo-controller").exists() and (folder / "SHA256SUMS").exists():
+        raise ValueError("Rebuild the CPU engines with make engines. This build belongs to an older emulator.")
     if any(parent.is_symlink() for parent in (folder, folder.parent, folder.parent.parent)):
         raise ValueError("Use an ordinary directory for the CPU engine build.")
     with firmware.readonly(folder / "SHA256SUMS") as (stream, length):

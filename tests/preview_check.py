@@ -103,7 +103,7 @@ def check(tmp, *, cpu=False):
     installed = app / "build/engines/programs"
     run("./install")
     assert not installed.exists()
-    bad = local / "ucsim_51"
+    bad = local / "lumo-controller"
     bad.write_bytes(b"modified")
     run("./install", "--with-engines", fails=True)
     assert not installed.exists()

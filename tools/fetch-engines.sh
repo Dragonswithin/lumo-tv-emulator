@@ -20,7 +20,6 @@ trap 'exit 143' TERM
 while read -r digest file; do
     case "$file" in
         qemu-11.1.4.tar.xz) url="https://download.qemu.org/$file" ;;
-        sdcc_4.5.0+dfsg.orig.tar.xz) url="https://deb.debian.org/debian/pool/main/s/sdcc/$file" ;;
         dtc-1:1.8.1-1-x86_64.pkg.tar.zst)
             url="https://archive.archlinux.org/packages/d/dtc/dtc-1%3A1.8.1-1-x86_64.pkg.tar.zst" ;;
         libslirp-4.9.8-1-x86_64.pkg.tar.zst)

@@ -1,324 +1,184 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Hook for the isolated uCsim C52 model. The ARM and MCU share a pair
- * of 16-byte hardware mailboxes, control lines, and interrupt edges.
- * The hook also stands in for the controller's ADC inputs: the supply on
- * the comparison boards and the two keypad ladders on the 488 board.
- * On that board it counts power cycles of the main board for the lab. It
- * also connects the HDMI-CEC wire of lumo-cec.h to the controller's pin
- * and gives uCsim the interrupt source of that wire. */
+/* The SX7 standby controller: the 8052 of lumo-c52.h with the rest of its
+ * chip and the board around it.
+ *
+ * step() lets the hardware act and then executes one instruction. The main
+ * processor's side is SX7Link: a pair of 16-byte mailboxes in external RAM,
+ * control lines, and edges that request an interrupt there. The ADC reads
+ * the supply on the comparison board and the two keypad ladders on the
+ * M60-D1. lumo-lamp.h connects the panel bus. On the M60-D1 the controller
+ * also has the infrared receiver (lumo-ir.h), the HDMI-CEC wire
+ * (lumo-cec.h) and the EDID memories (lumo-ddc.h), and lumo-power.h records
+ * how its program switches the main board.
+ *
+ * Everything runs on the controller's own clock, cpu.ticks. The caller
+ * loads the program into cpu.rom, owns the shared memory, and decides how
+ * fast that clock passes for the host. See native/controller.cpp. */
 #ifndef LUMO_8052_H
 #define LUMO_8052_H
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include "lumo-link.h"
-#ifdef LUMO_SX7A_488
-#include <errno.h>
-#include <time.h>
-#include <typeinfo>
 #include "lumo-c52.h"
+#include "lumo-lamp.h"
+#ifdef LUMO_SX7A_488
 #include "lumo-cec.h"
 #include "lumo-ddc.h"
-#include "lumo-clock.h"
-#include "lumo-power.h"
 #include "lumo-ir.h"
-#endif
-#ifdef LUMO_SX7B_DRAW
-#include "lumo-lamp.h"
+#include "lumo-power.h"
 #endif
 
-static SX7Link *open_link(void)
-{
-    const char *name = getenv("LUMO_MCU_FD");
-    if (!name) {
-        return nullptr;
+class SX7Controller {
+public:
+    SX7C52 cpu;
+
+    /* panel is the byte window of the display processor's panel port. Only
+     * the M60-D1 has it. */
+    explicit SX7Controller(SX7Link *shared, uint8_t *panel = nullptr) : link(shared), port(panel) {}
+
+    /* One instruction, or one machine cycle while the program idles. */
+    void step()
+    {
+        ++count;
+#ifdef LUMO_SX7A_488
+        instructions += !cpu.idle;
+        receivers();
+#else
+        ++instructions;
+#endif
+        if (cpu.xram.bytes[0xf01c] & 7) {
+#ifdef LUMO_SX7A_488
+            lamp_cycle(&cpu.xram, link, port);
+#else
+            lamp_cycle(&cpu.xram, link);
+#endif
+        }
+#ifdef LUMO_SX7A_488
+        supply();
+#endif
+        mailbox();
+        converter();
+        outputs();
+        cpu.step();
     }
-    char *end;
-    long fd = strtol(name, &end, 10);
-    struct stat st;
-    if (*end || fd < 3 || fd > 1048575 || fstat(fd, &st) ||
-        !S_ISREG(st.st_mode) || st.st_size != LINK_BYTES ||
-        fcntl(fd, F_GET_SEALS) != (F_SEAL_GROW | F_SEAL_SHRINK)) {
-        exit(1);
-    }
-    void *mem = mmap(nullptr, LINK_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mem == MAP_FAILED) {
-        exit(1);
-    }
-    return static_cast<SX7Link *>(mem);
-}
+
+private:
+    SX7Link *const link;
+    uint8_t *const port;
+    uint64_t count = 0;
+    uint32_t instructions = 0;  /* the link has room for the low 32 bits */
+    uint8_t control = 0, channel = 0, lines = 0;
 
 #ifdef LUMO_SX7A_488
-/* Use simulated cycles, including multi-cycle instructions. An absolute
- * deadline prevents a late host wakeup accumulating across batches. */
-static void pace_controller(SX7Link *link, uint64_t ticks)
-{
-    static const unsigned divisor = sx7a_clock_divisor();
-    static uint64_t origin;
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now)) {
-        exit(1);
-    }
-    uint64_t stamp = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-    if (!origin) {
-        origin = stamp;
-    }
-    /* A deliberately paused setup screen must not accumulate a long
-     * catch-up run when the main processors resume. Only this host clock
-     * origin moves. No instructions, simulated ticks or IR edges elapse. */
-    bool held = __atomic_load_n(&link->hold_clock, __ATOMIC_ACQUIRE);
-    if (held) {
-        const struct timespec interval = {0, 10000000};
-        __atomic_store_n(&link->clock_held, 1u, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&link->hold_clock, __ATOMIC_ACQUIRE)) {
-            if (nanosleep(&interval, nullptr) && errno != EINTR) {
-                exit(1);
+    SX7Infrared ir = {};
+    SX7CecBus cec;
+    SX7C52Power power;
+
+    /* EDID memories, CEC and infrared, each as often as it needs. */
+    void receivers()
+    {
+        if (!(count & 4095)) {
+            sx7a_ddc_sample(&cpu.xram, link, cpu.sfr[SX7C52::P0], cpu.sfr[SX7C52::P1],
+                            !(count & 0xfffff));
+            cec.sample(&cpu.xram, link, cpu.ticks);
+        }
+        /* 64 steps take 5 to 20 us, a small part of the shortest CEC pulse. */
+        const bool pulls = sx7a_c52_pulls(cpu.sfr[SX7C52::P0], cpu.sfr[0xd2]);
+        if (pulls != cec.tv || !(count & 63)) {
+            const bool held = cec.held;
+            if (cec.run(cpu.ticks, pulls) != held) {
+                pin(SX7C52::P0, 0x80, held);
             }
         }
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) {
-            exit(1);
-        }
-        uint64_t resumed = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-        origin += resumed - stamp;
-        stamp = resumed;
-    }
-    uint64_t due = origin + sx7a_controller_ns(ticks, divisor);
-    uint64_t previous = due + __atomic_load_n(&link->sync.lost, __ATOMIC_RELAXED);
-    uint64_t deadline = sx7a_pace_deadline(&link->sync, stamp, due, divisor);
-    SX7C52Power::pace(link, stamp, previous, divisor);
-    if (held) {
-        __atomic_store_n(&link->clock_held, 0u, __ATOMIC_RELEASE);
-    }
-    if (stamp < deadline) {
-        now.tv_sec = deadline / 1000000000;
-        now.tv_nsec = deadline % 1000000000;
-        int result;
-        do {
-            result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &now, nullptr);
-        } while (result == EINTR);
-        if (result) {
-            exit(1);
+        /* The program itself measures the receiver's pulses, on INT0. */
+        if ((!(count & 255) || (ir.edge && !(count & 15))) && sx7_ir_tick(&ir, link, cpu.ticks)) {
+            pin(SX7C52::P3, 4, !ir.low);
         }
     }
-}
 
-/* This bus is mandatory for the 488 controller. Map only the single page
- * containing the panel port. Keep the shared link ABI and older builds intact. */
-static uint8_t *open_panel_port(void)
-{
-    const char *name = getenv("LUMO_PANEL_FD");
-    char *end;
-    long fd = name ? strtol(name, &end, 10) : -1;
-    struct stat st;
-    if (fd < 3 || fd > 1048575 || *end || fstat(fd, &st) ||
-        !S_ISREG(st.st_mode) || st.st_size != 256 * 1024 * 1024 ||
-        fcntl(fd, F_GET_SEALS) != (F_SEAL_GROW | F_SEAL_SHRINK)) {
-        exit(1);
-    }
-    void *mem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x500e000);
-    if (mem == MAP_FAILED) {
-        exit(1);
-    }
-    return static_cast<uint8_t *>(mem) + 0x8b8;
-}
-
-/* uCsim get() on a cl_cell8 reads exactly one byte without invoking
- * register read operators. These unbanked C52 cells are decoded once.
- * Never use this for instruction reads or banked registers. */
-static const uint8_t *sx7a_fixed_byte(cl_memory_cell *cell)
-{
-    if (!cell || typeid(*cell) != typeid(cl_cell8) || !cell->get_data()) {
-        exit(1);
-    }
-    return static_cast<const uint8_t *>(cell->get_data());
-}
-
-struct SX7C52Pins {
-    const uint8_t *lamp, *p3, *reset, *converter, *output;
-    const uint8_t *ie, *tcon, *scon, *t2con;
-    const uint8_t *port0, *drivers, *wire_enable, *wire_select;
-    cl_port *p0;
-
-    explicit SX7C52Pins(cl_51core *cpu)
-        : lamp(sx7a_fixed_byte(cpu->xram->get_cell(0xf01c))),
-          p3(sx7a_fixed_byte(cpu->sfr->get_cell(0xb0))),
-          reset(sx7a_fixed_byte(cpu->sfr->get_cell(0xcf))),
-          converter(sx7a_fixed_byte(cpu->sfr->get_cell(0xf1))),
-          output(sx7a_fixed_byte(cpu->sfr->get_cell(0xf4))),
-          ie(sx7a_fixed_byte(cpu->sfr->get_cell(IE))),
-          tcon(sx7a_fixed_byte(cpu->sfr->get_cell(TCON))),
-          scon(sx7a_fixed_byte(cpu->sfr->get_cell(SCON))),
-          t2con(sx7a_fixed_byte(cpu->sfr->get_cell(T2CON))),
-          port0(sx7a_fixed_byte(cpu->sfr->get_cell(P0))),
-          drivers(sx7a_fixed_byte(cpu->sfr->get_cell(0xd2))),
-          wire_enable(sx7a_fixed_byte(cpu->sfr->get_cell(0xe8))),
-          wire_select(sx7a_fixed_byte(cpu->sfr->get_cell(0xf3))),
-          p0(static_cast<cl_port *>(cpu->get_hw(HW_PORT, 0, nullptr))) {}
-
-    bool wire_request() const
+    void pin(uint8_t at, uint8_t mask, bool high)
     {
-        return sx7a_c52_wire_request(*wire_enable, *wire_select,
-                                     sx7a_c52_port0(*port0, p0->port_pins, *drivers));
+        const uint8_t others = cpu.outside[(at >> 4) & 3] & ~mask;
+        cpu.drive(at, high ? others | mask : others);
     }
-};
 
-static inline const SX7C52Pins &sx7a_pins(cl_51core *cpu)
-{
-    static const SX7C52Pins pins(cpu);
-    return pins;
-}
-
-/* The CEC interrupt as uCsim's ninth source, polled last. It has no flag
- * that acceptance could clear. That it shares its priority bit with Timer 1
- * is an assumption. The program raises that bit and uses both for CEC. */
-class SX7CecInterrupt : public cl_it_src {
-    cl_51core *core;
-
-public:
-    explicit SX7CecInterrupt(cl_51core *cpu)
-        : cl_it_src(cpu, 9, cpu->sfr->get_cell(0xe8), 0x08, nullptr, 0, 0x4b, false, false,
-                    "CEC wire", 9), core(cpu) {}
-
-    bool pending() override { return sx7a_pins(core).wire_request(); }
-};
+    /* The program switches the main board's supply on port 3.7 and holds its
+     * reset while bit 6 of SFR 0xcf is clear. After AC power the main
+     * processor is already running and loads this program, which then sets
+     * the bit without having cleared it. Count one stop when the supply
+     * drops or the reset is asserted, and one start once the reset has
+     * stayed released with the supply on. The program pulses the reset for
+     * 20 ms during its own power-on sequence. The host stops and restarts
+     * the other processors. The controller runs throughout. */
+    void supply()
+    {
+        const unsigned event = power.sample(cpu.sfr[SX7C52::P3] >> 7, cpu.sfr[0xcf] >> 6 & 1);
+        if (event) {
+            power.record(link, event, cpu.ticks);
+        }
+    }
 #endif
 
-static void controller_cycle(cl_51core *cpu)
-{
-    static SX7Link *link = open_link();
-    static uint8_t pins, previous, adc;
+    /* A change of the control lines delivers the main processor's 16 bytes. */
+    void mailbox()
+    {
+        const uint8_t now = __atomic_load_n(&link->control, __ATOMIC_ACQUIRE);
+        if (now == control) {
+            return;
+        }
+        uint8_t *packet = cpu.xram.bytes + 0xf810;
+        for (unsigned i = 0; i < 16; ++i) {
+            packet[i] = __atomic_load_n(&link->tx[i], __ATOMIC_RELAXED);
+        }
 #ifdef LUMO_SX7A_488
-    /* The mailbox exports the low 32 bits. A long interactive session
-     * must not clear XRAM when that observational counter wraps. */
-    static uint64_t count;
-    static uint32_t instructions;
+        if (sx7a_watchdog_command(now ^ control, packet)) {
+            power.record(link, SX7C52Power::WATCHDOG, cpu.ticks, packet[5]);
+        }
+#endif
+        control = now;
+        cpu.sfr[0xb2] = (cpu.sfr[0xb2] & 0xfc) | (now >> 2 & 2) | (now >> 4 & 1);
+    }
+
+    /* Ten-bit ADC. SFR 0xf1 selects the channel and starts it, SFRs 0xb1 and
+     * 0xb2 hold the result. The M60-D1's program enables the converter once
+     * and then only selects a channel before each read, so there every
+     * change of the register converts. */
+    void converter()
+    {
+        const uint8_t start = cpu.sfr[0xf1];
+        if (start == channel) {
+            return;
+        }
+#ifdef LUMO_SX7A_488
+        const bool converts = start & 8;
 #else
-    static uint32_t count;
+        const bool converts = start & ~channel & 8;
 #endif
-    if (!link) {
-        return;
-    }
-    if (!count) {
-#ifdef LUMO_SX7B_DRAW
-        for (int addr = 0xf010; addr <= 0xf01e; addr++) {
-            cpu->xram->set(addr, 0);
-        }
-#endif
-        for (int addr = 0xf800; addr <= 0xf8ff; addr++) {
-            cpu->xram->set(addr, 0);
+        channel = start;
+        if (!converts) {
+            return;
         }
 #ifdef LUMO_SX7A_488
-        cpu->xram->set(0xfb04, 0);
-#endif
-    }
-    count++;
-#ifdef LUMO_SX7A_488
-    /* In IDLE one hook call represents a peripheral cycle. Keep the
-     * batching counters moving without reporting a CPU instruction. */
-    if (cpu->state == stGO) {
-        ++instructions;
-    }
-    static uint8_t *port = open_panel_port();
-    const SX7C52Pins &io = sx7a_pins(cpu);
-    if (count == 1 || !(count & 1023)) {
-        uint64_t ticks = cpu->ticks->get_ticks();
-        pace_controller(link, ticks);
-        __atomic_store_n(&link->clock_ticks, ticks, __ATOMIC_RELEASE);
-    }
-    static SX7Infrared ir;
-    static SX7CecBus cec;
-    if (!(count & 4095)) {
-        sx7a_ddc_sample(cpu->xram, link, cpu->sfr->get(0x80), cpu->sfr->get(0x90),
-                        !(count & 0xfffff));
-        cec.sample(cpu->xram, link, cpu->ticks->get_ticks());
-    }
-    /* 64 calls take 5 to 20 us, a small part of the shortest CEC pulse. */
-    bool pulls = sx7a_c52_pulls(*io.port0, *io.drivers);
-    if (pulls != cec.tv || !(count & 63)) {
-        bool held = cec.held;
-        if (cec.run(cpu->ticks->get_ticks(), pulls) != held) {
-            io.p0->set_pin((io.p0->port_pins & ~0x80u) | (held ? 0x80u : 0u));
-        }
-    }
-    if (!(count & 255) || (ir.edge && !(count & 15))) {
-        if (sx7_ir_tick(&ir, link, cpu->ticks->get_ticks())) {
-            static cl_port *p3 = static_cast<cl_port *>(cpu->get_hw(HW_PORT, 3, nullptr));
-            /* Drive just the outside level on P3.2. The simulator latches
-             * INT0, and the uploaded controller handles every pulse itself. */
-            p3->set_pin((p3->port_pins & ~4u) | (ir.low ? 0 : 4u));
-        }
-    }
-    if (*io.lamp & 7) {
-        lamp_cycle(cpu->xram, link, port);
-    }
-    /* The 488 program switches the main board's supply on port 3.7 and
-     * holds its reset while bit 6 of SFR 0xcf is clear. After AC power the
-     * main processor is already running and loads this program, which then
-     * sets the bit without having cleared it. Count one stop when the
-     * supply drops or the reset is asserted, and one start once the reset
-     * has stayed released with the supply on. The program pulses the reset
-     * for 20 ms during its own power-on sequence. The lab stops and
-     * restarts the other processors. The controller runs throughout. */
-    static SX7C52Power power;
-    int supply = *io.p3 >> 7, released = (*io.reset >> 6) & 1;
-    if (unsigned event = power.sample(supply, released)) {
-        power.record(link, event, cpu->ticks->get_ticks());
-    }
-#elif defined(LUMO_SX7B_DRAW)
-    lamp_cycle(cpu->xram, link);
-#endif
-    uint8_t control = __atomic_load_n(&link->control, __ATOMIC_ACQUIRE);
-    if (control != pins) {
-#ifdef LUMO_SX7A_488
-        uint8_t packet[16];
-#endif
-        for (int i = 0; i < 16; i++) {
-            uint8_t byte = __atomic_load_n(&link->tx[i], __ATOMIC_RELAXED);
-            cpu->xram->set(0xf810 + i, byte);
-#ifdef LUMO_SX7A_488
-            packet[i] = byte;
-#endif
-        }
-#ifdef LUMO_SX7A_488
-        if (sx7a_watchdog_command(control ^ pins, packet)) {
-            power.record(link, SX7C52Power::WATCHDOG, cpu->ticks->get_ticks(), packet[5]);
-        }
-#endif
-        pins = control;
-        uint8_t inputs = ((control >> 2) & 2) | ((control >> 4) & 1);
-        cpu->sfr->set(0xb2, (cpu->sfr->get(0xb2) & 0xfc) | inputs);
-    }
-#ifdef LUMO_SX7A_488
-    uint8_t start = *io.converter;
-    /* The 488 program enables the converter once and then only selects a
-     * channel before each read, so convert on every change of the control
-     * register. Channels 2 and 3 are its two keypad ladders and idle high. */
-    if ((start & 8) && start != adc) {
-        uint32_t contacts = __atomic_load_n(&link->keypad, __ATOMIC_ACQUIRE);
-        uint16_t sample = sx7a_keypad_sample(start & 7, contacts);
+        const uint32_t contacts = __atomic_load_n(&link->keypad, __ATOMIC_ACQUIRE);
+        const uint16_t sample = sx7a_keypad_sample(start & 7, contacts);
 #else
-    /* Ten-bit SAR ADC. Channel 3 represents the simulated supply. */
-    uint8_t start = cpu->sfr->get(0xf1);
-    if ((start & ~adc) & 8) {
-        uint16_t sample = (start & 7) == 3 ? 540 : 0;
+        const uint16_t sample = (start & 7) == 3 ? 540 : 0;  /* the supply on channel 3 */
 #endif
-        cpu->sfr->set(0xb1, sample >> 2);
-        cpu->sfr->set(0xb2, (cpu->sfr->get(0xb2) & 0x3f) | ((sample & 3) << 6));
+        cpu.sfr[0xb1] = sample >> 2;
+        cpu.sfr[0xb2] = (cpu.sfr[0xb2] & 0x3f) | (sample & 3) << 6;
         link->adc_samples++;
     }
-    adc = start;
-#ifdef LUMO_SX7A_488
-    uint8_t current = *io.output;
-#else
-    uint8_t current = cpu->sfr->get(0xf4);
-#endif
-    uint8_t rising = current & ~previous;
-    previous = current;
-    if ((rising & 0xc0) || !(count & 1023)) {
-        for (int i = 0; i < 16; i++) {
-            uint8_t value = cpu->xram->get(0xf800 + i);
-            __atomic_store_n(&link->rx[i], value, __ATOMIC_RELAXED);
+
+    /* Bits 6 and 7 of SFR 0xf4 tell the main processor that the 16 bytes at
+     * 0xf800 are a reply or a message. The host also sees them without. */
+    void outputs()
+    {
+        const uint8_t now = cpu.sfr[0xf4], rising = now & ~lines;
+        lines = now;
+        if (!(rising & 0xc0) && count & 1023) {
+            return;
+        }
+        for (unsigned i = 0; i < 16; ++i) {
+            __atomic_store_n(&link->rx[i], cpu.xram.bytes[0xf800 + i], __ATOMIC_RELAXED);
         }
         if (rising & 0x40) {
             __atomic_add_fetch(&link->responses, 1, __ATOMIC_RELEASE);
@@ -326,11 +186,8 @@ static void controller_cycle(cl_51core *cpu)
         if (rising & 0x80) {
             __atomic_add_fetch(&link->interrupts, 1, __ATOMIC_RELEASE);
         }
-#ifdef LUMO_SX7A_488
         __atomic_store_n(&link->instructions, instructions, __ATOMIC_RELEASE);
-#else
-        __atomic_store_n(&link->instructions, count, __ATOMIC_RELEASE);
-#endif
     }
-}
+};
+
 #endif

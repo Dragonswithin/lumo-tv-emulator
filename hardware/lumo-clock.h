@@ -45,7 +45,7 @@ static inline int64_t sx7a_host_wait_ns(int64_t delay, unsigned divisor)
     return delay > INT64_MAX / divisor ? INT64_MAX : delay * divisor;
 }
 
-/* uCsim ticks per second of the C52, twelve for each count of its timers.
+/* Ticks per second of the C52 core, twelve for each count of its timers.
  * The stock program derives its 1 ms tick and its serial rate from a 24 MHz
  * crystal, half of which reaches the timers. A TV confirms it: a CEC poll
  * round of 2,000 ticks took 2.0019 s there. How long one instruction takes

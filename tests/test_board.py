@@ -346,7 +346,7 @@ class Clock(unittest.TestCase):
             for divisor in machine.CLOCK_DIVISORS:
                 guest.clock_divisor = divisor
                 for name in ("arm", "mcu", "display", "av", "arm"):
-                    program = {"arm": "qemu-system-arm", "mcu": "ucsim_51"}.get(name, "qemu-system-mipsel")
+                    program = {"arm": "qemu-system-arm", "mcu": "lumo-controller"}.get(name, "qemu-system-mipsel")
                     guest.launch(name, program, [], [], b"rom" if name == "mcu" else None)
                     args = launch.call_args.args[1]
                     env = {args[i + 1]: args[i + 2] for i in range(args.index("--")) if args[i] == "--setenv"}
@@ -516,7 +516,7 @@ class Storage(unittest.TestCase):
                 machine.uploaded(link)
             os.pwrite(link, b"\2", 4)
             os.pwrite(link, b"\x80\xfe", controller.HEADER.size)
-            self.assertEqual(machine.uploaded(link), controller.intel_hex(b"\x80\xfe"))
+            self.assertEqual(machine.uploaded(link), b"\x80\xfe")
 
     def test_controller_counters_stop_before_mailbox_data(self):
         counts = (1, 3840, 0xffffffff, 17, 12, 5, 2, 44000)

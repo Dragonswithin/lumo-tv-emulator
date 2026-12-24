@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Compare the fixed C52 fast paths with the individual sources and timer
- * increments. No controller image or SDK needed. */
+/* What the M60-D1's controller has beside its core: the layout of the shared
+ * link, the record of pacing and power events, the EDID memories and the pin
+ * of the HDMI-CEC wire. Each model is called directly, without a program. */
 #include <cassert>
 #include <cstddef>
 #include <initializer_list>
@@ -175,83 +176,6 @@ static void ddc()
     assert(!link.hdmi && !link.ddc[2].caps.flags);
 }
 
-struct Cell {
-    uint8_t value;
-    unsigned get() const { return value; }
-    unsigned set(unsigned data) { return value = data; }
-};
-
-struct Register {
-    uint8_t value = 0;
-    unsigned width = 8, mask = 255, calls = 0;
-    bool read_only = false;
-    virtual ~Register() = default;
-    unsigned get_width() const { return width; }
-    unsigned get_mask() const { return mask; }
-    bool get_flag(int flag) const { assert(flag == 16); return read_only; }
-    void *get_data() { return &value; }
-    unsigned get() { ++calls; return value; }
-    unsigned set(unsigned v)
-    {
-        ++calls;
-        if (!read_only) {
-            value = v & mask;
-        }
-        return value;
-    }
-};
-
-static void registers()
-{
-    struct Plain : Register {} a, b;
-    struct Custom : Plain {} other;
-    SX7C52TimerByte<Register, Plain> lo, hi;
-    lo.bind(&a, 16);
-    hi.bind(&b, 16);
-    assert(lo.data == &a.value && hi.data == &b.value);
-    a.value = 254;
-    b.value = 255;
-    int carries = 0;
-    sx7a_c52_baud(&lo, &hi, 6, [&]() {
-        assert(!a.value && !b.value);
-        ++carries;
-        lo.set(254);
-        hi.set(255);
-    });
-    assert(carries == 3 && lo.get() == 254 && hi.get() == 255);
-    assert(lo.set(256) == 0 && !a.value && !a.calls && !b.calls);
-    lo.bind(&other, 16);
-    assert(!lo.data && lo.set(131) == 131 && other.calls == 1);
-    a.read_only = true;
-    lo.bind(&a, 16);
-    assert(!lo.data && !lo.set(255) && !lo.get() && a.calls == 2);
-    a.read_only = false;
-    a.width = 1;
-    lo.bind(&a, 16);
-    assert(!lo.data);
-    a.width = 8;
-    a.mask = 0x0f;
-    lo.bind(&a, 16);
-    assert(!lo.data && lo.set(255) == 15 && a.calls == 3);
-}
-
-static void interrupts()
-{
-    for (unsigned ie = 0; ie < 256; ++ie) {
-        for (unsigned tc = 0; tc < 256; ++tc) {
-            for (unsigned pair = 0; pair < 16; ++pair) {
-                unsigned serial = (pair & 3) | 0xfc;
-                unsigned timer2 = (pair << 4) | 0x3f;
-                bool expected = ((ie & 1) && (tc & 2)) || ((ie & 2) && (tc & 32)) ||
-                                ((ie & 4) && (tc & 8)) || ((ie & 8) && (tc & 128)) ||
-                                ((ie & 16) && (serial & 1)) || ((ie & 16) && (serial & 2)) ||
-                                ((ie & 32) && (timer2 & 64)) || ((ie & 32) && (timer2 & 128));
-                assert(sx7a_c52_pending(ie, tc, serial, timer2) == expected);
-            }
-        }
-    }
-}
-
 /* A poll nobody answers: pull the CEC wire low, release it, read it. */
 static void cec()
 {
@@ -283,40 +207,10 @@ static void cec()
     }
 }
 
-static void baud(unsigned initial, unsigned reload, int ticks)
-{
-    Cell lo = {uint8_t(initial)}, hi = {uint8_t(initial >> 8)};
-    int events = 0, wanted = 0;
-    sx7a_c52_baud(&lo, &hi, ticks, [&]() {
-        assert(!lo.get() && !hi.get());
-        ++events;
-        lo.set(reload);
-        hi.set(reload >> 8);
-    });
-    for (int i = 0; i < ticks; i++) {
-        if (++initial > 0xffff) {
-            initial = reload;
-            ++wanted;
-        }
-    }
-    assert(hi.get() * 256 + lo.get() == initial && events == wanted);
-}
-
 int main()
 {
     cec();
     pacing();
     power();
     ddc();
-    registers();
-    interrupts();
-    for (unsigned i = 0; i <= 0xffff; i++) {
-        for (unsigned reload : {0, 1, 0xfff9, 0xffff}) {
-            for (int ticks : {0, 1, 6, 24}) {
-                baud(i, reload, ticks);
-            }
-        }
-    }
-    baud(0xf810, 0x12ff, 160000);
-    baud(0xfffc, 0xffff, 900);
 }

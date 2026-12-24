@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build QEMU, uCsim and the optional uplink router privately from pinned local
-# archives. Never install on the host.
+# Build QEMU, the standby controller and the optional uplink router privately,
+# from this checkout and pinned local archives. Never install on the host.
 #
 # Usage: build-engines.sh [SOURCES [TARGET [BOARD]]]
 #   BOARD m60 (default) is the M60-D1 main board (profile 488): the SX7 model
-#   word, the full middle RAM channel and the C52 panel controller.
+#   word, the full middle RAM channel and the panel port of the controller.
 #   BOARD sx7b is the SX7B comparison board for stock-OS research: the same
 #   device models without the profile 488 additions, the SX7B model word
 #   (hardware/lumo-model.h) and a 256 MiB middle RAM channel. Its machine
@@ -22,9 +22,8 @@ case $board in
 esac
 qemu=qemu-11.1.4.tar.xz
 dtc=dtc-1:1.8.1-1-x86_64.pkg.tar.zst
-sdcc=sdcc_4.5.0+dfsg.orig.tar.xz
 slirp=libslirp-4.9.8-1-x86_64.pkg.tar.zst
-for file in "$qemu" "$dtc" "$sdcc" "$slirp"; do
+for file in "$qemu" "$dtc" "$slirp"; do
     if [[ ! -f "$lab/$file" || -L "$lab/$file" ]]; then
         echo "Missing upstream source $file. Use make fetch or supply it locally." >&2
         exit 1
@@ -51,29 +50,19 @@ bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --setenv LC_ALL C --setenv JOBS "${JOBS:-8}" --setenv SOURCE_DATE_EPOCH 1731024000 \
     --setenv PIP_NO_INDEX 1 --setenv PYTHONNOUSERSITE 1 --setenv PYTHONHASHSEED 0 --setenv BOARD "$board" \
     --ro-bind "$project/hardware" /board --ro-bind "$lab/$qemu" /qemu.tar.xz \
-    --ro-bind "$lab/$dtc" /dtc.tar.zst --ro-bind "$lab/$sdcc" /sdcc.tar.xz \
+    --ro-bind "$lab/$dtc" /dtc.tar.zst \
     --ro-bind "$project/native" /native --ro-bind "$project/hardware" /hardware \
     --ro-bind "$lab/$slirp" /slirp.tar.zst \
     --bind "$work" /build --chdir /build \
     -- /bin/bash -euo pipefail <<'BUILD'
-mkdir dtc slirp obj programs controller
-bsdtar -xf /sdcc.tar.xz --no-same-owner --no-same-permissions --strip-components=3 \
-    -C controller sdcc-4.5.0+dfsg/sim/ucsim
-cd controller
-patch --silent -p1 -F0 -f < /board/sx7-8052.patch
-cp /board/lumo-{8052,link,ir,ir-keys}.h src/sims/s51.src/
-cp /board/lumo-lamp.h src/sims/s51.src/
-sed -i '1i#define LUMO_SX7B_DRAW 1' src/sims/s51.src/lumo-8052.h
+mkdir dtc slirp obj programs
 if [[ $BOARD == m60 ]]; then
-    cp /board/lumo-{clock,c52,cec,cec-device,cec-link,cec-wire,ddc,edid,power}.h src/sims/s51.src/
-    patch --silent -p1 -F0 -f < /board/sx7a-c52.patch
-    sed -i '1i#define LUMO_SX7A_488 1' src/sims/s51.src/lumo-8052.h
+    model=(-DLUMO_SX7A_488)
+else
+    model=()
 fi
-sh configure --disable-serio --enable-mcs51-sim CXXFLAGS="-O3 -g0" CFLAGS="-O3 -g0"
-make -j"$JOBS" libs
-make -j"$JOBS" -C src/sims/s51.src
-install -m 500 src/sims/s51.src/ucsim_51 ../programs/
-cd ..
+c++ -O2 -std=c++11 -Wall -Wextra -Werror "${model[@]}" -iquote /hardware /native/controller.cpp \
+    -o programs/lumo-controller
 bsdtar -xf /dtc.tar.zst --no-same-owner --no-same-permissions -C dtc usr
 bsdtar -xf /qemu.tar.xz --no-same-owner --no-same-permissions
 cd qemu-11.1.4
@@ -125,9 +114,9 @@ bsdtar -xf /slirp.tar.zst --no-same-owner --no-same-permissions -C slirp usr
 cc -O2 -std=c17 -Wall -Wextra -Werror -I/build/slirp/usr/include /native/router.c \
     -L/build/slirp/usr/lib -l:libslirp.so.0 -o programs/lumo-router
 install -m 400 slirp/usr/lib/libslirp.so.0 programs/
-chmod 500 programs/lumo-router
+chmod 500 programs/lumo-router programs/lumo-controller
 cd programs
-sha256sum libfdt.so.1 libslirp.so.0 lumo-router qemu-system-arm qemu-system-mipsel ucsim_51 | tee SHA256SUMS
+sha256sum libfdt.so.1 libslirp.so.0 lumo-controller lumo-router qemu-system-arm qemu-system-mipsel | tee SHA256SUMS
 BUILD
 # Verify on the destination filesystem before publishing. An interrupted
 # cross-device copy must leave the requested directory available for retry.

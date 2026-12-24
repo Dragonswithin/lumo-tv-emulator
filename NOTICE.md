@@ -22,9 +22,6 @@ The patches identify Lumo TV Emulator changes and their date.
   files have their own terms. See [QEMU's license statement](docs/QEMU-LICENSE),
   [upstream notices](docs/UPSTREAM-NOTICES), [GPLv2](LICENSE) and
   [LGPLv2.1](docs/QEMU-COPYING.LIB). QEMU is a trademark of Fabrice Bellard.
-- **uCsim** comes from the [SDCC 4.5.0 source archive](https://deb.debian.org/debian/pool/main/s/sdcc/).
-  The patched C52 files carry GPL-2.0-or-later notices. The relevant
-  [authorship and terms](docs/UPSTREAM-NOTICES) are retained.
 - [The engine builder](tools/build-engines.sh) applies these changes to local
   sources and adds the device models to the build. The optional build also
   uses the Arch Linux device tree compiler package for libfdt. Those archives

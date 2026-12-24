@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Private QEMU and uCsim processes."""
+"""Private processes of the virtual TV: the QEMU engines and the standby controller."""
 import contextlib
 import json
 import os

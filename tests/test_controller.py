@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run the standby controller's own engine with a small synthetic program.
+"""Run the standby controller as a process with a small synthetic program.
 
-This checks what the C++ model tests cannot: that hardware/sx7a-c52.patch and
-hardware/lumo-8052.h join the HDMI-CEC wire to uCsim's port and to interrupt
-vector 0x4b. sim/machine.py starts the controller as for a TV. Nothing else
-runs, no main processor and no TV firmware.
+This checks what the C++ model tests cannot: that native/controller.cpp loads
+a program and keeps its clock, and that hardware/lumo-8052.h joins the
+HDMI-CEC wire to the core's port and to interrupt vector 0x4b. sim/machine.py
+starts the controller as for a TV. Nothing else runs, no main processor and
+no TV firmware.
 
 The check needs the CPU engines of the present hardware sources (make
 engines) and is skipped without them. It takes about two seconds, because the
