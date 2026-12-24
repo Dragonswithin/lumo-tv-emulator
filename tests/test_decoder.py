@@ -156,7 +156,12 @@ class Firmware:
         return result
 
     def boot(self):
-        """Lay out the shared block as the stock firmware does, then release the engine."""
+        """Halt the engine, lay out the shared block as the stock firmware does, then release the engine."""
+        before = self.screen.header()[0]
+        self.bump(BASE, 0)
+        self.bump(EPOCH)
+        self.bump(COMMANDS)
+        self.wait(lambda: self.screen.header()[0] >= before + 2)  # a halted engine takes the picture away
         self.put(0x08, *(BLOCK + n for n in (0x170, 0x170, 0x170, 0x970)))
         self.put(0x20, *(BLOCK + n for n in (0x970, 0x970, 0x970, 0x1170)))
         self.put(0x38, *[0xFFFFFFFF & ~(1 << SEQUENCE)] * 3)
@@ -280,6 +285,7 @@ class Firmware:
         self.expect(ABORTED)
         self.command(RESET)
         self.expect(CLEARED)
+        self.input(INPUT, INPUT)  # the driver starts the ring over, a moment after the answer
         self.shown.clear()
         self.feed(data)
 

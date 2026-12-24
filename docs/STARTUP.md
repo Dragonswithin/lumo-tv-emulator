@@ -216,6 +216,7 @@ All are fixed.
 | What the guest showed | What the emulator lacked |
 | --- | --- |
 | Setup and Home stayed black, Chromium's GPU process restarted | [Shader branches, abandoned draws](HARDWARE.md#branches-and-abandoned-draws-in-the-smartcast-interface) and [programs with two textures](HARDWARE.md#general-pixel-programs-and-primitives) |
+| A jump in a web video stopped its sound and held the picture for up to 40 seconds | The decoder went on from its own position after a flush, not from [the driver's](HARDWARE.md#video-decoding-and-scan-out) |
 | YouTube stayed black, then the TV reset | [Tile write-back](HARDWARE.md#tile-write-back) flags and jobs with more than 512 pairs of triangles |
 | Apple TV stayed on its logo | [Scaled sums in the pixel adder and chained command lists](HARDWARE.md#general-pixel-programs-and-primitives) |
 | Xumo Play went black after its start screen | The driver's [depth reload](HARDWARE.md#tile-write-back), then a [work limit](HARDWARE.md#general-pixel-programs-and-primitives) below one page of the app |

@@ -1240,6 +1240,15 @@ firmware names a region, the decoder answers with the number of frame
 stores, and `Video_Core_ChkSupport` refuses the stream unless that number
 is at least four more than its reference frames.
 
+Stream data goes through a ring, and the decoder makes room by moving the
+read pointer. On a jump in a video the firmware stops the decoder and lets it
+empty the ring. About 0.3 ms after the decoder's answer the driver sets both
+pointers back to the start. The decoder has to follow that. The model used to
+go on from its own old position, so it first decoded what was left of the old
+stream, up to the whole ring. Until then the ring looked full, the player
+could send nothing, and the picture waited for up to 40 s. The player reads
+picture and sound from the same file, so in web videos the sound stopped too.
+
 Each decode command names the pictures that it accepts: 1 for an I picture,
 4 for an I or P picture and 3 for any. The decoder passes over the others.
 After a flush the firmware asks for them in that order, so a live channel

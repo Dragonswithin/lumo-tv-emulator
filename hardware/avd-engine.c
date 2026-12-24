@@ -105,7 +105,7 @@ struct stream {
     enum command filter;        /* the parse command that finds the same pictures */
     struct coded_picture next;  /* valid while held */
     struct sequence sequence;
-    uint32_t fetch, read;       /* input pointers with their wrap counters */
+    uint32_t fetch, read;       /* input pointers with their wrap counters; read as last published */
     uint8_t *data;              /* copied from the ring, not yet parsed */
     unsigned have, used;
     struct stores stores;
@@ -210,6 +210,20 @@ static uint32_t input_used(const struct input *in, uint32_t pointer)
     return to > from ? to - from : in->size - from + to;
 }
 
+/* The decoder alone moves the read pointer, with one exception: after a flush
+ * the driver sets both pointers back to the start of the ring, shortly after
+ * the decoder has answered. Go on from there. From the old place the decoder
+ * would read what is left of the old stream, up to the whole ring, and the
+ * player could not send anything until then. */
+static void input_follow(struct stream *s, const struct input *in)
+{
+    uint32_t read = __atomic_load_n(in->descriptor + 1, __ATOMIC_ACQUIRE);
+    if (read != s->read) {
+        s->read = s->fetch = read;
+        s->have = s->used = 0;
+    }
+}
+
 /* Decode ahead until one picture is known. Returns false without input. */
 static bool look_ahead(struct stream *s)
 {
@@ -220,6 +234,7 @@ static bool look_ahead(struct stream *s)
     if (!s->open || !input_open(s, &in)) {
         return false;
     }
+    input_follow(s, &in);
     while (!s->held) {
         if (s->used == s->have) {
             uint32_t part = input_used(&in, s->fetch);
