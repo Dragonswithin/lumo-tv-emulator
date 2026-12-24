@@ -18,6 +18,7 @@
 static uint32_t sx7_get(uint8_t *bus, uint32_t address, unsigned size);
 static void sx7_put(uint8_t *bus, uint32_t address, unsigned size, uint32_t value);
 #include "../hardware/lumo-frcx.h"
+#include "../hardware/lumo-frcx-reset.h"
 #include "../hardware/lumo-light.h"
 #include "../hardware/lumo-retimer.h"
 

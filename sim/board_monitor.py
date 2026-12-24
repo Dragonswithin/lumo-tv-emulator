@@ -125,7 +125,7 @@ def _controller(data, stopped=False):
     return lines
 
 
-def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None):
+def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, power=None, cut=False):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
     overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
     wire = sockets["cables"]
@@ -140,6 +140,13 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None):
              f"Cover count   {panel.cover >> 8:,}"]
     if unset is not None:
         lines.append(f'Main scaler   {"Not set up" if unset else "Set up"}')
+    if power is not None:
+        lines.append(f'Converter     {"Held in reset" if power.held else "Running"}')
+        lines.append(f'Resets        {power.releases:,}')
+        lines.append(f'Panel power   {"On" if power.on else "Off"}')
+        if cut and power.on:
+            lines.append("Power was cut with the panel on")
+        lines.append(f'Lamps set for {f"{power.lamps} Hz" if power.lamps else "—"}')
     if controls is not None:
         for name, index, state in (("Primary", 0 if controls.direct else 2, controls.primary),
                                    ("Overlay", 1, controls.overlay)):
@@ -698,7 +705,8 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         if data.get("standby"):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
-                      data.get("gate_activity"), data.get("backlight"), data.get("scaler_unset"))
+                      data.get("gate_activity"), data.get("backlight"), data.get("scaler_unset"),
+                      data.get("panel_power"), data.get("power_cut", False))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":

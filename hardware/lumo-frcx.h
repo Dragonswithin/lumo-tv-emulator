@@ -9,7 +9,7 @@
  * and drives no panel, SPI port or reset line,
  * though lumo-backlight.h works out how bright the panel would be lit,
  * and it reports its own boot as finished from the first transfer. It
- * answers the echo, boot status, activity counter, HDMI 5 voltage and
+ * answers the echo, boot status, poll counter, HDMI 5 voltage and
  * events, programmable EDID, input timing and parameter queries. It
  * announces the events in the host's mask on an input pin of the SX7
  * (lumo-i2c.h passes the pulse to lumo-gpio.h). Of the events that the
@@ -18,6 +18,9 @@
  * unprotected source monitor follows the video source and screen cover.
  * It keeps the checksum of the backlight settings, and with FRCX_SAVE the
  * settings too, in the controller link for the next start of the session.
+ * Turning the display on or off (0x011c) also opens or closes the video
+ * cover, and 0x0127 takes the panel's power until the converter starts
+ * again. lumo-frcx-reset.h follows its reset line.
  * The number of V-by-One lanes that the guest names (0x050d) changes
  * nothing: the TV's converter can also find it out by itself, and what a
  * wrong number shows is not known.
@@ -65,7 +68,8 @@
 #define FRCX_WATCHDOG 0x0106u
 #define FRCX_DISPLAY 0x011cu
 #define FRCX_DISPLAY_STATUS 0x011eu
-#define FRCX_TICK_NS INT64_C(100000000)
+#define FRCX_POWER_OFF 0x0127u
+#define FRCX_LAMPS 0x031eu
 #define FRCX_PARAMETERS 0x01f0u
 #define FRCX_VIDEO_BLANK 0x0402u
 #define FRCX_SAVE 0x0102u
@@ -102,6 +106,10 @@
 #define FRCX_OSD (FRCX_ACTIVITY + 28u)
 #define FRCX_OSD_V1 0x3144534fu
 #define FRCX_BACKLIGHT (FRCX_OSD + 44u)
+/* Bit 0: the guest has switched the panel off for good. Bit 1: held in
+ * reset. Bits 15:8: the picture rate that the guest named for the lamps, 0
+ * for none. Bits 31:16: releases from reset. */
+#define FRCX_PANEL (FRCX_BACKLIGHT + 4u * BACKLIGHT_REPORT)
 
 typedef struct {
     uint16_t command, argument, size;
@@ -134,7 +142,10 @@ typedef struct {
     uint32_t *monitor;
     uint32_t presented, sequence, publication;
     uint64_t picture;
-    bool cable_seen, cable_power, hdmi_on, screen_off;
+    bool cable_seen, cable_power, hdmi_on, screen_off, panel_off, held;
+    int64_t ready_at;           /* end of the start after a release */
+    uint16_t releases;
+    uint8_t polls, lamps;
     uint8_t tags[6], values[6], pending;
     uint8_t announced; /* the host's mask, one bit per event tag */
     bool interrupt;
@@ -256,7 +267,7 @@ static const struct {
     {0x0124, 6},  /* callback event */
     {FRCX_CALLBACKS, 32},
     {0x01e2, 1},  /* input GPIO mode */
-    {0x01f3, 2},  /* current latency */
+    {0x01f3, 2},  /* current latency in ms, not known: answered with 0 */
     {0x01f4, 16}, /* temperatures */
     {0x01fa, 3},  /* V-by-One lock */
     {0x01fb, 3},  /* V-by-One recovery reset */
@@ -349,17 +360,6 @@ static void frcx_save(const SX7Frcx *f)
     flash->saved = 1;
 }
 
-/* Start with what an earlier start of this session has saved. */
-static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)
-{
-    f->flash = flash;
-    if (flash->saved) {
-        memcpy(f->checksum, flash->checksum, sizeof(f->checksum));
-        backlight_command(&f->backlight, BACKLIGHT_CURRENT, flash->current, sizeof(flash->current));
-        backlight_command(&f->backlight, BACKLIGHT_TABLE, flash->table, sizeof(flash->table));
-    }
-}
-
 static void frcx_ignore(SX7Frcx *f)
 {
     /* The host times out on a frame the converter did not accept. */
@@ -419,8 +419,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         return;
     }
     /* FrcSetScreenCoverColor passes the ARGB word in network byte order
-     * to cmd_output_setvideoblank. This is video underneath the OSD. */
-    if (command == FRCX_VIDEO_BLANK && size == 4) {
+     * to cmd_output_setvideoblank. This is video underneath the OSD. The
+     * converter ignores it while the display is off. */
+    if (command == FRCX_VIDEO_BLANK && size == 4 && !f->screen_off) {
         f->blank_argb = (uint32_t)parameters[0] << 24 | (uint32_t)parameters[1] << 16 |
                         (uint32_t)parameters[2] << 8 | parameters[3];
         f->blank_requests++;
@@ -478,11 +479,24 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     unsigned bytes = frcx_reply_size(command);
     memset(data, 0, FRCX_REPLY);
     if (command == FRCX_BOOT_STATUS) {
-        data[0] = FRCX_BOOT_OVER;
+        data[0] = now < f->ready_at ? 0 : FRCX_BOOT_OVER;
     } else if (command == FRCX_DISPLAY && size == 1 && parameters[0] <= 1) {
         /* FrcOnOffDisplay controls the whole display, downstream of the
-         * video and OSD mixer. Retain both planes while the light is off. */
+         * video and OSD mixer. Retain both planes while the light is off.
+         * The converter also closes the video cover, in black, and opens
+         * it again, whatever color it had before. */
         f->screen_off = !parameters[0];
+        f->blank_argb = f->screen_off ? 0xff000000u : 0;
+        f->blank_requests++;
+    } else if (command == FRCX_POWER_OFF && size == 1 && parameters[0]) {
+        /* The light, then the picture line, then the panel's own power.
+         * Only a new start of the converter brings that back. The TV takes
+         * about half a second for it, which is not modeled. */
+        f->screen_off = f->panel_off = true;
+        f->blank_argb = 0xff000000u;
+        f->blank_requests++;
+    } else if (command == FRCX_LAMPS && size == 1) {
+        f->lamps = parameters[0];
     } else if (command == FRCX_DISPLAY_STATUS && !size) {
         data[0] = !f->screen_off;
     } else if (command == FRCX_HDMI5_VOLTAGE) {
@@ -530,11 +544,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         }
         f->pending = 0;
     } else if (command == FRCX_WATCHDOG) {
-        /* The converter has its own free-running byte counter. Model a
-         * 100 ms tick until its crystal rate is measured. Latch at STOP
-         * so a slow multi-part read returns a single sample. Repeated
-         * commands while the clock is stopped cannot advance the count. */
-        data[0] = (uint8_t)(now / FRCX_TICK_NS);
+        /* The converter's program counts these questions since its start,
+         * in one byte. A smaller number than before means a new start. */
+        data[0] = ++f->polls;
         f->watchdog_queries++;
     } else if (lookup) {
         /* The named command's number, then the parameters it last carried.
@@ -588,7 +600,8 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
     for (unsigned i = 0; i < sizeof(totals) / sizeof(totals[0]); i++) {
         sx7_put(page, FRCX_COUNT + 4 * i, 4, totals[i]);
     }
-    sx7_put(page, FRCX_SCREEN, 4, f->screen_off);
+    sx7_put(page, FRCX_SCREEN, 4, f->screen_off || f->panel_off || f->held);
+    sx7_put(page, FRCX_PANEL, 4, f->panel_off | f->held << 1 | f->lamps << 8 | (uint32_t)f->releases << 16);
     const uint32_t activity[] = {FRCX_ACTIVITY_V1, f->main_requests, f->hdmi5_requests,
                                  f->watchdog_queries, f->placeholders, f->timing_reads,
                                  f->signal_reads};
@@ -744,14 +757,14 @@ static bool frcx_transfer(SX7Frcx *f, int64_t now)
 
 static bool frcx_finish(SX7Frcx *f, int64_t now)
 {
-    bool success = f->command && frcx_transfer(f, now);
+    bool success = f->command && !f->held && frcx_transfer(f, now);
     f->count = f->command = 0;
     f->overrun = false;
     if (!success) {
         f->active = f->addressed = f->oversized = false;
         f->length = 0;
         f->remaining = 0;
-        f->rejected++;
+        f->rejected += !f->held;
     }
     return success;
 }

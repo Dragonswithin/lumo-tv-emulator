@@ -51,6 +51,7 @@ unsigned sx7b_marker_count;
 unsigned sx7a_turing_offset[4];
 #include "hw/misc/lumo-amp.h"
 #include "hw/misc/lumo-frcx.h"
+#include "hw/misc/lumo-frcx-reset.h"
 #include "hw/misc/lumo-gates.h"
 #include "hw/misc/lumo-gmac.h"
 #include "hw/misc/lumo-light.h"
@@ -158,6 +159,10 @@ static void mail_tick(void *opaque)
         sx7a_reference_clock(ref);
         uint32_t lines = qatomic_load_acquire(&s->controller.link->hdmi);
         sx7a_ddc_mirror(s->video, lines, s->controller.link->ddc);
+        if (frcx_reset_line(&s->frcx, qatomic_read(&s->controller.link->ports), s->video, now)) {
+            frcx_report(&s->frcx, s->video);
+            sx7_put(s->video, SX7A_HDMI5_DISPLAY, 4, 0);
+        }
     }
 #endif
     i2c_tick(s, now);

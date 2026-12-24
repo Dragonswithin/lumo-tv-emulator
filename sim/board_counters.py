@@ -41,6 +41,19 @@ class ConverterOSD(NamedTuple):
 
 OSD_REPORT = struct.Struct("<I4s9I")
 OSD_OFFSET = planes.FRCX_SCREEN + 4 + 28
+PANEL_OFFSET = OSD_OFFSET + 44 + 44  # FRCX_PANEL, after the backlight record
+
+
+class PanelPower(NamedTuple):
+    on: bool         # the guest has not switched the panel off for good
+    lamps: int       # the picture rate that the guest named for the lamps, or 0
+    held: bool       # the controller holds the converter in reset
+    releases: int    # from reset, since the main board started
+
+
+def panel_power(video):
+    word, = struct.unpack("<I", os.pread(video, 4, PANEL_OFFSET))
+    return PanelPower(not word & 1, word >> 8 & 255, bool(word & 2), word >> 16)
 
 
 def converter_osd(video):

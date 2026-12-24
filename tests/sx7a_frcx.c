@@ -15,6 +15,7 @@
 static uint32_t sx7_get(uint8_t *bus, uint32_t address, unsigned size);
 static void sx7_put(uint8_t *bus, uint32_t address, unsigned size, uint32_t value);
 #include "../hardware/lumo-frcx.h"
+#include "../hardware/lumo-frcx-reset.h"
 #include "../hardware/lumo-light.h"
 #include "../hardware/lumo-retimer.h"
 
@@ -404,7 +405,8 @@ static void screen_power(void)
     assert(!ask(FRCX_DISPLAY, on, 1, reply));
     assert(!sx7_get(board.video, FRCX_SCREEN, 4));
     assert(ask(FRCX_DISPLAY_STATUS, NULL, 0, reply) == 1 && reply[0] == 1);
-    assert(counter(7) == prior);  /* Video beneath the OSD is an independent control. */
+    /* Off closes the video cover in black and on opens it. */
+    assert(counter(7) == (((prior >> 8) + 2) << 8 | 1));
 }
 
 static void osd_requests(void)
@@ -1045,6 +1047,59 @@ static void test_light(void)
     assert(!board.i2c_due[LIGHT_PORT] && !board.light.command && !lines[IRQ]);
 }
 
+/* Turning the display on or off sets the video cover. The panel's own power
+ * does not come back without a new start of the converter. */
+static void check_panel_power(void)
+{
+    uint8_t reply[FRCX_REPLY], arg[4] = {0xff, 0, 0, 0xff};
+    ask(FRCX_VIDEO_BLANK, arg, 4, reply);
+    assert(board.frcx.blank_argb == 0xff0000ffu);
+    ask(FRCX_DISPLAY, (uint8_t[]){1}, 1, reply);
+    assert(!board.frcx.blank_argb);
+    ask(FRCX_DISPLAY, (uint8_t[]){0}, 1, reply);
+    ask(FRCX_VIDEO_BLANK, arg, 4, reply);
+    assert(board.frcx.blank_argb == 0xff000000u);
+    ask(FRCX_LAMPS, (uint8_t[]){50}, 1, reply);
+    ask(FRCX_POWER_OFF, (uint8_t[]){0}, 1, reply);
+    assert(sx7_get(board.video, FRCX_PANEL, 4) == 50u << 8);
+    ask(FRCX_POWER_OFF, (uint8_t[]){1}, 1, reply);
+    ask(FRCX_DISPLAY, (uint8_t[]){1}, 1, reply);
+    assert(sx7_get(board.video, FRCX_PANEL, 4) == (1 | 50u << 8) && sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+}
+
+/* The controller's reset line. A held converter refuses its address. After
+ * the release only the saved settings are left, and the start takes time. */
+static void check_reset(void)
+{
+    static SX7ConverterFlash flash;
+    uint8_t reply[FRCX_REPLY], table[2 * BACKLIGHT_WORDS] = {1};
+    SX7Frcx *f = &board.frcx;
+    uint32_t rejected = f->rejected;
+    assert(!frcx_reset_line(f, 0, board.video, now) && !frcx_reset_line(f, ~0u, board.video, now));
+    f->flash = &flash;
+    ask(BACKLIGHT_TABLE, table, sizeof(table), reply);
+    ask(FRCX_CHECKSUM_SET, (uint8_t[]){1, 2, 3, 4}, 4, reply);
+    ask(FRCX_SAVE, NULL, 0, reply);
+    ask(FRCX_CHECKSUM_SET, (uint8_t[]){9, 9, 9, 9}, 4, reply);
+    assert(f->polls && f->panel_off && f->slots[0].count);
+
+    assert(frcx_reset_line(f, ~FRCX_RESET_PIN, board.video, now));
+    frcx_report(f, board.video);
+    assert(sx7_get(board.video, FRCX_PANEL, 4) == 3 && sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+    f->command = FRCX_START;
+    f->wire = FRCX_ADDRESS << 1;
+    assert(!frcx_finish(f, now) && f->rejected == rejected);
+
+    assert(frcx_reset_line(f, ~0u, board.video, now) && !f->slots[0].count);
+    frcx_report(f, board.video);
+    assert(sx7_get(board.video, FRCX_PANEL, 4) == 1u << 16 && !sx7_get(board.video, FRCX_SCREEN, 4));
+    assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] != FRCX_BOOT_OVER);
+    now += FRCX_START_NS;
+    assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] == FRCX_BOOT_OVER);
+    assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 1);
+    assert(ask(FRCX_CHECKSUM, NULL, 0, reply) == 4 && !memcmp(reply, "\1\2\3\4", 4));
+}
+
 int main(void)
 {
     SX7Frcx *f = &board.frcx;
@@ -1178,19 +1233,11 @@ int main(void)
     assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] == FRCX_BOOT_OVER);
     record(0, FRCX_BOOT_STATUS, 0, 0, 2);
 
-    /* The converter clock runs between polls. Reading several times
-     * in one tick cannot make the converter appear to run faster. */
-    now = 254 * FRCX_TICK_NS;
-    assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 254);
-    assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 254);
-    now = 255 * FRCX_TICK_NS;
-    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_WATCHDOG, NULL, 0));
-    now += FRCX_TICK_NS;
-    read_sub(FRCX_SUB_REPLY, reply, 5);
-    assert(reply[0] == FRCX_HEAD && reply[2] == 1 && !reply[3] && reply[4] == 255);
-    assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && !reply[0]);
-    now += 20 * FRCX_TICK_NS;
-    assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 20);
+    /* The converter counts the questions, whatever time passes. */
+    for (unsigned i = 1; i < 6; ++i) {
+        assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == i);
+        now += 1000000000;
+    }
     assert(f->watchdog_queries == 5 && sx7_get(board.video, FRCX_ACTIVITY + 12, 4) == 5);
     uint32_t accepted = f->frames;
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_ECHO, NULL, 0));
@@ -1217,5 +1264,7 @@ int main(void)
     check_monitor();
     check_picture();
     test_light();
+    check_panel_power();
+    check_reset();
     return 0;
 }

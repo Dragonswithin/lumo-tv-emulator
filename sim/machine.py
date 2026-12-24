@@ -355,7 +355,9 @@ class Machine(Board):
             self.cpu.close()
             # The CPU-owned pages are now stable. Read them before the
             # reset, even if a wake also arrived during this poll interval.
-            self.last_boot = board_monitor.snapshot(self.observe(), self.usb.selected,
+            final = self.observe()
+            final["power_cut"] = True
+            self.last_boot = board_monitor.snapshot(final, self.usb.selected,
                                                     self.elapsed_ns, self.clock_divisor,
                                                     previous_stops=self.power[0])
             for name in ("arm", "display", "av", "decoder"):
@@ -382,6 +384,7 @@ class Machine(Board):
         data["sound"] = sound_path.read(self.video)
         data["panel"] = board_counters.panel_activity(self.video, self.link)
         data["backlight"] = backlight.read(self.video)
+        data["panel_power"] = board_counters.panel_power(self.video)
         data["scaler_unset"] = sx7a_window.unset(self.bus)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)
         data["gate_activity"] = sx7a_mixer.gate_activity(self.video)

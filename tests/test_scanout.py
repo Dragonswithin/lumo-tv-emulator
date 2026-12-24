@@ -65,6 +65,22 @@ class Scanout(ScanoutMemory):
         os.pwrite(self.video, report.pack(*fields), pos)
         self.assertIsNone(board_counters.converter_osd(self.video).source)
 
+    def test_panel_power_and_a_cut_with_the_panel_on(self):
+        link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
+        data = dict(panel=board_counters.panel_activity(self.video, link),
+                    sockets=dict(cables=dict(route="main"), screen_off=False))
+        warning = "Power was cut with the panel on"
+        for word, cut, power, lamps in ((0, False, "On", "—"), (50 << 8, True, "On", "50 Hz"),
+                                        (2 << 16 | 60 << 8 | 3, True, "Off", "60 Hz")):
+            os.pwrite(self.video, struct.pack("<I", word), board_counters.PANEL_OFFSET)
+            data |= dict(panel_power=board_counters.panel_power(self.video), power_cut=cut)
+            lines = board_monitor.describe("panel", data, ())
+            self.assertIn(f"Panel power   {power}", lines)
+            self.assertIn(f"Lamps set for {lamps}", lines)
+            self.assertEqual(warning in lines, cut and power == "On")
+        self.assertIn("Converter     Held in reset", lines)
+        self.assertIn("Resets        2", lines)
+
     def test_monitor_counts_passes_and_rejections_separately(self):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)

@@ -327,7 +327,9 @@ The converter tracks up to 64 distinct command and argument combinations.
 **Untracked** counts commands beyond that table.
 **Placeholders** counts known-size replies filled with zeros because
 their data model is missing. An intentional no-signal reply is separate.
-**Watchdog polls** refers to the converter's free-running byte counter.
+**Watchdog polls** counts the guest's questions to the converter (`0x0106`).
+The converter answers with its own count of them since its start, in one
+byte, so a smaller number than before means that it started again.
 The C52 watchdog has its own report. **Main requests** and **HDMI 5
 requests** count recognized source selections. **Timing reads** and
 **Signal reads** count complete HDMI 5 timing and status replies consumed
@@ -766,6 +768,22 @@ to 14 and kept asking all of them for their physical address. How the
 other port 0 pins read while released is not known. They read as latch and
 pin, like the other ports.
 
+### Converter reset
+
+The standby controller holds the panel converter in reset while its port 1
+pin 2 is low. The stock controller program does that at its own start and
+when the main processor sends it `19 92 01`, and releases it on `19 92 00`.
+The [reset model](../hardware/lumo-frcx-reset.h) follows the pin. A held
+converter does not answer on I²C and the player reports the screen as off.
+After the release every setting from the guest is gone, the count of
+`0x0106` starts again and a panel that `0x0127` switched off has power.
+Only what `0x0102` saved is left. `0x0105` answers 0 for one second and
+then 2, for a finished start. That second is an assumption.
+
+**Panel output** shows whether the converter is held and how many
+**Resets** it has had since the main board started. One is normal, because
+the controller releases it once during a start.
+
 ### Panel backlight
 
 The panel converter drives the LEDs of the M60-D1. The stock software
@@ -773,7 +791,9 @@ only sends it settings:
 
 | Command | Setting |
 | --- | --- |
-| `0x011c` | Panel light on or off |
+| `0x011c` | Panel light on or off. Off also covers the video in black, and on removes the cover, whatever `0x0402` set before |
+| `0x0127` | Switch the panel off for good: light, picture line, then panel power. Only a new start of the converter brings it back |
+| `0x031e` | Picture rate for the lamps, which flash 100 times a second for 25 and 50 Hz and otherwise 120 times |
 | `0x0600` | Backlight level, 0 to 100 |
 | `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |
 | `0x060f` | Active LED Zones, and HDR for the values 3 and 4 |
@@ -793,6 +813,12 @@ program. With Auto Brightness off, the level sets the duty on a straight
 line between two limits. With it on, the sensor alone sets the duty on one
 of three curves and the level has no effect. HDR ignores the sensor and
 Clear Action. The limits and curves come from the guest's own table.
+
+**Panel output** also shows **Panel power** and the rate that the guest named
+for the lamps, or a dash if it named none. The readings of the last boot add
+**Power was cut with the panel on** if the board lost power before the guest
+sent `0x0127`. The stock software always sends it first. The half second
+that the panel needs to switch off is not modeled.
 
 The viewer dims the picture to match. **Session > Panel backlight** turns
 that off. The 1:1 view, the captures for assistants and the guest never
