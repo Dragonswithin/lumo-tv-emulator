@@ -119,9 +119,9 @@ desktop/lumo-tv-emulator call emulator_connect '{"port": "hdmi5", "device": "mov
 desktop/lumo-tv-emulator call --output picture.png emulator_capture
 ```
 
-All commands are tested on the hardware bench or with stand-in processors.
-None has been used with a running guest yet. The [roadmap](ROADMAP.md#remaining-work-in-order)
-lists what is left to check.
+All commands are tested on the hardware bench or with stand-in processors,
+and most of them have been used with running TV software. The
+[roadmap](ROADMAP.md#remaining-work-in-order) lists what is left to check.
 
 ## Linux hardware preview
 
@@ -645,7 +645,8 @@ the reference. Opening a file once does not add it to the
 library. Files are checked again at boot. Keep source files private.
 
 With the engines built, select **Boot card** or **Boot with USB**.
-The dialog starts at half speed. The connected cables, source timings,
+The dialog starts at normal speed. On a slower or busy computer choose half
+speed. The connected cables, source timings,
 audio modes and light sensor carry over by default. Clear the checkbox
 to boot without them. Cancelling or choosing an invalid image leaves
 the bench available. A successful boot replaces the bench in the app.

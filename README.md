@@ -157,8 +157,8 @@ Ethernet and standby.
 
 **Experimental.** A stock M60-D1 card runs from a fresh installation
 through setup to SmartCast Home and its [everyday features](docs/STARTUP.md#stock-features):
-settings, apps, HDMI inputs, USB files and unprotected live channels. The
-development host runs Home at half speed. The card needs a few documented
+settings, apps, HDMI inputs, USB files and unprotected live channels. A
+16-core computer runs Home at normal speed. The card needs a few documented
 [file changes](docs/STARTUP.md#guest-file-changes).
 Protected playback and Netflix [cannot be emulated](docs/STARTUP.md#not-emulated).
 Without the changes, a fresh installation waits for a
@@ -205,8 +205,8 @@ replaces a file. To let it save pictures or cards, start the app with
 `--save-folder DIR`. It can then add new files to that one folder. A picture
 shows whatever the TV shows, including private data on your card.
 
-This works on the hardware bench. It has not been tried with a running
-guest yet. See [all tools, scripts and sessions without a window](docs/BUILD.md#ai-assistants-and-scripts).
+This works on the hardware bench and with running TV software. See [all
+tools, scripts and sessions without a window](docs/BUILD.md#ai-assistants-and-scripts).
 
 ## Contributing
 

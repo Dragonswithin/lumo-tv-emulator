@@ -4,7 +4,7 @@ The [handoff](HANDOFF.md) records the state of the M60-D1 work, the last
 checks and what is still open.
 
 A [fresh stock installation reaches the language wizard](STARTUP.md#fresh-installation-to-the-language-wizard)
-at normal speed, and at half speed the TV runs through
+at normal speed, and the TV runs through
 [SmartCast Home and its everyday features](STARTUP.md#stock-features).
 Both need documented guest-file changes, because the secure world and the
 factory's keys [cannot be emulated](STARTUP.md#not-emulated).
@@ -38,10 +38,11 @@ the physical TV does.
    [HDMI 5](STARTUP.md#hdmi-5-and-the-background-receiver) and without an input.
    The rates for [interlaced inputs](STARTUP.md#interlaced-line-limits) and
    [PC timings at 70 to 75 Hz](STARTUP.md#pc-timings-near-60-hz) come from the
-   stock display program. Confirm them in a stock guest, and on a TV if a
-   source for HDMI 1–4 is at hand. The shared 60 Hz clock is left for the time
+   stock display program, and a stock guest runs at them. They were not measured
+   on a TV. The shared 60 Hz clock is left for the time
    before the guest sets up the display. Establish the output rate through
-   the converter and explain the [occasional missing HDMI 1 profile](HARDWARE.md#hdmi-checks).
+   the converter. A race in the stock software explains the [occasional missing
+   HDMI 1 profile](HARDWARE.md#hdmi-checks).
    [Host waits](STARTUP.md#slower-guest-clocks-and-host-waits)
    now follow the guest speed setting. [Device deadlines](STARTUP.md#device-deadlines)
    reduce the polling delay for media timers, display edges and I²C.
@@ -85,7 +86,8 @@ the physical TV does.
    inputs [reaches the speakers](HARDWARE.md#hdmi-sound) with the stock
    volume and balance. The [optical output](HARDWARE.md#optical-output)
    sends PCM or the AC-3, E-AC-3 and DTS bursts that the stock firmware
-   packs. Its assumptions still need a stock run and a real receiver.
+   packs. A stock guest sends PCM and AC-3 there, and turns E-AC-3 into AC-3.
+   DTS was not tried. Its assumptions still need a real receiver.
    Compressed sound from HDMI and the audio processor's other effects are
    missing. The converter's reply for HDMI 5 gives only whole kHz.
 6. **USB and converter.** The stock player [plays files](STARTUP.md#usb-media)
@@ -96,9 +98,9 @@ the physical TV does.
    right geometry. Compare captured timings with the EDID bandwidth,
    chroma, bit depth and HDR declarations for each input. Stock panel
    output, HDR metadata processing and tone mapping still need evidence.
-8. **Other peripherals.** Check the [virtual HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire)
-   with the stock software: discovery, remote keys, system audio and the
-   audio return channel, which carries no sound yet. Look for physical
+8. **Other peripherals.** The stock software finds and controls the [virtual
+   HDMI-CEC devices](HARDWARE.md#hdmi-cec-wire). Its audio return channel
+   carries no sound yet. Look for physical
    evidence of the [HDMI 1 retimer](HARDWARE.md#hdmi-1-retimer), which so far
    rests on the stock software's board table. The panel's response to the
    [light sensor](STARTUP.md#ambient-light) lies in the converter's own
@@ -109,10 +111,12 @@ the physical TV does.
    controller holds one link. The broadcast, analog and optical
    paths need independent observations. Keep DRM and secure-world limits
    explicit in boot reports.
-9. **Speed.** Home and the apps run at half speed on the development
-   host. The guest's clock then [falls behind](STARTUP.md#effects-of-the-slower-clock).
-   Measure where the host time goes before changing anything: the shader
-   interpreter, the two media cores or the ARM cores.
+9. **Speed.** With the current [ARM engine](HARDWARE.md#arm-engine) and
+   [standby controller](HARDWARE.md#standby-controller) the development host
+   runs Home at normal speed, [about as fast as a TV](STARTUP.md#speed-beside-a-tv).
+   It needs about four host processors for that, one of them for the polling of
+   the AV core. A smaller computer needs a [slower
+   clock](STARTUP.md#effects-of-the-slower-clock).
    When other programs keep the host busy, the guest's clock holds its set
    pace while its processors wait for a core, so
    [SmartCast's deadlines pass](STARTUP.md#effects-of-the-slower-clock)
@@ -123,18 +127,15 @@ the physical TV does.
     list. The server joins the open window or runs a session of its own.
     Every command and its refusals are tested on the hardware bench or
     with stand-in processors. The ones that change something are compared
-    with the window's controls. No running guest has been used yet. It is
-    needed to check
-    - captures of stock graphics and video layers.
-    - waits for a new or a still picture. Fixed delays proved unreliable in
-      scripted stock runs.
-    - what the firmware does with keys, typed text and held buttons.
-    - standby, wake and cold boot with the C52 and QEMU.
-    - connecting and removing USB drives in a running TV.
-    - saving a complete card, with its progress and a cancel.
+    with the window's controls. On a running stock guest they pressed keys,
+    held buttons, changed cables, CEC devices, USB drives and light, waited,
+    read the board, saved pictures and a complete card, and took the TV to
+    standby and back. It is still open to check
+    - what the firmware does with typed text.
+    - a cold boot, and cancelling the save of a complete card. Both work from
+      the window with a generated guest.
     - `mcp --demo` and `mcp --card`, including the removal of the working
       card.
-    - the response time and host load at half speed.
 
     These limits stay. Access is off until the user turns it on. That choice
     is kept, and only the window's menu changes it. There is no network

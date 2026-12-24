@@ -13,7 +13,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No cube maps, multisampling, polygon offset or shader-written depth. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), stereo PCM status and a [test tone](#hdmi-sound) | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
 | HDMI 5 | Separate converter and status path, with the same test tone | Reports sampled rates in whole kHz. No bit-depth readback. |
-| HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket | Not yet tried with the stock software. The audio return channel is negotiated but carries no sound. Needs CPU mode. |
+| HDMI-CEC | The [wire](#hdmi-cec-wire) on the controller's pin, with a virtual playback device or sound bar at any HDMI socket. The stock software finds and controls both | The audio return channel is negotiated but carries no sound. Needs CPU mode. |
 | Light sensor and amplifier | Optional JSA1130 I²C transactions, TAS5707 controls, mute and a stereo test | Raw light counts have no lux calibration. The picture [does not dim](STARTUP.md#ambient-light). The meter scales a register. |
 | Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
@@ -538,7 +538,17 @@ four source changes. At 102.864 seconds the application had issued 16
 watchdog requests. A repeat on the same build had four valid main
 profiles at 7.942 seconds and displayed the chart at all five settings.
 The first run localizes the missing input to a condition before lock.
-The reason the profile was missing is still unknown.
+
+A later trace found the cause in the stock software. The main program sends
+the four profiles to the standby controller as 64 messages. A message that
+finds no place in the queue for half a second is dropped, which the guest
+logs as `MCU Send Failed`. One earlier command always holds the queue for
+1.5 s, because the controller answers it with a type that the sender does
+not expect, and the sender tries three times. If the profiles follow within
+about a second, one of their messages is lost. HDMI 1 comes first, so it is
+the one without a valid profile. They followed after 0.6 s in the traced bad
+start and after 2.2 to 5.4 s in 38 good ones. A new start repairs it.
+Whether a TV ever loses the message is not known.
 
 A later comparison used the [combined changes](STARTUP.md#startup-with-the-combined-changes),
 the same prepared HDMI 1 checkpoint and a temporary C52 write counter.
@@ -721,17 +731,30 @@ controller's pin and the desktop.
 A synthetic TV checks [what the devices say](../tests/sx7a_cec.cpp) and
 [the rules of the wire](../tests/sx7a_cec_wire.cpp), with nominal times and
 with the longest and shortest that the specification allows. The
-[controller check](../tests/sx7a_c52.cpp) covers the latch, enable, wire
-levels and the interrupt's condition. With the CPU engines built,
-[another check](../tests/test_controller.py) runs a small synthetic program on
-the simulated controller. It finds the player and asks for its address.
+[controller check](../tests/sx7a_c52.cpp) covers the latch, enable and wire
+levels, and the [core's check](../tests/sx7_c52.cpp) the interrupt. With the
+CPU engines built, [another check](../tests/test_controller.py) runs a small
+synthetic program on the controller. It finds the player and asks for its
+address.
+
+The stock software works with both devices:
+
+- With the sound bar on HDMI 1 it turns on system audio and the return
+  channel within two seconds. The volume keys then go to the sound bar.
+- It shows the player's name, and the remote's keys reach the player. **Play**
+  switches the TV to that input.
+- **Play** also wakes the TV. The main board starts after 0.45 s, and the
+  input appears about 23 s later.
+- It obeys the player's **Standby** only while it shows that player. The
+  screen goes dark after 0.2 s and the main board turns off 21 s later. On
+  Home it ignores the message.
 
 Without a device a released wire reads high and no poll is answered.
 Earlier builds returned the level the program had last driven. Every
 poll looked answered, so the TV found a device at each address from 1
 to 14 and kept asking all of them for their physical address. How the
-other port 0 pins read while released is not known. They keep the
-simulator's rule of latch and pin.
+other port 0 pins read while released is not known. They read as latch and
+pin, like the other ports.
 
 ### HDMI 5 cable events
 
@@ -888,6 +911,7 @@ The generated HDMI guest measures both rules. It counts how often a woken
 core overtakes the release in 2,048 wake-ups, and it reads every free lock
 twice. The [wake-up](../tests/sx7a_wakeup.c) and [lock](../tests/sx7a_locks.c)
 tests cover the details without a guest.
+
 ### ARM engine
 
 QEMU translates the guest's ARM code for the host and keeps the TLB in
@@ -1425,8 +1449,7 @@ socket. The stock software uses two of them for the TV's own sound:
 | Source | Output 1 of the AV core, as for the speakers, with a volume of its own in `0x0059` and `0x005a` | Stream 3 of the audio bridge |
 | Channel status | `0x800c` and `0x800d` | `0x11002078`, with status bit 0 on top |
 
-The decompiled AV firmware and the TV's platform library show how they are
-used:
+The AV firmware and the TV's platform library show how they are used:
 
 - **Digital Audio Out** picks the path. `PCM` always means PCM. The other
   choices send AC-3, E-AC-3 and DTS as a bitstream and the rest as PCM.
@@ -1439,8 +1462,8 @@ used:
 - The PCM volume counts in quarter decibels. The platform's default is the
   maximum. Mute lowers it as far as it goes and also writes 1 to
   `0xf500ee14`.
-- Sound from the tuner and from files is marked as a US broadcast. Sound
-  from HDMI keeps the category that it came with.
+- Sound from the tuner is marked as a US broadcast. Sound from HDMI keeps
+  the category that it came with.
 
 The rest comes from standards. IEC 61937 defines the preamble `F872 4E1F`,
 the type and length words after it, and the distance between bursts: 1,536
@@ -1459,12 +1482,27 @@ file. E-AC-3 needs a hint:
 ffmpeg -f spdif -i optical-out.wav decoded.wav
 ```
 
-No stock run has used this model yet. These points are assumptions:
+The stock software was tried with files from a USB drive and **Digital Audio
+Out** on **Auto**:
+
+| Sound of the file | What leaves the socket |
+| --- | --- |
+| AAC, stereo | PCM at 48 kHz, transmitter 3 |
+| MP3, 44.1 kHz | PCM at 44.1 kHz, transmitter 3 |
+| Dolby Digital, 5.1 | The same Dolby Digital stream, 448 kbit/s, transmitter 6 |
+| Dolby Digital Plus, 5.1 or stereo | Dolby Digital at 48 kHz and 640 kbit/s, made by the firmware |
+
+With the setting on **PCM**, the Dolby Digital file leaves as PCM through
+transmitter 3. The channel status names the general category and forbids
+copies. When the file changes, the software
+mutes the socket for four to five seconds. The **Mute** key only mutes the
+amplifier for the speakers, and the socket goes on.
+
+These points are still assumptions:
 
 | Assumption | What would settle it |
 | --- | --- |
-| Transmitters 3 and 6 are the ones named above. The numbers come from the names of the stock sound paths | With an AC-3 file and **Digital Audio Out** on **Auto**, the monitor shows transmitter 6 and a running AC-3 bitstream. On **PCM** it shows transmitter 3 |
-| The mute register darkens the socket | **Mute pin** turns on and off with the TV's mute |
+| The mute register darkens the socket. The software sets it when files change | A real receiver on a TV |
 | Bit 7 of `0x800c` turns off the PCM transmitter alone | It matters only if **Control** loses bit 7 while a bitstream is sent |
 | PCM leaves at the rate of the AV core's output. The audio processor may resample it to a fixed rate | A real receiver on a TV that plays a 44.1 kHz file |
 
@@ -1492,9 +1530,7 @@ command gets an answer: Linux then sends 13 commands at each of four clock
 rates. The [model](../hardware/lumo-slot.h) behaves that way. What the host is
 connected to on the board is not known.
 
-A stock guest counted 39 interrupts with a first version of this model, whose
-lowest clock allowed only three rates. The current version has not run in a
-stock guest.
+A stock guest with this model counts 52 interrupts as well.
 
 ### Local API certificate: not emulated
 

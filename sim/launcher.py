@@ -254,9 +254,8 @@ class CardDialog(QDialog):
         row.addWidget(label("Guest speed", "socket"))
         self.speed = Choice("Guest clock speed", {n: speed_label(n) for n in machine.CLOCK_DIVISORS})
         self.speed.setToolTip("A slower guest clock allows more host time per simulated second. "
-                              "If the controller resets during startup, try 1/4× on a fresh copy.")
+                              "If the controller resets during startup, try 1/2× or 1/4× on a fresh copy.")
         self.speed.setMinimumWidth(85)
-        self.speed.setCurrentIndex(self.speed.findData(2))
         row.addWidget(self.speed)
         row.addWidget(label("Network", "socket"))
         # Offline is the default for every session. The choice is never remembered.

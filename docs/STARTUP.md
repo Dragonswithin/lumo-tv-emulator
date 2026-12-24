@@ -57,16 +57,16 @@ to.
 | --- | --- | --- |
 | SmartCast Home | Draws, follows the remote and opens every page of its side menu: Search, Live TV, Free Movies & TV, Browse, Apps, Settings and Extras. Trailers play in the page | The web shell restarts after most apps. Home then takes one to two host minutes to return, or longer on a busy host |
 | Picture settings | All subpages open. Brightness 50 to 54 turned the mode into `Standard*` | [The picture does not dim](#ambient-light) |
-| Audio settings | Volume, balance, mute and speakers reach the [audio processor and amplifier](HARDWARE.md#hdmi-sound). An equalizer preset redraws its bands | **Digital Audio Out** was accepted before the [optical output](HARDWARE.md#optical-output) was modeled. Its effect has not been checked |
+| Audio settings | Volume, balance, mute and speakers reach the [audio processor and amplifier](HARDWARE.md#hdmi-sound). An equalizer preset redraws its bands | **Digital Audio Out** selects what leaves the [optical output](HARDWARE.md#optical-output) |
 | Network settings | DHCP off with a static address, then on again. The connection test finds the DNS and time servers | It shows a few kb/s, because VIZIO's speed-test address only returns an error page, also to the host |
 | Timers, System, Reset & Admin | All pages open, including the support code. The update check reports an up-to-date TV. Sleep timer, time format, language, aspect ratio, power mode and power indicator changed and were set back | The serial number is blank |
-| Input Settings | A renamed input shows its name in every list, a hidden one leaves them. **Full UHD Color** raised the EDID limit of its port | |
+| Input Settings | A renamed input shows its name in every list, a hidden one leaves them. **Full UHD Color** raised the EDID limit of its port. The menu has it for HDMI 1 and 5 only | |
 | Closed captions | Turned on and kept | No captioned broadcast to show |
 | User Manual | The web page opens and names this model | |
 | HDMI 1–5 | Pictures up to 2160p60 with [sound](HARDWARE.md#hdmi-sound) from 32, 44.1 and 48 kHz sources | One of HDMI 1–4 at a time. No compressed sound |
 | Unused HDMI and component inputs | Show **No Signal** and count down to Home | |
 | Volume bar, mute, input list | Draw over HDMI and apps | |
-| HDMI-CEC | Every mode is accepted. With nothing connected, discovery ends with **No CEC devices are connected** | Not yet tried with the [virtual devices](HARDWARE.md#hdmi-cec-wire) |
+| HDMI-CEC | Every mode is accepted. Discovery finds the [virtual player and sound bar](HARDWARE.md#hdmi-cec-wire) and controls both. A player can wake the TV and turn it off. With nothing connected, discovery ends with **No CEC devices are connected** | No sound through the return channel |
 | Front buttons | Volume, input and both held combinations work, including the ten-second factory reset | |
 | Search | The on-screen keyboard and the start page work. "98" found films, series, channels and videos | VIZIO's service answered most titles with an empty list. A plain request from the host got the same answers |
 | USB drive, apps, phones | See the sections below | |
@@ -102,6 +102,8 @@ The stock photo, music and video lists open it.
 | --- | --- |
 | H.264 in MP4, HEVC 720p and 2160p 10-bit, VP9 720p and 2160p | Play to the end with sound in step, then the next file starts |
 | HEVC in a transport stream | Plays through the [transport processor](HARDWARE.md#video-decoding-and-scan-out) |
+| H.264 at 1080i in a transport stream | Plays. Moving edges show combing, because no de-interlacer is modeled |
+| Dolby Digital and Dolby Digital Plus sound | Plays on the speakers and leaves the [optical output](HARDWARE.md#optical-output) |
 | MP3 | Plays. A 440 Hz tone reached the [amplifier](HARDWARE.md#hdmi-sound) on both channels, without a gap in the 9.7 seconds recorded. Volume and mute act on it |
 | JPEG | Shows |
 | MPEG-1 and MPEG-2 video | Refused by the stock player |
@@ -181,6 +183,11 @@ repository.
 
 ### Effects of the slower clock
 
+The runs above needed a slower clock. With the current [ARM
+engine](HARDWARE.md#arm-engine) the development host runs Home at [normal
+speed](#speed-beside-a-tv), and these effects only matter on a slower or
+busier one.
+
 At half speed the guest's clock loses every other second, at quarter speed
 three of four, and its real-time clock falls behind. Prime Video then asks
 to correct the device time, and signed log uploads are refused with HTTP
@@ -188,15 +195,17 @@ to correct the device time, and signed log uploads are refused with HTTP
 moves on at normal speed. After about a minute the next segment is gone.
 The player waits 50 seconds and opens the channel again.
 
-At normal speed SmartCast's launcher kept restarting the web shell on the
-development host. It allows 15 seconds for the first page. Graphics jobs
-did not yet [run beside the ARM](HARDWARE.md#general-pixel-programs-and-primitives)
-then.
+The launcher asks for the TV's local API once a second, 20 times, and
+allows 15 seconds for the first page. If the API takes longer, the screen
+stays black. At normal speed the API needed 17.8 seconds with the earlier
+engine and needs 10 to 12 with the current one.
 
-A busy host does the same at half speed. The page then starts too late, or
+A busy host can still be too slow. The page then starts too late, or
 misses the launcher's first check about five seconds after its start. The
 launcher covers it with **SmartCast is loading** and leaves that there, even
-when Home works behind it. A slower clock gives the page more time.
+when Home works behind it. Pressing Home does not help. Switching to an HDMI
+input and then to Home loads the page again. A slower clock gives it more
+time.
 
 First setup is more sensitive, because the TV restarts its local API when
 it is not ready about 47 seconds after the start. With three waiting tasks
@@ -972,7 +981,8 @@ for the film's rate. Its raster on the decoder's side was 5486 × 1129 at
 zero lines, so the guest's processor total wandered between 5,576 and
 8,160 rows and the panel stayed at 60 Hz. With the decoder's edges as
 capture the same USB film settled at 5,687 rows and 1,402–1,403 panel
-lines, 47.952 Hz. At 309 MHz the same rate takes 5,858 rows.
+lines, 47.952 Hz. At 309 MHz the guest settles at 5,858 rows, 23.977 Hz. A
+1080i film gives 2,343 rows, one field at a time at 59.947 Hz.
 
 HDMI 1 then stepped through more formats in the same stock guest, at half
 speed. These are the rasters that the firmware programs first, before it
@@ -1059,8 +1069,8 @@ At the five PC timings from 70 to 75 Hz the guest keeps the same range,
 because the display program treats every rate from 67 to 90 Hz like 60 Hz.
 These inputs give only 1,872 to 2,004 lines at 309 MHz, so the guest does
 not follow them. It falls back to 2,340 rows, and both rasters run at
-[60.023 Hz](#display-processor-and-panel-clocks). This follows from the
-program. It has not been measured on a TV. The two PC timings at 100 and
+[60.023 Hz](#display-processor-and-panel-clocks). A stock guest does so at 72
+and 75 Hz. It has not been measured on a TV. The two PC timings at 100 and
 120 Hz have a [panel setting of their own](#decoded-video-2160p-and-120-hz).
 
 **Recheck with the regular engines.** A later half-speed boot of the
@@ -1201,10 +1211,9 @@ written in the runs below and with [other formats](#decoded-video-2160p-and-120-
 
 **Counts at 309 MHz.** The model counts the lines of one field at the same
 clock: 2,340 for 60 fields/s, 2,343 for 59.94 and 2,809 for 50. All lie
-within the interlaced limits, so the guest should follow these inputs as it
-follows progressive ones. No stock guest has run with this model yet. It
-should program about 2,341, 2,343 and 2,809 rows and stop reading `+0x40` for
-each frame.
+within the interlaced limits, so the guest follows these inputs as it follows
+progressive ones. It programs 2,341, 2,343 and 2,809 rows. None of the three
+was measured on a TV.
 
 **Earlier runs at 300 MHz.** With a shared clock, the driver compared zero on
 interlaced inputs. The next table shows a separate half-speed test that used
@@ -1616,7 +1625,7 @@ and announces the result with three pulses on ARM interrupt 80.
 | TV | 44 | 2.0019 s |
 | Emulator at 138.24 MHz | 27 | 2.0840 s |
 
-No stock guest has run at 144 MHz yet. It should show 2.000 s.
+At 144 MHz a stock guest repeats it every 2.00 s.
 
 The earlier 138.24 MHz was an estimate from the 40-second watchdog limit.
 The program does not count that limit from the request. It counts down at
@@ -1734,9 +1743,13 @@ Numbers are interrupts per second of the TV or the guest.
 
 On both, the controller reports its CEC poll every 2 s with three events and
 one reply, and answers a watchdog request every 5 s with one of each. The TV
-adds two groups of three events and one reply every 8 s. They may belong to a
-CEC device on the TV: by its program, the controller raises three events for
-each message that it receives from one. That has not been checked.
+adds two groups of three events and one reply every 8 s. Their cause is not
+known. A CEC device alone does not explain them: with the virtual player or
+sound bar the guest stayed at its rates.
+
+With the current clocks the guest's picture mixer reached 119.4 interrupts
+per second on Home and 119.7 on HDMI 5. On HDMI 1 at 2160p60 it reached 116.1
+and the TV 118.5.
 
 The threads of both kernels tell the same story. On HDMI 5 they woke 859
 times per second on the TV and 3,639 times in the guest. The viewing-data
@@ -1748,6 +1761,33 @@ guest, where each wake-up came later on the busy host.
 Two differences came from the emulator and are corrected: the converter had
 no [event wire](HARDWARE.md#hdmi-5-cable-events), and the [second SD
 host](HARDWARE.md#second-sd-host) stayed silent.
+
+### Speed beside a TV
+
+On December 23, 2026 the stock software started twice at normal speed on the
+development host, a 16-core computer that was doing other work as well. The
+table compares when some of its processes started with a TV of December 16.
+Both columns are seconds on the kernel's clock. That clock starts about one
+second later in the emulator.
+
+| Process | TV | Emulator |
+| --- | ---: | ---: |
+| `plfApp` | 5.0 | 4.0, 3.8 |
+| `amapp` | 7.8 | 6.7, 6.7 |
+| `manage` | 8.5 | 7.1, 7.1 |
+| `sysapp` | 8.7 | 7.5, 7.7 |
+| First process of the web shell | 10.4 | 9.0, 9.2 |
+
+The process that draws Home started after about 23 s on both. One other
+process of the web shell took 26 and 33 s in the emulator and 12.7 s on the
+TV. The reason is not known.
+
+After 51 s the four processors had worked 111 s on the TV and 182 s in the
+emulator, 32 s of that in `storaged`, which was paused on the TV.
+
+At rest on Home the emulator needs about four of the host's processors: 2.6
+for the ARM cores, 1.0 for the AV core, whose program polls all the time, and
+0.6 for the display core, the window and the controller.
 
 ## Startup comparisons
 

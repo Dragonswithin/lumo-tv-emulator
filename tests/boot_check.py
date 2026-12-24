@@ -924,7 +924,7 @@ def through_picker(lifetime, app, programs, card, package=None):
         dialog = app.activeModalWidget()
         try:
             assert isinstance(dialog, CardDialog)
-            assert dialog.keep.isChecked() and dialog.speed.currentData() == 2
+            assert dialog.keep.isChecked() and dialog.speed.currentData() == 1
             if card is None:
                 from unittest.mock import patch
                 with patch("sim.demo.subprocess.run", side_effect=FileNotFoundError):
