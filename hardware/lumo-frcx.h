@@ -103,11 +103,12 @@ typedef struct {
     unsigned count, first, remaining;
     uint8_t command, wire, receive;
     bool active, reading, overrun;
-    /* The message in progress and the last reply. */
+    /* The message in progress and what the host can read: up to FRCX_FIFO
+     * bytes that it left unread, then the last reply. */
     uint8_t sub, status;
     bool addressed, oversized;
     unsigned length, size, position;
-    uint8_t frame[FRCX_FRAME], reply[4 + FRCX_REPLY];
+    uint8_t frame[FRCX_FRAME], reply[FRCX_FIFO + 4 + FRCX_REPLY];
     SX7FrcxSlot slots[FRCX_SLOTS];
     uint32_t frames, echoes, malformed, status_reads, reply_bytes, rejected, untracked;
     uint32_t main_requests, hdmi5_requests, watchdog_queries, placeholders;
@@ -279,8 +280,20 @@ static void frcx_ignore(SX7Frcx *f)
 {
     /* The host times out on a frame the converter did not accept. */
     f->malformed++;
-    f->status = 0;
-    f->size = f->position = 0;
+}
+
+/* Queue a reply. The converter's program drops its own queue first, but
+ * not what the FIFO of its bus unit already holds, so a host that left a
+ * reply unread finds that part in front of the next one. */
+static void frcx_answer(SX7Frcx *f, uint8_t sequence, const uint8_t *data, unsigned bytes)
+{
+    unsigned kept = f->size - f->position;
+    kept = kept < FRCX_FIFO ? kept : FRCX_FIFO;
+    memmove(f->reply, f->reply + f->position, kept);
+    memcpy(f->reply + kept, (uint8_t[]){FRCX_HEAD, sequence, bytes, bytes >> 8}, 4);
+    memcpy(f->reply + kept + 4, data, bytes);
+    f->position = 0;
+    f->size = kept + 4 + bytes;
 }
 
 /* A complete write to the command sub-address: FE, sequence, command,
@@ -414,9 +427,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     } else {
         f->untracked++;
     }
-    uint8_t *data = f->reply + 4;
+    uint8_t data[FRCX_REPLY] = {0};
     unsigned bytes = frcx_reply_size(command);
-    memset(data, 0, FRCX_REPLY);
     if (command == FRCX_BOOT_STATUS) {
         data[0] = FRCX_BOOT_OVER; /* before that nothing is answered */
     } else if (command == FRCX_DISPLAY && size == 1 && parameters[0] <= 1) {
@@ -523,12 +535,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
          * separate from a reply with a known size and no data model. */
         f->placeholders++;
     }
-    f->reply[0] = FRCX_HEAD;
-    f->reply[1] = m[1];
-    f->reply[2] = bytes;
-    f->reply[3] = bytes >> 8;
-    f->size = 4 + bytes;
-    f->position = 0;
+    if (bytes) {
+        frcx_answer(f, m[1], data, bytes);
+    }
     f->status = FRCX_READY;
 }
 
@@ -595,8 +604,11 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
 static uint8_t frcx_byte(SX7Frcx *f)
 {
     if (f->sub == FRCX_SUB_STATUS) {
+        /* Reading clears it, as on a TV. */
+        uint8_t status = f->status;
+        f->status = 0;
         f->status_reads++;
-        return f->status;
+        return status;
     }
     if (f->sub == FRCX_SUB_REPLY && f->position < f->size) {
         f->reply_bytes++;
@@ -639,9 +651,10 @@ static uint8_t frcx_pop(SX7Frcx *f)
     bool timing = f->timing_left != 0;
     unsigned *left = timing ? &f->timing_left : &f->status_left;
     if (f->sub == FRCX_SUB_REPLY && *left) {
-        if (f->position != f->size - *left + f->remaining) {
+        unsigned byte = f->position - f->remaining, next = f->size - *left;
+        if (byte > next) {
             *left = 0;
-        } else if (!--*left) {
+        } else if (byte == next && !--*left) {
             if (timing) {
                 f->sampled = f->hdmi.stable;
                 f->timing_reads++;

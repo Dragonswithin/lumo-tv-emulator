@@ -210,7 +210,10 @@ static unsigned ask(unsigned command, const uint8_t *parameters, unsigned size, 
 {
     uint8_t head[4];
     write_sub(FRCX_SUB_COMMAND, frame, build(command, parameters, size));
-    assert(status() == FRCX_READY);
+    assert(status() == FRCX_READY && !status());
+    if (command != FRCX_PARAMETERS && !frcx_reply_size(command)) {
+        return 0; /* no reply at all */
+    }
     read_sub(FRCX_SUB_REPLY, head, 1);
     read_sub(FRCX_SUB_REPLY, head + 1, 1);
     read_sub(FRCX_SUB_REPLY, head + 2, 2);
@@ -757,6 +760,10 @@ static void input_timing(void)
         read_sub(FRCX_SUB_REPLY, reply, 13);
         assert(!(board.frcx.hdmi_status & FRCX_STATUS_READ));
         assert(board.frcx.signal_reads == signal_reads);
+        /* The byte left unread comes before the next reply. */
+        write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_WATCHDOG, NULL, 0));
+        read_sub(FRCX_SUB_REPLY, reply, 6);
+        assert(!reply[0] && reply[1] == FRCX_HEAD && reply[2] == sequence && reply[3] == 1);
         assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10);
         assert(board.frcx.signal_reads == signal_reads + 1);
         assert(!memcmp(reply, (uint8_t[10]){1, 1, khz, 0, 0, 0, 1}, 10));
@@ -922,6 +929,7 @@ static void check_monitor(void)
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_INPUT, clear, 1));
     read_sub(FRCX_SUB_REPLY, reply, 16);
     assert(!monitor[0] && !sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    board.frcx.position = board.frcx.size; /* without the last byte */
     assert(ask(FRCX_INPUT, clear, 1, reply) == 13);
     assert(monitor[0] == 3 && monitor[1] == hdmi5);
     assert(monitor[3] && monitor[3] == board.frcx.hdmi.edges);
@@ -1328,7 +1336,7 @@ int main(void)
     }
     assert(ask(0x1036, bytes, sizeof(bytes), reply) == 0 && f->frames == 9 && !f->malformed);
 
-    /* A damaged frame is ignored and the stale reply is withdrawn. */
+    /* A damaged frame is ignored. */
     unsigned size = build(0x0107, NULL, 0);
     frame[size - 1] ^= 1;
     write_sub(FRCX_SUB_COMMAND, frame, size);
@@ -1388,6 +1396,15 @@ int main(void)
     uint32_t accepted = f->frames;
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_ECHO, NULL, 0));
     assert(f->frames == accepted && !status());
+
+    /* Of a long reply that nobody read, one FIFO stays before the next. */
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_GET_EDID, NULL, 0));
+    write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_BOOT_STATUS, NULL, 0));
+    read_sub(FRCX_SUB_REPLY, reply, FRCX_FIFO);
+    assert(reply[0] == FRCX_HEAD && reply[1] == (uint8_t)(sequence - 1) && reply[2] == 4 && reply[3] == 1);
+    read_sub(FRCX_SUB_REPLY, reply, 5);
+    assert(!memcmp(reply, (uint8_t[]){FRCX_HEAD, sequence, 1, 0, FRCX_BOOT_OVER}, 5));
+    assert(status() == FRCX_READY && !status());
 
     /* Converter traffic on the shared port never reaches the amplifier. */
     assert(!board.amp.initialized && !board.amp.active && amp_pop(&board.amp) == 0xff);

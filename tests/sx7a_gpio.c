@@ -161,6 +161,7 @@ static void command(unsigned number, const uint8_t *data, unsigned size)
     }
     f->frame[6 + size] = sum;
     unsigned frames = f->frames;
+    f->position = f->size; /* the host has read the last reply */
     frcx_execute(f, now);
     assert(f->frames == frames + 1);
 }

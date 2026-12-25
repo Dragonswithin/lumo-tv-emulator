@@ -808,6 +808,12 @@ them out, and `0x0105` gives 2 for a finished start. Two starts of a TV took
 waited. The model drops a command that no longer fits, which is an
 assumption.
 
+Reading the status byte clears it: on a TV the second of two reads gave 0
+in all 346 cases. A reply that nobody has read does not disappear
+completely. Up to 32 bytes of it are already in the converter's bus unit and
+come before the next reply. Commands without data have no reply, only the
+status byte.
+
 **Panel output** shows whether the converter is held and how many
 **Resets** it has had since the main board started. One is normal, because
 the controller releases it once during a start.
