@@ -827,7 +827,7 @@ only sends it settings:
 | --- | --- |
 | `0x011c` | Panel light on or off. Off also covers the video in black, and on removes the cover, whatever `0x0402` set before |
 | `0x0127` | Switch the panel off for good: light, picture line, then panel power. Only a new start of the converter brings it back |
-| `0x01f3` | Asks for the converter's own delay. A TV said 85 ms at 60 Hz, 10 ms there with low latency, and 7 ms at 120 Hz. Other rates are derived from these, with 10 ms more at 50 Hz. Low latency follows `0x1027`, but at 24 Hz it is off, and without motion smoothing (second value of `0x0205` is 0) it is on |
+| `0x01f3` | Asks for the converter's own delay. A TV said 85 ms at 60 Hz, 10 ms there with low latency, and 7 ms at 120 Hz. Other rates are derived from these, with 10 ms more at 50 Hz. Low latency follows `0x1027` alone: motion smoothing made no difference on a TV |
 | `0x031e` | Picture rate for the lamps, which flash 100 times a second for 25 and 50 Hz and otherwise 120 times |
 | `0x0600` | Backlight level, 0 to 100 |
 | `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |
@@ -1769,8 +1769,9 @@ that part, yet every HDMI input stayed silent in the stock software.
    ports at `0x11004000`. On a TV it was `0x80` with PCM, `0x40` for a
    device without sound and `0xa1` with AC-3: bit 5 marks a compressed
    burst, whose type is in bits 4:0. The output block has its own word at
-   `0x11002010`: `0x02000200`, `0x01000100` and `0x02210221`. It is up to
-   33 ms earlier, and first leaves out bit 5. The byte belongs to the
+   `0x11002010`: `0x02000200`, `0x01000100` and `0x02210221`. With
+   compressed sound it names the type at once, and bit 5 and the byte
+   follow with the second burst, after 31 to 37 ms for AC-3. The byte belongs to the
    second of two S/PDIF receivers. Register `0x0008` turns that one on (bit 15) and chooses its
    line in bits 14:12: 7 for HDMI 1 to 4 and 0 for the converter behind
    HDMI 5. On another line it hears nothing, compressed sound included. Lumo

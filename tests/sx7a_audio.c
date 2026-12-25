@@ -349,13 +349,12 @@ static void check_detection(uint8_t *ram)
         processor[0x0008] = 0x8000;
         int64_t start = 200000000 + 100000000 * i;
         assert(ain_tick(&heard, &audio, bus, sound, start));
-        assert(get(AIN_STATUS) == (sound ? 0x2000200 : 0) && !processor[0x800a]);
+        assert(get(AIN_STATUS) == (sound ? 0x2000200 : 0));
         assert(get(AUD_OUTPUT) == AIN_CHANGED && aud_pending(&audio, bus) == 1u << 23);
         put(AIN_STATUS, 0x3f); /* read only */
         assert(get(AIN_STATUS) == (sound ? 0x2000200 : 0));
         put(AUD_OUTPUT, AIN_CHANGED);
-        assert(!sound || ain_deadline(&heard, bus, start + 100000000) == start + AIN_SETTLE_NS);
-        assert(!ain_tick(&heard, &audio, bus, sound, start + AIN_SETTLE_NS) && !get(AUD_OUTPUT));
+        assert(!ain_tick(&heard, &audio, bus, sound, start + 1000000) && !get(AUD_OUTPUT));
         assert(processor[0x800a] == (sound ? 0x80 : 0) && !processor[0x8006]);
     }
 
@@ -483,7 +482,6 @@ static void check_source(uint8_t *ram)
     record(ram);
     processor[0x0004] = processor[0x0008] = 0xf000;
     ain_tick(&heard, &audio, bus, ain_source(video), heard.last);
-    ain_tick(&heard, &audio, bus, ain_source(video), heard.last + AIN_SETTLE_NS);
     assert(get(AIN_STATUS) == 0x1000100 && processor[0x800a] == 0x40 && processor[0x8006] == 0x40);
     processor[0x0004] = 0;
     sx7_put(video, SX7A_RX_CLOCK, 4, 0);

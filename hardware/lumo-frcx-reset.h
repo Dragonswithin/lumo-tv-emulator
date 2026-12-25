@@ -50,7 +50,7 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     f->route = f->ssr_size = f->accepted = 0;
     f->hdmi_on = f->screen_off = f->interrupt = false;
     f->polls = f->lamps = f->pending = f->announced = 0;
-    f->motion = f->low_wanted = f->waiting = 0;
+    f->waiting = 0;
     f->low_latency = false;
     f->sampled = 0;
     f->status_left = f->timing_left = 0;

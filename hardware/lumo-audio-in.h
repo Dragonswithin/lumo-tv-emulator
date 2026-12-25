@@ -27,9 +27,10 @@
  * sees the lock it only listens to stream 1, so PCM would stay silent.
  *
  * The values and times were measured on a TV. AIN_STATUS follows within 5 ms
- * and names the type at once, but calls it compressed only 17 to 33 ms later.
- * The status bytes are as late. The model takes 25 ms. Zero without a device
- * is an assumption.
+ * and names the type at once, but calls it compressed only with the second
+ * burst, 31 to 37 ms later for AC-3. The status bytes change at the same time.
+ * With compressed sound they wait for the second burst and keep their old
+ * value until then. Zero without a device is an assumption.
  *
  * The samples are the test source's own: 400 Hz on the left and 600 Hz on
  * the right, 18 dB below full scale, as in the bench's stereo test
@@ -52,7 +53,6 @@
 #define AIN_LOCKED    0x80u        /* linear PCM: no format bits */
 #define AIN_CODED     0x20u
 #define AIN_IDLE      0x40u        /* a device without sound */
-#define AIN_SETTLE_NS 25000000u
 /* Bit 15 of a control register turns the receiver on. Bits 14:12 choose its line: 7 is the
  * receiver of HDMI 1 to 4 and 0 the converter behind HDMI 5. */
 #define AIN_ROUTE     0x0130u      /* there too: a source per channel, left on top */
@@ -76,7 +76,7 @@ static const struct { uint16_t control, status; } ain_registers[AIN_RECEIVERS] =
 typedef struct {
     uint16_t heard;      /* the source if this receiver listens to it, or 0 */
     uint16_t shown;      /* the one that its status byte describes */
-    uint32_t settle;     /* ns until the byte follows */
+    uint32_t settle;     /* ns until the second burst */
 } SX7AudioReceiver;
 
 typedef struct {
@@ -133,6 +133,13 @@ static inline bool ain_running(uint8_t *bus)
            aud_ring(bus, AIN_STREAM) && (sx7_get(bus, AIN_STREAM + AUD_CONFIG, 4) >> 8 & 7) == 2;
 }
 
+/* From the first burst of a source to the second, 0 for PCM. */
+static inline uint32_t ain_settle(uint16_t source)
+{
+    unsigned type = source >> 8 & 31;
+    return type ? UINT64_C(1000000000) * cod_period(type) / cod_rate(type) : 0;
+}
+
 /* Follow the source for one receiver. */
 static inline void ain_receive(SX7AudioIn *in, unsigned n, uint16_t source, uint64_t gone)
 {
@@ -141,7 +148,7 @@ static inline void ain_receive(SX7AudioIn *in, unsigned n, uint16_t source, uint
     source = in->processor[ain_registers[n].control] >> 12 == line ? source : 0;
     if (source != r->heard) {
         r->heard = source;
-        r->settle = source ? AIN_SETTLE_NS : 0;
+        r->settle = ain_settle(source);
     } else {
         r->settle = gone < r->settle ? r->settle - gone : 0;
     }

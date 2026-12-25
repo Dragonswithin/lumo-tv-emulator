@@ -65,14 +65,16 @@ static void light_push(SX7Light *l, uint8_t data)
 static bool light_write(SX7Light *l, uint8_t *video)
 {
     /* plfApp JSA1130_Initialize programs 01..05 in order.
-     * GetChannelData can write 02 again after a sample. */
-    static const uint8_t settings[] = {0x42, 0x00, 0x0a, 0xf0, 0xff};
+     * GetChannelData can write 02 again after a sample. Registers 03 to 05
+     * are the limits of an alarm that is not modeled. That the chip takes
+     * any value there is inferred. */
+    static const uint8_t settings[] = {0x42, 0x00, 0, 0, 0};
     uint8_t reg = l->tx[0];
     if (l->count == 1 && (reg == 6 || reg == 7)) {
         l->pointer = reg;
         return true;
     }
-    if (l->count != 2 || !reg || reg > sizeof(settings) || l->tx[1] != settings[reg - 1]) {
+    if (l->count != 2 || !reg || reg > sizeof(settings) || (reg < 3 && l->tx[1] != settings[reg - 1])) {
         return false;
     }
     l->pointer = 0;

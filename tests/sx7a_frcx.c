@@ -828,13 +828,11 @@ static void input_timing(void)
     assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10);
     assert(!memcmp(reply, (uint8_t[10]){0, 1, 0, 0, 0, 0, 1}, 10));
     sx7_put(board.video, SX7A_FORMAT + 4, 4, 0);
-    /* The motion level, the wish for low latency and the rate decide. */
-    static const uint8_t delays[][4] = {{60, 4, 0, 85}, {60, 4, 1, 10}, {60, 0, 0, 10}, {24, 4, 1, 85}, {60, 4, 0, 85}};
-    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
-        ask(FRCX_LAMPS, delays[i], 1, reply);
-        ask(FRCX_MOTION, (uint8_t[]){0, delays[i][1], 0}, 3, reply);
-        ask(FRCX_LOW_LATENCY, delays[i] + 2, 1, reply);
-        assert(frcx_latency(60, board.frcx.low_latency) == delays[i][3]);
+    /* Only the wish for low latency decides, not motion smoothing. */
+    for (unsigned low = 0; low < 2; low++) {
+        ask(FRCX_LOW_LATENCY, (uint8_t[]){low}, 1, reply);
+        ask(0x0205, (uint8_t[]){4, 0, 0}, 3, reply);
+        assert(frcx_latency(60, board.frcx.low_latency) == (low ? 10 : 85));
     }
     assert(frcx_latency(120, false) == 7 && frcx_latency(50, true) == 22);
     sx7_put(board.video, SX7A_CABLES, 4, 0);
@@ -1144,7 +1142,7 @@ static void test_light(void)
     run(LIGHT_START, nack);
     assert(sx7_get(board.video, LIGHT_ERRORS, 4) == 4);
     assert(!sx7_get(board.video, LIGHT_WRITES, 4));
-    static const uint8_t init[] = {0x42, 0, 10, 240, 255};
+    static const uint8_t init[] = {0x42, 0, 0, 240, 255}; /* own alarm limits */
     for (unsigned i = 0; i < sizeof(init); ++i) {
         assert(!board.light.configured);
         light_register(i + 1, init[i], I2C_DONE);

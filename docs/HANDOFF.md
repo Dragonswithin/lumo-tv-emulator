@@ -118,10 +118,11 @@ Four rules cost time to learn.
 6. **Graphics gaps** that no stock screen has used so far are
    [listed](HARDWARE.md#general-pixel-programs-and-primitives) with the
    model. The board monitor's rejection counters show when one matters.
-7. **An invalid EDID on HDMI 1, seen once.** In one stock boot on December
+7. **An invalid EDID on HDMI 1, seen twice.** In two stock boots on December
    24, 2026 the port stayed at **Failed check Extension layout**, so a sound
-   bar there waited for hot plug. The cause is not known. The next twelve
-   short boots gave four valid EDIDs each.
+   bar waited for hot plug the first time and a test pattern got **No
+   Signal** the second time. A restart of the TV helped. The cause is not
+   known. Twelve short boots in between gave four valid EDIDs each.
 8. **A USB drive pulled out during a full-screen film.** On December 24, 2026
    the guest was reset by its watchdog afterwards, once in one try. It is not
    known whether a TV does the same.

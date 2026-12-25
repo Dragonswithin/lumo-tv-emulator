@@ -127,8 +127,7 @@ typedef struct {
     bool dvi;                   /* the source at HDMI 5 sends no packets */
     int64_t ready_at;           /* end of the start after a release */
     uint8_t input[FRCX_FIFO], waiting; /* commands that arrived before it */
-    uint8_t motion, low_wanted;
-    bool low_latency;           /* what the converter made of both and `lamps` */
+    bool low_latency;           /* as FRCX_LOW_LATENCY asked */
     uint16_t releases;
     uint8_t polls, lamps;
     uint8_t tags[6], values[6], pending;
@@ -268,12 +267,6 @@ static void frcx_save(const SX7Frcx *f)
         flash->table[2 * i + 1] = f->backlight.table[i] >> 8;
     }
     flash->saved = 1;
-}
-
-/* At 24 Hz, or without motion smoothing, the converter chooses by itself. */
-static void frcx_choose_latency(SX7Frcx *f)
-{
-    f->low_latency = !f->motion || (f->lamps != 24 && f->low_wanted);
 }
 
 static void frcx_ignore(SX7Frcx *f)
@@ -448,13 +441,10 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->blank_requests++;
     } else if (command == FRCX_LAMPS && size == 1) {
         f->lamps = parameters[0];
-        frcx_choose_latency(f);
-    } else if (command == FRCX_MOTION && size == 3) {
-        f->motion = parameters[1];
-        frcx_choose_latency(f);
     } else if (command == FRCX_LOW_LATENCY && size == 1) {
-        f->low_wanted = parameters[0];
-        frcx_choose_latency(f);
+        /* With other panels the converter's program also looks at the
+         * rate and the motion level, but not with this TV's. */
+        f->low_latency = parameters[0];
     } else if (command == FRCX_DISPLAY_STATUS && !size) {
         data[0] = !f->screen_off;
     } else if (command == FRCX_HDMI5_VOLTAGE) {
