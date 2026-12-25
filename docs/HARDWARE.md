@@ -801,11 +801,12 @@ The [reset model](../hardware/lumo-frcx-reset.h) follows the pin. A held
 converter does not answer on I²C and the player reports the screen as off.
 After the release every setting from the guest is gone, the count of
 `0x0106` starts again and a panel that `0x0127` switched off has power.
-Only what `0x0102` saved is left. For 4.7 seconds the converter takes
-commands on the bus and loses them, and its status byte reads 0. After that
-it answers, and `0x0105` gives 2 for a finished start. On a TV a command
-1.0 s after the release was lost and the next one, after 5.3 s, was
-answered. Another start took 4685 ms, which the model uses.
+Only what `0x0102` saved is left. For 5.55 seconds its status byte reads 0
+and commands wait in its input, which has room for 32 bytes. Then it carries
+them out, and `0x0105` gives 2 for a finished start. Two starts of a TV took
+5.5 and 5.6 s, within 0.1 s, and the first reply answered a command that had
+waited. The model drops a command that no longer fits, which is an
+assumption.
 
 **Panel output** shows whether the converter is held and how many
 **Resets** it has had since the main board started. One is normal, because
@@ -820,7 +821,7 @@ only sends it settings:
 | --- | --- |
 | `0x011c` | Panel light on or off. Off also covers the video in black, and on removes the cover, whatever `0x0402` set before |
 | `0x0127` | Switch the panel off for good: light, picture line, then panel power. Only a new start of the converter brings it back |
-| `0x01f3` | Asks for the converter's own delay. The model answers 0.9 pictures, and 10 ms more at 50 Hz. Only 7 ms at 120 Hz was read on a TV. Motion smoothing makes it longer, which is not modeled |
+| `0x01f3` | Asks for the converter's own delay. A TV said 85 ms at 60 Hz, 10 ms there with low latency, and 7 ms at 120 Hz. Other rates are derived from these, with 10 ms more at 50 Hz. Low latency follows `0x1027`, but at 24 Hz it is off, and without motion smoothing (second value of `0x0205` is 0) it is on |
 | `0x031e` | Picture rate for the lamps, which flash 100 times a second for 25 and 50 Hz and otherwise 120 times |
 | `0x0600` | Backlight level, 0 to 100 |
 | `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |

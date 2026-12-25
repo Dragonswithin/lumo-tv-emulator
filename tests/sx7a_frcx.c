@@ -821,7 +821,15 @@ static void input_timing(void)
     assert(ask(FRCX_HDMI_STATUS, NULL, 0, reply) == 10);
     assert(!memcmp(reply, (uint8_t[10]){0, 1, 0, 0, 0, 0, 1}, 10));
     sx7_put(board.video, SX7A_FORMAT + 4, 4, 0);
-    assert(frcx_latency(120) == 7 && frcx_latency(50) == 28);
+    /* The motion level, the wish for low latency and the rate decide. */
+    static const uint8_t delays[][4] = {{60, 4, 0, 85}, {60, 4, 1, 10}, {60, 0, 0, 10}, {24, 4, 1, 85}, {60, 4, 0, 85}};
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        ask(FRCX_LAMPS, delays[i], 1, reply);
+        ask(FRCX_MOTION, (uint8_t[]){0, delays[i][1], 0}, 3, reply);
+        ask(FRCX_LOW_LATENCY, delays[i] + 2, 1, reply);
+        assert(frcx_latency(60, board.frcx.low_latency) == delays[i][3]);
+    }
+    assert(frcx_latency(120, false) == 7 && frcx_latency(50, true) == 22);
     sx7_put(board.video, SX7A_CABLES, 4, 0);
     assert(ask(FRCX_PLL, NULL, 0, reply) == 1 && !reply[0]);
     assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && !memcmp(reply, (uint8_t[13]){FRCX_NO_SIGNAL}, 13));
@@ -1223,11 +1231,16 @@ static void check_reset(void)
     assert(frcx_reset_line(f, ~0u, board.video, now) && !f->slots[0].count);
     frcx_report(f, board.video);
     assert(sx7_get(board.video, FRCX_PANEL, 4) == 1u << 16 && !sx7_get(board.video, FRCX_SCREEN, 4));
-    /* Before the start is over a command is taken on the bus and lost. */
+    /* Commands wait until the start is over, as far as there is room. */
     uint32_t frames = f->frames;
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_DISPLAY, (uint8_t[]){0}, 1));
+    for (unsigned i = 0; i < 4; i++) {
+        write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_ECHO, (uint8_t[]){0xa0 + i}, 1));
+    }
     assert(!status() && f->frames == frames && !f->screen_off);
     now += FRCX_START_NS;
+    i2c_tick(&board, now);
+    assert(f->frames == frames + 4 && f->screen_off && status() == 0xa2);
     assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] == FRCX_BOOT_OVER);
     assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 1);
     assert(ask(FRCX_CHECKSUM, NULL, 0, reply) == 4 && !memcmp(reply, "\1\2\3\4", 4));

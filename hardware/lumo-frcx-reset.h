@@ -9,9 +9,10 @@
  * A held converter answers nothing: lumo-frcx.h refuses its address on the
  * bus, and the screen is dark. After the release every setting from the
  * host is gone except those that frcx_save() has put into the controller
- * link. The panel has power again. For FRCX_START_NS the
- * converter takes commands on the bus and loses them, and its status byte
- * reads 0. A TV needed 4685 ms, measured from the main processor.
+ * link. The panel has power again. For FRCX_START_NS its
+ * status byte reads 0 and commands wait in its input, which has room for 32
+ * bytes. Then it carries them out. Two starts of a TV took 5.5 and 5.6 s, and
+ * the first reply there was the one to a command that had waited.
  * The transfer counters and the master's FIFOs belong to the SX7's side of
  * the bus and go on. The plugged cable and its signal stay outside, so
  * frcx_input() sees the receiver switched off and lets the signal go. */
@@ -21,7 +22,7 @@
 #include "lumo-frcx.h"
 
 #define FRCX_RESET_PIN 0x400u  /* port 1 pin 2 in SX7Link.ports */
-#define FRCX_START_NS INT64_C(4685000000)
+#define FRCX_START_NS INT64_C(5550000000)
 
 /* Start with what an earlier start of this session has saved. */
 static inline void frcx_restore(SX7Frcx *f, SX7ConverterFlash *flash)
@@ -49,6 +50,8 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     f->route = f->ssr_size = f->accepted = 0;
     f->hdmi_on = f->screen_off = f->interrupt = false;
     f->polls = f->lamps = f->pending = f->announced = 0;
+    f->motion = f->low_wanted = f->waiting = 0;
+    f->low_latency = false;
     f->sampled = 0;
     f->status_left = f->timing_left = 0;
     f->drive_at = f->wake_until = 0;

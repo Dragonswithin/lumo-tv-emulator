@@ -87,6 +87,9 @@ static void i2c_tick(SX7 *s, int64_t now)
         tas5707_tick(tas, now);
         sx7_put(s->video, TAS_CONTROL, 4, tas5707_control(tas));
     }
+    if (frcx_catch_up(&s->frcx, now)) {
+        frcx_report(&s->frcx, s->video);
+    }
     frcx_cable(&s->frcx, (sx7_get(s->video, SX7A_CABLES, 4) & SX7A_HDMI5_5V) != 0);
     uint32_t previous = s->frcx.hdmi.stable;
     bool dvi = sx7a_format(s->video, 4) == SX7A_FORMAT_DVI, same = dvi == s->frcx.dvi;

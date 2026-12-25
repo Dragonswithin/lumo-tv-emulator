@@ -26,8 +26,9 @@
  * The number of V-by-One lanes that the guest names (0x050d) changes
  * nothing: the TV's converter can also find it out by itself, and what a
  * wrong number shows is not known.
- * Other replies are zero-filled at the requested size
- * or empty when the host expects none.
+ * lumo-frcx-commands.h lists the commands and their reply sizes. Other
+ * replies are zero-filled at the requested size or empty when the host
+ * expects none.
  *
  * lumo-i2c.h owns the bus registers, timing and interrupt. It hands this
  * file the FIFO bytes and one command at a time. The counters in the host
@@ -46,6 +47,7 @@
 #include "lumo-picture.h"
 #include "lumo-link.h"
 #include "lumo-format.h"
+#include "lumo-frcx-commands.h"
 #include "lumo-frcx-timing.h"
 
 /* lumo-i2c.h numbers the masters by register block. The 0xf502d000 block
@@ -66,42 +68,6 @@
 #define FRCX_FRAME 16384u /* The host's own transmit buffer. */
 #define FRCX_REPLY 260u   /* Largest reply the host requests. */
 #define FRCX_KEPT 8u      /* Parameter bytes kept for a later read-back. */
-
-#define FRCX_ECHO 0x00f0u
-#define FRCX_BOOT_STATUS 0x0105u
-#define FRCX_BOOT_OVER 2u
-#define FRCX_WATCHDOG 0x0106u
-#define FRCX_DISPLAY 0x011cu
-#define FRCX_DISPLAY_STATUS 0x011eu
-#define FRCX_POWER_OFF 0x0127u
-#define FRCX_LAMPS 0x031eu
-#define FRCX_LATENCY 0x01f3u
-#define FRCX_PARAMETERS 0x01f0u
-#define FRCX_VIDEO_BLANK 0x0402u
-#define FRCX_SAVE 0x0102u
-#define FRCX_CHECKSUM_SET 0x031bu
-#define FRCX_CHECKSUM 0x031cu
-#define FRCX_OSD_PLANE 0x0413u
-#define FRCX_OSD_BLANK 0x0418u
-#define FRCX_DATA_FORMAT 0x0503u
-#define FRCX_INPUT 0x0506u
-#define FRCX_MP_SOURCE 0x050eu
-#define FRCX_OSD_SOURCE 0x050fu
-#define FRCX_HDMI_STATUS 0x0512u
-#define FRCX_STATUS_READ 0x80000000u
-#define FRCX_SSR 0x052eu
-#define FRCX_PLL 0x051cu
-#define FRCX_HDMI_ON 0x051du
-#define FRCX_WAKE_NS INT64_C(5000000000)
-#define FRCX_UNPLUG_NS INT64_C(800000000) /* hot plug low after FRCX_HDMI_ON */
-#define FRCX_HDMI5_VOLTAGE 0x053fu
-#define FRCX_SET_EDID 0x0514u
-#define FRCX_GET_EDID 0x0515u
-#define FRCX_CALLBACK_MASK 0x0125u
-#define FRCX_CALLBACKS 0x0126u
-#define FRCX_PIN 0u /* SX7 input that carries the event pulse */
-#define FRCX_SIGNAL 1u
-#define FRCX_HOTPLUG 5u
 
 /* Host page: seven counters, the blanking state, then one 12-byte record per
  * slot holding the command, its argument, the last parameter size and a
@@ -159,6 +125,9 @@ typedef struct {
     bool cable_seen, cable_power, hdmi_on, screen_off, panel_off, held;
     bool dvi;                   /* the source at HDMI 5 sends no packets */
     int64_t ready_at;           /* end of the start after a release */
+    uint8_t input[FRCX_FIFO], waiting; /* commands that arrived before it */
+    uint8_t motion, low_wanted;
+    bool low_latency;           /* what the converter made of both and `lamps` */
     uint16_t releases;
     uint8_t polls, lamps;
     uint8_t tags[6], values[6], pending;
@@ -260,75 +229,6 @@ static void frcx_status_input(SX7Frcx *f, uint32_t selected, bool edge)
     }
 }
 
-/* Reply sizes the stock display library requests. Commands that are not
- * listed expect no reply bytes. */
-static const struct {
-    uint16_t command, size;
-} frcx_replies[] = {
-    {0x0104, 1},  /* last command status */
-    {0x0105, 1},  /* boot status */
-    {FRCX_WATCHDOG, 1},
-    {0x0107, 8},  /* version */
-    {0x0109, 1},  /* display turned on */
-    {0x0111, 1},  /* GPIO level */
-    {0x011d, 1},  /* converter temperature */
-    {FRCX_DISPLAY_STATUS, 1},
-    {0x0124, 6},  /* callback event */
-    {FRCX_CALLBACKS, 32},
-    {0x01e2, 1},  /* input GPIO mode */
-    {FRCX_LATENCY, 2}, /* current latency in ms */
-    {0x01f4, 16}, /* temperatures */
-    {0x01fa, 3},  /* V-by-One lock */
-    {0x01fb, 3},  /* V-by-One recovery reset */
-    {0x01fc, 4},  /* flash identifier */
-    {0x01fd, 1},  /* boot area */
-    {0x0215, 4},  /* motion attributes */
-    {0x0315, 4},  /* SPI delay */
-    {0x0316, 4},  /* SPI size */
-    {0x0318, 1},  /* SPI order */
-    {0x031a, 6},  /* SPI current */
-    {FRCX_CHECKSUM, 4},
-    {0x0415, 4},  /* output window type */
-    {FRCX_INPUT, 13},
-    {0x0507, 7},  /* input timing */
-    {0x0510, 5},  /* HDMI audio mode */
-    {0x0511, 1},  /* HDCP status */
-    {FRCX_HDMI_STATUS, 10},
-    {0x0513, 1},  /* HDMI state */
-    {FRCX_GET_EDID, 260},
-    {0x0518, 1},  /* video status */
-    {FRCX_PLL, 1},
-    {0x0536, 1},  /* deskew start */
-    {0x0538, 11}, /* deskew settings */
-    {0x053c, 5},  /* HDCP receiver key vector */
-    {FRCX_HDMI5_VOLTAGE, 1},
-    {0x0611, 104}, /* backlight variables */
-    {0x0613, 2},  /* blue screen */
-    {0x100b, 2},  /* contrast */
-    {0x100d, 2},  /* brightness */
-    {0x100f, 2},  /* saturation */
-    {0x1011, 2},  /* hue */
-    {0x1013, 2},  /* sharpness */
-    {0x102b, 2},  /* average picture level */
-    {0x1032, 1},  /* gamma table valid */
-    {0x103c, 1},  /* color table bypass */
-    {0x103e, 4},  /* signal format */
-    {0x103f, 4},  /* color space */
-    {0x1040, 8},  /* color table checksum */
-    {0x1102, 97}, /* customer window */
-    {0x1104, 65}, /* customer OSD window */
-};
-
-static unsigned frcx_reply_size(unsigned command)
-{
-    for (unsigned i = 0; i < sizeof(frcx_replies) / sizeof(frcx_replies[0]); i++) {
-        if (frcx_replies[i].command == command) {
-            return frcx_replies[i].size;
-        }
-    }
-    return 0;
-}
-
 /* Slots fill in arrival order and are never reused. A command that finds
  * the table full is still answered and is counted as untracked. */
 static SX7FrcxSlot *frcx_slot(SX7Frcx *f, unsigned command, unsigned argument, bool create)
@@ -369,6 +269,12 @@ static void frcx_save(const SX7Frcx *f)
     flash->saved = 1;
 }
 
+/* At 24 Hz, or without motion smoothing, the converter chooses by itself. */
+static void frcx_choose_latency(SX7Frcx *f)
+{
+    f->low_latency = !f->motion || (f->lamps != 24 && f->low_wanted);
+}
+
 static void frcx_ignore(SX7Frcx *f)
 {
     /* The host times out on a frame the converter did not accept. */
@@ -384,8 +290,14 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
 {
     const uint8_t *m = f->frame;
     f->status_left = f->timing_left = 0;
-    if (now < f->ready_at) {
-        return; /* the program is not running yet. The status stays 0 */
+    if (now < f->ready_at || f->waiting) {
+        /* The program is not running yet. Its input keeps the first bytes.
+         * What happens to a command without room is an assumption. */
+        if (f->waiting + f->length <= sizeof(f->input)) {
+            memcpy(f->input + f->waiting, m, f->length);
+            f->waiting += f->length;
+        }
+        return;
     }
     if (f->oversized || f->length < 6 || m[0] != FRCX_HEAD) {
         frcx_ignore(f);
@@ -524,6 +436,13 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->blank_requests++;
     } else if (command == FRCX_LAMPS && size == 1) {
         f->lamps = parameters[0];
+        frcx_choose_latency(f);
+    } else if (command == FRCX_MOTION && size == 3) {
+        f->motion = parameters[1];
+        frcx_choose_latency(f);
+    } else if (command == FRCX_LOW_LATENCY && size == 1) {
+        f->low_wanted = parameters[0];
+        frcx_choose_latency(f);
     } else if (command == FRCX_DISPLAY_STATUS && !size) {
         data[0] = !f->screen_off;
     } else if (command == FRCX_HDMI5_VOLTAGE) {
@@ -553,8 +472,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
             frcx_main_timing(data, f->route == 5 && f->bus ? sx7a_panel_signal(f->bus) : (SX7PanelSignal){0});
         }
     } else if (command == FRCX_LATENCY) {
-        /* The main chip feeds the panel at 60 Hz. HDMI 5 brings its rate. */
-        data[0] = frcx_latency(f->route == 6 && f->hdmi.stable ? frcx_rate(f->hdmi.stable) : 60);
+        unsigned rate = f->route == 6 ? f->hdmi.stable ? frcx_rate(f->hdmi.stable) : 0
+                      : f->bus ? sx7a_panel_signal(f->bus).rate : 0;
+        data[0] = frcx_latency(rate ? rate : 60, f->low_latency);
     } else if (command == FRCX_SET_EDID) {
         /* A table with a wrong checksum, or the present one, changes nothing. */
         if (sx7a_edid_sums(parameters + 4) && memcmp(f->edid, parameters, sizeof(f->edid))) {
@@ -733,6 +653,25 @@ static uint8_t frcx_pop(SX7Frcx *f)
     }
     --f->remaining;
     return f->rx[f->first++];
+}
+
+/* Carry out what arrived during the start. True if there was something. */
+static bool frcx_catch_up(SX7Frcx *f, int64_t now)
+{
+    if (!f->waiting || now < f->ready_at || f->active) {
+        return false;
+    }
+    unsigned end = f->waiting;
+    f->waiting = 0;
+    for (unsigned at = 0; at < end; at += f->length) {
+        const uint8_t *m = f->input + at;
+        unsigned size = at + 6 <= end ? m[4] + (m[5] << 8) + 6u : end - at;
+        f->length = size < end - at ? size : end - at;
+        memcpy(f->frame, m, f->length);
+        frcx_execute(f, now);
+    }
+    f->length = 0;
+    return true;
 }
 
 static bool frcx_reading(const SX7Frcx *f)

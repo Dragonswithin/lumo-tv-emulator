@@ -87,12 +87,15 @@ static void frcx_main_timing(uint8_t *data, SX7PanelSignal signal)
     data[8] = signal.rate;
 }
 
-/* The converter's own delay in ms: its frame delay divided by the rate, and
- * 10 more at 50 Hz. The frame delay of 0.9 pictures belongs to a picture mode
- * without motion smoothing. Only 7 ms at 120 Hz was read on a TV. */
-static unsigned frcx_latency(unsigned rate)
+/* The converter's own delay in ms: its frame delay in thousandths of a
+ * picture divided by the rate, and 10 more at 50 Hz. A TV said 85 ms at 60 Hz,
+ * 10 ms there with low latency, and 7 ms at 120 Hz. The frame delays are those
+ * that fit. Other rates are assumed to behave like 60 Hz, and 100 Hz and any
+ * low latency there like 120 Hz. */
+static unsigned frcx_latency(unsigned rate, bool low)
 {
-    return rate ? 900 / rate + (rate == 50 ? 10 : 0) : 0;
+    unsigned delay = rate >= 100 ? 900 : low ? 625 : 5125;
+    return rate ? delay / rate + (rate == 50 ? 10 : 0) : 0;
 }
 
 /* Color format that command 0x0503 stands for, as SX7A_COLOR() counts them
