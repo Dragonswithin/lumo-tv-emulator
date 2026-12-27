@@ -147,6 +147,8 @@ class Lines(unittest.TestCase):
         self.assertFalse(channel.outgoing)
         reader.close()
         channel.send({"to": "nobody"})
+        self.assertFalse(channel.outgoing)
+        self.assertEqual(channel.receive(), [])
         self.assertFalse(channel.open)
 
 
@@ -232,6 +234,17 @@ class Client(Runtime):
         for _ in range(2):  # The second time after the loss is known.
             link.receive()
             self.refused(link, NOT_READY, "Could not start the emulator.")
+
+    def test_a_start_that_failed_before_the_first_call(self):
+        self.listen()
+        near, far = socket.socketpair()
+        link = access.Link("Test", channel=access.Channel(near, access.ANSWER_BYTES))
+        session = access.Channel(far, access.REQUEST_BYTES)
+        session.send({"closing": "Could not start the emulator."})
+        session.close()
+        link.call(1, "emulator_status", {})  # nobody is there to take it
+        [(number, message)] = link.receive()
+        self.assertEqual((number, message["error"]["message"]), (1, "Could not start the emulator."))
 
 
 class Files(unittest.TestCase):

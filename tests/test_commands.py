@@ -81,7 +81,7 @@ class Input(unittest.TestCase):
         self.refused("emulator_status", {"card": "x.img"}, INVALID,
                      "Unknown arguments: card. emulator_status accepts nothing.")
         self.refused("emulator_power", {"action": "standby", "network": "both"}, INVALID,
-                     "accepts action, clock_divisor.")
+                     "accepts action, cores, clock_divisor.")
 
     def test_wrong_shapes(self):
         self.refused("emulator_status", [], INVALID, "The arguments must be an object.")

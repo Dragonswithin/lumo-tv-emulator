@@ -27,7 +27,10 @@
  * The guest names the number of V-by-One lanes (0x050d). A TV's converter
  * saw no signal at 1080p60 over 8 lanes instead of 2. frcx_unlocked()
  * assumes the same for every other wrong number. Until the first command
- * the converter is taken to find the number out by itself.
+ * the converter is taken to find the number out by itself. After a change
+ * of the number a TV's converter saw nothing for two seconds, though the main
+ * chip sent the picture, and saw it once FRCX_MEASURE_LANES had come. The first
+ * number after a start is taken to need no measurement, which is not known.
  * lumo-frcx-commands.h lists the commands and their reply sizes. Other
  * replies are zero-filled at the requested size or empty when the host
  * expects none.
@@ -92,9 +95,11 @@
  * none, and in bits 15:8 the one that this source has: the one at HDMI 5, or
  * the main chip on its lines. Both count as frcx_encoding() does. */
 #define FRCX_NAMED (FRCX_PICTURE + 4u * PICTURE_REPORT)
-/* The lanes that the guest named, 0 for none. Bits 15:8: the lanes that the
+/* The lanes that the guest named, 0 for none, with FRCX_UNMEASURED while the
+ * converter has not measured a changed number. Bits 15:8: the lanes that the
  * main chip's picture needs. Bits 31:16: writes to the converter's flash. */
 #define FRCX_LINE (FRCX_NAMED + 4u)
+#define FRCX_UNMEASURED 0x80u
 /* The factor for the colors of the graphics layer that the converter adds,
  * with FRCX_FACTOR_SET, or 0 before a command names one. FRCX_FACTOR_FULL
  * shows the layer as it is. */
@@ -142,6 +147,7 @@ typedef struct {
     int64_t lock_at;            /* the receiver of HDMI 5 can find a signal, 0 while it is off */
     uint16_t flash_writes;
     uint8_t lanes;              /* as FRCX_LANES named them, 0 for none */
+    bool unmeasured;            /* their number changed since FRCX_MEASURE_LANES */
     uint8_t input[FRCX_FIFO], waiting; /* commands that arrived before it */
     bool low_latency;           /* as FRCX_LOW_LATENCY asked */
     uint16_t releases;
@@ -226,11 +232,12 @@ static unsigned frcx_lanes_needed(const SX7Frcx *f)
     return !signal.width ? 0 : signal.width > 1920 ? 8 : signal.rate >= 100 ? 4 : 2;
 }
 
-/* The converter shows the main chip but finds no signal on the named lanes. */
+/* The converter shows the main chip but finds no signal on the named lanes,
+ * or has not measured them yet. */
 static bool frcx_unlocked(const SX7Frcx *f)
 {
     unsigned needed = frcx_lanes_needed(f);
-    return f->route == 5 && f->lanes && needed && f->lanes != needed;
+    return f->route == 5 && f->lanes && needed && (f->unmeasured || f->lanes != needed);
 }
 
 /* The format of the source at HDMI 5, 0 while it is not shown. */
@@ -486,7 +493,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->blank_argb = 0xff000000u;
         f->blank_requests++;
     } else if (command == FRCX_LANES && size >= 1) {
+        f->unmeasured |= f->lanes && f->lanes != parameters[0];
         f->lanes = parameters[0];
+    } else if (command == FRCX_MEASURE_LANES && size >= 2) {
+        if (parameters[0] == 5 && (parameters[1] & 0x7f) == f->lanes) {
+            f->unmeasured = false;
+        }
     } else if (command == FRCX_LAMPS && size == 1) {
         f->lamps = parameters[0];
     } else if (command == FRCX_LOW_LATENCY && size == 1) {
@@ -603,7 +615,8 @@ static uint32_t frcx_blank_state(const SX7Frcx *f)
 
 static uint32_t frcx_line(const SX7Frcx *f)
 {
-    return f->lanes | frcx_lanes_needed(f) << 8 | (uint32_t)f->flash_writes << 16;
+    return (f->lanes & 0x7f) | (f->unmeasured ? FRCX_UNMEASURED : 0) | frcx_lanes_needed(f) << 8 |
+           (uint32_t)f->flash_writes << 16;
 }
 
 /* Refresh the host-only counters. sx7_put comes from the including board. */

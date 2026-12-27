@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Decode one Mali-400 geometry job into the draws of an SX7Raster.
  *
- * sx7_batch pairs a geometry job with the pixel jobs that consume it.
+ * sx7_batch pairs a geometry job with the pixel jobs that consume it, and a
+ * job that goes on with a frame with the draws that the frame already has.
  * sx7_batch_room and sx7_batch_forget manage the few passes that can wait.
  * sx7_primitives walks the primitive list (PLBU), has lumo-vertex-job.h run
  * the vertex job of each draw and assembles triangles, lines, points and
@@ -31,16 +32,25 @@ typedef struct {
     uint64_t order;                   /* of the geometry jobs, set by the caller */
 } SX7Batch;
 
+/* A place is taken until the pixel jobs are done and, if the geometry job
+ * saved its registers, until a later one has gone on with the frame. */
+static inline bool sx7_batch_taken(const SX7Batch *batch)
+{
+    return batch->pass.remaining || batch->raster.held;
+}
+
 /* The pass that a job begins or continues. NULL for a geometry job without
- * a free place and for a pixel job without a pass. The driver writes a list
- * over an old one only when that frame is complete or was given up, so the
- * newer pass always replaces the older one. */
+ * a free place, for one that goes on with a frame that is not there, and for
+ * a pixel job without a pass. The driver writes a list over an old one only
+ * when that frame is complete or was given up, so the newer pass always
+ * replaces the older one. */
 static SX7Batch *sx7_batch(SX7Memory *mem, SX7Batch *queue, uint32_t root,
                           const uint32_t *job, bool pixel)
 {
     uint64_t addr = pixel ? job[0] : job[2];
     uint32_t marker, list;
     SX7Batch *available = NULL;
+    bool resumes = !pixel && sx7_list_resumes(mem, root, job);
     if (pixel) {
         if ((addr & 7) || !virtual_word(mem, root, addr + 4, &marker) ||
             (marker >> 16) != 0xb800 || !virtual_word(mem, root, addr + 8, &list)) {
@@ -55,17 +65,17 @@ static SX7Batch *sx7_batch(SX7Memory *mem, SX7Batch *queue, uint32_t root,
     }
     for (unsigned i = 0; i < SX7_PENDING; ++i) {
         SX7Pass *pass = &queue[i].pass;
-        if (!pass->remaining) {
-            if (!pixel && !available) {
+        if (!sx7_batch_taken(&queue[i])) {
+            if (!pixel && !resumes && !available) {
                 available = &queue[i];
             }
             continue;
         }
-        if (pass->directory != root) {
+        if (pass->directory != root || (pixel && !pass->remaining)) {
             continue;
         }
         if (!pixel) {
-            if (list == pass->lists[0]) {
+            if (list == pass->lists[0] && (!resumes || queue[i].raster.held)) {
                 return &queue[i];
             }
             continue;
@@ -84,7 +94,7 @@ static SX7Batch *sx7_batch(SX7Memory *mem, SX7Batch *queue, uint32_t root,
 static inline bool sx7_batch_room(const SX7Batch *queue)
 {
     for (unsigned i = 0; i < SX7_PENDING; ++i) {
-        if (!queue[i].pass.remaining) {
+        if (!sx7_batch_taken(&queue[i])) {
             return true;
         }
     }
@@ -102,6 +112,7 @@ static inline void sx7_batch_forget(SX7Batch *queue)
         }
     }
     oldest->pass.remaining = 0;
+    oldest->raster.held = false;
 }
 
 static bool sx7_flat(const SX7Vertex *vertices, unsigned count)
@@ -365,6 +376,34 @@ static bool sx7_reload(SX7Memory *mem, uint32_t root, uint32_t position, uint32_
     return true;
 }
 
+/* The registers as the fixed start of the list leaves them, which tile_grid
+ * has checked. The heap's bounds come from the job or, in a job that goes on
+ * with a frame, from where the first job saved them. The hardware moves the
+ * lower bound when it fills tile lists. The model writes none, so it stays. */
+static bool sx7_list_registers(SX7Memory *mem, uint32_t root, const uint32_t *gp, bool resumes,
+                               uint32_t registers[static SX7_LIST_REGISTERS])
+{
+    uint32_t start[22];
+    unsigned count = resumes ? 11 : 9;
+    if (!gpu_words(mem, root, gp[2], start, 2 * count) ||
+        (resumes && start[13] != SX7_LIST_LOAD + 4)) {
+        return false;
+    }
+    memset(registers, 0, SX7_LIST_REGISTERS * sizeof(*registers));
+    registers[3] = gp[4];
+    registers[4] = gp[5];
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t value = start[2 * i], op = start[2 * i + 1];
+        if (op - SX7_LIST_REGISTER < SX7_LIST_REGISTERS) {
+            registers[op - SX7_LIST_REGISTER] = value;
+        } else if (op - SX7_LIST_LOAD < SX7_LIST_REGISTERS &&
+                   !virtual_word(mem, root, value, &registers[op - SX7_LIST_LOAD])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* A scissor survives until the next scissor word, including across draws.
  * The stock driver can write the state of a draw and then leave the draw
  * out, for example a reload that a later clear makes pointless. The last
@@ -375,17 +414,26 @@ static bool sx7_reload(SX7Memory *mem, uint32_t root, uint32_t position, uint32_
  * and draws the rest as several index ranges over one vertex job. How it
  * writes them is not known from a public source. The model accepts both forms
  * that the commands allow, with the render state repeated or left as it was,
- * and tells them from a new mesh by the place of the positions. */
+ * and tells them from a new mesh by the place of the positions.
+ *
+ * A job that saves its list registers leaves `held` set. The job that goes on
+ * with that frame adds its draws to those in the batch. */
 static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
                            uint32_t root, const uint32_t *gp)
 {
-    batch->count = 0;
-    sx7_general_reset(&batch->general);
+    bool resumes = sx7_list_resumes(mem, root, gp), saves = false;
+    batch->earlier = batch->count = resumes ? batch->count : 0;
+    batch->held = false;
+    if (resumes) {
+        batch->general.mapped = 0;      /* the pages may have changed since */
+    } else {
+        sx7_general_reset(&batch->general);
+    }
     batch->stage = SX7_STAGE_COMMAND;
     if (!tile_grid(mem, pass, root, gp, true)) {
         return false;
     }
-    uint32_t vs = gp[0], pc = gp[2] + 72, state = 0, position = 0, indices = 0;
+    uint32_t vs = gp[0], pc = gp[2] + (resumes ? 88 : 72), state = 0, position = 0, indices = 0;
     float width = 1;
     SX7Scissor clip = {0, 0, pass->width, pass->height};
     SX7VertexBudget budget = {SX7_VERTEX_LIMIT, SX7_VERTEX_STEPS};
@@ -394,6 +442,10 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
     uint32_t kept = 0;                  /* positions of the vertices in batch->transformed */
     unsigned supplied = 0;
     batch->transformed[SX7_VERTEX_LIMIT] = (SX7Vertex){ .position = {{NAN, NAN, NAN, NAN}} };
+    uint32_t registers[SX7_LIST_REGISTERS];
+    if (!sx7_list_registers(mem, root, gp, resumes, registers)) {
+        return false;
+    }
     bool setup = false, dest = false, arrays = false, end_arrays = false, forced = false, reload = false;
     for (unsigned left = SX7_COMMAND_LIMIT; left; --left) {
         uint32_t pair[2];
@@ -401,9 +453,19 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
             return false;
         }
         uint32_t value = pair[0], op = pair[1];
+        if (op - SX7_LIST_LOAD < SX7_LIST_REGISTERS) {
+            if (!virtual_word(mem, root, value, &value)) {
+                return false;
+            }
+            op += SX7_LIST_REGISTER - SX7_LIST_LOAD;    /* from here on as if it was set */
+        }
+        if (op - SX7_LIST_REGISTER < SX7_LIST_REGISTERS) {
+            registers[op - SX7_LIST_REGISTER] = value;
+        }
         if (op == 0x50000000 && pc == gp[3]) {
             /* State left after the last draw belongs to an abandoned draw. */
-            return !arrays && !end_arrays && vs == gp[1] && batch->count;
+            batch->held = saves && !arrays && !end_arrays && vs == gp[1];
+            return !arrays && !end_arrays && vs == gp[1] && (batch->count || saves);
         }
         if (end_arrays) {
             if (op != 0x60000000 || value != 0x10001) {
@@ -465,6 +527,15 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
             clip.bottom = 1 + ((value >> 15) & 32767);
         } else if (op == 0x1000010a && !value) {
             continue;
+        } else if (op - SX7_LIST_SAVE < SX7_LIST_REGISTERS && !arrays) {
+            uint32_t page;
+            saves = true;
+            if ((value & 3) || !virtual_page(mem, root, value, 5, &page) ||
+                !mem->store(mem->opaque, page + (value & 4095), registers[op - SX7_LIST_SAVE], 4)) {
+                return false;
+            }
+        } else if (op == 0xd0000000 && !value && !arrays) {
+            continue;                   /* the last command before END in a job that saved */
         } else if (op == 0x10000100 && !arrays && position && position == value) {
             dest = true;
         } else if (op == 0x60000000 && value == 0x10001 && !arrays) {

@@ -86,6 +86,7 @@ def status(desk):
     answer = {"session": desk.token, "tv": board.model.title, "runs": kind(board), "state": state(window),
               "shown": shown(window), "picture": window.panel.pictures, "input": remote["input"] or None,
               "remote": remote["status"], "clock_divisor": board.clock_divisor,
+              "cores": board.cores,
               "changes_allowed": desk.level == "control", "save_folder": desk.folder is not None}
     if board.error:
         answer["error"] = board.error

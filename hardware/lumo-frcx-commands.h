@@ -37,6 +37,7 @@
 #define FRCX_DATA_FORMAT 0x0503u
 #define FRCX_INPUT 0x0506u
 #define FRCX_LANES 0x050du
+#define FRCX_MEASURE_LANES 0x053au /* the source, the lanes with bit 7 for once more, 0 */
 #define FRCX_MP_SOURCE 0x050eu
 #define FRCX_OSD_SOURCE 0x050fu
 #define FRCX_HDMI_STATUS 0x0512u

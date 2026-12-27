@@ -10,13 +10,13 @@ polls a guest driver or keeps guest memory.
 from typing import NamedTuple
 
 from . import backlight, optical, pcm, picture_color, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
-from . import sx7a_latches, sx7a_ledger, sx7a_pman
+from . import core_speed, sx7a_latches, sx7a_ledger, sx7a_pman
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
 
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
-          "startup": "Startup timing", "display": "Display timing", "arm": "ARM interrupts",
+          "startup": "Startup timing", "display": "Display timing", "arm": "ARM cores",
           "media": "Media processors",
           "memory": "Memory and registers",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "cec": "HDMI-CEC",
@@ -152,7 +152,8 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, po
             lines.append("Power was cut with the panel on")
         lines.append(f'Lamps set for {f"{power.lamps} Hz" if power.lamps else "—"}')
     if line is not None:
-        needed = f", {line.needed} needed" if line.wrong else ""
+        needed = "" if not line.wrong else (
+            f", {line.needed} needed" if line.lanes != line.needed else ", not measured since the change")
         lines.append(f'Lanes         {line.lanes or "Not named"}{needed}')
         lines.append(f"Flash writes  {line.flash_writes:,}")
     if factor != 1:
@@ -764,7 +765,7 @@ def describe(topic, data, usb, *, stopped_divisor=None):
                 lines.extend(["", *summary])
         return lines
     if topic == "arm":
-        return _arm(data["arm_interrupts"], data["timing"].ms / 1000)
+        return core_speed.describe(data.get("cores")) + _arm(data["arm_interrupts"], data["timing"].ms / 1000)
     if topic == "media":
         return _media(data["media"], data.get("decoder"))
     if topic == "panel":

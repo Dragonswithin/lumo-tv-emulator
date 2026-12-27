@@ -184,6 +184,7 @@ static void mail_tick(void *opaque)
     controller_irq(&s->controller, s->irq);
 #ifdef LUMO_SX7A_488
     sx7_guard_update(s);
+    core_speed_tick();
     if (s->controller.link) {
         const SX7ClockPace *ref = &s->controller.link->sync;
         sx7a_forward_clock((SX7ClockPace *)(s->video + SX7A_REFERENCE), ref);
@@ -805,6 +806,7 @@ static void sx7_guard_init(MachineState *ms, SX7 *s)
     ledger_attach(video, pman_clock_ms);
     nothing_init(&s->nothing, OBJECT(ms), &s->guard[GUARD_ARM]);
     uncached_init(video);
+    core_speed_init(video);
     for (unsigned i = 0; i < GUARD_MASTERS; i++) {
         pman_master_init(&s->guard[i], OBJECT(ms), group[i], windows, ARRAY_SIZE(windows), s->ram,
                          i <= GUARD_ARM_SECURE ? sx7_guard_pc : NULL, false);

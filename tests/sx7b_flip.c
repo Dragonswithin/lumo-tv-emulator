@@ -296,8 +296,7 @@ int main(void)
     assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 11);
     assert(sx7_get(report, SX7A_LATCHED_PRIMARY, 4) == 0x2a62a480);
     assert(sx7_get(regs, SX7_PRIMARY + 0x20, 4) == SX7B_FORMAT);
-    const uint32_t invalid_primary[] = {0x29e4145, 0x3300000 - SX7_PAGE_UNITS + 4,
-                                second_page + SX7_PAGE_UNITS - 4};
+    const uint32_t invalid_primary[] = {0x29e4145, 0x3300000 - SX7_PAGE_UNITS + 4, first_page - 4};
     for (unsigned i = 0; i < sizeof(invalid_primary) / sizeof(invalid_primary[0]); ++i) {
         prepare(0, invalid_primary[i]);
         assert(!sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 8);
@@ -305,6 +304,18 @@ int main(void)
     }
     prepare(0, first_page);
     assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 13);
+    assert(!sx7_get(report, SX7A_LATCHED_PRIMARY, 4));
+    /* Lumo moves a picture by the row that it starts with. Each of these
+     * is a page of its own, also inside the two fixed ones. */
+    const uint32_t start_rows[] = {1, 540, 1079, 1081, 2159, 2160};
+    for (unsigned i = 0; i < sizeof(start_rows) / sizeof(start_rows[0]); ++i) {
+        uint32_t page = first_page + start_rows[i] * (7680 / 16);
+        prepare(0, page);
+        assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 19 + 4 * i);
+        assert(sx7_get(report, SX7A_LATCHED_PRIMARY, 4) == page << 4);
+    }
+    prepare(0, second_page);
+    assert(sx7b_refresh(&device, true) && sx7_get(report, 0, 4) == 42);
     assert(!sx7_get(report, SX7A_LATCHED_PRIMARY, 4));
 #else
     uint32_t second = SX7B_OVERLAY + 0x800;

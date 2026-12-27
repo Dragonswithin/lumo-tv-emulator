@@ -25,7 +25,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
 
-from sim import board_counters, board_monitor, commands, launcher, light, machine, optical, profile
+from sim import board_counters, board_monitor, commands, core_speed, launcher, light, machine, optical, profile
 from sim import sx7_controller as controller
 from sim import sx7a_cables as cables, sx7a_keypad as contacts, sx7a_remote as infrared
 from sim.commands import BUSY, FAILED, FORBIDDEN, INVALID, NOT_READY
@@ -197,6 +197,22 @@ class Power(Playing):
                 self.assertEqual(seen[0][0], divisor or 1)
         self.assertEqual(self.ask("emulator_status")["clock_divisor"], 4)
         self.assertIn("AI · Cold boot", self.window.inputs.history.toPlainText())
+
+    def test_cores_keep_their_speed(self):
+        self.ready()
+        self.assertEqual(self.ask("emulator_status")["cores"], "full")
+        self.assertEqual(self.ask("emulator_power", action="cores", cores="tv")["cores"], "tv")
+        self.assertTrue(self.window.paced.isChecked())
+        self.assertIn("TV's ARM speed", self.window.mode.text())
+        self.assertIsNotNone(core_speed.read(self.board.video))
+        self.standby()
+        self.ask("emulator_power", action="wake")
+        self.assertIsNotNone(core_speed.read(self.board.video))
+        self.window.paced.trigger()
+        self.assertIsNone(core_speed.read(self.board.video))
+        self.assertEqual(self.ask("emulator_status")["cores"], "full")
+        for wrong in ({"action": "cores"}, {"action": "standby", "cores": "tv"}):
+            self.refused(INVALID, "The action cores needs the value cores", "emulator_power", **wrong)
 
     def test_a_failed_cold_boot_leaves_standby(self):
         self.standby()

@@ -14,7 +14,7 @@ import shutil
 import tempfile
 import time
 
-from . import (backlight, board_counters, board_monitor, decoder, firmware, light, media, network, optical,
+from . import (backlight, board_counters, board_monitor, core_speed, decoder, firmware, light, media, network, optical,
                picture_color, process, profile, qmp)
 from . import sound_path, sx7_controller as controller, usb
 from . import sx7a_latches, sx7a_ledger, sx7a_mixer, sx7a_pman, sx7a_timing as timing, sx7a_window
@@ -122,8 +122,10 @@ class Machine(Board):
 
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
                  clock_divisor=1, copy_progress=None, model=profile.DEFAULT,
-                 update=None, update_progress=None, network_mode="offline"):
+                 update=None, update_progress=None, network_mode="offline", cores="full"):
         check_divisor(clock_divisor)
+        core_speed.check(cores)
+        self.cores = cores
         network.check_mode(network_mode)
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
@@ -147,6 +149,7 @@ class Machine(Board):
         self.last_boot = None
         self.power = controller.power_events(self.link)
         self.cpu = stack.enter_context(contextlib.ExitStack())
+        core_speed.set_limit(self.video, cores)
         self.start_arm()
 
     def _require_standby(self):
@@ -227,6 +230,11 @@ class Machine(Board):
                         [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi, self.ram, link, *fds])
         self.uplinks.start()
         self.standby = False
+
+    def limit_cores(self, choice):
+        """Run the ARM cores as fast as the host can, "full", or at about the TV's speed, "tv"."""
+        core_speed.set_limit(self.video, choice)
+        self.cores = choice
 
     def start_media(self):
         if "avd-engine" in self.programs:
@@ -353,6 +361,7 @@ class Machine(Board):
         self.cables.publish(self.video)
         self.monitor.restore_motion()
         light.set_light(self.video, sensor["level"] if sensor else None)
+        core_speed.set_limit(self.video, self.cores)
 
     def cycle(self):
         events = controller.power_events(self.link)
@@ -387,6 +396,7 @@ class Machine(Board):
         data["timing"] = timing.read(self.video, self.bus)
         data["guard"] = sx7a_pman.read(self.video)
         data["uncached"] = sx7a_pman.uncached(self.video)
+        data["cores"] = core_speed.read(self.video)
         data["ledger"] = sx7a_ledger.read(self.video)
         data["warnings"] = dict(self.warnings.counts)
         data["latches"] = tuple(sx7a_latches.read(self.video, secondary=layer, limit=33)

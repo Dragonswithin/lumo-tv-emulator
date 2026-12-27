@@ -35,6 +35,8 @@ typedef struct {
 typedef struct {
     SX7Draw draws[SX7_DRAW_LIMIT];
     unsigned count;
+    unsigned earlier;                 /* draws of the frame's earlier geometry jobs */
+    bool held;                        /* a later geometry job may add to the draws */
     SX7Stage stage;
     SX7DrawCounts counts;
     SX7Vertex transformed[SX7_VERTEX_LIMIT + 1]; /* the last has no place */

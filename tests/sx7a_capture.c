@@ -58,6 +58,16 @@ static unsigned counter(unsigned reg)
     return (sx7_get(cells, reg, 1) << 8) | sx7_get(cells, reg + 1, 1);
 }
 
+/* Where the display firmware expects the first pixel and the first row
+ * behind the end of the sync pulses: the back porches. */
+static bool porches(unsigned column, unsigned row)
+{
+    unsigned blank = (sx7_get(cells, SX7A_RX_SIZE + 11, 1) & 15) << 8 | sx7_get(cells, SX7A_RX_SIZE + 12, 1);
+    unsigned front = counter(SX7A_RX_SIZE + 14) & 0xfff, sync = counter(SX7A_RX_SIZE + 8) & 0xfff;
+    unsigned start = (sx7_get(cells, SX7A_RX_SIZE + 14, 1) & 16) << 3 | (sx7_get(cells, SX7A_RX_SIZE + 16, 1) & 127);
+    return blank - sync - front == column && start - sx7_get(cells, SX7A_RX_SIZE + 10, 1) == row;
+}
+
 static void check_timings(void)
 {
     const unsigned counts[] = {171, 153, 153, 153, 135, 0};
@@ -320,6 +330,7 @@ static void check_capture(void)
         assert(sx7_get(cells, SX7A_RX_COUNT, 4) == 44132);
         assert(counter(SX7A_RX_SIZE) == 2200 && counter(SX7A_RX_SIZE + 2) == 1125);
         assert(counter(SX7A_RX_SIZE + 4) == 1920 && counter(SX7A_RX_SIZE + 6) == 1080);
+        assert(porches(148, 36));
         sx7a_measurement_read(&m, SX7A_RX_COUNT, 4);
         sx7a_measurement_read(&m, SX7A_RX_SIZE, 4);
         for (unsigned j = 4; j < 8; ++j) {
@@ -368,6 +379,7 @@ static void check_capture(void)
         receiver_tick(&m, t + 80000000);
         assert(counter(SX7A_RX_SIZE) == 2200 && counter(SX7A_RX_SIZE + 2) == 2250);
         assert(counter(SX7A_RX_SIZE + 4) == 1920 && counter(SX7A_RX_SIZE + 6) == 2160);
+        assert(porches(148, 72));           /* pairs of pixels, twice 148 */
         assert(sx7a_packet_read(&m, SX7A_RX_DATA + 4, 0) == 0x70);
         assert(sx7a_packet_read(&m, SX7A_RX_DATA + 7, 0) == 97);
         assert(sx7_get(cells, SX7A_RX_INFO, 1) == 2);

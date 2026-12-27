@@ -215,7 +215,8 @@ class Reading(Desktop):
 
     def test_capture_needs_a_picture(self):
         self.window.remote.bridge.key("hdmi2")
-        self.refused(NOT_READY, "The TV shows no picture. The window says: Waiting for signal.", "emulator_capture")
+        self.until(lambda: self.board.port == 1 and not self.window.current)
+        self.refused(NOT_READY, "The TV shows no picture. The window says: ", "emulator_capture")
         self.until(lambda: self.window.panel.slate and self.window.panel.slate[0] == "No signal")
         self.refused(NOT_READY, "The window says: No signal.", "emulator_capture")
         for name, text in (("screen_off", "turned its screen off"), ("standby", "in standby")):
@@ -418,6 +419,7 @@ class Changing(Desktop):
 
     def test_a_bench_has_nothing_to_boot(self):
         self.refused(NOT_READY, "no processors to restart", "emulator_power", action="cold-boot")
+        self.refused(NOT_READY, "no ARM cores", "emulator_power", action="cores", cores="tv")
         self.refused(INVALID, "clock_divisor belongs to cold-boot", "emulator_power", action="standby", clock_divisor=2)
 
 

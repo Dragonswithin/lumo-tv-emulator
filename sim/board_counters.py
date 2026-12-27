@@ -60,18 +60,28 @@ def panel_power(video):
 
 class ConverterLine(NamedTuple):
     lanes: int         # V-by-One lanes that the guest named, 0 for none
+    unmeasured: bool   # their number changed, and the converter has not been told to measure them
     needed: int        # lanes for the main chip's picture, 0 without one
     flash_writes: int  # since the engines started. Each one wears a TV's converter
 
     @property
     def wrong(self):
         """The converter finds no signal if it shows the main chip."""
-        return bool(self.lanes and self.needed and self.lanes != self.needed)
+        return bool(self.lanes and self.needed and (self.unmeasured or self.lanes != self.needed))
+
+    @property
+    def fault(self):
+        """What the TV software did wrong, if anything."""
+        if not self.wrong:
+            return ""
+        if self.lanes != self.needed:
+            return f"The TV software uses {self.lanes} lanes to the converter instead of {self.needed}"
+        return f"The TV software has not let the converter measure its {self.lanes} lanes yet"
 
 
 def converter_line(video):
     word, = struct.unpack("<I", os.pread(video, 4, LINE_OFFSET))
-    return ConverterLine(word & 255, word >> 8 & 255, word >> 16)
+    return ConverterLine(word & 127, bool(word & 128), word >> 8 & 255, word >> 16)
 
 
 def layer_factor(video):

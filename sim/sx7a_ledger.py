@@ -35,7 +35,9 @@ REASONS = {1: ("stream format without a decoder", "configuration"), 2: ("picture
            7: ("VP9 frames that failed", "output word"),
            8: ("2D commands while the engine is held in reset", "command"),
            9: ("10-bit pictures that the TV's panel shows scrambled at this rate", "bytes per row"),
-           10: ("stops of a media processor, which goes on here", "run bits")}
+           10: ("stops of a media processor, which goes on here", "run bits"),
+           11: ("VP9 frames after one with saved context 3, which the TV may not finish", "tiles at"),
+           12: ("VP9 frames with a reference that the TV's driver never set", "tiles at")}
 
 
 class Event(NamedTuple):

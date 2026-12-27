@@ -18,7 +18,7 @@ import hashlib
 import json
 from typing import NamedTuple
 
-from . import board_monitor, light, machine, sx7a_cables as cables, sx7a_keypad as contacts
+from . import board_monitor, core_speed, light, machine, sx7a_cables as cables, sx7a_keypad as contacts
 from . import sx7a_cec, sx7a_remote as infrared, sx7a_signals as signals, usb
 
 # Codes that a caller can rely on. The message says what to do.
@@ -232,12 +232,16 @@ COMMANDS = {command.name: command for command in (
     Command("emulator_power", "Emulator power and speed",
             "Put the virtual TV in standby, wake it, or cold boot it. standby and wake press the remote's Power key "
             "only when that is needed, then wait up to 20 seconds. If confirmed is false, use emulator_wait. "
-            "cold-boot needs standby. It restarts every processor and keeps the working card and the cables.",
-            {"action": _choice(("standby", "wake", "cold-boot")),
+            "cold-boot needs standby. It restarts every processor and keeps the working card and the cables. "
+            "cores changes the speed of the ARM cores while the TV runs.",
+            {"action": _choice(("standby", "wake", "cold-boot", "cores")),
+             "cores": _choice(core_speed.CHOICES,
+                              "For cores only. full runs programs as fast as this computer can. tv slows them to "
+                              "about the speed of a real TV, to judge how smooth something is there."),
              "clock_divisor": _choice(machine.CLOCK_DIVISORS,
                                       "For cold-boot only: host seconds per TV second from now on. 4 runs the TV at "
                                       "a quarter of real time. The default keeps the current speed.")},
-            optional=("clock_divisor",)),
+            optional=("clock_divisor", "cores")),
     Command("emulator_save", "Save a picture or the card",
             "Save the TV's picture as a PNG, or the working card as a new image, in the folder that the user granted "
             "at launch. Existing files are never replaced. A card needs standby. It can take minutes and up to 4 GB, "

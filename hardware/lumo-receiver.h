@@ -52,8 +52,8 @@ static void sx7a_measure(SX7Media *s, uint32_t word)
         unsigned cols = sx7a_columns(m) >> shift;
         unsigned rows = sx7a_rows(m);
         unsigned sync = m->hs >> shift;
-        unsigned back = m->hb >> shift;
-        unsigned start = sync + back;
+        unsigned front = m->hf >> shift;
+        unsigned blank = cols - width, vblank = m->vf + m->vs + m->vb;
         unsigned vstart = m->vs + m->vb;
         timing[0] = cols >> 8;
         timing[1] = cols;
@@ -66,12 +66,16 @@ static void sx7a_measure(SX7Media *s, uint32_t word)
         timing[8] = sync >> 8;
         timing[9] = sync;
         timing[10] = m->vs;
-        timing[11] = (start >> 8) | ((m->hf >> shift) >> 8) << 4;
-        timing[12] = start;
-        timing[13] = m->hf >> shift;
-        timing[14] = (back >> 8) | ((vstart & 128) >> 3) |
+        /* The display firmware subtracts the sync and the front porch from
+         * the blank to find a row's first pixel. It scales these widths like
+         * the active one, but not the number in bytes 11 and 13, which
+         * therefore counts rows. Read in the firmware, not measured. */
+        timing[11] = (blank >> 8) | (vblank >> 8) << 4;
+        timing[12] = blank;
+        timing[13] = vblank;
+        timing[14] = (front >> 8) | ((vstart & 128) >> 3) |
                      ((m->flags & 2) << 5) | ((m->flags & 4) << 5);
-        timing[15] = back;
+        timing[15] = front;
         timing[16] = (vstart & 127) | ((m->flags & 1) << 7);
     }
     for (unsigned i = 0; i < 4; ++i) {

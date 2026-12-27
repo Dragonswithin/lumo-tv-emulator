@@ -56,6 +56,7 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     f->status_left = f->timing_left = 0;
     f->drive_at = f->wake_until = f->lock_at = 0;
     f->lanes = 0;
+    f->unmeasured = false;
     memset(f->edid, 0, sizeof(f->edid));
     memset(&f->caps, 0, sizeof(f->caps));
     memset(f->checksum, 0, sizeof(f->checksum));

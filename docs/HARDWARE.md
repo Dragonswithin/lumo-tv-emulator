@@ -21,12 +21,32 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
 | Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
 
-## Speed of the main processor
+## Speed of the ARM cores
 
-A program that mostly computes runs about 2.5 times as fast here as on the
-TV: a checksum over the same file took 0.085 s in the emulator and 0.21 s on
-the TV, whose main processor runs at 800 MHz. The emulator does not slow it
-down, so an animation that is smooth here can stutter on the TV.
+The TV has four Cortex-A9 cores at 800 MHz. This computer runs most programs
+faster, so an animation that is smooth here can stutter on the TV.
+**Session → ARM cores at the TV's speed** slows them down
+([how to use it](BUILD.md#run-programs-at-the-tvs-speed)). It is off by default.
+
+With the limit each core counts its instructions and waits until the TV would
+have finished them ([lumo-core-speed.h](../hardware/lumo-core-speed.h)). Every
+instruction takes 1.6 ns, about 1.3 clock cycles. That comes from the TV's own
+tools, which ran on an M60-D1 on December 27, 2026, three times each and at
+most 3 % apart. The guest ran at half clock speed because the host was busy:
+
+| Work | TV | Without the limit | With the limit |
+| --- | --- | --- | --- |
+| 100,000 rounds of a shell loop | 1.55 s | 0.46 s | 1.70 s |
+| 200,000 pairs of tiny reads and writes | 0.54 s | 0.56 s | 0.61 s |
+| 20 copies of a cached 1 MB file | 0.35 s | 0.22 s | 0.35 s |
+| Starting 40 programs | 0.58 s | 0.46 s | 0.61 s |
+| Searching a cached 1 MB file ten times | 0.31 s | 0.17 s | 0.53 s |
+| Clearing 400 MB | 0.22 s | 0.11 s | 0.40 s |
+
+So this is an estimate for ordinary programs. Work that only moves memory
+takes up to twice as long as on the TV. Caches and branches are not modeled.
+Code that this computer runs slower than the TV stays slow, which **Hardware →
+Board → ARM cores** counts. The limit does not cover the media processors.
 
 Lumo TV was timed once on the TV against the emulator. These also differ:
 
@@ -98,7 +118,7 @@ No physical calibration or automatic brightness curve is assumed.
 | Storage | Completed eMMC operations, byte counts, read and write errors and reads from each attached USB drive. |
 | Startup timing | First primary and full overlay frames, valid EDIDs, receiver locks, timing reads and routes on the ARM and C52 clocks. Includes the controller's watchdog requests for this boot. |
 | Display timing | Mixer and panel boundaries, rates of the processor, the panel and both mixer parts, skipped edges, IRQ 116, source raises and clears, and CPU acknowledgments. |
-| ARM interrupts | How often the ARM cores accepted each interrupt line since the boot, with the board's time. |
+| ARM cores | The [speed limit](#speed-of-the-arm-cores), if it is on. How often the ARM cores accepted each interrupt line since the boot, with the board's time. |
 | Media processors | Interrupt raises, timer events and clears, mailbox reads and clears, and the three AV register ports. |
 | Graphics | Completed passes, clears, rectangle and triangle groups, general shader usage and rejection counts per stage. |
 | Panel output | Latched graphics slots, HDMI routing, video cover, the source's color format, [backlight](#panel-backlight), [picture settings](#picture-settings), converter traffic, C52 panel bus and dimming SPI counts. |
@@ -427,6 +447,10 @@ for 2160p. The secondary switch's low two bits identify off (0), 1080p
 completed stride in bytes alongside the address. The viewer reads
 both around the copy and strips the unused end of each padded row.
 It holds the previous image if the pending request has a different layout.
+
+On both planes a page can start at any row inside the graphics pool. The
+driver's page switch takes an address in steps of 16 bytes, so a program can
+move a finished picture by whole rows without drawing it again.
 
 In an offline guest the driver switched from 1080p to packed 720p,
 then padded 720p and back to 1080p. The test hid the overlay before
@@ -1233,9 +1257,11 @@ are known to differ:
 
 | Subject | In the emulator |
 | --- | --- |
-| Speed of the ARM cores | A fast computer runs them faster than the TV does, about 2.5 times in one comparison. Only [uncached memory](#memory-outside-the-caches), the GPU and the decoders take the TV's time |
+| Speed of the ARM cores | A fast computer runs them faster than the TV does. [An option](#speed-of-the-arm-cores) holds them to an estimate. Without it, only [uncached memory](#memory-outside-the-caches), the GPU and the decoders take the TV's time |
 | Caches | None. Forgotten cache maintenance goes unnoticed |
 | Reference frames | FFmpeg keeps its own copies. A frame store that is overwritten or given back too early does no harm here and damages later pictures on a TV |
+| Chromecast page without a movie | In the mode that keeps the line for a movie, the main chip sends the page as 1080p over 2 lanes. A TV stayed black over 2 lanes there, so it probably sends 2160p over 8 at once. Its own answer about that source was not read |
+| VP9 | Frames that the TV's driver sets up wrongly come out right. The topic `memory` counts them |
 | Faults of the GPU | No MMU faults and no full polygon heap |
 | Dolby Vision | No source, no metadata extractor and no mapping. The fuse that allows it is not set |
 | HDR on the panel | The display firmware computes its curve. The window shows the picture without it |
@@ -1274,7 +1300,9 @@ change nothing for the guest but the speed. A sixth,
 [sx7-memory](../hardware/sx7-memory.patch), is for accuracy: it serves the
 [memory guard](#memory-guard) and the price of
 [uncached memory](#memory-outside-the-caches), and lets an unaligned access to
-such memory fault as on the processor.
+such memory fault as on the processor. A seventh,
+[sx7-core-speed](../hardware/sx7-core-speed.patch), counts instructions for the
+optional [speed limit](#speed-of-the-arm-cores).
 
 | Patch | Host work that it saves |
 | --- | --- |
@@ -1735,6 +1763,27 @@ neither a deployable library nor an allocation contract for a TV.
 The [retained overlay test](../tests/sx7a_draw.c) exercises the copy,
 overwrite and blend in synthetic memory without any vendor software.
 
+### Frames in two geometry jobs
+
+A page can read what it has drawn before its frame is complete. CSS
+`backdrop-filter` does so to blur what lies behind an element. The stock
+driver then splits the frame:
+
+1. The first geometry job ends by saving six registers of its primitive
+   list, among them the bounds of the heap.
+2. The pixel processors draw this part, and the page reads it.
+3. A second geometry job names the same tile lists, loads the registers and
+   adds its draws.
+4. The pixel processors draw the whole frame again, with both parts.
+
+The hardware appends to tile lists in memory. The
+[model](../hardware/lumo-commands.h) has no such lists. It keeps the draws of
+a job that saved its registers until another job goes on with them or a new
+frame uses the same lists. The driver's commands were read from a stock guest
+with a blurred page. Before that, the model refused the first job and the
+page lost its graphics. The [split frame check](../tests/sx7a_resume.c) needs
+no driver.
+
 ### General pixel programs and primitives
 
 SmartCast Home draws masked, antialiased artwork with a program that
@@ -1787,6 +1836,13 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   draws reached the GPU and all 63 appeared on the panel. These are
   single runs with software decoding in the guest. They measure a
   different path from the [stream decoder](#h264-timing-and-memory-traffic).
+- **Color corrections.** A program can read the color that its pixel
+  already has (`GL_ARM_shader_framebuffer_fetch`) and nothing else. A
+  browser draws such a triangle over a whole page. The result then depends
+  only on that color, so [lumo-recolor.h](../hardware/lumo-recolor.h) runs the
+  interpreter once for each color and looks the others up. The
+  [check](../tests/sx7a_recolor.c) compares 2,000 generated programs with the
+  interpreter pixel by pixel.
 - **RGBA overlays.** A plain `texture2D(image, uv)` on a rectangle
   can reuse the [row filter](../hardware/lumo-raster.h) while keeping
   the texture's alpha. This requires all four sample channels in order,
@@ -2508,6 +2564,13 @@ search ends where the [memory guard](#memory-guard) closes and reports nothing. 
 writes hidden frames to display memory like any others, because the
 firmware shows them later without its help.
 
+A VP9 stream that plays here can still fail on a TV. At a key frame the
+stock firmware sets up three of the four saved sets of probabilities and three
+of the eight reference slots. A later frame can name one of the others. This
+was read in the firmware. On a TV, the first frame after one with the fourth
+set was not finished in time. The model decodes all of them correctly, and the
+topic [`memory`](#what-no-model-answers) counts the frames concerned.
+
 The identity words describe a G2 with VP9 and a largest picture of
 3840 × 2160. The size is that of the firmware's own frame memory, not a
 measured property of the chip.
@@ -2559,6 +2622,13 @@ differ, the converter reports no signal, the window stays black and the status
 line says how many lanes the software uses and how many it needs. On an M60-D1
 a picture on eight lanes stayed black while the converter had been told two.
 The other wrong numbers are assumed to act alike.
+
+After a change of the number (`0x050d`) the converter also has to measure the
+lanes (`0x053a`). On an M60-D1 it did not report the picture before that in
+three trials of two seconds each, although the main chip had it for 1.0 to 1.7 s
+of them. The model does the same, and the status line and **Panel output** name the missing
+measurement. The first number after a start is taken to need none, which was
+not checked on a TV.
 
 HDMI 5 also takes PC sizes. The converter reports them with their size but
 with the format number 0. The stock library looks up only the number, so the

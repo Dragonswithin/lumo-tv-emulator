@@ -1048,7 +1048,8 @@ static void main_timing(void)
         i2c_tick(&board, now);
         assert(sx7_get(board.video, FRCX_NAMED, 4) == (i == 5 ? 0 : i & 1 ? 1 : 3) << 8);
     }
-    /* The right number of lanes shows a picture, any other none. */
+    /* The right number of lanes shows a picture, any other none. After a
+     * change of the number the converter has to measure the lanes first. */
     static const uint8_t needed[] = {2, 4, 2, 8}, lanes[] = {2, 4, 8};
     for (unsigned i = 0; i < 4 * 3; i++) {
         uint8_t message[] = {lanes[i % 3], 0, 0};
@@ -1056,6 +1057,16 @@ static void main_timing(void)
         panel_total = (cases[i / 3].lines - 1) << 16 | (cases[i / 3].columns - 1);
         panel_select = cases[i / 3].selector << 3;
         assert(!ask(FRCX_LANES, message, 3, reply));
+        if (i) {
+            assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == FRCX_NO_SIGNAL);
+            assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+            assert((sx7_get(board.video, FRCX_LINE, 4) & 255) == (FRCX_UNMEASURED | message[0]));
+            /* Neither the same number again nor a measurement of another one helps. */
+            assert(!ask(FRCX_LANES, message, 3, reply));
+            assert(!ask(FRCX_MEASURE_LANES, (uint8_t[]){5, message[0] ^ 6, 0}, 3, reply));
+            assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+            assert(!ask(FRCX_MEASURE_LANES, (uint8_t[]){5, message[0] | (i & 1) << 7, 0}, 3, reply));
+        }
         assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == (right ? cases[i / 3].answer[0] : FRCX_NO_SIGNAL));
         assert(sx7_get(board.video, FRCX_SCREEN, 4) == !right);
         assert((sx7_get(board.video, FRCX_LINE, 4) & 0xffff) == (uint32_t)(needed[i / 3] << 8 | message[0]));

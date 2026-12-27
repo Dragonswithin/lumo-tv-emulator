@@ -140,7 +140,10 @@ static void check_syntax(void)
             unsigned bytes = headers(&f, 4096), n = bytes + f.compressed;
             assert(vp9_find(memory + 4096, 4096, &e, &h) == n && vp9_find(memory + 4096, n, &e, &h) == n);
             assert(h.bytes == bytes && h.compressed == f.compressed && h.fits && h.hidden == !f.shown);
-            assert(h.refresh == (kind ? 0x5a : 0xff));
+            assert(h.refresh == (kind ? 0x5a : 0xff) && h.key == !kind);
+            /* The references in 0xabc are 5, 5 and 6. */
+            assert(h.references == (kind && kind != 2 ? 0x60 : 0));
+            assert(h.context == (kind && kind != 2 && !f.resilient ? 3 : 0));
             assert(!vp9_find(memory + 4096, n - 1, &e, &h) && !vp9_find(memory + 4095, 4095, &e, &h));
             /* The registers' size has to agree if the header has one. */
             struct vp9_expected other = e;
@@ -220,9 +223,30 @@ static void check_choice(void)
     assert(vp9_find(memory + 4096, 4096, &e, &h) == 300 + near_bytes && h.fits);
 }
 
+/* What the TV's driver would get wrong, one frame after the other. */
+static void check_stock_faults(void)
+{
+    static const struct { uint8_t key, references, refresh, context, fault; } frames[] = {
+        {0, 0x01, 0x01, 0, VP9_WRONG_REFERENCE},                      /* no key frame yet */
+        {1, 0, 0xff, 0, VP9_FINE}, {0, 0x07, 0x01, 0, VP9_FINE}, {0, 0x07, 0x00, 1, VP9_FINE},
+        {0, 0x07, 0x01, 3, VP9_FINE}, {0, 0x07, 0x01, 3, VP9_FINE}, {0, 0x07, 0x01, 0, VP9_WRONG_CONTEXT},
+        {0, 0x07, 0x01, 0, VP9_FINE}, {0, 0x07, 0x01, 3, VP9_FINE}, {0, 0x07, 0x01, 2, VP9_WRONG_CONTEXT},
+        {0, 0x0b, 0x01, 0, VP9_WRONG_REFERENCE}, {0, 0x03, 0x88, 0, VP9_FINE}, {0, 0x8b, 0x01, 0, VP9_FINE},
+        {0, 0x03, 0x01, 3, VP9_FINE}, {1, 0, 0xff, 0, VP9_FINE}, {0, 0x01, 0x01, 0, VP9_FINE},
+        {0, 0x09, 0x01, 0, VP9_WRONG_REFERENCE},
+    };
+    struct vp9_history past = {0};
+    for (unsigned i = 0; i < sizeof(frames) / sizeof(*frames); i++) {
+        struct vp9_header h = {.key = frames[i].key, .references = frames[i].references,
+                               .refresh = frames[i].refresh, .context = frames[i].context};
+        assert(vp9_stock_fault(&past, &h) == (enum vp9_fault)frames[i].fault);
+    }
+}
+
 int main(void)
 {
     check_syntax();
+    check_stock_faults();
     check_damage();
     check_choice();
     return 0;

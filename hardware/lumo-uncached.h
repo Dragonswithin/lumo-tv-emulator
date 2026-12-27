@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "lumo-core-speed.h"
 #include "lumo-memory-types.h"
 
 /* Nanoseconds for each beat of up to 8 bytes. */
@@ -129,6 +130,7 @@ static void uncached_access(CPUState *cpu, uint64_t physical, unsigned type, boo
         core.owed = until - now;
         core.bus = 0;
         core.since = now;
+        core_speed_waited(now - start);
     } else if (core.owed < -UNCACHED_WAIT) {
         core.owed = -UNCACHED_WAIT;
     }

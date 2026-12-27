@@ -1722,7 +1722,7 @@ the tree.
 
 ### Interrupts beside a TV
 
-The board monitor's **ARM interrupts** topic counts each interrupt that the
+The board monitor's **ARM cores** topic counts each interrupt that the
 guest accepts, by line. `/proc/interrupts` on a TV counts the same thing. On
 December 22, 2026, both were read under similar conditions. The guest ran at
 half speed on a busy host, with engines from before the change of the

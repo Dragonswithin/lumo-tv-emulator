@@ -9,6 +9,9 @@
  * once in many thousand frames, so a match with the registers' filter and
  * quantizer settings goes first.
  *
+ * vp9_stock_fault() tells which frames the TV's own driver sets up wrongly.
+ * They still come out right here, because libavcodec keeps its own state.
+ *
  * Pure code over a private copy of the bytes. Only profile 0 counts, which
  * has eight-bit 4:2:0 samples. The syntax is that of the VP9 bitstream
  * specification, section 6.2. */
@@ -28,8 +31,18 @@ struct vp9_expected { unsigned columns, rows, level, sharpness, quantizer; };
 struct vp9_header {
     unsigned bytes, compressed; /* lengths of the two headers */
     unsigned refresh;           /* reference slots that take the frame */
-    bool hidden, fits;          /* fits: agrees with the registers */
+    unsigned references;        /* reference slots that the frame names */
+    unsigned context;           /* the saved probabilities that it starts from */
+    bool key, hidden, fits;     /* fits: agrees with the registers */
 };
+
+/* What the TV's driver holds after the frames so far. */
+struct vp9_history {
+    unsigned filled;            /* reference slots with a frame */
+    bool third;                 /* the last frame used the saved probabilities 3 */
+};
+
+enum vp9_fault { VP9_FINE, VP9_WRONG_CONTEXT, VP9_WRONG_REFERENCE };
 
 struct vp9_bits { const uint8_t *data; unsigned at, end; };
 
@@ -62,6 +75,8 @@ static inline bool vp9_parse(const uint8_t *data, unsigned size, const struct vp
     h->hidden = !vp9_take(&b, 1);
     bool resilient = vp9_take(&b, 1);
     h->refresh = 0xff;
+    h->references = 0;
+    h->key = key;
     if (key) {
         if (vp9_take(&b, 24) != VP9_SYNC) {
             return false;
@@ -75,7 +90,10 @@ static inline bool vp9_parse(const uint8_t *data, unsigned size, const struct vp
         }
         h->refresh = vp9_take(&b, 8);
         if (!intra) {
-            vp9_take(&b, 12); /* three references, any of which can supply the size */
+            for (unsigned i = 0; i < 3; i++) {
+                h->references |= 1u << (vp9_take(&b, 4) >> 1); /* a slot and the sign of its motion */
+            }
+            /* Any of the three can supply the size. */
             sized = !vp9_take(&b, 1) && !vp9_take(&b, 1) && !vp9_take(&b, 1);
         }
     }
@@ -87,7 +105,10 @@ static inline bool vp9_parse(const uint8_t *data, unsigned size, const struct vp
         vp9_take(&b, 1);
         vp9_take(&b, vp9_take(&b, 1) ? 0 : 2); /* interpolation filter */
     }
-    vp9_take(&b, resilient ? 2 : 4); /* contexts */
+    h->context = vp9_take(&b, resilient ? 2 : 4) & 3;
+    if (resilient || intra) {
+        h->context = 0;
+    }
 
     unsigned level = vp9_take(&b, 6), sharpness = vp9_take(&b, 3);
     if (vp9_take(&b, 1) && vp9_take(&b, 1)) {
@@ -132,6 +153,29 @@ static inline bool vp9_parse(const uint8_t *data, unsigned size, const struct vp
     h->bytes = b.at / 8;
     h->fits = level == e->level && sharpness == e->sharpness && (segments || quantizer == e->quantizer);
     return true;
+}
+
+/* The driver in the TV's sound and video processor sets up three of the four
+ * saved probabilities at a key frame, and the fourth shares its place with a
+ * working copy. It fills only the first three of the eight reference slots
+ * then. Both were read in the firmware. On an M60-D1 the first frame after
+ * one with the fourth probabilities was not finished in time. That this is
+ * the reason is an inference. Call it once for each frame, in order. */
+static inline enum vp9_fault vp9_stock_fault(struct vp9_history *past, const struct vp9_header *h)
+{
+    enum vp9_fault fault = VP9_FINE;
+    if (h->key) {
+        *past = (struct vp9_history){7, false};
+        return fault;
+    }
+    if (h->references & ~past->filled) {
+        fault = VP9_WRONG_REFERENCE;
+    } else if (past->third && h->context != 3) {
+        fault = VP9_WRONG_CONTEXT;
+    }
+    past->filled |= h->refresh;
+    past->third = h->context == 3;
+    return fault;
 }
 
 /* Returns the length of both headers in front of the tiles, or zero. have

@@ -17,6 +17,7 @@ class Board:
     driver = False
     demo = False
     clock_divisor = 1
+    cores = "full"  # speed of the ARM cores, see sim.core_speed
     display = False
     stopping = False
     standby = False

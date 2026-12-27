@@ -94,7 +94,9 @@ See [preview installation and checks](docs/BUILD.md#linux-hardware-preview).
 To restart every processor using the current card, put the virtual TV
 in standby and choose **Session → Cold boot**. If startup ended early,
 try **Session → Cold boot at another speed** and choose a slower setting.
-Both options keep the working copy and connected devices in place. Use
+Both options keep the working copy and connected devices in place.
+**Session → ARM cores at the TV's speed** slows programs down to about the
+speed of a real TV, to judge how smooth they are there. Use
 **Save card…** separately to keep changes after closing the app.
 
 After standby, use **Hardware → Board → Last boot** to compare the last

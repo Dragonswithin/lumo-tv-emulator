@@ -31,6 +31,8 @@ def mode_label(board):
         mode = "CPU demo"
     if board.clock_divisor != 1:
         mode += f"  ·  1/{board.clock_divisor} speed"
+    if board.cores == "tv":
+        mode += "  ·  TV's ARM speed"
     return mode
 
 
@@ -118,6 +120,12 @@ class Window(QMainWindow):
             self.tinted.setToolTip("Apply the TV's own picture settings, such as contrast, color and white balance. "
                                    "Clear to see the source as it is.")
             self.tinted.toggled.connect(self.show_colors)
+            self.paced = menu.addAction("ARM cores at the TV's speed")
+            self.paced.setCheckable(True)
+            self.paced.setChecked(board.cores == "tv")
+            self.paced.setToolTip("Slow programs down to about the speed of a real TV, to judge how smooth they are. "
+                                  "Clear to run them as fast as this computer can.")
+            self.paced.toggled.connect(self.limit_cores)
             self.cold_boot = menu.addAction("Cold boot · Standby required")
             self.cold_boot.setEnabled(False)
             self.cold_boot.setToolTip("Restart all processors including the C52. Keep the working card and cables.")
@@ -252,6 +260,11 @@ class Window(QMainWindow):
             self.keys.show()
             self.show_ports.setChecked(was_ports)
             self.show_remote.setChecked(was_remote)
+
+    def limit_cores(self, on):
+        self.board.limit_cores("tv" if on else "full")
+        self.mode.setText(mode_label(self.board))
+        self.inputs.record("ARM cores at the TV's speed" if on else "ARM cores at full speed")
 
     def restart(self, divisor=None):
         try:
@@ -591,8 +604,7 @@ class Window(QMainWindow):
             self.layers = "Waiting for scanout"
         if board.screen_off and not board.standby:
             line = data.get("converter_line")
-            status = "Screen off" if not (line and line.wrong) else (
-                f"No picture  ·  The TV software uses {line.lanes} lanes to the converter instead of {line.needed}")
+            status = f"No picture  ·  {line.fault}" if line and line.wrong else "Screen off"
         self.panel.blank(board.screen_off or board.standby)
         self.backlight = data.get("backlight")
         self.show_backlight()

@@ -11,7 +11,8 @@
  * shades it. Programs are shared between draws that use the same shader
  * address, because a job's shader memory does not change. Pixels are
  * shaded in 2x2 quads and leave through sx7_output, so depth, stencil
- * and blending match the specialized paths.
+ * and blending match the specialized paths. lumo-recolor.h takes the draws
+ * whose program only turns the present color into another one.
  *
  * Varyings are interpolated with perspective when a vertex has w other
  * than 1. Vertex position.w holds 1/w, and the shader's fragment
@@ -26,6 +27,7 @@
 
 #include "lumo-draw.h"
 #include "lumo-pixel.h"
+#include "lumo-recolor.h"
 
 #define SX7_GENERAL_DRAWS SX7_DRAW_LIMIT
 #define SX7_GENERAL_UNIFORMS 65536u
@@ -48,6 +50,7 @@ typedef struct {
     unsigned count, bundle, uniform;
     unsigned budget;                    /* what is left of SX7_GENERAL_LIMIT */
     unsigned mapped;                    /* draw that owns pages, plus one */
+    SX7Recolor recolor;                 /* of the draw that is being drawn */
 } SX7General;
 
 static inline void sx7_general_reset(SX7General *g)
@@ -180,7 +183,8 @@ static double sx7_depth_offset(const SX7Depth *depth, const SX7Triangle *t)
 }
 
 static bool sx7_general_triangle(SX7Memory *mem, const SX7Pass *pass, SX7General *g,
-                                 const SX7Draw *draw, unsigned first, uint32_t *pixels, uint32_t *depth)
+                                 const SX7Draw *draw, unsigned first, bool recolors,
+                                 uint32_t *pixels, uint32_t *depth)
 {
     static const uint8_t lane_x[4] = {0, 1, 0, 1}, lane_y[4] = {0, 0, 1, 1};
     SX7Triangle tri;
@@ -192,6 +196,10 @@ static bool sx7_general_triangle(SX7Memory *mem, const SX7Pass *pass, SX7General
     if (!(p[3] > 0 && q[3] > 0 && s[3] > 0)) {
         /* Entirely behind the eye is invisible. */
         return p[3] <= 0 && q[3] <= 0 && s[3] <= 0;
+    }
+    if (recolors) {
+        const SX7RecolorProgram run = {mem, draw, program, g->bundles, &g->input, &g->machine, &g->budget};
+        return sx7_recolor_triangle(&g->recolor, &run, pass, &tri, pixels);
     }
     bool flat = p[3] == 1 && q[3] == 1 && s[3] == 1;
     SX7PixelInput *in = &g->input;
@@ -300,7 +308,11 @@ static bool sx7_general_draw(SX7Memory *mem, const SX7Pass *pass, SX7General *g,
     g->input.texture = d->texture;
     g->input.pages = (const uint32_t (*)[SX7_MIP_PAGES])g->pages;
     g->input.levels = (const unsigned (*)[SX7_LEVELS])g->levels;
-    return sx7_general_triangle(mem, pass, g, draw, 0, pixels, depth) &&
-           sx7_general_triangle(mem, pass, g, draw, 3, pixels, depth);
+    bool recolors = sx7_recolor_match(draw, &d->program, g->bundles);
+    if (recolors) {
+        sx7_recolor_begin(&g->recolor);
+    }
+    return sx7_general_triangle(mem, pass, g, draw, 0, recolors, pixels, depth) &&
+           sx7_general_triangle(mem, pass, g, draw, 3, recolors, pixels, depth);
 }
 #endif

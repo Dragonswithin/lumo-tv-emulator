@@ -59,7 +59,7 @@ starts. A session that a client starts for itself does not use it.
 | `emulator_hold_buttons` | Holds buttons on the TV itself, also together. |
 | `emulator_connect` | Connects or removes cables, test patterns, HDMI-CEC devices and USB drives. Also presses Play or Standby on a CEC device, and lets a pattern ask for [HDCP](HARDWARE.md#hdcp-requests) or send [HDR10, HLG or DVI](HARDWARE.md#signal-formats). |
 | `emulator_set_light` | Sets the raw level of the light sensor. |
-| `emulator_power` | Switches to standby, wakes the TV or cold boots it, at another speed if you like. |
+| `emulator_power` | Switches to standby, wakes the TV or cold boots it, at another speed if you like. Also holds the ARM cores to [the TV's speed](HARDWARE.md#speed-of-the-arm-cores). |
 | `emulator_save` | Saves the picture or the working card as a new file. |
 
 The last six change something. They call the methods behind the window's
@@ -818,6 +818,17 @@ earlier speed and the readings taken before the reset. The **Scaled
 host** counter continues across boots. **Recent events** starts a new
 C52 clock on each cold boot. A wake from standby keeps the same C52
 clock.
+
+### Run programs at the TV's speed
+
+Programs run faster here than on a TV. To judge how smooth something will be
+there, check **Session → ARM cores at the TV's speed**. It takes effect at once
+and lasts until you clear it. The command line has `--cores tv` for `--card`
+and `--demo`. **Hardware → Board → ARM cores** shows how much of the work this
+computer ran slower than the TV would. If that is more than a few percent,
+combine it with a [slower clock](#local-guest), which gives this computer
+more time for the same work. The speed is an estimate, see
+[Speed of the ARM cores](HARDWARE.md#speed-of-the-arm-cores).
 
 ### Keep a changed card
 

@@ -125,10 +125,21 @@ def _hd_overlay(secondary, frcx_panel, switch):
     return secondary and frcx_panel == 39 and switch is not None and switch & 3 == HD_SLOT
 
 
-def _dynamic_page(address, size=display.SIZE):
+def _dynamic_page(address, size=display.SIZE, *, secondary=True):
     """Match sx7b_slot's alignment and bounds for M60-D1 pages."""
-    return (address % 64 == 0 and address >= SX7A_BUFFERS[-1] + display.SIZE
-            and address + size <= SX7A_LOGO_AREA)
+    lowest = SX7A_BUFFERS[-1] + display.SIZE if secondary else SX7A_BUFFERS[0]
+    return address % 64 == 0 and address >= lowest and address + size <= SX7A_LOGO_AREA
+
+
+def _apart(queued, latched, size, secondary):
+    """Whether drawing the queued page leaves the latched one alone.
+
+    That is certain for two pages without a common byte. Lumo also moves
+    a finished primary picture by whole rows, one switch per refresh, and
+    then both have most of their rows in common.
+    """
+    far = abs(queued - latched)
+    return far >= size or (not secondary and far > 0 and far % display.PITCH == 0)
 
 
 def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel=None, video=None) -> int | None:
@@ -169,7 +180,7 @@ def _selection(bus, switch, *, secondary, frcx_panel, video):
                 if len(word) != 4:
                     return None
                 latched = int.from_bytes(word, "little")
-                if not _dynamic_page(latched, size):
+                if not _dynamic_page(latched, size, secondary=secondary):
                     return None
                 buffers = (latched,) if secondary else (*SX7A_BUFFERS, latched)
             # The driver scales the overlay to the mixer's active picture.
@@ -202,10 +213,11 @@ def _selection(bus, switch, *, secondary, frcx_panel, video):
     if latched is not None and registers[8] == 0x800117:
         # At one exchange per refresh, the live table can describe the
         # next request almost all the time. The mixer still scans the
-        # last acknowledged page. Only use it for a disjoint queued page.
+        # last acknowledged page. Only use it while nobody draws into it.
         # stable_plane rechecks the address and generation after the copy.
         expected = (HD_SLOT if hd else 1) if secondary else 3
-        if switch & 3 != expected or not _dynamic_page(addr, size) or abs(addr - latched) < size:
+        if (switch & 3 != expected or not _dynamic_page(addr, size, secondary=secondary)
+                or not _apart(addr, latched, size, secondary)):
             return None
         return latched, size
     if addr not in buffers:

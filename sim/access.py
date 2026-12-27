@@ -72,14 +72,16 @@ class Channel:
             self.flush()
 
     def flush(self):
-        """Send what the other end can take now. The rest stays in outgoing."""
+        """Send what the other end can take now. The rest stays in outgoing.
+
+        When the other end has left, its last words can still wait here. receive() reads them and then closes."""
         while self.open and self.outgoing:
             try:
                 sent = self.sock.send(self.outgoing[:1 << 16])
             except BlockingIOError:
                 return
             except OSError:
-                self.close()
+                self.outgoing.clear()
                 return
             del self.outgoing[:sent]
 

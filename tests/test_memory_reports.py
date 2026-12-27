@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The board monitor's Memory topic and the GPU's time.
+"""The board monitor's Memory topic, the GPU's time and the speed of the ARM cores.
 
 Write the host-only reports of hardware/lumo-pman.h, lumo-uncached.h,
-lumo-ledger.h and lumo-gpu-time.h into an anonymous page and check what the
+lumo-ledger.h, lumo-gpu-time.h and lumo-core-speed.h into an anonymous page and check what the
 readers in sim/ take from them and how the topics and the overview word it.
 Engines from before a report leave zeros, which must not become a finding.
 """
@@ -10,7 +10,7 @@ import os
 import struct
 import unittest
 
-from sim import board_monitor, media, process, sx7a_ledger as ledger, sx7a_pman as pman, sx7a_registers, sx7b_display as display
+from sim import board_monitor, core_speed, media, process, sx7a_ledger as ledger, sx7a_pman as pman, sx7a_registers, sx7b_display as display
 
 
 class MemoryReportsTest(unittest.TestCase):
@@ -55,6 +55,23 @@ class MemoryReportsTest(unittest.TestCase):
             self.assertIn(line, text)
         self.put(pman.PAGE + 12, 3)  # a change under way never settles
         self.assertIsNone(pman.read(self.video))
+
+    def test_core_speed(self):
+        self.assertIsNone(core_speed.read(self.video))
+        self.assertEqual(core_speed.describe(None), [])
+        core_speed.set_limit(self.video, "tv")
+        self.assertEqual(core_speed.read(self.video), (0, 0, 0.0))
+        for core, words in enumerate(((1000, 3 * 10**9, 250), (0, 0, 0), (0, 0, 0), (1000, 10**9, 250))):
+            self.put(core_speed.PAGE + 8 + 32 * core, *words, code="Q")
+        counted = core_speed.read(self.video)
+        self.assertEqual(counted, (8_000_000, 4 * 10**9, 0.25))
+        text = "\n".join(core_speed.describe(counted))
+        for part in ("About the TV's", "8 million instructions, waited 4.0 s", "25% of the work"):
+            self.assertIn(part, text)
+        with self.assertRaises(ValueError):
+            core_speed.set_limit(self.video, "slow")
+        core_speed.set_limit(self.video, "full")
+        self.assertIsNone(core_speed.read(self.video))
 
     def test_uncached(self):
         self.put(pman.UNCACHED + 8 * (18 + 12 + 3), 1000, 8000, 143000, code="Q")  # core 1, ordered, stores

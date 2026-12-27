@@ -10,7 +10,7 @@ import contextlib
 from pathlib import Path
 import sys
 
-from . import access, backends, engines, firmware, network, profile
+from . import access, backends, core_speed, engines, firmware, network, profile
 from .machine import CLOCK_DIVISORS
 
 
@@ -22,6 +22,9 @@ def add_board_options(parser):
                         help="Attach a UTV or update ZIP to USB 1 with --card")
     parser.add_argument("--clock-divisor", type=int, choices=CLOCK_DIVISORS, default=1,
                         help="Target host seconds per guest second for CPU boots (default 1)")
+    parser.add_argument("--cores", choices=core_speed.CHOICES, default="full",
+                        help="Run the ARM cores as fast as this computer can (full, the default) or at about the "
+                             "TV's speed (tv). The window's Session menu changes it later")
     parser.add_argument("--network", choices=network.NETWORKS, default="offline",
                         help="Give a --card guest internet access through this PC (default offline)")
     parser.add_argument("--light", type=int, metavar="COUNT", help="Attach the JSA1130 with a raw count from 0 to 4095")
@@ -31,7 +34,7 @@ def add_board_options(parser):
 
 def has_board_options(parser, args):
     return any(getattr(args, name) != parser.get_default(name)
-               for name in ("model", "update", "clock_divisor", "network", "light", "save_folder"))
+               for name in ("model", "update", "clock_divisor", "cores", "network", "light", "save_folder"))
 
 
 def main():
@@ -86,6 +89,8 @@ def check_board_options(parser, args):
     cpu = args.card or args.demo
     if args.clock_divisor != 1 and not cpu:
         parser.error("--clock-divisor requires --card or --demo")
+    if args.cores != "full" and not cpu:
+        parser.error("--cores requires --card or --demo")
     if args.network != "offline" and not args.card:
         parser.error("--network requires --card")
     if args.light is not None and not 0 <= args.light <= 4095:
@@ -119,10 +124,10 @@ def run(args, model, backend, folder, opened):
         stack = lifetime.enter_context(contextlib.ExitStack())
         if args.demo:
             board = backend.example(stack, model=model, level=args.light, clock_divisor=args.clock_divisor,
-                                    programs=backend.programs)
+                                    cores=args.cores, programs=backend.programs)
         elif args.card:
             board = backend.guest(stack, args.card, model=model, level=args.light, programs=backend.programs,
-                                  clock_divisor=args.clock_divisor, update=args.update,
+                                  clock_divisor=args.clock_divisor, cores=args.cores, update=args.update,
                                   network_mode=args.network)
         else:
             board = backend.bench(stack, model=model, level=args.light)

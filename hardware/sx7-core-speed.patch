@@ -1,0 +1,137 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-27.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+An optional count of the instructions that each core runs. While it is on,
+every translation block takes its own number from instructions_left and calls
+the machine when that falls below zero. The machine then waits until the TV
+would have come as far (hardware/lumo-core-speed.h). While it is off, the
+blocks are the same as without this patch.
+
+--- a/accel/tcg/tcg-runtime.c
++++ b/accel/tcg/tcg-runtime.c
+@@ -130,6 +130,14 @@
+     return ctpop64(arg);
+ }
+ 
++bool cpu_counts_instructions;
++void (*cpu_instructions_counted)(CPUState *cpu);
++
++void HELPER(instructions_counted)(CPUArchState *env)
++{
++    cpu_instructions_counted(env_cpu(env));
++}
++
+ void HELPER(exit_atomic)(CPUArchState *env)
+ {
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+--- a/accel/tcg/tcg-runtime.h
++++ b/accel/tcg/tcg-runtime.h
+@@ -23,6 +23,8 @@
+ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
+ DEF_HELPER_FLAGS_2(lookup_tb_key, TCG_CALL_NO_WG_SE, cptr, env, i64)
+ 
++DEF_HELPER_FLAGS_1(instructions_counted, TCG_CALL_NO_RWG, void, env)
++
+ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
+ 
+ #ifndef IN_HELPER_PROTO
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -16,6 +16,7 @@
+ #include "exec/target_page.h"
+ #include "exec/translator.h"
+ #include "exec/plugin-gen.h"
++#include "exec/helper-gen-common.h"
+ #include "tcg/tcg-op-common.h"
+ #include "internal-common.h"
+ #include "disas/disas.h"
+@@ -103,6 +104,29 @@
+     }
+ }
+ 
++/* Returns the subtraction, whose operand gen_count_end fills in. */
++static TCGOp *gen_count_start(void)
++{
++    intptr_t place = offsetof(CPUState, neg.instructions_left) - sizeof(CPUState);
++    TCGv_i32 left = tcg_temp_new_i32();
++    TCGLabel *enough = gen_new_label();
++    TCGOp *sub;
++
++    tcg_gen_ld_i32(left, tcg_env, place);
++    tcg_gen_sub_i32(left, left, tcg_constant_i32(0));
++    sub = tcg_last_op();
++    tcg_gen_st_i32(left, tcg_env, place);
++    tcg_gen_brcondi_i32(TCG_COND_GE, left, 0, enough);
++    gen_helper_instructions_counted(tcg_env);
++    gen_set_label(enough);
++    return sub;
++}
++
++static void gen_count_end(TCGOp *sub, int num_insns)
++{
++    tcg_set_insn_param(sub, 2, tcgv_i32_arg(tcg_constant_i32(num_insns)));
++}
++
+ bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
+ {
+     return ((addr ^ db->pc_first) & TARGET_PAGE_MASK) == 0;
+@@ -125,6 +149,7 @@
+ {
+     uint32_t cflags = tb_cflags(tb);
+     TCGOp *icount_start_insn;
++    TCGOp *count_insn = NULL;
+     TCGOp *first_insn_start = NULL;
+     bool plugin_enabled;
+ 
+@@ -150,6 +175,9 @@
+ 
+     /* Start translating.  */
+     icount_start_insn = gen_tb_start(db, cflags);
++    if (cpu_counts_instructions) {
++        count_insn = gen_count_start();
++    }
+     ops->tb_start(db, cpu);
+     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+ 
+@@ -206,6 +234,9 @@
+     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
+     ops->tb_stop(db, cpu);
+     gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
++    if (count_insn) {
++        gen_count_end(count_insn, db->num_insns);
++    }
+ 
+     /*
+      * Manage can_do_io for the translation block: set to false before
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -395,6 +395,7 @@
+  * CPUNegativeOffsetState: Elements of CPUState most efficiently accessed
+  *                         from CPUArchState, via small negative offsets.
+  * @can_do_io: True if memory-mapped IO is allowed.
++ * @instructions_left: until cpu_instructions_counted is due.
+  * @plugin_mem_cbs: active plugin memory callbacks
+  * @plugin_mem_value_low: 64 lower bits of latest accessed mem value.
+  * @plugin_mem_value_high: 64 higher bits of latest accessed mem value.
+@@ -410,6 +411,7 @@
+     uint64_t plugin_mem_value_high;
+     int32_t plugin_cb_flags;
+ #endif
++    int32_t instructions_left;
+     IcountDecr icount_decr;
+     bool can_do_io;
+ } CPUNegativeOffsetState;
+@@ -1262,4 +1264,13 @@
+                                    unsigned type, bool store, vaddr address,
+                                    unsigned size, bool io, uintptr_t place);
+ 
++/*
++ * While cpu_counts_instructions is set, new translation blocks count down
++ * instructions_left. A block that finds it below zero calls the function
++ * first, which has to raise it again. Change the flag only while no CPU
++ * runs, and flush all blocks then.
++ */
++extern bool cpu_counts_instructions;
++extern void (*cpu_instructions_counted)(CPUState *cpu);
++
+ #endif

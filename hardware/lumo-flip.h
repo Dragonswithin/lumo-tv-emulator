@@ -79,13 +79,17 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
     if (secondary || (osd == SX7_PRIMARY && (base & 0x0fffffffu) != SX7_FIRST_SLOT &&
                       (base & 0x0fffffffu) != SX7_SECOND_SLOT)) {
         /* Accept 64-byte-aligned surfaces wholly in the graphics pool
-         * between the two primary pages and the reserved logo area.
+         * in front of the reserved logo area. The overlay's lie behind
+         * the two primary pages. A primary page can start at any row of
+         * them, too: the driver's switch takes an address in steps of 16
+         * bytes, and Lumo moves its picture by whole rows that way.
          * Both rectangle copies and both address fields must agree. */
         uint32_t page = base & 0x0fffffffu;
+        uint32_t lowest = secondary ? SX7_SECOND_SLOT + SX7_PAGE_UNITS : SX7_FIRST_SLOT;
         uint32_t x = width << 16 | (secondary ? 0x100 : 0);
         uint32_t y = height << 16 | (secondary ? 12 : 0);
         if ((base & 0xf0000003u) != 0xc0000000u ||
-            page < SX7_SECOND_SLOT + SX7_PAGE_UNITS ||
+            page < lowest ||
             page + units > 0x3300000u ||
             sx7_get(bus, osd, 4) != x || sx7_get(bus, osd + 4, 4) != y ||
             sx7_get(bus, osd + 0x48, 4) != pitch ||

@@ -272,10 +272,17 @@ def set_light(desk, level=None, attached=None):
     return outcome(desk, attached=sensor is not None, level=sensor["level"] if sensor else None)
 
 
-def power(desk, action, clock_divisor=None):
+def power(desk, action, clock_divisor=None, cores=None):
     window, board = desk.window, desk.board
     if clock_divisor is not None and action != "cold-boot":
         raise invalid("clock_divisor belongs to cold-boot.")
+    if (cores is not None) != (action == "cores"):
+        raise invalid("The action cores needs the value cores, and no other action takes it.")
+    if action == "cores":
+        if board.driver:
+            raise CommandError(NOT_READY, "The hardware bench has no ARM cores.")
+        window.paced.setChecked(cores == "tv")
+        return outcome(desk, action=action, cores=board.cores)
     if action == "cold-boot":
         if board.driver:
             raise CommandError(NOT_READY, "The hardware bench has no processors to restart.")

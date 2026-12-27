@@ -51,6 +51,7 @@ static struct avd_pace g2_pace;
 static uint32_t g2_status; /* to report when the frame in work is due */
 static struct codec g2_codec;
 static uint8_t *g2_frame; /* headers, tiles and padding */
+static struct vp9_history g2_history;
 
 static const AVFrame *g2_feed(int size)
 {
@@ -100,6 +101,10 @@ static bool g2_decode(const uint32_t *r)
     }
     if (!h.fits) {
         trace("g2: the headers differ from the registers\n");
+    }
+    enum vp9_fault fault = vp9_stock_fault(&g2_history, &h);
+    if (fault) {
+        ledger_refused(PMAN_DECODER, fault == VP9_WRONG_CONTEXT ? REFUSED_VP9_CONTEXT : REFUSED_VP9_REFERENCE, tiles);
     }
     memcpy(g2_frame, headers + have - found, found);
     memcpy(g2_frame + found, data, bytes);

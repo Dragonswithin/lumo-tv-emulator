@@ -244,11 +244,14 @@ static bool gpu_job(SX7GPU *g, unsigned page, SX7GpuJob *job)
     SX7Pass *pass = &batch->pass;
     if (!pixel) {
         batch->order = ++g->passes;
-        batch->raster.count = 0;
+        if (!sx7_list_resumes(&mem, root, regs)) {
+            batch->raster.count = 0;
+            batch->raster.held = false;
+        }
         batch->raster.stage = SX7_STAGE_COMMAND;
         batch->work = (SX7GpuWork){0};
         if (cmd == 3 && sx7_primitives(&mem, pass, &batch->raster, root, regs)) {
-            job->ns = gpu_geometry_ns(batch->raster.count);
+            job->ns = gpu_geometry_ns(batch->raster.count - batch->raster.earlier);
             return true;
         }
     } else if (cmd == 64 && batch->raster.count && !pass->pixels) {

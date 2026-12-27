@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Frame transport for a single virtual adapter. Each side writes only its
- * own producer and consumer counters. Not part of the guest address space. */
+ * own producer and consumer counters, each in a single store. Not part of the
+ * guest address space. */
 #ifndef SX7_NET_H
 #define SX7_NET_H
 
@@ -131,10 +132,16 @@ static inline bool sx7_enqueue(SX7Frames *frames, const void *data, size_t lengt
     return true;
 }
 
+/* A ring never holds more frames than it has slots. More means that the
+ * producer's counter was read halfway, which happens if it is not written in
+ * one store (Python's struct.pack_into clears the bytes first). Taking a frame
+ * then would move the tail past the head, and all slots would arrive again and
+ * again. The next call sees the finished counter. */
 static inline bool sx7_dequeue(SX7Frames *frames, SX7Packet *packet)
 {
     uint32_t tail = __atomic_load_n(&frames->tail, __ATOMIC_RELAXED);
-    if (tail == __atomic_load_n(&frames->head, __ATOMIC_ACQUIRE)) {
+    uint32_t waiting = __atomic_load_n(&frames->head, __ATOMIC_ACQUIRE) - tail;
+    if (!waiting || waiting > SX7_SLOTS) {
         return false;
     }
     SX7Packet *p = &frames->packet[tail % SX7_SLOTS];

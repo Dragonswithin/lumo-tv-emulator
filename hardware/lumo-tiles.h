@@ -3,7 +3,8 @@
  *
  * A geometry job describes a grid of 16x16 tiles and one command list per
  * block of tiles. prepare_tiles() checks that description for a pass that
- * only clears. lumo-commands.h uses the same parser for passes that draw.
+ * only clears. lumo-commands.h uses the same parser for passes that draw,
+ * also when a second geometry job goes on with a frame (sx7_list_resumes).
  * lumo-writeback.h stores the finished tiles. Command words and layout
  * follow Linux Lima and Mesa's lima_gpu.h and lima_job.c. All bus
  * addresses here belong to the isolated SX7 guest. */
@@ -123,6 +124,27 @@ static inline bool gpu_words(SX7Memory *mem, uint32_t root, uint64_t address,
 }
 #endif
 
+#ifdef LUMO_SX7A_488
+/* The registers of a primitive list. A command loads one from an address,
+ * sets it or saves it to an address. */
+#define SX7_LIST_LOAD 0x90000100u
+#define SX7_LIST_REGISTER 0x10000100u
+#define SX7_LIST_SAVE 0xa0000100u
+#define SX7_LIST_REGISTERS 16u
+
+/* A page can read what it has drawn before its frame is done. The stock
+ * driver then ends the geometry job by saving the list registers, has the
+ * pixel processors draw that part, and goes on in a second job. That job
+ * names the same tile lists and loads the bounds of the heap (registers 3
+ * and 4) before it sets the viewport. The hardware appends to the lists, so
+ * the pixel jobs that follow draw both parts. */
+static bool sx7_list_resumes(SX7Memory *mem, uint32_t directory, const uint32_t *gp)
+{
+    uint32_t op;
+    return virtual_word(mem, directory, (uint64_t)gp[2] + 44, &op) && op == SX7_LIST_LOAD + 3;
+}
+#endif
+
 /* Require a positive integral viewport with no fractional edge. */
 static unsigned view_pixels(uint32_t word, unsigned maximum)
 {
@@ -157,7 +179,9 @@ static bool prepare_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, con
 #ifdef LUMO_SX7A_488
     pass->pixels = pass->depth_pixels = pass->samples = NULL;
     pass->copy = false;
+    const bool resumes = primitives && sx7_list_resumes(mem, directory, gp);
 #else
+    const bool resumes = false;
     const bool primitives = false;
 #endif
 #ifdef LUMO_SX7B_DRAW
@@ -184,6 +208,9 @@ static bool prepare_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, con
                 pos = gp[3] - 8;
             }
             i = 11;
+        }
+        if (resumes && i == 5) {
+            pos += 16;                  /* sx7_primitives loads the two registers */
         }
         uint32_t op;
         if (!virtual_word(mem, directory, pos, &values[i]) || !virtual_word(mem, directory, pos + 4, &op)) {

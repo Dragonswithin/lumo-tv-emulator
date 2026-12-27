@@ -106,6 +106,17 @@ static void queues(void)
     assert(!sx7_dequeue(q, &packet));
     q->packet[q->head++ % SX7_SLOTS].size = UINT16_MAX;
     assert(!sx7_dequeue(q, &packet) && q->head == q->tail);
+    /* A producer that clears its counter before it writes the new one must
+     * not make the ring start over. */
+    q->head = q->tail = 0x12b;
+    packet.bytes[0] = 77;
+    assert(sx7_enqueue(q, packet.bytes, 60));
+    for (unsigned partial = 0; partial <= 0x100; partial += 0x100) {
+        q->head = partial;
+        assert(!sx7_dequeue(q, &packet) && q->tail == 0x12b);
+    }
+    q->head = 0x12c;
+    assert(sx7_dequeue(q, &packet) && packet.bytes[0] == 77 && !sx7_dequeue(q, &packet) && q->tail == 0x12c);
 }
 
 static SX7Packet sample(void)

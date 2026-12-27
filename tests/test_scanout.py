@@ -81,6 +81,23 @@ class Scanout(ScanoutMemory):
         self.assertIn("Converter     Held in reset", lines)
         self.assertIn("Resets        2", lines)
 
+    def test_lanes_to_the_converter(self):
+        link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
+        data = dict(panel=board_counters.panel_activity(self.video, link),
+                    sockets=dict(cables=dict(route="main"), screen_off=False))
+        # Lanes, 0x80 for not measured, and the needed number in the next byte.
+        for word, fault, line in (
+                (0x0800, "", "Not named"), (0x0808, "", "8"), (0x0002, "", "2"), (0x0088, "", "8"),
+                (0x0802, "uses 2 lanes to the converter instead of 8", "2, 8 needed"),
+                (0x0882, "uses 2 lanes to the converter instead of 8", "2, 8 needed"),
+                (0x0888, "has not let the converter measure its 8 lanes", "8, not measured since the change")):
+            with self.subTest(word=hex(word)):
+                os.pwrite(self.video, struct.pack("<I", 3 << 16 | word), board_counters.LINE_OFFSET)
+                found = board_counters.converter_line(self.video)
+                self.assertEqual((found.wrong, bool(found.fault), found.flash_writes), (bool(fault), bool(fault), 3))
+                self.assertIn(fault, found.fault)
+                self.assertIn(f"Lanes         {line}", board_monitor.describe("panel", data | dict(converter_line=found), ()))
+
     def test_monitor_counts_passes_and_rejections_separately(self):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
@@ -435,6 +452,27 @@ class Scanout(ScanoutMemory):
                 self.assertEqual(layers[plane][0], i % 3 + 1)
                 self.assertIsNone(layers[1 - plane])
                 old = layers
+
+    def test_primary_picture_moves_by_whole_rows(self):
+        # Lumo changes only the row that a switch starts with. The next
+        # start is already requested while the last one is on the screen.
+        self.scanout_pages = self.enterContext(planes.scanout_map(self.ram))
+        first = planes.SX7A_BUFFERS[0]
+        for row in range(0, 3240, 60):
+            os.pwrite(self.ram, row.to_bytes(2, "little"), first + row * display.PITCH)
+        old = None
+        for generation, row in enumerate((60, 420, 1020, 1140, 2100), start=1):
+            self.switches(4 * generation + 3, 0)
+            os.pwrite(self.video, struct.pack("<I", first + row * display.PITCH), planes.SX7A_LATCHED_PRIMARY)
+            for ahead, asked in ((0, b"\0"), (60, b"\x01")):
+                self.table(planes.SX7A_OSD, first + (row + ahead) * display.PITCH)
+                os.pwrite(self.bus, asked, planes.SX7A_OSD + 0x21)
+                old, reason = planes.capture_layers(self, old)
+                self.assertIsNone(reason)
+                self.assertEqual(int.from_bytes(old[0][:2], "little"), row)
+        for wrong in (first - display.PITCH, first + 16):
+            os.pwrite(self.video, struct.pack("<I", wrong), planes.SX7A_LATCHED_PRIMARY)
+            self.assertIsNone(planes.stable_layers(self))
 
     def test_queued_overlay_cannot_replace_or_tear_the_current_page(self):
         table = display.PLANE + 0x800
