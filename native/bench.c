@@ -34,12 +34,14 @@ static void sx7_put(uint8_t *cells, uint32_t addr, unsigned size, uint32_t word)
 }
 
 #include "../hardware/lumo-feed.h"
+#include "../hardware/lumo-banks.h"
 
 typedef struct {
     uint8_t *registers, *video;
     SX7Scan panel, processor;
     SX7Capture capture;
     SX7Feed feed;
+    SX7Banks banks[2]; /* the test driver never asks for a change */
 } SX7Media;
 
 static uint32_t sx7_panel_flags(uint8_t *regs)

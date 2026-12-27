@@ -87,7 +87,7 @@ for name in sx7b-page sx7b-keys sx7a-clock sx7b-timers sx7a-mixer-irq sx7a-arm-i
     patch --silent -p1 -F0 -f < "/board/$name.patch"
 done
 # sx7-execution.patch goes by line numbers alone, so later changes follow it.
-for name in sx7-speed sx7-tlbi sx7-locks sx7-asid sx7-lookup; do
+for name in sx7-speed sx7-tlbi sx7-locks sx7-asid sx7-lookup sx7-memory; do
     patch --silent -p1 -F0 -f < "/board/$name.patch"
 done
 # The WLAN control endpoint needs room for an 8 KiB BCDC response.

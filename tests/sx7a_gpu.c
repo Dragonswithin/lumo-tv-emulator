@@ -5,11 +5,12 @@
  * This program plays the ARM and QEMU's main loop. It starts, acknowledges
  * and resets cores in the order of the stock driver. The worker is a real
  * thread that stops at a gate before each job, so every overlap below is
- * certain. Short stand-ins replace QEMU's memory, interrupt, thread and
- * bottom-half calls. Most jobs clear an image of 64 x 16 pixels, one tile
- * for each pixel processor. One draws a triangle from sx7a_jobs.h. The SX7B
- * build runs only the parts without overlap. No GPU or firmware is
- * involved. */
+ * certain. Short stand-ins replace QEMU's memory, interrupt, thread, timer
+ * and bottom-half calls. The virtual clock is a variable that jumps to the
+ * next interrupt, or stands still while takes_time() looks at the delay.
+ * Most jobs clear an image of 64 x 16 pixels, one tile for each pixel
+ * processor. One draws a triangle from sx7a_jobs.h. The SX7B build runs only
+ * the parts without overlap. No GPU or firmware is involved. */
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -50,7 +51,7 @@ enum {
     DRAWN = 65536
 };
 static uint32_t dram[(DRAWN + 49152) / 4];
-static uint8_t video[0x7000];
+static _Alignas(uint64_t) uint8_t video[0x93000];
 uint8_t *sx7b_observation_page = video;
 static pthread_t arm;
 static bool level[96];
@@ -110,10 +111,16 @@ typedef struct { pthread_mutex_t m; } QemuMutex;
 typedef struct { pthread_cond_t c; } QemuCond;
 typedef struct { pthread_t t; } QemuThread;
 typedef struct { void (*call)(void *); void *opaque; atomic_bool scheduled; } QEMUBH;
+typedef struct { void (*call)(void *); void *opaque; int64_t due; bool set; } QEMUTimer;
+enum { QEMU_CLOCK_VIRTUAL = 1 };
 typedef struct Notifier { void (*notify)(struct Notifier *, void *); } Notifier;
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 
 static QEMUBH bottom_half;
+/* The virtual clock jumps to the timer unless a test has stopped it. */
+static QEMUTimer timer;
+static _Atomic int64_t virtual_ns;
+static bool stopped;
 static Notifier *at_exit;
 /* How often the ARM waited in a reset, and the worker for a job or room. */
 static atomic_uint asleep, idle, crowded;
@@ -203,6 +210,26 @@ static void qemu_bh_schedule(QEMUBH *bh)
     bh->scheduled = true;
 }
 
+static int64_t qemu_clock_get_ns(int clock)
+{
+    assert(clock == QEMU_CLOCK_VIRTUAL);
+    return virtual_ns;
+}
+
+static QEMUTimer *timer_new_ns(int clock, void (*call)(void *), void *opaque)
+{
+    assert(clock == QEMU_CLOCK_VIRTUAL);
+    timer = (QEMUTimer){call, opaque, 0, false};
+    return &timer;
+}
+
+static void timer_mod(QEMUTimer *t, int64_t due)
+{
+    assert(t == &timer && due > virtual_ns && pthread_equal(pthread_self(), arm));
+    t->due = due;
+    t->set = true;
+}
+
 static void qemu_add_exit_notifier(Notifier *notifier)
 {
     at_exit = notifier;
@@ -270,6 +297,10 @@ static void start_geometry(unsigned frame)
 
 static void start_pixels(unsigned frame, unsigned core, unsigned tile, uint32_t color)
 {
+#ifdef LUMO_SX7A_488
+    /* Tests name the color in framebuffer order. Encode the PP clear. */
+    color = sx7_swap_rb(color);
+#endif
     unsigned regs = 8 + 2 * core;
     const uint32_t unit[] = {2, IMAGES + 4096 * frame, 3, 0, 0, 32};
     put(regs, 0, STREAMS + 256 * frame + 32 * tile);
@@ -357,7 +388,7 @@ static sem_t gate;
 static atomic_uint arrived;
 static unsigned order[8], runs;
 
-static bool gated_run(void *opaque, unsigned core, const SX7GpuJob *job)
+static bool gated_run(void *opaque, unsigned core, SX7GpuJob *job)
 {
     assert(!pthread_equal(pthread_self(), arm) && readers == 1);
     ++arrived;
@@ -396,6 +427,11 @@ static void main_loop(void)
     if (atomic_exchange(&bottom_half.scheduled, false)) {
         bottom_half.call(bottom_half.opaque);
     }
+    if (timer.set && (!stopped || virtual_ns >= timer.due)) {
+        virtual_ns = virtual_ns > timer.due ? virtual_ns : timer.due;
+        timer.set = false;
+        timer.call(timer.opaque);
+    }
 }
 
 /* Run the main loop until these cores have reported their jobs. */
@@ -431,6 +467,8 @@ static void draw_geometry(unsigned frame)
 static void draw_tiles(unsigned frame, unsigned first, uint32_t color)
 {
     uint32_t count = counter(0);
+    uint64_t *writes = (uint64_t *)(video + SX7A_GPU_WRITES);
+    uint64_t before = __atomic_load_n(writes, __ATOMIC_RELAXED);
     for (unsigned i = first; i < 4; ++i) {
         start_pixels(frame, i, i, color);
     }
@@ -441,6 +479,7 @@ static void draw_tiles(unsigned frame, unsigned first, uint32_t color)
         assert(image(frame, i) == color);
     }
     assert(counter(0) == count + 1);
+    assert(__atomic_load_n(writes, __ATOMIC_RELAXED) - before == (4 - first) * 1024);
 }
 
 /* The ARM goes on while a core works. Registers written for the next job
@@ -534,6 +573,46 @@ static void drawn_frame(void)
     assert(counter(1) == passes + 1 && counter(2) + counter(3) > shapes);
     put(3, 0, DIRECTORY);
     put(4, 0, DIRECTORY);
+}
+
+/* The interrupt waits until the TV would have finished the job, however
+ * early the host has. A host that takes longer is counted. */
+static void takes_time(void)
+{
+    uint64_t *report = (uint64_t *)(video + GPU_TIME_PAGE), before[7];
+    memcpy(before, report, sizeof(before));
+    unsigned n = arrived;
+    int64_t begin = virtual_ns;
+    stopped = true;
+    start_geometry(4);
+    reach(n + 1);
+    allow(1);
+    while (state(SX7_GEOMETRY) != SX7_JOB_DONE) {
+        sched_yield();
+    }
+    while (!timer.set) {
+        main_loop();
+    }
+    int64_t due = timer.due;
+    assert(due - begin >= 10000 && due - begin < 1000000);
+    virtual_ns = due - 1;
+    main_loop();
+    assert(!level[40] && get(0, GP_STATUS) == 8);
+    virtual_ns = due;
+    main_loop();
+    end_geometry(2);
+    assert(report[0] + report[2] == before[0] + before[2] + 1 && report[5] == before[5]);
+
+    n = arrived;
+    start_pixels(4, 0, 0, 5);
+    reach(n + 1);
+    virtual_ns += 50000000;             /* the host needs 50 ms */
+    allow(1);
+    deliver(ALL);
+    end_pixels(0, 1);
+    assert(report[5] == before[5] + 1 && report[6] > 49000000 && report[6] < 50000000);
+    stopped = false;
+    draw_tiles(4, 1, 5);
 }
 
 /* A second start changes nothing until the ARM has seen the first end. */
@@ -859,6 +938,7 @@ int main(void)
     ((SX7GPU *)device)->jobs.run = gated_run;
     beside_the_arm();
     drawn_frame();
+    takes_time();
     busy_core();
     pixels_first();
     resets();

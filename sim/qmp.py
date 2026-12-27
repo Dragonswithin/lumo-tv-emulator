@@ -50,7 +50,7 @@ class Monitor:
         with guest:
             host.settimeout(4)
             yield ["-chardev", f"socket,id=board,fd={guest.fileno()}",
-                   "-mon", "chardev=board,mode=control"], [guest.fileno()]
+                   "-object", "monitor-qmp,id=control,chardev=board"], [guest.fileno()]
         if "QMP" not in self._receive():
             raise RuntimeError("The processor monitor did not start.")
         self.request("qmp_capabilities")

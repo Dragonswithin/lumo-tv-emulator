@@ -10,12 +10,14 @@
 #include <string.h>
 
 #include "../hardware/lumo-clock.h"
+#include "../hardware/lumo-frame-stats.h"
 
 typedef struct {
-    _Alignas(8) uint8_t video[0x7000];
+    _Alignas(8) uint8_t video[0x100000];
     uint8_t registers[5 * 4096];
 #ifdef LUMO_SX7A_488
     SX7Scan picture, menu;
+    SX7Latches latches[2];
 #define NEXT_FRAME chip.picture.next
 #else
     int64_t vblank;
@@ -224,6 +226,89 @@ static bool waiting(uint32_t osd)
     return sx7_get(chip.registers, osd + 0x20, 4) & SX7B_REQUEST;
 }
 
+static uint32_t recorded(bool overlay, unsigned number, unsigned offset)
+{
+    const uint32_t base = SX7A_LATCH_BASE + overlay * SX7A_LATCH_BANK;
+    return sx7_get(chip.video, base + 16 + (number - 1) % SX7A_LATCH_ROWS * SX7A_LATCH_SIZE + offset, 4);
+}
+
+static void history_count(bool overlay, unsigned n)
+{
+    uint32_t bank = SX7A_LATCH_BASE + overlay * SX7A_LATCH_BANK;
+    assert(sx7_get(chip.video, bank, 4) == SX7A_LATCH_V1);
+    assert(sx7_get(chip.video, bank + 4, 4) == n * 2);
+    assert(sx7_get(chip.video, bank + 8, 4) == n);
+    assert(!sx7_get(chip.video, bank + 12, 4));
+}
+
+/* Requests at 30 fps on both 60 and 120 Hz picture clocks. The first
+ * callback can arrive late. Only the virtual edge belongs in the trace. */
+static void latch_history(void)
+{
+    uint8_t *r = chip.registers, *v = chip.video;
+    const uint32_t overlay = SX7B_OVERLAY + 0x800, page = 0x2cf0000;
+    for (unsigned mode = 0; mode < 4; mode++) {
+        unsigned step = mode & 1 ? 4 : 2;
+        bool uhd = mode & 2;
+        uint32_t x = uhd ? 0x0f000100 : 0x07800100, y = uhd ? 0x0870000c : 0x0438000c;
+        uint32_t pitch = mode & 1 ? 0x014001e0 : 0x01400140;
+        uint64_t period = SX7A_SCAN_60 * 2 / step;
+        memset(&chip, 0, sizeof(chip));
+        memcpy(v + PANEL_PERIOD, &period, sizeof(period));
+        request(overlay, page);
+        sx7_put(r, overlay, 4, x);
+        sx7_put(r, overlay + 4, 4, y);
+        sx7_put(r, overlay + 0x10, 4, pitch);
+        sx7_put(r, overlay + 0x14, 4, uhd ? 0x01550155 : 0x02ab02aa);
+        sx7_put(r, overlay + 0x30, 4, 0x050002d0);
+        sx7_put(r, overlay + 0x48, 4, pitch);
+        sx7_put(r, overlay + 0x50, 4, x);
+        sx7_put(r, overlay + 0x54, 4, y);
+        blend_tick(&chip, 100000);
+        history_count(false, 0);
+        history_count(true, 1);
+        assert(recorded(true, 1, 0) == 0 && recorded(true, 1, 8) == 6);
+        assert(recorded(true, 1, 12) == page << 4);
+        assert(recorded(true, 1, 16) == 0x050002d0);
+        assert(recorded(true, 1, 20) == (uhd ? 0x0f000870 : 0x07800438));
+        assert(recorded(true, 1, 24) == (pitch & 0xffff) * 16);
+        assert(recorded(true, 1, 28) == step * 30000);
+        for (unsigned i = 1; i <= SX7A_LATCH_ROWS; ++i) {
+            for (unsigned j = 1; j < step; ++j) {
+                blend_tick(&chip, chip.picture.next);
+            }
+            history_count(true, i);
+            /* A deliberate repeat of the same page still has its own edge. */
+            sx7_put(r, overlay + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
+            blend_tick(&chip, chip.picture.next + 100000);
+            unsigned n = i + 1;
+            history_count(true, n);
+            uint64_t timestamp = recorded(true, n, 0) | (uint64_t)recorded(true, n, 4) << 32;
+            assert(timestamp == (i * UINT64_C(1000000000) + 29) / 30);
+            assert(recorded(true, n, 8) == n * 4 + 2);
+            assert(recorded(true, n, 36) == i * step + 1 && !recorded(true, n, 40));
+        }
+        /* An incomplete next descriptor disables the plane without
+         * incrementing the count. The next success starts a new segment. */
+        unsigned n = SX7A_LATCH_ROWS + 1;
+        sx7_put(r, overlay + 0x58, 4, page + 4);
+        sx7_put(r, overlay + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
+        blend_tick(&chip, chip.picture.next);
+        assert(waiting(overlay) && !(sx7_get(v, 4, 4) & 3));
+        history_count(true, n);
+        sx7_put(r, overlay + 0x58, 4, page);
+        blend_tick(&chip, chip.picture.next);
+        history_count(true, n + 1);
+        assert(recorded(true, n + 1, 32) != recorded(true, n, 32));
+        sx7_put(r, overlay + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
+        blend_tick(&chip, chip.picture.next + 34000000);
+        history_count(true, n + 2);
+        assert(recorded(true, n + 2, 40) == step);
+        assert(recorded(true, n + 2, 36) - recorded(true, n + 1, 36) == step + 1);
+        history_count(false, 0);
+    }
+}
+
 /* The menu block switches its page at the edges of its own raster, and the
  * picture's edges switch the planes of the shared block. */
 static void menu_pages(void)
@@ -232,6 +317,7 @@ static void menu_pages(void)
     const int64_t menu = 700000000, picture = 705000000;
     uint8_t *r = chip.registers, *v = chip.video;
     memset(&chip.picture, 0, sizeof(chip.picture));
+    memset(chip.latches, 0, sizeof(chip.latches));
     memset(v, 0, sizeof(chip.video));
     sx7_put(r, BLEND_STATUS, 1, 0);
     sx7_put(r, BLEND_MASK, 4, 0xc00);
@@ -254,6 +340,11 @@ static void menu_pages(void)
     assert(edges == before + 1 && sx7_get(r, BLEND_STATUS, 1) == 4);
     assert(!waiting(SX7_PRIMARY) && waiting(logo));
     assert(sx7_get(v, 0, 4) == ((shown + 4) | 1));
+    history_count(false, 1);
+    history_count(true, 1);
+    assert(recorded(false, 1, 0) == menu);
+    assert(recorded(false, 1, 28) == (SX7A_LATCH_MENU | 59947u));
+    assert(recorded(true, 1, 28) == 60000);
     request(SX7_PRIMARY, SX7_SECOND_SLOT);
     blend_tick(&chip, picture);
     assert(edges == before + 2 && sx7_get(r, BLEND_STATUS, 1) == 12);
@@ -281,6 +372,9 @@ static void menu_pages(void)
     blend_tick(&chip, chip.picture.next);
     assert(edges == before + 2 && !waiting(SX7B_OVERLAY));
     assert((sx7_get(v, 0, 4) & 3) == 2);
+    history_count(false, 2);
+    assert(recorded(false, 2, 28) == 60000);
+    assert(recorded(false, 2, 32) != recorded(false, 1, 32));
 
     /* With no page and no timing only the menu's own raster runs. */
     sx7_put(r, SX7B_OVERLAY + 0x20, 4, 0);
@@ -348,7 +442,7 @@ int main(void)
     sx7a_overlay_write(chip.video, r, GATES_ARM, 0xf9541800, 2, 0xffff);
     sx7a_overlay_write(NULL, r, GATES_AV, 0x19541803, 1, 2);
     assert(!sx7_get(chip.video, GATES_ARM + 8, 4));
-    for (unsigned slot = 0; slot < 2; slot++) {
+    for (unsigned slot = 0; slot < 4; slot++) {
         sx7_put(chip.video, 4, 4, slot);
         gate_write(GATES_ARM, 0xf9540840, 4, 4);
         gate_write(GATES_ARM, 0xf9541800, 4, 1u << 25);
@@ -356,16 +450,17 @@ int main(void)
         gate_write(GATES_ARM, 0xf9541803, 1, 0);
         gate_write(GATES_ARM, 0xf9540840, 1, 0);
     }
-    const unsigned counts[] = {6, 4, 2, 2, 1, 1, 3, 2};
+    const unsigned counts[] = {12, 8, 4, 4, 2, 2, 6, 4};
     for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
         assert(sx7_get(chip.video, GATES_ARM + 8 + 4 * i, 4) == counts[i]);
     }
+    sx7_put(chip.video, 4, 4, 6); /* 720p overlay with a nonzero flip counter. */
     /* Two masters complete different halves of the request. A repeated
      * ARM write cannot claim the display CPU's transition. */
     gate_write(GATES_ARM, 0xf9541803, 1, 2);
     gate_write(GATES_DISPLAY, 0x19540840, 1, 4);
     gate_write(GATES_ARM, 0xf9541800, 4, 1u << 25);
-    assert(sx7_get(chip.video, GATES_ARM + 16, 4) == 2);
+    assert(sx7_get(chip.video, GATES_ARM + 16, 4) == 4);
     assert(sx7_get(chip.video, GATES_DISPLAY + 24, 4) == 1);
     gate_write(GATES_AV, 0x19540840, 1, 0);
     gate_write(GATES_DISPLAY, 0x19541803, 1, 0);
@@ -373,6 +468,7 @@ int main(void)
     assert(sx7_get(chip.video, GATES_DISPLAY + 28, 4) == 1);
     menu_pages();
     startup();
+    latch_history();
 #endif
     return 0;
 }

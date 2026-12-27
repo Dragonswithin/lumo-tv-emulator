@@ -207,8 +207,9 @@ controller_running:
     dsb sy
     ldr     r0, =0xf94c00d8
     set 0, 0xabc00000
+    /* Let both MIPS cores and, with bit 15, the 2D engine run. */
     ldr     r0, =0xf500ee80
-    set 0, 0x60
+    set 0, 0x8060
 
     /* Wait for both MIPS cores before the first switch. */
     ldr     r0, =RESULTS

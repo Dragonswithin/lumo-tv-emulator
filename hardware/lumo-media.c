@@ -10,7 +10,8 @@
  * which a register access reaches the blocks, and the check that lets an
  * idle firmware loop sleep. The blocks are the headers included below. A
  * register that no block claims keeps the last value written, and LOG_UNIMP
- * lists the accesses.
+ * lists the accesses. An address outside RAM and registers goes to the
+ * ledger (lumo-nothing.h).
  *
  * Register accesses and media_tick() hold QEMU's global lock. The idle check
  * runs on the CPU thread. All periods use the virtual clock. A reset clears
@@ -22,6 +23,11 @@
 #include "hw/misc/lumo-bus.h"
 #include "hw/misc/lumo-gates.h"
 #include "hw/misc/lumo-otp.h"
+#ifdef LUMO_SX7A_488
+#include "hw/misc/lumo-pman-bus.h"
+#include "qemu/units.h"
+#include "hw/misc/lumo-nothing.h"
+#endif
 #include "qemu/units.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
@@ -42,6 +48,7 @@
 #include "hw/misc/lumo-audio-in.h"
 #include "hw/misc/lumo-audio.h"
 #include "hw/misc/lumo-avd.h"
+#include "hw/misc/lumo-banks.h"
 #include "hw/misc/lumo-feed.h"
 #include "hw/misc/lumo-g2.h"
 #include "hw/misc/lumo-media-wait.h"
@@ -61,6 +68,7 @@ typedef struct {
     uint64_t next;
 #ifdef LUMO_SX7A_488
     SX7Scan panel, processor;
+    SX7Banks banks[2]; /* of processor A and B */
 #else
     int64_t frame;
 #endif
@@ -81,6 +89,10 @@ typedef struct {
     SX7AudioOut audio;
     SX7AudioIn audio_in;
     uint8_t *low_ram;
+#ifdef LUMO_SX7A_488
+    PmanMaster guard; /* the core's own accesses, under its security group */
+    SX7Nothing nothing;
+#endif
     uint32_t wait_pc;
     QEMUTimer *retry;
     bool probe_queued, after_irq, retry_queued;
@@ -101,6 +113,7 @@ static void media_reset(void *opaque)
 #ifdef LUMO_SX7A_488
     s->panel = (SX7Scan){0};
     s->processor = (SX7Scan){0};
+    memset(s->banks, 0, sizeof(s->banks));
     memset(&s->capture, 0, sizeof(s->capture));
     s->feed = (SX7Feed){0};
     avd_stop(&s->avd);
@@ -108,6 +121,7 @@ static void media_reset(void *opaque)
     g2_reset(&s->g2);
     s->playback = (SX7MpegDisp){0};
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    avd_tick(&s->avd, now);
     s->audio = (SX7AudioOut){.last = now, .sound = {.ram = s->low_ram, .page = s->video},
                              .optical = {.ram = s->low_ram, .page = s->video, .processor = s->avbank}};
     s->audio_in = (SX7AudioIn){.last = now, .ram = s->low_ram, .processor = s->avbank};
@@ -228,6 +242,7 @@ static bool media_playback(SX7Media *s, int64_t now)
     snd_report(&s->audio.sound, s->registers, s->avbank);
     aud_report(&s->audio, s->registers);
     if (field && s->playback.next[0] != field) {
+        int64_t period = mpd_period(s->registers, 0);
         avd_scan(&s->avd, (struct avd_scan){
             .luma = sx7_get(s->registers, MPD_PORT + MPD_LUMA, 4),
             .chroma = sx7_get(s->registers, MPD_PORT + MPD_CHROMA, 4),
@@ -237,6 +252,7 @@ static bool media_playback(SX7Media *s, int64_t now)
             .past = {sx7_get(s->registers, MPD_PORT + MPD_LUMA + 4, 4),
                      sx7_get(s->registers, MPD_PORT + MPD_LUMA + 8, 4),
                      sx7_get(s->registers, MPD_PORT + MPD_LUMA + 12, 4)},
+            .period = MIN(period, UINT32_MAX),
         });
     }
     return raised;
@@ -333,6 +349,7 @@ static void media_tick(void *opaque)
 {
     SX7Media *s = opaque;
 #ifdef LUMO_SX7A_488
+    pman_master_sync(&s->guard);
     if (s->video) {
         sx7a_reference_clock((SX7ClockPace *)(s->video + SX7A_REFERENCE));
     }
@@ -348,6 +365,7 @@ static void media_tick(void *opaque)
     }
 #ifdef LUMO_SX7A_488
     if (!s->display) {
+        avd_tick(&s->avd, now);
         media_playback(s, now);
     }
 #endif
@@ -364,6 +382,7 @@ static void media_tick(void *opaque)
         if (s->display) {
             wake = sx7a_panel_deadline(s, now, wake);
         } else {
+            wake = avd_deadline(&s->avd, now, wake);
             wake = mpd_deadline(&s->playback, now, wake);
             wake = aud_deadline(&s->audio, s->registers, now, wake);
             wake = ain_deadline(&s->audio_in, s->registers, wake);
@@ -448,6 +467,12 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
         return;
     }
     media_trace(s, reg, true, value);
+#ifdef LUMO_SX7A_488
+    if (pman_write(reg, size, value)) {
+        pman_master_sync(&s->guard);
+        return;
+    }
+#endif
     uint32_t data = value;
     media_message(s, reg, size, true, data);
     av_access(s, reg, size, true, &data);
@@ -463,6 +488,9 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
 #endif
     sx7_put(s->registers, reg, size, data);
 #ifdef LUMO_SX7A_488
+    if (!s->display && size == 4 && (reg == AVD_MAILBOX || reg == AVD_DOORBELL)) {
+        avd_tick(&s->avd, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     if (size == 4 && (avd_write(&s->avd, sx7_get(s->registers, AVD_CONTROL, 4), reg, data) ||
                       vdsp_write(&s->vdsp, reg, data) || g2_write(&s->g2, reg, data))) {
         media_lines(s);
@@ -476,8 +504,12 @@ static void media_write(void *opaque, hwaddr offset, uint64_t value, unsigned si
             }
         }
     }
-    if (s->display && reg == SX7A_HPD_PORT && size == 1) {
-        sx7a_monitor_hpd(s, data);
+    if (s->display) {
+        if (reg == SX7A_HPD_PORT && size == 1) {
+            sx7a_monitor_hpd(s, data);
+        }
+        banks_write(&s->banks[0], s->registers, PROC_A, reg);
+        banks_write(&s->banks[1], s->registers, PROC_B, reg);
     }
     if (reg - s->intc < 0x100) {
         media_lines(s); /* priority change while an input is pending */
@@ -506,6 +538,29 @@ static const MemoryRegionOps media_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
+
+#ifdef LUMO_SX7A_488
+static uint32_t media_guard_pc(const uint64_t *at)
+{
+    return at[0];
+}
+
+/* The ranges of hardware/lumo-window.h. Below 0x60000000 the RAM file has
+ * the same order as the physical addresses. */
+static void media_guard_init(MachineState *ms, SX7Media *s)
+{
+    static const PmanWindow windows[] = {
+        {0, 0, WINDOW_LOWER_BYTES, 0},
+        {WINDOW_UPPER, WINDOW_LOWER_BYTES, WINDOW_UPPER_BYTES, WINDOW_LOWER_BYTES},
+        {WINDOW_BANK, WINDOW_BANK, WINDOW_BANK_BYTES, WINDOW_BANK_RAM},
+    };
+    pman_attach(s->registers, s->video, pman_clock_ms);
+    pman_master_init(&s->guard, OBJECT(ms), s->display ? PMAN_DISPLAY_CPU : PMAN_AV_CPU,
+                     windows, ARRAY_SIZE(windows), s->low_ram, media_guard_pc, true);
+    ledger_attach(s->video, pman_clock_ms);
+    nothing_init(&s->nothing, OBJECT(ms), &s->guard);
+}
+#endif
 
 static void media_init(MachineState *ms, uint32_t entry)
 {
@@ -556,6 +611,11 @@ static void media_init(MachineState *ms, uint32_t entry)
     memory_region_init_alias(&s->bank, OBJECT(ms), "media.bank", ms->ram,
                              WINDOW_BANK_RAM, WINDOW_BANK_BYTES);
     memory_region_add_subregion(get_system_memory(), WINDOW_BANK, &s->bank);
+#ifdef LUMO_SX7A_488
+    if (s->video) {
+        media_guard_init(ms, s);
+    }
+#endif
     memory_region_init_io(&s->io, OBJECT(ms), &media_ops, s, "media.io", 256 * MiB);
     memory_region_add_subregion(get_system_memory(), 0x10000000, &s->io);
     s->cpu = mips_cpu_create_with_clock(ms->cpu_type, clk, TARGET_BIG_ENDIAN);

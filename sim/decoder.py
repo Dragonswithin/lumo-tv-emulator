@@ -21,13 +21,29 @@ from . import media, profile
 LIBRARIES = ("libavcodec", "libavutil")
 
 
+def timing_flags():
+    """Optional lab rates for hardware/avd-timing.h. The worker inherits no host environment."""
+    flags = []
+    for name, low, high in (("AVD_BLOCKS_S", 50_000, 10_000_000),
+                            ("AVD_BUS_MB_S", 32, 10_000), ("AVD_SHARED_MB_S", 32, 10_000)):
+        setting = f"LUMO_{name}"
+        value = os.environ.get(setting)
+        if value is None:
+            continue
+        if not (0 < len(value) <= 8 and value.isascii() and value.isdecimal() and low <= int(value) <= high):
+            raise ValueError(f"{setting} must be a whole number from {low} to {high}.")
+        flags.append(f"-D{name}={int(value)}u")
+    return flags
+
+
 def compile_engine(output, *flags, compiler="cc"):
     """Write one engine binary. The caller owns the directory."""
     source = profile.PROJECT / "hardware" / "avd-engine.c"
     options = subprocess.check_output(["pkg-config", "--cflags", "--libs", *LIBRARIES], text=True,
                                       stderr=subprocess.DEVNULL).split()
-    subprocess.run([compiler, "-std=gnu17", "-O2", "-Wall", "-Wextra", *flags, str(source), "-o", str(output),
-                    *options], env={**os.environ, "TMPDIR": str(Path(output).parent)}, check=True, timeout=120)
+    subprocess.run([compiler, "-std=gnu17", "-O2", "-Wall", "-Wextra", *timing_flags(), *flags,
+                    str(source), "-o", str(output), *options], env={**os.environ, "TMPDIR": str(Path(output).parent)},
+                   check=True, timeout=120)
 
 
 @functools.cache

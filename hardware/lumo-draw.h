@@ -44,10 +44,6 @@ typedef struct {
 } SX7Vertex;
 
 typedef struct {
-    unsigned left, top, right, bottom;
-} SX7Scissor;
-
-typedef struct {
     SX7Scissor clip;
     SX7Vertex vertices[4];
     uint16_t indices[6];
@@ -157,6 +153,39 @@ static bool sx7_triangle_setup(const SX7Pass *pass, const SX7Draw *draw, unsigne
     t->x1 = fmaxf(0, fminf(pass->width, fminf(clip->right, ceilf(fmaxf(p[0], fmaxf(q[0], s[0]))))));
     t->y1 = fmaxf(0, fminf(pass->height, fminf(clip->bottom, ceilf(fmaxf(p[1], fmaxf(q[1], s[1]))))));
     return t->x1 > t->x0 && t->y1 > t->y0;
+}
+
+static inline bool sx7_unit_uv(double low, double high)
+{
+    return (low == 0 && high == 1) || (low == 1 && high == 0);
+}
+
+/* An integer rectangle of up to 2^23 pixels has exactly representable
+ * half-integer edge weights at every covered center. With unit UVs,
+ * interpolation reduces to one float division on each axis, on both
+ * sides of the diagonal. Non-unit RGBA coordinates need an additional
+ * rounding check in sx7_rgba_filter before sharing samples. */
+static inline bool sx7_texture_rectangle(const SX7Vertex *v[4], unsigned uv, bool unit_only)
+{
+    for (unsigned k = 0; k < 2; ++k) {
+        float a = v[0]->position.c[k], b = v[3]->position.c[k];
+        float low = v[0]->varying[uv].c[k], high = v[3]->varying[uv].c[k];
+        if (a != truncf(a) || b != truncf(b) || b - a > SX7_TEXTURE_SIDE ||
+            v[1 << k]->varying[uv].c[k] != high || v[1u << (1 - k)]->varying[uv].c[k] != low ||
+            (unit_only && !sx7_unit_uv(low, high))) {
+            return false;
+        }
+    }
+    return (v[3]->position.c[0] - v[0]->position.c[0]) *
+           (v[3]->position.c[1] - v[0]->position.c[1]) <= 0x1p23f;
+}
+
+static inline SX7Axis sx7_unit_axis(const SX7Vertex *v[4], unsigned uv, unsigned k,
+                                    unsigned i, unsigned n, bool nearest)
+{
+    float low = v[0]->position.c[k], high = v[3]->position.c[k];
+    float distance = v[0]->varying[uv].c[k] ? high - (i + 0.5f) : (i + 0.5f) - low;
+    return sx7_axis(distance / (high - low) * n, n, SX7_EDGE, nearest);
 }
 
 /* Finish one shaded pixel: alpha test, depth and stencil, then blend.

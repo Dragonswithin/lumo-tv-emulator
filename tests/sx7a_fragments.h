@@ -425,3 +425,183 @@ static void pp_equivalence(SX7Fragment type)
     p->color[1] = one;
     assert(sx7_pp_classify(p) == SX7_FS_PROGRAM);
 }
+
+/* Compare the new filtered rows directly with the original expression
+ * evaluator, including the charge for each triangle on a short budget. */
+static void pp_rgba_compare(bool rect, unsigned limit)
+{
+    const uint32_t argb = 0x79312245;
+    uint32_t clear[7] = {[6] = sx7_swap_rb(argb)}, expected[32 * 32];
+    SX7Draw *d = raster.draws;
+    unsigned size = pass.width * pass.height;
+    assert(size <= 32 * 32);
+    for (unsigned i = 0; i < size; ++i) {
+        raster.pixels[i] = argb;
+    }
+    assert(sx7_map_mips(&mem, &d->texture, ROOT, raster.texture_pages, raster.level_pages));
+    unsigned left = limit;
+    bool ok = sx7_triangle(&mem, &pass, &raster, d, 0, &left) &&
+              sx7_triangle(&mem, &pass, &raster, d, 3, &left);
+    memcpy(expected, raster.pixels, size * sizeof(*expected));
+    assert(sx7_render_sample(&mem, &pass, &raster, clear, &limit) == ok);
+    assert(limit == left && raster.counts.general_programs == 1);
+    assert(raster.counts.rectangles == rect && raster.counts.triangles == !rect);
+    assert(raster.counts.combined_rectangles == (rect && d->blend == SX7_COMBINE));
+    assert(ok ? !memcmp(expected, pass.pixels, size * sizeof(*expected)) : !pass.pixels);
+}
+
+static void pp_rgba(void)
+{
+    /* An ordinary varying, sampler and vector move. Pages 3 and 4
+     * do not follow each other in physical RAM. */
+    memset(ram, 0, sizeof(ram));
+    ram[ROOT / 4] = TABLE | 1;
+    ram[TABLE / 4 + 3] = TEX | 3;
+    ram[TABLE / 4 + 4] = 20480 | 3;
+    uint32_t *code = ram + TEX / 4;
+    code[0] = 6 | 32 | ((1 | 2 | 8) << 7);
+    pp_varying(code, 1, 0, 15);
+    pp_alu(code, 128, 31, 14, 0, 0, 15);
+    for (unsigned i = 0; i < 1024; ++i) {
+        ram[(i < 16 ? TEX / 4 + 1024 : 20480 / 4) + i - 16] = i * 0x454df5e9u;
+    }
+    SX7Draw *d = raster.draws;
+    *d = (SX7Draw){.indices = {0, 1, 2, 0, 2, 3}, .supplied = 1,
+        .texture = {.address = TEX + 4096 - 64, .width = 16, .height = 24, .pitch = 32,
+                    .format = SX7_TEX_RGBA8888, .texel_bytes = 4, .wrap = {SX7_EDGE, SX7_EDGE}}};
+    assert(sx7_pp_decode(&mem, ROOT, TEX | 6, 0, &d->program));
+    d->fragment = sx7_pp_classify(&d->program);
+    assert(d->fragment == SX7_FS_PROGRAM);
+    pass = (SX7Pass){.width = 23, .height = 17, .remaining = 1, .directory = ROOT};
+    raster.count = 1;
+    uint32_t state[16] = {[3] = 0x3e, [5] = 7, [6] = 7, [8] = 0xf807};
+    const uint32_t blends[] = {0xfc3b1ad2, 0xfc8bc2d2, 0xfcb3c2d2, 0xfc8bc412};
+    SX7Texture *t = &d->texture;
+    for (unsigned bits = 0; bits < 512; ++bits) {
+        state[2] = blends[bits & 3];
+        assert(sx7_color_state(state, &d->color, &d->blend));
+        t->tiled = bits & 4;
+        t->swap = bits & 8;
+        t->reverse = bits & 16;
+        t->nearest = bits & 32;
+        d->clip = bits & 64 ? (SX7Scissor){3, 1, 16, 15} : (SX7Scissor){0, 0, 23, 17};
+        /* Stretch the last column across the rest of the rectangle.
+         * Both axes still advance 1.5 texels per pixel before clamping. */
+        t->width = 8;
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            float u = x ^ !!(bits & 128), v = y ^ !!(bits & 256);
+            d->vertices[i].position = (SX7Vec){{x * 20, y * 16, 0, 1}};
+            d->vertices[i].varying[0] = (SX7Vec){{3.75f * u, v, 0, 1}};
+        }
+        t->min_nearest = t->nearest;
+        pp_rgba_compare(true, SX7_WORK_LIMIT);
+        t->min_nearest = !t->nearest;
+        pp_rgba_compare(true, SX7_WORK_LIMIT);
+        t->width = 16;
+        /* Different min and mag filters. Shrink a crop that crosses
+         * two borders by half a texel, then enlarge an interior strip. */
+        t->min_nearest = !t->nearest;
+        t->lod_bias = t->min_nearest ? 8 : 0; /* half a level in the ARM nearest-minification case */
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            d->vertices[i].position = (SX7Vec){{x * 10, y * 16, 0, 1}};
+            float u = x ^ !!(bits & 128), v = y ^ !!(bits & 256);
+            d->vertices[i].varying[0] = (SX7Vec){{(15 * u - .5f) / 16, (24 * v + .5f) / 24, 0, 1}};
+        }
+        pp_rgba_compare(true, SX7_WORK_LIMIT);
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            d->vertices[i].position = (SX7Vec){{x * 23, y * 24, 0, 1}};
+            float u = x ^ !!(bits & 128), v = y ^ !!(bits & 256);
+            d->vertices[i].varying[0] = (SX7Vec){{u, (3 + 18 * v) / 24, 0, 1}};
+        }
+        if (t->lod_bias) {
+            /* 0.75 texel/pixel is close to the biased threshold. */
+            pp_rgba_compare(false, SX7_WORK_LIMIT);
+            t->lod_bias = 0;
+        }
+        pp_rgba_compare(true, SX7_WORK_LIMIT);
+        t->min_nearest = t->nearest;
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            d->vertices[i].position = (SX7Vec){{x * 23, y * 16, 0, 1}};
+            float u = x ^ !!(bits & 128), v = y ^ !!(bits & 256);
+            d->vertices[i].varying[0] = (SX7Vec){{u, t->nearest ? (1 + 2 * v) / 3 : v, 0, 1}};
+        }
+        pp_rgba_compare(true, SX7_WORK_LIMIT);
+    }
+    /* The texture move is unchanged if another varying is loaded
+     * alongside its coordinates. The longer expression costs more. */
+    pp_varying(code, 2, 0, 15);
+    assert(sx7_pp_decode(&mem, ROOT, TEX | 6, 0, &d->program) && d->program.length == 8);
+    memcpy(d->indices, (uint16_t[]){0, 1, 3, 2, 3, 1}, sizeof(d->indices));
+    d->clip = (SX7Scissor){0, 0, 23, 17};
+    unsigned cost = 2 * 23 * 16;
+    pp_rgba_compare(true, 2 * cost);
+    pp_rgba_compare(true, 2 * cost - 1);
+    pp_rgba_compare(true, cost - 1);
+    /* A mixed filter near one texel per pixel must evaluate derivatives
+     * for each quad. A clearly minified image can share them, but still
+     * pays for the helper lanes, even with too little work left. */
+    t->min_nearest = false;
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    d->vertices[2].varying[0].c[1] = d->vertices[3].varying[0].c[1] = 0;
+    pp_rgba_compare(true, 6 * cost);
+    pp_rgba_compare(true, 6 * cost - 1);
+    pp_rgba_compare(true, 3 * cost - 1);
+    /* At 1.5 texels per pixel, a bias of -9/16 puts the filter
+     * threshold inside the uncertainty interval. Its neighbours here
+     * land on opposite sides, both safely away from the boundary. */
+    t->lod_bias = -8;
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    t->lod_bias = -9;
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    t->lod_bias = -16;
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    t->lod_bias = 0;
+    /* Bilinear crops are safe only if rounding cannot change a weight.
+     * Nearest sampling has its own boundary at each integral texel. */
+    t->nearest = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[0].c[1] = (8.5f + 1.0f / 512) / 24;
+    }
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[0].c[1] = 8.0f / 24;
+    }
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    t->nearest = t->min_nearest = true;
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    d->vertices[0].varying[0].c[1] = d->vertices[1].varying[0].c[1] = 1;
+    d->vertices[2].varying[0].c[1] = d->vertices[3].varying[0].c[1] = 8.5f / 24;
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    d->vertices[2].varying[0].c[1] = d->vertices[3].varying[0].c[1] = 8.2f / 24;
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    /* A wide span can still put unclamped samples on nearest-texel
+     * boundaries. 46 texels over 23 pixels puts the first center at 1. */
+    d->vertices[0].varying[0].c[0] = d->vertices[3].varying[0].c[0] = 0;
+    d->vertices[1].varying[0].c[0] = d->vertices[2].varying[0].c[0] = 2.875f;
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    /* The coordinate bound applies in source texels, even if the
+     * entire texture footprint clamps to the first column. */
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[0].c[0] = -512;
+    }
+    pp_rgba_compare(true, SX7_WORK_LIMIT);
+    d->vertices[1].varying[0].c[0] = d->vertices[2].varying[0].c[0] = nextafterf(-512, -INFINITY);
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    for (unsigned i = 0; i < 4; ++i) {
+        d->vertices[i].varying[0].c[0] = i == 0 || i == 3;
+    }
+    /* A channel swizzle and fractional geometry must run the expression. */
+    uint8_t alpha = d->program.color[3];
+    d->program.color[3] = d->program.color[2];
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    d->program.color[3] = alpha;
+    d->vertices[0].position.c[0] = d->vertices[3].position.c[0] = 0.25f;
+    pp_rgba_compare(false, SX7_WORK_LIMIT);
+    d->vertices[0].position.c[0] = d->vertices[3].position.c[0] = 0;
+    ram[TABLE / 4 + 4] &= ~2u;
+    assert(!render(0));
+}

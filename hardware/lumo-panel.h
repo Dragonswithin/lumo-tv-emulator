@@ -7,7 +7,8 @@
  * register that an edge already due would change. Every call holds the
  * device lock and uses virtual nanoseconds. A status bit stays set until the
  * firmware writes its clear strobe, and panel_pending() turns the bits into
- * inputs of the interrupt controller.
+ * inputs of the interrupt controller. A frame edge of a picture processor
+ * also carries out the change of register banks in lumo-banks.h.
  *
  * Processor A and the panel each run at the raster and the clock that the
  * firmware programs, with or without an input. Nothing here locks them to it.
@@ -148,6 +149,12 @@ static void proc_tick(SX7Media *s, uint32_t base)
         uint8_t saved = sx7_get(s->registers, base + PROC_STATUS, 1);
         sx7_put(s->registers, base + PROC_STATUS, 1, saved | (mask & 0x0b));
     }
+#ifdef LUMO_SX7A_488
+    banks_frame(&s->banks[base == PROC_B], s->registers, base);
+    if (base == PROC_A) {
+        sx7_put(s->video, PANEL_BANK, 4, sx7_get(s->registers, base + BANK_STATUS, 4) & BANK_SECOND ? 2 : 1);
+    }
+#endif
 }
 
 #ifdef LUMO_SX7A_488

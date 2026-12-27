@@ -4,10 +4,12 @@
  * Covers their interrupts and time stamps, the clocks of the two rasters that
  * the stock firmware programs, and the line counts that it steers by with
  * progressive HDMI and decoded video. sx7a_follow.c checks the rates that
- * result, also for interlaced, faster and missing inputs. The ARM's mixer and
+ * result, also for interlaced, faster and missing inputs. Another check changes
+ * the bank of scaler registers (lumo-banks.h). The ARM's mixer and
  * its IRQ 116 only take the panel's period from here (sx7a_vsync.c). How a
  * picture arrives is in sx7a_capture.c. */
 #include "sx7a_display.h"
+#include <stdio.h>
 
 /* The exact period for the ARM's mixer, in the unit of SX7Scan. */
 static uint64_t published(void)
@@ -476,8 +478,56 @@ static void check_decoder_film(void)
     assert(counted(2340, 5624) && rates(24001, 48009));
 }
 
+/* The firmware's request for the other bank of scaler registers. */
+static void bank_request(SX7Media *s, uint32_t base, uint32_t value)
+{
+    sx7_put(s->registers, base + 0x7f0, 4, value);
+    banks_write(&s->banks[0], s->registers, PROC_A, base + 0x7f0);
+    banks_write(&s->banks[1], s->registers, PROC_B, base + 0x7f0);
+}
+
+static void check_banks(void)
+{
+    memset(cells, 0, sizeof(cells));
+    memset(video, 0, sizeof(video));
+    SX7Media s = {.registers = cells, .video = video};
+    active = 1;
+    for (unsigned side = 0; side < 2; side++) {
+        uint32_t base = side ? PROC_B : PROC_A, status = base + 0x2ff8;
+        sx7_put(cells, status, 4, 9);
+        proc_tick(&s, base);
+        assert(sx7_get(cells, status, 4) == 9);
+        assert(sx7_get(video, PANEL_BANK, 4) == (side ? 2 : 1)); /* always that of processor A */
+        /* Clear, then set. The change waits for the frame and withdraws the request. */
+        bank_request(&s, base, 0xe6ffa060);
+        bank_request(&s, base, 0xe6ffe060);
+        assert(sx7_get(cells, status, 4) == 9);
+        proc_tick(&s, base);
+        assert(sx7_get(cells, status, 4) == 0x80000009 && sx7_get(cells, base + 0x7f0, 4) == 0xe6ffa060);
+        assert(sx7_get(video, PANEL_BANK, 4) == 2);
+        /* Clearing it again, as the firmware does eight frames later, asks for nothing. */
+        bank_request(&s, base, 0xe6ffa060);
+        proc_tick(&s, base);
+        assert(sx7_get(cells, status, 4) == 0x80000009);
+        /* Two requests before one frame are one change. Side A goes back, so side B is seen alone. */
+        if (!side) {
+            bank_request(&s, base, 0xe6ffe060);
+            bank_request(&s, base, 0xe6ffe060);
+            proc_tick(&s, base);
+            assert(sx7_get(cells, status, 4) == 9 && sx7_get(video, PANEL_BANK, 4) == 1);
+            bank_request(&s, base, 0xe6ffe060);
+            proc_tick(&s, base);
+        }
+    }
+    memset(cells, 0, sizeof(cells));
+    memset(video, 0, sizeof(video));
+    active = 0;
+    puts("PASS  Banks of scaler registers");
+}
+
 int main(void)
 {
+    check_banks();
     check_wakeups();
     check_console();
     check_timing_events(0);

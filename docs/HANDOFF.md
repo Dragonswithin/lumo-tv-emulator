@@ -1,4 +1,19 @@
-# M60-D1 emulator handoff · December 24, 2026
+# M60-D1 emulator handoff
+
+**Owner hold, December 27 at 15:48 UTC. Stop all work, including offline
+tests and TV status reads, until Ken explicitly resumes it.** Start with
+the [December 27 handoff](HANDOFF-2026-12-27.md). It identifies the last
+verified engines, unfinished changes and the first checks still needed.
+
+Later that day Ken asked for the [memory guard](HARDWARE.md#memory-guard) and
+for every other place where the TV refuses or waits and the emulator did not.
+That work is in the same working tree. [What no model
+answers](HARDWARE.md#what-no-model-answers) lists what remains. The complete
+project checks passed with all of it on December 27, including the tests of the
+mixer timing that the handoff calls untested. The hold still covers the
+handoff's other steps.
+
+## December 24, 2026 background
 
 This file is for whoever continues the M60-D1 work in this checkout. It
 gives the state of the models, what is still open and how to repeat the

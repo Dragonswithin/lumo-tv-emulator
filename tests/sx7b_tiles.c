@@ -157,8 +157,13 @@ int main(void)
         assert(clear_tiles(&mem, &pass, DIRECTORY, pp));
     }
     assert(!pass.remaining);
+#ifdef LUMO_SX7A_488
+    const uint32_t expected = 0xff382828u;
+#else
+    const uint32_t expected = 0xff282838u;
+#endif
     for (unsigned i = 0; i < 1920 * 1080; i++) {
-        assert(ram[COLOR / 4 + i] == 0xff282838u);
+        assert(ram[COLOR / 4 + i] == expected);
     }
     for (unsigned i = 0; i < TILES * 256; i++) {
         assert(ram[DEPTH / 4 + i] == 0x86ffffff);

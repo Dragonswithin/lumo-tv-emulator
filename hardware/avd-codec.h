@@ -15,6 +15,8 @@
  * decoder keeps its own reference frames, so a guest frame store is only
  * ever written, never read back.
  *
+ * codec_light() gives what an HDR10 stream says about its brightness.
+ *
  * codec_open() starts a stream and codec_reset() moves to another place in
  * it, where the parameter sets seen so far still count.
  *
@@ -27,6 +29,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/log.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -374,6 +377,35 @@ static bool codec_sequence(const struct codec *c, struct sequence *s)
         }
         s->buffers = s->buffers > 16 ? 16 : s->buffers;
         s->buffers = s->buffers < s->references ? s->references : s->buffers;
+    }
+    return true;
+}
+
+/* The light of an HDR10 frame in seven words: green, blue, red and white as
+ * x in the low half and y in the high one, the mastering display's most and
+ * least light, then the content's greatest light, and its greatest mean in
+ * the high half. Units are those of the stream: 0.00002, 0.0001 and 1 cd/m2.
+ * Returns false when the stream describes no mastering display. */
+static inline bool codec_light(const AVFrame *f, uint32_t words[7])
+{
+    static const unsigned order[] = {1, 2, 0}; /* libavcodec has red first */
+    const AVFrameSideData *display = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    const AVFrameSideData *content = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    const AVMasteringDisplayMetadata *m = display ? (const void *)display->data : NULL;
+    if (!m || !m->has_primaries || !m->has_luminance) {
+        return false;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        const AVRational *point = i < 3 ? m->display_primaries[order[i]] : m->white_point;
+        words[i] = (av_rescale(point[0].num, 50000, point[0].den) & 0xffff) |
+                   (uint32_t)av_rescale(point[1].num, 50000, point[1].den) << 16;
+    }
+    words[4] = av_rescale(m->max_luminance.num, 10000, m->max_luminance.den);
+    words[5] = av_rescale(m->min_luminance.num, 10000, m->min_luminance.den);
+    words[6] = 0;
+    if (content) {
+        const AVContentLightMetadata *light = (const void *)content->data;
+        words[6] = (light->MaxCLL & 0xffff) | light->MaxFALL << 16;
     }
     return true;
 }

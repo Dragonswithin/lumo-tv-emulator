@@ -16,11 +16,15 @@
 #define SX7_TARGET_Y 1080u
 #define SX7_LOGO_SLOT 0xc3300001u
 #define SX7_FIRST_SLOT 0x2570000u
-/* Each plane can use a full-size surface allocated at runtime. Keep
+/* Low bits of the host overlay counter. The logo uses 3 and an
+ * ordinary 1080p page uses 1. The source size travels with the latch. */
+#define SX7A_OVERLAY_720 2u
+/* Each plane can use a surface allocated at runtime. Keep
  * the completed byte addresses beside the other host-only reports, in a
  * separate page from the execution, timer and converter observations. */
 #define SX7A_LATCHED_OVERLAY 0x5000u
 #define SX7A_LATCHED_PRIMARY 0x5004u
+#define SX7A_LATCHED_HD_STRIDE 0x5008u /* Bytes between 720p rows, zero for other slots. */
 #else
 #define SX7_PRIMARY SX7B_OVERLAY
 #define SX7_TARGET_X 3840u
@@ -43,6 +47,7 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
                sx7_get(bus, osd, 4) == 0x03c006a0 && sx7_get(bus, osd + 4, 4) == 0x021c0336 ? 3 : 0;
     }
     unsigned width = SX7_TARGET_X, height = SX7_TARGET_Y;
+    bool known = pitch == 0x01e001e0 && size == 0x07800438;
 #ifdef LUMO_SX7A_488
     /* The driver scales a 1080p page to the mixer's active picture on
      * both planes of the shared block. That is 1080p or 2160p, whichever
@@ -51,9 +56,20 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
         width = 3840;
         height = 2160;
     }
+    /* Profile 488's overlay describes 720p using either a packed page
+     * or the top left of a 1080p buffer. The high half is the active row
+     * and the low half is its storage pitch, both in 16-byte units. */
+    uint32_t units = SX7_PAGE_UNITS;
+    unsigned dynamic_slot = secondary ? 1u : 3u;
+    if (secondary && size == 0x050002d0 && (pitch == 0x01400140 || pitch == 0x014001e0)) {
+        uint32_t scale = width == 1920 ? 0x02ab02aa : 0x01550155;
+        known = sx7_get(bus, osd + 0x14, 4) == scale;
+        units = (pitch & 0xffff) * 720;
+        dynamic_slot = SX7A_OVERLAY_720;
+    }
 #endif
-    if (pitch != 0x01e001e0 || size != 0x07800438 ||
-        sx7_get(bus, osd, 4) >> 16 != width || sx7_get(bus, osd + 4, 4) >> 16 != height) {
+    if (!known || sx7_get(bus, osd, 4) >> 16 != width ||
+        sx7_get(bus, osd + 4, 4) >> 16 != height) {
         return 0;
     }
 #ifdef LUMO_SX7A_488
@@ -70,13 +86,13 @@ static unsigned sx7b_slot(uint8_t *bus, uint32_t osd, uint32_t base, bool second
         uint32_t y = height << 16 | (secondary ? 12 : 0);
         if ((base & 0xf0000003u) != 0xc0000000u ||
             page < SX7_SECOND_SLOT + SX7_PAGE_UNITS ||
-            page + SX7_PAGE_UNITS > 0x3300000u ||
+            page + units > 0x3300000u ||
             sx7_get(bus, osd, 4) != x || sx7_get(bus, osd + 4, 4) != y ||
             sx7_get(bus, osd + 0x48, 4) != pitch ||
             sx7_get(bus, osd + 0x50, 4) != x || sx7_get(bus, osd + 0x54, 4) != y) {
             return 0;
         }
-        return secondary ? 1 : 3;
+        return dynamic_slot;
     }
 #else
     if (secondary) {
@@ -116,11 +132,20 @@ static bool sx7b_latch(uint8_t *bus, uint8_t *video, bool secondary)
 #ifdef LUMO_SX7A_488
     {
         uint32_t word = secondary ? SX7A_LATCHED_OVERLAY : SX7A_LATCHED_PRIMARY;
-        uint32_t address = slot == (secondary ? 1u : 3u) ? base << 4 : 0;
+        bool dynamic = secondary ? (slot == 1 || slot == SX7A_OVERLAY_720) : slot == 3;
+        uint32_t address = dynamic ? base << 4 : 0;
         uint32_t latched = sx7_get(video, word, 4);
-        if (address && !(control & SX7B_REQUEST) && latched != address) {
-            /* Reprogramming both registers without a flip is not a completed switch. */
+        /* A pending descriptor must never change how the reader walks
+         * the rows of the previous page, even at the same base address. */
+        uint32_t stride = secondary && slot == SX7A_OVERLAY_720 ?
+                          (sx7_get(bus, osd + 0x10, 4) & 0xffff) << 4 : 0;
+        uint32_t old_stride = secondary ? sx7_get(video, SX7A_LATCHED_HD_STRIDE, 4) : 0;
+        if (address && !(control & SX7B_REQUEST) &&
+            (latched != address || stride != old_stride || (prior & 3) != slot)) {
             slot = 0;
+        }
+        if (old_stride != (slot ? stride : 0)) {
+            sx7_put(video, SX7A_LATCHED_HD_STRIDE, 4, slot ? stride : 0);
         }
         if (latched != (slot ? address : 0)) {
             sx7_put(video, word, 4, slot ? address : 0);

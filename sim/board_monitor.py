@@ -10,6 +10,7 @@ polls a guest driver or keeps guest memory.
 from typing import NamedTuple
 
 from . import backlight, optical, pcm, picture_color, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
+from . import sx7a_latches, sx7a_ledger, sx7a_pman
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -17,6 +18,7 @@ from .sx7a_cec import lines as cec_lines
 TOPICS = {"overview": "Overview", "controller": "Standby controller", "storage": "Storage",
           "startup": "Startup timing", "display": "Display timing", "arm": "ARM interrupts",
           "media": "Media processors",
+          "memory": "Memory and registers",
           "gpu": "Graphics", "panel": "Panel output", "capture": "HDMI capture", "cec": "HDMI-CEC",
           "amp": "Amplifier", "sound": "Sound processing", "optical": "Optical output",
           "i2c": "I²C devices", "network": "Network",
@@ -126,9 +128,9 @@ def _controller(data, stopped=False):
 
 
 def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, power=None, cut=False,
-           colors=None, formats=None):
+           colors=None, formats=None, line=None, factor=1):
     primary = ("Off", "Page 1", "Page 2", "Dynamic")[panel.primary]
-    overlay = ("Off", "Dynamic", "Unknown", "Startup")[panel.overlay]
+    overlay = ("Off", "Dynamic", "Dynamic 720p", "Startup")[panel.overlay]
     wire = sockets["cables"]
     route = {"main": "Receiver", "converter": "HDMI 5"}.get(wire.get("route"), "—")
     active = wire.get("active")
@@ -149,6 +151,12 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, po
         if cut and power.on:
             lines.append("Power was cut with the panel on")
         lines.append(f'Lamps set for {f"{power.lamps} Hz" if power.lamps else "—"}')
+    if line is not None:
+        needed = f", {line.needed} needed" if line.wrong else ""
+        lines.append(f'Lanes         {line.lanes or "Not named"}{needed}')
+        lines.append(f"Flash writes  {line.flash_writes:,}")
+    if factor != 1:
+        lines.append(f"Graphics      At {factor:.0%} in the converter")
     if controls is not None:
         for name, index, state in (("Primary", 0 if controls.direct else 2, controls.primary),
                                    ("Overlay", 1, controls.overlay)):
@@ -204,7 +212,8 @@ def _panel(panel, sockets, controls=None, gates=None, light=None, unset=None, po
               f"Ignored       {panel.ignored:,}"]
     return lines
 
-def _media(active):
+
+def _media(active, decoder=None):
     lines = []
     for name, label in (("display", "Display MIPS"), ("av", "AV MIPS")):
         lines.append(label)
@@ -225,6 +234,42 @@ def _media(active):
                 if replaced:
                     lines.append(f"Replaced      {replaced}")
         lines.append("")
+    if decoder:
+        d = decoder
+        lines.extend(["H.264 decoder · estimates",
+                      f"Capacity      {d.blocks_s:,} blocks/s",
+                      f"Video bus     {d.bus_mb_s:,} MB/s",
+                      f"Scan-out      {d.scan_bytes_s / 1e6:,.2f} MB/s",
+                      f"Decode calls  {d.requests:,}",
+                      f"Pending       {d.pending}",
+                      f"Completed     {d.completed:,}",
+                      f"Frames ready  {d.ready:,}",
+                      f"End replies   {d.ends:,}",
+                      f"Cancelled     {d.cancelled:,}"])
+        if d.shared_mb_s:
+            lines.extend([f"Shared bus    {d.shared_mb_s:,} MB/s",
+                          f"Graphics load {d.graphics_bytes_s / 1e6:,.2f} MB/s",
+                          f"Added delay   {d.graphics_ns / 1e6:,.3f} ms from graphics"])
+        if d.skipped or d.filtered or d.rejected:
+            lines.extend([f"Skip requests {d.skipped:,}",
+                          f"Filtered out  {d.filtered:,}",
+                          f"Rejected      {d.rejected:,}"])
+        if d.requests or d.skipped or d.filtered:
+            lines.append("AV virtual clock" if d.av_clock else "Host clock · rebuild CPU engines")
+        if d.completed:
+            lines.extend([f"Input reads   {d.input_bytes:,} B",
+                          f"Left in ring  {d.remaining_bytes:,} B at last picture",
+                          f"Ref. reads    {d.reference_bytes:,} B",
+                          f"Frame writes  {d.output_bytes:,} B",
+                          f"Core time     {d.core_ns / 1e6:,.3f} ms",
+                          f"Bus time      {d.bus_ns / 1e6:,.3f} ms",
+                          f"  From scan   {d.scan_ns / 1e6:,.3f} ms",
+                          f"Queue wait    {d.wait_ns / 1e6:,.3f} ms",
+                          f"Last picture  {d.last_ns / 1e6:,.3f} ms",
+                          f"Peak picture  {d.peak_ns / 1e6:,.3f} ms",
+                          f"Worker late   {d.late_ns / 1e6:,.3f} ms max"])
+            if d.rated:
+                lines.append(f"Over one source frame period  {d.over_period:,} of {d.rated:,}")
     return lines
 
 
@@ -592,6 +637,17 @@ def _graphics(gpu):
     lines.extend(f"  {key:<13}{n}" for key, n in gpu["rejected"].items())
     if gpu.get("blits") or gpu.get("blit_rejections"):
         lines.extend([f'2D completed   {gpu["blits"]}', f'2D rejected    {gpu["blit_rejections"]}'])
+    if gpu.get("gpu_write_bytes") or gpu.get("blit_bytes"):
+        lines.extend([f'GPU writes     {gpu["gpu_write_bytes"]:,} B',
+                      f'2D traffic     {gpu["blit_bytes"]:,} B estimated'])
+    if gpu.get("gpu_jobs"):
+        lines.extend(["", "Time on the TV, estimated",
+                      f'Jobs           {gpu["gpu_jobs"]:,}',
+                      f'Total          {gpu["gpu_ns"] / 1e9:,.3f} s',
+                      f'Longest        {gpu["gpu_longest_ns"] / 1e6:.2f} ms'])
+        if gpu["gpu_late"]:
+            # The computer drew them too slowly. The TV would have been in time.
+            lines.append(f'Late here      {gpu["gpu_late"]:,}, up to {gpu["gpu_late_ns"] / 1e6:,.0f} ms')
     return lines
 
 
@@ -702,18 +758,23 @@ def describe(topic, data, usb, *, stopped_divisor=None):
     if topic == "startup":
         return _startup(data, stopped_divisor)
     if topic == "display":
-        return _display(data["timing"])
+        lines = _display(data["timing"])
+        for history in data.get("latches", ()):
+            if summary := sx7a_latches.lines(history):
+                lines.extend(["", *summary])
+        return lines
     if topic == "arm":
         return _arm(data["arm_interrupts"], data["timing"].ms / 1000)
     if topic == "media":
-        return _media(data["media"])
+        return _media(data["media"], data.get("decoder"))
     if topic == "panel":
         if data.get("standby"):
             return ["Standby · panel off"]
         return _panel(data["panel"], data["sockets"], data.get("plane_controls"),
                       data.get("gate_activity"), data.get("backlight"), data.get("scaler_unset"),
                       data.get("panel_power"), data.get("power_cut", False), data.get("colors"),
-                      data.get("color_format"))
+                      data.get("color_format"), data.get("converter_line"),
+                      data.get("layer_factor", 1))
     if topic == "capture":
         return _capture(data)
     if topic == "amp":
@@ -728,6 +789,12 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         if data.get("standby"):
             return ["Standby · no optical signal"]
         return optical.lines(data.get("optical"), data["sockets"]["cables"]["devices"][cables.OPTICAL])
+    if topic == "memory":
+        lines = sx7a_pman.describe(data.get("guard"), data.get("uncached")) + [""] + sx7a_ledger.describe(data.get("ledger"))
+        if warnings := data.get("warnings"):
+            lines += ["", "Warnings of the engines"]
+            lines += [f"{count:,} × {name} · {text}" for (name, text), count in warnings.items()]
+        return lines
     if topic == "gpu":
         return _graphics(data["graphics"])
     if topic == "i2c":
@@ -760,6 +827,11 @@ def describe(topic, data, usb, *, stopped_divisor=None):
                 lines.append(f"USB {i+1}       {count} reads")
         if gpu["rejected"]:
             lines.append(f'Rejected    {sum(gpu["rejected"].values())} · Graphics')
+        if gpu.get("blit_rejections"):
+            lines.append(f'2D refused  {gpu["blit_rejections"]} · Graphics')
+        if stopped := sx7a_pman.short(data.get("guard")):
+            lines.append(stopped)
+        lines.extend(sx7a_ledger.summary(data.get("ledger")))
         if raw := sockets.get("light"):
             last = raw.get("measured")
             lines.append(f'Light read  {last if last is not None else "—"}')

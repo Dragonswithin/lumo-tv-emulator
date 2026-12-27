@@ -19,13 +19,15 @@
  * unprotected source monitor follows the video source and screen cover.
  * It keeps the checksum of the backlight settings, and with FRCX_SAVE the
  * settings too, in the controller link for the next start of the session.
- * Turning the display on or off (0x011c) also opens or closes the video
+ * With HDR it halves the graphics layer that it adds, unless the guest names
+ * another factor. Turning the display on or off (0x011c) also opens or closes the video
  * cover, and 0x0127 takes the panel's power until the converter starts
  * again. lumo-frcx-reset.h follows its reset line, and
  * lumo-frcx-timing.h describes the signal of the shown source.
- * The number of V-by-One lanes that the guest names (0x050d) changes
- * nothing: the TV's converter can also find it out by itself, and what a
- * wrong number shows is not known.
+ * The guest names the number of V-by-One lanes (0x050d). A TV's converter
+ * saw no signal at 1080p60 over 8 lanes instead of 2. frcx_unlocked()
+ * assumes the same for every other wrong number. Until the first command
+ * the converter is taken to find the number out by itself.
  * lumo-frcx-commands.h lists the commands and their reply sizes. Other
  * replies are zero-filled at the requested size or empty when the host
  * expects none.
@@ -90,6 +92,16 @@
  * none, and in bits 15:8 the one that this source has: the one at HDMI 5, or
  * the main chip on its lines. Both count as frcx_encoding() does. */
 #define FRCX_NAMED (FRCX_PICTURE + 4u * PICTURE_REPORT)
+/* The lanes that the guest named, 0 for none. Bits 15:8: the lanes that the
+ * main chip's picture needs. Bits 31:16: writes to the converter's flash. */
+#define FRCX_LINE (FRCX_NAMED + 4u)
+/* The factor for the colors of the graphics layer that the converter adds,
+ * with FRCX_FACTOR_SET, or 0 before a command names one. FRCX_FACTOR_FULL
+ * shows the layer as it is. */
+#define FRCX_FACTOR (FRCX_LINE + 4u)
+#define FRCX_FACTOR_SET 0x80000000u
+#define FRCX_FACTOR_FULL 0x800u
+#define FRCX_FACTOR_HDR 0x400u
 
 typedef struct {
     uint16_t command, argument, size;
@@ -119,6 +131,7 @@ typedef struct {
      * by one so an explicit off or source zero remains distinguishable. */
     uint32_t osd_plane, osd_on, osd_off, osd_on_ms, osd_off_ms;
     uint32_t osd_source, osd_sources, osd_blanks;
+    uint32_t osd_factor; /* FRCX_FACTOR */
     uint32_t route, ssr_size, accepted, cover_seen;
     uint32_t *monitor;
     uint32_t presented, sequence, publication;
@@ -126,6 +139,9 @@ typedef struct {
     bool cable_seen, cable_power, hdmi_on, screen_off, panel_off, held;
     bool dvi;                   /* the source at HDMI 5 sends no packets */
     int64_t ready_at;           /* end of the start after a release */
+    int64_t lock_at;            /* the receiver of HDMI 5 can find a signal, 0 while it is off */
+    uint16_t flash_writes;
+    uint8_t lanes;              /* as FRCX_LANES named them, 0 for none */
     uint8_t input[FRCX_FIFO], waiting; /* commands that arrived before it */
     bool low_latency;           /* as FRCX_LOW_LATENCY asked */
     uint16_t releases;
@@ -184,7 +200,12 @@ static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
         f->hdmi_on = false;
         f->wake_until = 0;
     }
-    if (!sx7a_drive(&f->drive_at, connected, now) || !f->hdmi_on) {
+    if (!f->hdmi_on) {
+        f->lock_at = 0;
+    } else if (!f->lock_at) {
+        f->lock_at = now + FRCX_LOCK_NS;
+    }
+    if (!sx7a_drive(&f->drive_at, connected, now) || !f->hdmi_on || now < f->lock_at) {
         source = 0;
     }
     if (sx7a_sample(&f->hdmi, 4, source, now) != before) {
@@ -195,6 +216,21 @@ static void frcx_input(SX7Frcx *f, uint32_t source, int64_t now)
             frcx_event(f, FRCX_SIGNAL, 0);
         }
     }
+}
+
+/* 8 lanes carry 4K, 4 carry 1080p at 100 and 120 Hz, 2 the rest, as the stock
+ * display library sets them. 0 without a picture from the main chip. */
+static unsigned frcx_lanes_needed(const SX7Frcx *f)
+{
+    SX7PanelSignal signal = f->bus ? sx7a_panel_signal(f->bus) : (SX7PanelSignal){0};
+    return !signal.width ? 0 : signal.width > 1920 ? 8 : signal.rate >= 100 ? 4 : 2;
+}
+
+/* The converter shows the main chip but finds no signal on the named lanes. */
+static bool frcx_unlocked(const SX7Frcx *f)
+{
+    unsigned needed = frcx_lanes_needed(f);
+    return f->route == 5 && f->lanes && needed && f->lanes != needed;
 }
 
 /* The format of the source at HDMI 5, 0 while it is not shown. */
@@ -375,6 +411,12 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->osd_sources++;
         f->osd_source = !memcmp(parameters + 1, "\0\0\0\0", 4) &&
                         (parameters[0] <= 1 || parameters[0] == 12) ? parameters[0] + 1u : 0;
+    } else if (command == FRCX_OSD_STRENGTH && size == 4) {
+        uint32_t factor = parameters[0] | parameters[1] << 8 | parameters[2] << 16 | (uint32_t)parameters[3] << 24;
+        f->osd_factor = FRCX_FACTOR_SET | (factor < 0xfffu ? factor : 0xfffu);
+    } else if (command == BACKLIGHT_HDR && size == 1) {
+        /* The converter's program halves the layer at once. A TV's panel was not measured. */
+        f->osd_factor = FRCX_FACTOR_SET | (parameters[0] ? FRCX_FACTOR_HDR : FRCX_FACTOR_FULL);
     }
     /* FrcSetMPSource takes a byte and a 32-bit argument. The 488
      * firmware selects 5 for the main chip, 6 for the HDMI 5 receiver.
@@ -412,6 +454,10 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
     bool lookup = command == FRCX_PARAMETERS && size == 2;
     unsigned argument = lookup ? parameters[0] | parameters[1] << 8 : 0;
     SX7FrcxSlot *slot = frcx_slot(f, command, argument, true);
+    if (frcx_writes_flash(command) &&
+        !(command == FRCX_PLATFORM && slot && slot->count && size && slot->kept[0] == parameters[0])) {
+        f->flash_writes += f->flash_writes < UINT16_MAX;
+    }
     if (slot) {
         slot->count++;
         slot->size = size;
@@ -439,6 +485,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->screen_off = f->panel_off = true;
         f->blank_argb = 0xff000000u;
         f->blank_requests++;
+    } else if (command == FRCX_LANES && size >= 1) {
+        f->lanes = parameters[0];
     } else if (command == FRCX_LAMPS && size == 1) {
         f->lamps = parameters[0];
     } else if (command == FRCX_LOW_LATENCY && size == 1) {
@@ -471,7 +519,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
             frcx_timing(data, f->hdmi.stable, f->hdmi.requested);
             f->timing_left = f->hdmi.stable ? 4 + bytes : 0;
         } else {
-            frcx_main_timing(data, f->route == 5 && f->bus ? sx7a_panel_signal(f->bus) : (SX7PanelSignal){0});
+            frcx_main_timing(data, f->route == 5 && f->bus && !frcx_unlocked(f) ? sx7a_panel_signal(f->bus)
+                                                                                : (SX7PanelSignal){0});
         }
     } else if (command == FRCX_LATENCY) {
         unsigned rate = f->route == 6 ? f->hdmi.stable ? frcx_rate(f->hdmi.stable) : 0
@@ -510,7 +559,8 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
         f->watchdog_queries++;
     } else if (lookup) {
         /* The named command's number, then the parameters it last carried.
-         * Nothing follows the number for a command not yet received. */
+         * Nothing follows the number for a command not yet received, except
+         * that the converter knows its panel. A TV answered 27 there. */
         const SX7FrcxSlot *last = frcx_slot(f, argument, 0, false);
         data[0] = parameters[0];
         data[1] = parameters[1];
@@ -519,6 +569,9 @@ static void frcx_execute(SX7Frcx *f, int64_t now)
             unsigned kept = last->size < FRCX_KEPT ? last->size : FRCX_KEPT;
             memcpy(data + 2, last->kept, kept);
             bytes += kept;
+        } else if (argument == FRCX_PANEL_TYPE) {
+            data[2] = FRCX_PANEL_NUMBER;
+            bytes++;
         }
     } else if (bytes && !(command == FRCX_HDMI_STATUS && !size)) {
         /* A disconnected receiver has a modeled no-signal reply. Keep it
@@ -548,6 +601,11 @@ static uint32_t frcx_blank_state(const SX7Frcx *f)
     return (f->blank_requests << 8) | (index + 1);
 }
 
+static uint32_t frcx_line(const SX7Frcx *f)
+{
+    return f->lanes | frcx_lanes_needed(f) << 8 | (uint32_t)f->flash_writes << 16;
+}
+
 /* Refresh the host-only counters. sx7_put comes from the including board. */
 static void frcx_report(const SX7Frcx *f, uint8_t *page)
 {
@@ -556,7 +614,9 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
     for (unsigned i = 0; i < sizeof(totals) / sizeof(totals[0]); i++) {
         sx7_put(page, FRCX_COUNT + 4 * i, 4, totals[i]);
     }
-    sx7_put(page, FRCX_SCREEN, 4, f->screen_off || f->panel_off || f->held);
+    sx7_put(page, FRCX_SCREEN, 4, f->screen_off || f->panel_off || f->held || frcx_unlocked(f));
+    sx7_put(page, FRCX_LINE, 4, frcx_line(f));
+    sx7_put(page, FRCX_FACTOR, 4, f->osd_factor);
     sx7_put(page, FRCX_PANEL, 4, f->panel_off | f->held << 1 | f->lamps << 8 | (uint32_t)f->releases << 16);
     const uint32_t activity[] = {FRCX_ACTIVITY_V1, f->main_requests, f->hdmi5_requests,
                                  f->watchdog_queries, f->placeholders, f->timing_reads,

@@ -212,6 +212,11 @@ def converter_read(video, word, mode):
     return dict(port=5, mode=mode, khz=khz, color=color, valid=valid, status_read=bool(status >> 31))
 
 
+def converter_input(video):
+    """Whether the converter shows HDMI 5, whose picture does not pass the main chip."""
+    return ROUTING.unpack(os.pread(video, ROUTING.size, FRC))[0] == 6
+
+
 def cadence(video, key):
     """Count vertical periods in the receiver's own clock domain."""
     offset = HDMI5_EDGES if key >> 16 == 5 else RX_EDGES

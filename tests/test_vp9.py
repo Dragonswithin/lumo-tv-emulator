@@ -16,11 +16,12 @@ import subprocess
 import tempfile
 import unittest
 
-from sim import decoder
+from sim import decoder, sx7a_pman
 from tests.test_decoder import COMMANDS, Firmware, store_words
 
 RUNS, DONE, STATUS = 14, 15, 16  # words at AVD_PAGE, hardware/lumo-g2.h
 REGISTERS = 0x01010000  # in the register file
+GUARD = 0x05005000      # memory guard of the first bank of RAM, hardware/lumo-pman.h
 READY, ERROR = 1 << 12, 1 << 16
 VP9, ROWS = 13 << 27, 1 << 16
 STREAM = 0x10C00000
@@ -348,6 +349,29 @@ class Vp9(unittest.TestCase):
             core.start()
             self.assertEqual(core.result(), READY)
             self.assertEqual(core.planes(store, head.size), decoded([key], 320, 180)[0])
+
+    def test_memory_guard(self):
+        """The chip reads nothing in front of the tiles, so closed memory there is no fault."""
+        core = self.core
+        key, = encode(320, 180, 1)
+        tiles = STREAM + Header(key).tiles
+        report = lambda: sx7a_pman.read(core.video_fd).rows
+
+        def close(first, last):
+            store_words(core.bus, GUARD + 0x100, first, last, 0, 0x11111)
+
+        close(STREAM - 0x100000, STREAM - 1)
+        head, store = core.prepare(key, STREAM)
+        core.start()
+        self.assertEqual(core.result(), READY)
+        self.assertEqual(core.planes(store, head.size), decoded([key], 320, 180)[0])
+        self.assertFalse(report())
+        # The tiles themselves are read by the chip.
+        close(tiles & ~0xFFF, tiles | 0xFFF)
+        core.prepare(key, STREAM)
+        core.start()
+        self.assertEqual(core.result(), ERROR)
+        self.assertTrue(report())
 
     def test_abandoned_frames(self):
         """Several starts in a row. Only the last one gets an answer.

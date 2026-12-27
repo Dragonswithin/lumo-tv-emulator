@@ -119,6 +119,10 @@ static void i2c_tick(SX7 *s, int64_t now)
     if (sx7_get(s->video, FRCX_NAMED, 4) != frcx_colors(&s->frcx)) {
         sx7_put(s->video, FRCX_NAMED, 4, frcx_colors(&s->frcx));
     }
+    /* Neither does a change of its raster, which can need other lanes. */
+    if (sx7_get(s->video, FRCX_LINE, 4) != frcx_line(&s->frcx)) {
+        frcx_report(&s->frcx, s->video);
+    }
 #endif
     for (unsigned i = 0; i < I2C_PORTS; i++) {
         if (s->i2c_due[i] && now >= s->i2c_due[i]) {

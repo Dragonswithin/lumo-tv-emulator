@@ -67,7 +67,7 @@
      * Keep the clear color different from both the triangle and GE2D. */
     ldr     r0, =(GPU + 0x8000)
     set 0, 0x32a0
-    set 0x18, 0xff10202e
+    set 0x18, 0xff2e2010        /* PP red first for the #10202e background */
     str     r1, [r0, #0x1c]
     str     r1, [r0, #0x20]
     str     r1, [r0, #0x24]

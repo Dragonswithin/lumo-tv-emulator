@@ -54,7 +54,9 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
         assert signals.pattern_sampling(pixels, signal.mode) == signal.sampling
         assert window.panel.pattern.width() == signal.mode.image_width
         assert window.panel.pattern.height() == signal.mode.height
-        assert pixel(.5, .5) == "#ff8000" and pixel(.1, .25) == "#bfbfbf"
+        # The diamond is on the main chip's plane 1, which does not reach the panel while the converter shows HDMI 5.
+        wait(lambda: (pixel(.5, .5) == "#ff8000") == (port != 4), f"startup layer over HDMI {port + 1}")
+        assert pixel(.1, .25) == "#bfbfbf"
 
     def ready(port, mode):
         """Return the cable report once this input's receiver has read everything."""
@@ -122,7 +124,8 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
             # The guest never sets up the scaler. Its picture stays black until this test marks it as set up.
             assert window.scaler_unset()
             wait(lambda: pixel(.1, .25) == "#000000", "no picture without a scaler")
-            os.pwrite(board.bus, b"\1", sx7a_window.CROP)
+            for bank in (0, sx7a_window.FIRST_BANK):
+                os.pwrite(board.bus, b"\1", sx7a_window.CROP - bank)
             wait(lambda: pixel(.1, .25) != "#000000", "picture with the scaler")
             # The converter can leave out the graphics. This guest never asks for that.
             seen, off = pixel(.5, .5), board_counters.ConverterOSD(False, 0, 1, 0, 0, None, 0, 0)
@@ -264,20 +267,22 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
 
     # Only this generated card gives Menu, Info and Exit these meanings.
     # The ARM draws into one latched surface. Verify pixels, control words
-    # and the desktop's stable two-capture reports independently.
+    # and the desktop's stable two-capture reports independently. Over HDMI 5
+    # the page stays unseen whatever its gate says.
     def overlay(port, kind, hidden):
         gate = "off" if hidden else "on"
+        unseen = hidden or port == 5
         def ready():
             entries = [s for s in controls.history.toPlainText().splitlines() if " · overlay flips " in s]
             return (entries and f"HDMI {port} · Primary clear · {kind} ·" in entries[-1]
-                    and f" · gate {gate} ·" in entries[-1] and window.overlay_hidden == hidden)
+                    and f" · gate {gate} ·" in entries[-1] and window.overlay_hidden == unseen)
 
         wait(ready, f"HDMI {port} · {kind} · gate {gate}")
         state = board.observe()
         assert state["sockets"]["cables"]["active"] == port
         planes_on = state["plane_controls"]
         assert not planes_on.direct and planes_on.overlay[:2] == (not hidden, not hidden)
-        assert pixel(.1, .25) == ("#000000" if kind == "Black overlay" and not hidden else "#bfbfbf")
+        assert pixel(.1, .25) == ("#000000" if kind == "Black overlay" and not unseen else "#bfbfbf")
         return planes.switches(board.video), os.pread(board.video, 4, planes.SX7A_LATCHED_OVERLAY)
 
     press("menu", b"\x04\xfb\x4f\xb0")
@@ -324,11 +329,18 @@ def check_receivers(board, window, wait, pixel, check_volume, press):
     assert latched == overlay(5, "Black overlay", True)
     press("menu", b"\x04\xfb\x4f\xb0")
     assert latched == overlay(5, "Black overlay", False)
+    # The same open page covers HDMI 1, which passes the main chip.
+    controls.port.setCurrentIndex(0)
+    select(0)
+    assert latched == overlay(1, "Black overlay", False)
+    controls.port.setCurrentIndex(4)
+    select(4)
+    assert latched == overlay(5, "Black overlay", False)
     press("exit", b"\x04\xfb\x49\xb6")
     assert latched == overlay(5, "Black overlay", True)
     gates = board.observe()["gate_activity"]["ARM"]
     assert gates.full_on == gates.full_off == 2 and window.last[1] == opaque, gates
-    print("PASS  HDMI 5 visible black, in-place clear, hidden black and return via HDMI 1", flush=True)
+    print("PASS  A black page covers HDMI 1 and never HDMI 5, open, cleared or closed", flush=True)
     controls.port.setCurrentIndex(0)
     select(0)
     wait(lambda: window.current == (1, signals.DEFAULT), "return to main receiver")

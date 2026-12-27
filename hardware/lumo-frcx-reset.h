@@ -46,7 +46,7 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     memset(page + FRCX_COUNT + 32, 0, FRCX_SLOTS * FRCX_RECORD);
     f->blank_argb = f->blank_requests = f->cover_seen = 0;
     f->osd_plane = f->osd_on = f->osd_off = f->osd_on_ms = f->osd_off_ms = 0;
-    f->osd_source = f->osd_sources = f->osd_blanks = 0;
+    f->osd_source = f->osd_sources = f->osd_blanks = f->osd_factor = 0;
     f->route = f->ssr_size = f->accepted = 0;
     f->hdmi_on = f->screen_off = f->interrupt = false;
     f->polls = f->lamps = f->pending = f->announced = 0;
@@ -54,7 +54,8 @@ static inline void frcx_forget(SX7Frcx *f, uint8_t *page)
     f->low_latency = false;
     f->sampled = 0;
     f->status_left = f->timing_left = 0;
-    f->drive_at = f->wake_until = 0;
+    f->drive_at = f->wake_until = f->lock_at = 0;
+    f->lanes = 0;
     memset(f->edid, 0, sizeof(f->edid));
     memset(&f->caps, 0, sizeof(f->caps));
     memset(f->checksum, 0, sizeof(f->checksum));

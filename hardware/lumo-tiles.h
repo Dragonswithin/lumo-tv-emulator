@@ -24,6 +24,10 @@
 #define TILE_PAGES (TILE_COUNT / 4 + 1)
 
 typedef struct {
+    unsigned left, top, right, bottom;
+} SX7Scissor;
+
+typedef struct {
     uint32_t directory, width, height, blocking, columns, rows, blocks;
     unsigned step_x, step_y, stride, remaining;
     uint32_t lists[TILE_COUNT];
@@ -41,6 +45,9 @@ typedef struct {
     unsigned sample_size;
     uint8_t sample;                     /* the one that is being drawn */
     uint8_t touched[TILE_COUNT];        /* tiles that a draw can reach */
+    bool copy;                          /* a single textured reload */
+    SX7Scissor copy_box;
+    unsigned written;                   /* bytes in this pixel job */
     uint32_t *target[TILE_PAGES];
 #endif
 } SX7Pass;
@@ -149,6 +156,7 @@ static bool prepare_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, con
     pass->remaining = 0;
 #ifdef LUMO_SX7A_488
     pass->pixels = pass->depth_pixels = pass->samples = NULL;
+    pass->copy = false;
 #else
     const bool primitives = false;
 #endif
@@ -194,8 +202,12 @@ static bool prepare_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, con
     pass->blocking = values[1];
     pass->step_x = values[1] & 0xffff;
     pass->step_y = (values[1] >> 16) & 0xfff;
+    /* A pbuffer copy can consist entirely of reloads. The driver supplies
+     * their geometry in memory, with no vertex job and both heap bounds
+     * zero. sx7_primitives still validates every reload and its sources. */
+    bool no_heap = primitives && gp[0] == gp[1] && !gp[4] && !gp[5];
     if (!pass->width || !pass->height || pass->step_x > 4 || pass->step_y > 4 ||
-        values[0] != 512 || values[5] || values[7] || values[9] >= values[10] || values[11] ||
+        values[0] != 512 || values[5] || values[7] || (!no_heap && values[9] >= values[10]) || values[11] ||
         values[9] != gp[4] || values[10] != gp[5] || (values[4] & 3)) {
         return false;
     }
@@ -235,10 +247,22 @@ static inline unsigned sx7_texel(unsigned x, unsigned y)
     };
     return spread[(x ^ y) & 15] | (spread[y & 15] << 1);
 }
+#endif
 
 static inline uint32_t sx7_swap_rb(uint32_t pixel)
 {
     return (pixel & 0xff00ff00) | ((pixel & 255) << 16) | ((pixel >> 16) & 255);
 }
+
+static inline uint32_t sx7_clear_color(uint32_t word)
+{
+#ifdef LUMO_SX7A_488
+    /* The M60 driver puts red in bits 7:0 of the PP clear value
+     * (Lima's Clear Value 8bpc Color). The raster uses 0xAARRGGBB.
+     * Convert before blending, independently of the write-back format. */
+    return sx7_swap_rb(word);
+#else
+    return word;
 #endif
+}
 #endif

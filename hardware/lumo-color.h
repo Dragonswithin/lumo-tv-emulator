@@ -143,11 +143,14 @@ static inline uint32_t sx7_combine(const SX7Color *c, uint32_t src, uint32_t dst
 #ifdef __SSE2__
 /* Both equations have to match. More general factors, subtract, min/max
  * and logic operations continue through the per-channel evaluator. */
-typedef enum { SPAN_GENERAL, SPAN_COPY, SPAN_PLUS, SPAN_OVER, SPAN_ALPHA } SX7Span;
+typedef enum { SPAN_GENERAL, SPAN_COPY, SPAN_PLUS, SPAN_OVER, SPAN_OVER_RGB, SPAN_ALPHA } SX7Span;
 
 static inline SX7Span sx7_span_equation(const SX7Color *c)
 {
     if (c->rgb.op == 2 && c->alpha.op == 2) {
+        if (c->rgb.src == 11 && c->rgb.dst == 24 && c->alpha.src == 3 && c->alpha.dst == 11) {
+            return SPAN_OVER_RGB; /* premultiplied RGB, keep destination alpha */
+        }
         if (c->rgb.src == 11 && c->alpha.src == 11) {
             if (c->rgb.dst == 3 && c->alpha.dst == 3) {
                 return SPAN_COPY;
@@ -205,9 +208,12 @@ static void sx7_combine_span(const SX7Color *c, uint32_t *dst, const uint32_t *s
             __m128i s = _mm_loadu_si128((const __m128i *)(src + i));
             __m128i d = _mm_loadu_si128((const __m128i *)(dst + i));
             __m128i mask = sx7_color_mask(c, s);
+            if (op == SPAN_OVER_RGB) {
+                mask = _mm_and_si128(mask, _mm_set1_epi32(0x00ffffff));
+            }
             if (op == SPAN_PLUS) {
                 s = _mm_adds_epu8(s, d);
-            } else if (op == SPAN_ALPHA || op == SPAN_OVER) {
+            } else if (op == SPAN_ALPHA || op == SPAN_OVER || op == SPAN_OVER_RGB) {
                 __m128i lo = _mm_unpacklo_epi8(s, zero), hi = _mm_unpackhi_epi8(s, zero);
                 __m128i dl = _mm_unpacklo_epi8(d, zero), dh = _mm_unpackhi_epi8(d, zero);
                 if (op == SPAN_ALPHA) {

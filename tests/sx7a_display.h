@@ -31,9 +31,12 @@ static void sx7_put(uint8_t *regs, uint32_t address, unsigned size, uint32_t wor
 #define DETN_LINE (1ULL << 30)
 #define PANEL_LINE (1ULL << 35)
 
+#include "../hardware/lumo-banks.h"
+
 typedef struct {
     uint8_t *registers, *video;
     SX7Scan panel, processor;
+    SX7Banks banks[2];
     SX7Capture capture;
     SX7Feed feed;
 } SX7Media;

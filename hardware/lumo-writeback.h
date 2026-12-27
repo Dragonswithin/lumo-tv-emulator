@@ -200,13 +200,29 @@ static inline void sx7_pack_tile(uint32_t *block, const uint32_t *src, unsigned 
 #endif
 }
 
-static bool sx7_color_tile(SX7Memory *mem, const SX7Pass *pass, unsigned tile,
-                           uint32_t offset, unsigned pitch, bool tiled, bool swap, uint32_t color)
+static bool sx7_color_tile(SX7Memory *mem, SX7Pass *pass, unsigned tile,
+                           uint32_t offset, unsigned pitch, bool tiled, unsigned flags, uint32_t color)
 {
+    bool swap = flags & WB_SWAP;
     unsigned x = tile % pass->columns * TILE_WIDTH, y = tile / pass->columns * TILE_WIDTH;
     unsigned w = pass->width - x, h = pass->height - y;
     w = w < TILE_WIDTH ? w : TILE_WIDTH;
     h = h < TILE_WIDTH ? h : TILE_WIDTH;
+    if (pass->copy && (flags & WB_SKIP_UNTOUCHED)) {
+        /* A partial copy must leave the rest of each edge tile intact.
+         * Clip before taking the source pointer and the destination offset. */
+        SX7Scissor c = pass->copy_box;
+        unsigned right = x + w < c.right ? x + w : c.right;
+        unsigned bottom = y + h < c.bottom ? y + h : c.bottom;
+        x = x > c.left ? x : c.left;
+        y = y > c.top ? y : c.top;
+        if (x >= right || y >= bottom) {
+            return true;
+        }
+        w = right - x;
+        h = bottom - y;
+    }
+    pass->written += w * h * 4;
     const uint32_t *src = pass->pixels ? pass->pixels + y * pass->width + x : NULL;
     const uint32_t *map = pass->mapping;
     if (tiled) {
@@ -216,7 +232,7 @@ static bool sx7_color_tile(SX7Memory *mem, const SX7Pass *pass, unsigned tile,
             for (unsigned row = 0; row < h; ++row) {
                 for (unsigned col = 0; col < w; ++col) {
                     uint32_t p = src ? src[row * pass->width + col] : color;
-                    uint32_t at = base + 4 * sx7_texel(col, row);
+                    uint32_t at = base + 4 * sx7_texel(x + col, y + row);
                     if (!mem->store(mem->opaque, map[at >> 12] + (at & 4095),
                                     src && swap ? sx7_swap_rb(p) : p, 1)) {
                         return false;
@@ -285,12 +301,15 @@ static inline uint32_t sx7_average(const uint32_t *a, const uint32_t *b)
 
 /* A tile becomes 8x8 pixels of an image that is half as wide and high. The
  * pitch is in the unit's own words, blocks if tiled and else eight bytes. */
-static bool sx7_half_tile(SX7Memory *mem, const SX7Pass *pass, unsigned tile,
+static bool sx7_half_tile(SX7Memory *mem, SX7Pass *pass, unsigned tile,
                           uint32_t offset, unsigned pitch, bool tiled, bool swap, uint32_t color)
 {
     unsigned left = tile % pass->columns * 8, top = tile / pass->columns * 8;
-    for (unsigned y = top; y < top + 8 && y < pass->height / 2; ++y) {
-        for (unsigned x = left; x < left + 8 && x < pass->width / 2; ++x) {
+    unsigned right = left + 8 < pass->width / 2 ? left + 8 : pass->width / 2;
+    unsigned bottom = top + 8 < pass->height / 2 ? top + 8 : pass->height / 2;
+    pass->written += (right - left) * (bottom - top) * 4;
+    for (unsigned y = top; y < bottom; ++y) {
+        for (unsigned x = left; x < right; ++x) {
             uint32_t p = color;
             if (pass->pixels) {
                 const uint32_t *src = pass->pixels + 2 * (y * pass->width + x);
@@ -411,19 +430,19 @@ static bool units_overlap(const SX7Pass *pass, const uint32_t *wb, const uint32_
 #endif
 
 /* Store one tile through the units that map_image() prepared. */
-static bool store_tile(SX7Memory *mem, const SX7Pass *pass, const uint32_t *pp, const uint32_t *wb,
+static bool store_tile(SX7Memory *mem, SX7Pass *pass, const uint32_t *pp, const uint32_t *wb,
                        const uint32_t *zs, unsigned i)
 {
-    uint32_t color = pp[6];
+    uint32_t color = sx7_clear_color(pp[6]);
     if (wb[6] & WB_SWAP) {
-        color = (color & 0xff00ff00) | ((color & 255) << 16) | ((color >> 16) & 255);
+        color = sx7_swap_rb(color);
     }
 #ifdef LUMO_SX7A_488
     if (wb[0] && (!(wb[6] & WB_SKIP_UNTOUCHED) || (pass->pixels && pass->touched[i]))) {
         uint32_t first = wb[1] & 4095;
         bool swap = wb[6] & WB_SWAP;
         if (!(wb[3] ? sx7_half_tile(mem, pass, i, first, wb[5], wb[4] == 2, swap, color)
-                    : sx7_color_tile(mem, pass, i, first, wb[5] * 8, wb[4] == 2, swap, color))) {
+                    : sx7_color_tile(mem, pass, i, first, wb[5] * 8, wb[4] == 2, wb[6], color))) {
             return false;
         }
     }
@@ -441,6 +460,9 @@ static bool store_tile(SX7Memory *mem, const SX7Pass *pass, const uint32_t *pp, 
 #endif
 #ifdef LUMO_SX7B_DRAW
     if (zs[0]) {
+#ifdef LUMO_SX7A_488
+        pass->written += TILE_PIXELS * 4;
+#endif
         uint32_t clear = pp[4] | (pp[5] << 24);
         uint32_t start = (zs[1] & 4095) + i * 1024u;
         for (unsigned row = 0; row < TILE_WIDTH; row++) {
@@ -468,6 +490,9 @@ static bool clear_tiles(SX7Memory *mem, SX7Pass *pass, uint32_t directory, const
 {
     const uint32_t *wb = pp + 64, *zs = pp + 128;
 #ifdef LUMO_SX7A_488
+    /* Publish only on success. A 4096-square color and depth job with
+     * four samples of each fits in an unsigned byte count. */
+    pass->written = 0;
     if (wb[0] == 1 && !zs[0]) {
         zs = wb;                        /* no color buffer */
         wb = NULL;

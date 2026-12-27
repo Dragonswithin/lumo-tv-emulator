@@ -20,7 +20,8 @@
  * Every guest address and size is checked before use. Not modeled: what
  * only the block itself and the firmware's probability update read, which
  * is the tiled reference frames, motion vectors, segment maps and symbol
- * counts, further ten-bit samples and decoding times. Register numbers and
+ * counts, and further ten-bit samples. The frame is reported after the
+ * decoding time of struct avd_pace. Register numbers and
  * fields have their meaning in the mainline Linux hantro driver, as far as
  * the stock firmware uses them. */
 #ifndef AVD_G2_H
@@ -29,6 +30,7 @@
 #include "avd-codec.h"
 #include "avd-guest.h"
 #include "avd-present.h"
+#include "avd-timing.h"
 #include "avd-vp9.h"
 #include "lumo-g2.h"
 #include <sys/mman.h>
@@ -45,6 +47,8 @@ enum {
 };
 
 static uint32_t *g2_registers, g2_run;
+static struct avd_pace g2_pace;
+static uint32_t g2_status; /* to report when the frame in work is due */
 static struct codec g2_codec;
 static uint8_t *g2_frame; /* headers, tiles and padding */
 
@@ -75,15 +79,17 @@ static bool g2_decode(const uint32_t *r)
 {
     /* The address of the tiles counts sixteen bytes. The rest is in bits. */
     uint32_t skip = r[G2_FIRST_BIT] >> 28, tiles = r[G2_TILES] + skip, bytes = r[G2_LENGTH] - skip;
-    uint32_t have = tiles & 0x3fffffff; /* a bank of RAM starts there */
-    have = have < VP9_HEADERS ? have : VP9_HEADERS;
-    if (r[G2_OUTPUT] >> 27 != G2_VP9 || bytes > G2_LONGEST || !guest(tiles - have, (uint64_t)have + bytes) ||
-        (!g2_codec.format && !codec_open(&g2_codec, AVD_VP9))) {
+    const uint8_t *data = NULL;
+    if (r[G2_OUTPUT] >> 27 == G2_VP9 && bytes <= G2_LONGEST) {
+        data = guest_as(PMAN_READ, tiles, bytes);
+    }
+    if (!data || (!g2_codec.format && !codec_open(&g2_codec, AVD_VP9))) {
         return false;
     }
     /* Parse a copy that the guest can no longer change. */
     static uint8_t headers[VP9_HEADERS];
-    memcpy(headers, guest(tiles - have, (uint64_t)have + bytes), have);
+    uint32_t have = guest_in_front(tiles, VP9_HEADERS);
+    memcpy(headers, data - have, have);
     struct vp9_expected e = {
         r[G2_SIZE] >> 19, r[G2_SIZE] >> 6 & 0x1fff, r[G2_LEVEL] >> 18 & 63, r[G2_SHARPNESS] >> 21 & 7, r[G2_LEVEL] & 255,
     };
@@ -96,7 +102,7 @@ static bool g2_decode(const uint32_t *r)
         trace("g2: the headers differ from the registers\n");
     }
     memcpy(g2_frame, headers + have - found, found);
-    memcpy(g2_frame + found, (uint8_t *)guest(tiles - have, (uint64_t)have + bytes) + have, bytes);
+    memcpy(g2_frame + found, data, bytes);
     const AVFrame *f = g2_feed(found + bytes);
     if (!f && h.hidden && h.refresh) {
         g2_frame[0] = 0x88 | __builtin_ctz(h.refresh);
@@ -118,17 +124,31 @@ static bool g2_poll(void)
 {
     uint32_t run = __atomic_load_n(page + G2_RUNS, __ATOMIC_ACQUIRE), r[G2_COUNT];
     if (run == g2_run) {
-        return false;
+        uint64_t now = decoder_now();
+        if (!g2_pace.due || !avd_pace_done(&g2_pace, now, 0, 0, 0)) {
+            return false;
+        }
+        g2_pace = (struct avd_pace){0}; /* the firmware starts each frame */
+        page[G2_STATUS] = g2_status;
+        __atomic_store_n(page + G2_DONE, run, __ATOMIC_RELEASE);
+        return true;
     }
     g2_run = run;
+    g2_pace.due = 0;
     if (run & 1) {
+        uint64_t now = decoder_now();
         for (unsigned i = 0; i < G2_COUNT; i++) {
             r[i] = __atomic_load_n(g2_registers + i, __ATOMIC_RELAXED);
         }
         bool good = g2_decode(r);
         trace("g2: run %u tiles %x+%x to %x: %s\n", run, r[G2_TILES], r[G2_LENGTH], r[G2_LUMA], good ? "ready" : "error");
-        page[G2_STATUS] = good ? G2_READY : G2_ERROR;
-        __atomic_store_n(page + G2_DONE, run, __ATOMIC_RELEASE);
+        g2_status = good ? G2_READY : G2_ERROR;
+        if (!good) {
+            ledger_refused(PMAN_DECODER, REFUSED_VP9, r[G2_OUTPUT]);
+        }
+        /* The size counts units of eight pixels. */
+        avd_pace_done(&g2_pace, now, 8 * (r[G2_SIZE] >> 19), 8 * (r[G2_SIZE] >> 6 & 0x1fff),
+                      AVD_PACE_VP9_BLOCKS_S);
     }
     return true;
 }

@@ -17,11 +17,13 @@ import time
 from . import (backlight, board_counters, board_monitor, decoder, firmware, light, media, network, optical,
                picture_color, process, profile, qmp)
 from . import sound_path, sx7_controller as controller, usb
-from . import sx7a_mixer, sx7a_timing as timing, sx7a_window
+from . import sx7a_latches, sx7a_ledger, sx7a_mixer, sx7a_pman, sx7a_timing as timing, sx7a_window
 from .board import Board
 from .engines import PROGRAMS, load as engines
 from .isolated import sandbox
 from .sx7b_display import converter_output, graphics_activity, scanout_map
+
+VIDEO_HEADER, VIDEO_HEADER_BYTES = 0x0E880000, 0x7000  # queue offsets and time stamps, in RAM
 
 CARD_BYTES = profile.DEFAULT.card_bytes
 COPY_CHUNK = 4 * profile.MIB
@@ -139,6 +141,7 @@ class Machine(Board):
         self.uplinks = network.Uplinks(stack, self.programs, {"ethernet": self.lan, "wifi": self.wifi},
                                        network_mode)
         self.tasks = {}
+        self.warnings = process.Warnings()  # since the start of the board
         self.clocks = {"arm": self.usb.monitor, "display": qmp.Monitor(), "av": qmp.Monitor()}
         self.held = None
         self.last_boot = None
@@ -215,6 +218,9 @@ class Machine(Board):
         ]
         if cold_link is not None:
             args.append("-S")  # prepare the replacement before executing any guest instruction
+        # A TV reads ones here until the AV firmware sets its video input up.
+        # What the rest of the memory holds at power-on is not known. It is zero.
+        os.pwrite(self.ram, b"\xff" * VIDEO_HEADER_BYTES, VIDEO_HEADER)
         self.usb.prepare(self.video)
         with self.usb.opening(self.cpu) as (extra, fds):
             self.launch("arm", "qemu-system-arm", args + extra,
@@ -334,6 +340,7 @@ class Machine(Board):
                 self.started = now - elapsed * clock_divisor
 
     def _clear_main(self):
+        self.warnings = process.Warnings()
         self.uplinks.stop()  # before the adapter files are erased
         sensor = light.light_status(self.video)
         for label, fd, size in (("sx7io", self.bus, process.BUS_MIB),
@@ -378,8 +385,15 @@ class Machine(Board):
         data["standby"] = self.standby
         data["graphics"] = graphics_activity(self.video)
         data["timing"] = timing.read(self.video, self.bus)
+        data["guard"] = sx7a_pman.read(self.video)
+        data["uncached"] = sx7a_pman.uncached(self.video)
+        data["ledger"] = sx7a_ledger.read(self.video)
+        data["warnings"] = dict(self.warnings.counts)
+        data["latches"] = tuple(sx7a_latches.read(self.video, secondary=layer, limit=33)
+                                for layer in (False, True))
         data["arm_interrupts"] = board_counters.arm_interrupts(self.video)
         data["media"] = board_counters.media_activity(self.video)
+        data["decoder"] = board_counters.decoder_activity(self.video)
         data["optical"] = optical.read(self.video)
         data["sound"] = sound_path.read(self.video)
         data["panel"] = board_counters.panel_activity(self.video, self.link)
@@ -387,7 +401,9 @@ class Machine(Board):
         data["colors"] = picture_color.read(self.video)
         data["color_format"] = picture_color.color_format(self.video)
         data["panel_power"] = board_counters.panel_power(self.video)
-        data["scaler_unset"] = sx7a_window.unset(self.bus)
+        data["converter_line"] = board_counters.converter_line(self.video)
+        data["layer_factor"] = board_counters.layer_factor(self.video)
+        data["scaler_unset"] = sx7a_window.unset(self.bus, self.video)
         data["plane_controls"] = sx7a_mixer.controls(self.bus)
         data["gate_activity"] = sx7a_mixer.gate_activity(self.video)
         data["missing_i2c"] = board_counters.missing_starts(self.video)
@@ -411,10 +427,11 @@ class Machine(Board):
     def advance(self, ns):
         self.cycle()
         for name, task in self.tasks.items():
-            # Drain, discard and bound work per tick. Never retain the guest console.
+            # Bound the work per tick. Never retain the guest console, only what the engines warn about.
             for _ in range(16):
-                if not task.stdout.read(65536):
+                if not (text := task.stdout.read(65536)):
                     break
+                self.warnings.feed(name, text)
             if task.poll() is not None:
                 raise RuntimeError(f"{name} stopped with exit status {task.returncode}")
         if "mcu" not in self.tasks and (rom := uploaded(self.link)):

@@ -85,11 +85,18 @@ class Scanout(ScanoutMemory):
         os.pwrite(self.video, struct.pack("<II", 7 << 2 | 2, 3 << 2 | 1), 0)
         os.pwrite(self.video, struct.pack("<17I", 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 8, 0, 0, 0, 0, 0, 9), 0x6300)
         os.pwrite(self.video, struct.pack("<2I", 44, 2), 0x6300 + 17 * 4)
-        self.assertEqual(planes.graphics_activity(self.video), {
+        os.pwrite(self.video, struct.pack("<2Q", 1 << 33, 24883200), 0x6350)
+        gpu = planes.graphics_activity(self.video)
+        self.assertEqual(gpu, {
             "blits": 44, "blit_rejections": 2,
+            "gpu_write_bytes": 1 << 33, "blit_bytes": 24883200,
             "flips": (7, 3), "clears": 1, "passes": 2, "rectangles": 3, "triangles": 4,
             "combined": 5, "programs": 6, "rejected": {"MMU": 7, "shader": 8, "writeback": 9},
+            "gpu_jobs": 0, "gpu_ns": 0, "gpu_longest_ns": 0, "gpu_late": 0, "gpu_late_ns": 0,
         })
+        lines = board_monitor.describe("gpu", {"graphics": gpu}, ())
+        self.assertIn("GPU writes     8,589,934,592 B", lines)
+        self.assertIn("2D traffic     24,883,200 B estimated", lines)
 
     def test_panel_report_uses_only_counters(self):
         link = self.enterContext(media.trial_disk("sx7mcu", 1 << 20))
@@ -107,6 +114,8 @@ class Scanout(ScanoutMemory):
                      "Input path    Receiver", "HDMI routed   —"):
             self.assertIn(text, lines)
         self.assertNotIn("private", "\n".join(lines))
+        scaled = data | {"panel": data["panel"]._replace(overlay=planes.HD_SLOT)}
+        self.assertIn("Overlay       Dynamic 720p", board_monitor.describe("panel", scaled, ()))
         self.assertIsNone(data["panel"].activity)
         os.pwrite(self.video, struct.pack("<4s6I", b"FRC1", 6, 7, 8, 9, 10, 11), planes.FRCX_SCREEN + 4)
         data["panel"] = board_counters.panel_activity(self.video, link)
@@ -302,3 +311,160 @@ class Scanout(ScanoutMemory):
                 self.assertEqual(planes.stable_layers(self) is None, copy != 0)
                 os.pwrite(self.bus, struct.pack("<I", word), display.PLANE + 0x800 + 4 * copy)
         self.assertEqual(planes.stable_layers(self)[1][:5], b"layer")
+
+    def test_720p_overlay_uses_the_latched_size_and_exact_pitch(self):
+        table = display.PLANE + 0x800
+        size = 1280 * 720 * 4
+        current = planes.SX7A_LOGO_AREA - size
+        other = current - size
+        self.scanout_pages = self.enterContext(planes.scanout_map(self.ram))
+        os.pwrite(self.video, struct.pack("<I", current), planes.SX7A_LATCHED_OVERLAY)
+        os.pwrite(self.video, struct.pack("<I", 5120), planes.SX7A_LATCHED_HD_STRIDE)
+        os.pwrite(self.ram, b"\0\0\0\xff" * (size // 4), current)
+        os.pwrite(self.ram, b"NEXT", other)
+
+        def put(index, value):
+            os.pwrite(self.bus, struct.pack("<I", value), table + 4 * index)
+
+        for uhd, scale in ((False, 0x02ab02aa), (True, 0x01550155)):
+            self.switches(0, 6)
+            self.table(table, current, direct_4k=uhd)
+            self.assertIsNone(planes.stable_layers(self))
+            for index in (4, 18):
+                put(index, 0x01400140)
+            put(12, 1280 << 16 | 720)
+            put(5, scale)
+            frame = planes.stable_layers(self)
+            self.assertEqual(len(frame[1]), size)
+            self.assertEqual(planes.layer_status(*frame), "Black overlay")
+            self.switches(0, 5)
+            self.assertIsNone(planes.stable_layers(self))
+            self.switches(0, 6)
+            put(5, scale ^ 1)
+            self.assertIsNone(planes.stable_layers(self))
+            put(5, scale)
+            put(8, 0x800117)
+            for addr in (other + 64, current, current + 64, other):
+                put(2, 0xc0000000 | addr >> 4)
+                put(22, addr >> 4)
+                self.assertEqual(planes.stable_layers(self, frame), frame if addr == other else None)
+            os.pwrite(self.video, struct.pack("<I", other), planes.SX7A_LATCHED_OVERLAY)
+            put(8, 0x800017)
+            self.switches(0, 10)
+            self.assertEqual(planes.stable_layers(self, frame)[1][:4], b"NEXT")
+            os.pwrite(self.video, struct.pack("<I", current), planes.SX7A_LATCHED_OVERLAY)
+
+    def test_720p_row_padding_never_reaches_the_picture(self):
+        table = display.PLANE + 0x800
+        stride, active = 7680, 5120
+        size = stride * 720
+        current = planes.SX7A_LOGO_AREA - size
+        other = current - size
+        pages = self.enterContext(planes.scanout_map(self.ram))
+        rows = [struct.pack("<I", 0xff000000 | y) * 1280 for y in range(720)]
+        data = b"".join(row + b"\xee" * (stride - active) for row in rows)
+        os.pwrite(self.ram, data, current)
+        os.pwrite(self.video, struct.pack("<I", current), planes.SX7A_LATCHED_OVERLAY)
+        self.switches(0, 6)
+        self.table(table, current)
+
+        def put(index, value):
+            os.pwrite(self.bus, struct.pack("<I", value), table + 4 * index)
+
+        def read(pages=None, previous=None):
+            return planes.stable_plane(self, 39, secondary=True, pages=pages, previous=previous)
+
+        put(12, 1280 << 16 | 720)
+        put(5, 0x02ab02aa)
+        for index in (4, 18):
+            put(index, 0x014001e0)
+        for bad in (0, 5120, stride + 16, 0xffffffff):
+            os.pwrite(self.video, struct.pack("<I", bad), planes.SX7A_LATCHED_HD_STRIDE)
+            self.assertIsNone(read())
+        os.pwrite(self.video, struct.pack("<I", stride), planes.SX7A_LATCHED_HD_STRIDE)
+        frame = read(pages)
+        self.assertEqual(frame, b"".join(rows))
+        self.assertEqual(read(), frame)
+        self.assertIs(read(pages, frame), frame)
+        self.assertEqual(planes.selected(self.bus, 6, frcx_panel=39, secondary=True, video=self.video), current)
+        put(8, 0x800117)
+        for addr in (other + 64, current, current + 64, other):
+            put(2, 0xc0000000 | addr >> 4)
+            put(22, addr >> 4)
+            self.assertEqual(read(pages, frame), frame if addr == other else None)
+        for index in (4, 18):
+            put(index, 0x01400140)
+        self.assertIsNone(read(pages, frame))
+        # A changed stride during the read also invalidates an otherwise
+        # complete capture, even with the same address and slot number.
+        for index in (4, 18):
+            put(index, 0x014001e0)
+        copy = planes._pixels
+
+        def repitch(*args):
+            pixels = copy(*args)
+            os.pwrite(self.video, struct.pack("<I", 5120), planes.SX7A_LATCHED_HD_STRIDE)
+            for index in (4, 18):
+                put(index, 0x01400140)
+            return pixels
+
+        with patch.object(planes, "_pixels", repitch):
+            self.assertIsNone(read(pages, frame))
+
+    def test_next_page_queued_for_every_refresh(self):
+        # The application can submit n+1 while n is still being scanned.
+        # All three allocations on a plane use the same hardware slot.
+        self.scanout_pages = self.enterContext(planes.scanout_map(self.ram))
+        pages = [0x2b700000 + i * display.SIZE for i in range(3)]
+        for i, page in enumerate(pages):
+            os.pwrite(self.ram, bytes([i + 1]), page)
+        for plane, table, latch in ((0, planes.SX7A_OSD, planes.SX7A_LATCHED_PRIMARY),
+                                    (1, display.PLANE + 0x800, planes.SX7A_LATCHED_OVERLAY)):
+            old = None
+            for i in range(6):
+                generation = (i + 1) * 4
+                if plane:
+                    self.switches(0, generation + 1)
+                else:
+                    self.switches(generation + 3, 0)
+                os.pwrite(self.video, struct.pack("<I", pages[i % 3]), latch)
+                self.table(table, pages[(i + 1) % 3])
+                os.pwrite(self.bus, b"\x01", table + 0x21)
+                layers, reason = planes.capture_layers(self, old)
+                self.assertIsNone(reason)
+                self.assertEqual(layers[plane][0], i % 3 + 1)
+                self.assertIsNone(layers[1 - plane])
+                old = layers
+
+    def test_queued_overlay_cannot_replace_or_tear_the_current_page(self):
+        table = display.PLANE + 0x800
+        a, b = 0x2b700000, 0x2b700000 + display.SIZE
+        self.switches(0, 5)
+        self.table(table, b)
+        os.pwrite(self.bus, b"\x01", table + 0x21)
+        for invalid in (0, a + 4, planes.SX7A_LOGO_AREA, b - 64, b):
+            os.pwrite(self.video, struct.pack("<I", invalid), planes.SX7A_LATCHED_OVERLAY)
+            self.assertIsNone(planes.stable_layers(self))
+        os.pwrite(self.video, struct.pack("<I", a), planes.SX7A_LATCHED_OVERLAY)
+        # Treat a torn descriptor or unrequested address change as unstable.
+        for word in (0, 1, 2, 4, 8, 12, 18, 20, 21, 22):
+            offset = table + 4 * word
+            original = os.pread(self.bus, 4, offset)
+            os.pwrite(self.bus, bytes(4), offset)
+            self.assertIsNone(planes.stable_layers(self))
+            os.pwrite(self.bus, original, offset)
+        os.pwrite(self.bus, b"\0", table + 0x21)
+        self.assertIsNone(planes.stable_layers(self))
+        os.pwrite(self.bus, b"\x01", table + 0x21)
+        original = planes._pixels
+
+        def change_latch(*args):
+            frame = original(*args)
+            self.switches(0, 9)
+            os.pwrite(self.video, struct.pack("<I", b), planes.SX7A_LATCHED_OVERLAY)
+            os.pwrite(self.bus, b"\0", table + 0x21)
+            return frame
+
+        with patch.object(planes, "_pixels", side_effect=change_latch) as read:
+            self.assertIsNone(planes.stable_layers(self))
+            read.assert_called_once()

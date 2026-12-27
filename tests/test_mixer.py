@@ -63,6 +63,21 @@ class MixerHistory(test_scanout.ScanoutMemory):
         self.switches(5, 11)
         self.assertFalse(visibility.capture(self, raw)[1])
 
+    def test_720p_overlay_keeps_hide_and_show_controls(self):
+        self.switches(5, 10)
+        os.pwrite(self.video, struct.pack("<I", 7680), planes.SX7A_LATCHED_HD_STRIDE)
+        for index, word in ((4, 0x014001e0), (18, 0x014001e0), (5, 0x02ab02aa), (12, 0x050002d0)):
+            os.pwrite(self.bus, struct.pack("<I", word), mixer.OVERLAY + index * 4)
+        os.pwrite(self.ram, b"\0\0\0\xff" * (1920 * 720), self.overlay)
+        for enabled, expected in ((1, "on"), (0, "off"), (1, "on")):
+            os.pwrite(self.bus, bytes([enabled << 1]), mixer.BLENDER + 3)
+            os.pwrite(self.bus, bytes([enabled << 2]), mixer.OVERLAY + 0x40)
+            msg = self.settled()
+            self.assertIn("Black overlay", msg)
+            self.assertIn("gate " + expected, msg)
+            self.assertEqual(self.history.visibility.hidden, not enabled)
+            self.assertEqual(planes.switches(self.video), (5, 10))
+
     def test_black_in_place_and_menu_behind_it(self):
         self.assertIn("Overlay clear", self.settled())
         black = bytes((0, 0, 0, 255)) * (display.SIZE // 4)
@@ -230,6 +245,38 @@ class MixerHistory(test_scanout.ScanoutMemory):
             os.pwrite(self.bus, bytes(1), table + 0x21)
         self.assertIsNone(self.poll())
         self.assertIsNone(self.history.visibility.waiting)
+
+    def test_one_retry_when_a_refresh_splits_the_plane_reads(self):
+        primary = planes.SX7A_BUFFERS[1]
+        overlay = self.overlay + display.SIZE
+        os.pwrite(self.ram, b"menu", primary)
+        os.pwrite(self.ram, b"film", overlay)
+        read = planes.stable_plane
+        visibility = self.history.visibility
+
+        def switch_after_primary(*args, **kwargs):
+            pixels = read(*args, **kwargs)
+            if not kwargs.get("secondary"):
+                self.table(planes.SX7A_OSD, primary)
+                self.table(mixer.OVERLAY, overlay)
+                os.pwrite(self.video, struct.pack("<I", overlay), planes.SX7A_LATCHED_OVERLAY)
+                self.switches(10, 13)
+            return pixels
+
+        with patch.object(planes, "stable_plane", side_effect=switch_after_primary):
+            pair, _ = visibility.capture(self, None)
+        self.assertEqual((pair[0][:4], pair[1][:4]), (b"menu", b"film"))
+        self.assertIsNone(visibility.waiting)
+
+        def keep_switching(*args):
+            a, b = planes.switches(self.video)
+            self.switches(a, b + 4)
+            return None, "overlay"
+
+        with patch.object(planes, "capture_layers", side_effect=keep_switching) as capture:
+            self.assertIsNone(visibility.capture(self, pair))
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(visibility.waiting, "overlay")
 
     def test_revisit_reports_offsets_only_and_ignores_interrupts(self):
         self.settled()

@@ -7,13 +7,16 @@
  * reaches the AV processor's frame memory, where the stock photo viewer keeps
  * its pictures. The pool argument maps guest memory from SURFACE_ORIGIN to
  * SURFACE_END. Base addresses use 16-byte units and strides are in pixels.
- * Blend factors are provisional, not a color reference. */
+ * Blend factors are provisional, not a color reference. The memory guard
+ * (lumo-pman.h) decides about each surface before its first pixel. A stopped
+ * command counts as refused here. The chip would draw what it may. */
 #ifndef LUMO_2D_H
 #define LUMO_2D_H
 
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
+#include "lumo-pman.h"
 #ifdef LUMO_SX7A_488
 #include "lumo-lanes.h"
 #endif
@@ -59,7 +62,8 @@ static uint32_t *rectangle(uint8_t *pool, uint32_t address, uint32_t pitch, uint
     uint64_t end = start + ((uint64_t)(height - 1) * pitch + width) * 4;
 #ifdef LUMO_SX7A_488
     if (base >= SX7A_FRAMES_BASE && base < SX7A_FRAMES_END) {
-        return end > SX7A_FRAMES_END ? NULL : (uint32_t *)(pool + (start - SURFACE_ORIGIN));
+        return end > SX7A_FRAMES_END || !pman_pass(PMAN_GRAPHICS, PMAN_READ, start, end - start) ?
+               NULL : (uint32_t *)(pool + (start - SURFACE_ORIGIN));
     }
 #endif
     if (base < SURFACE_BASE || end > SURFACE_END || width > 2048 || height > 1200) {
@@ -89,7 +93,17 @@ static uint32_t *rectangle(uint8_t *pool, uint32_t address, uint32_t pitch, uint
         }
     }
 #endif
-    return (uint32_t *)(pool + (start - SURFACE_ORIGIN));
+    return pman_pass(PMAN_GRAPHICS, PMAN_READ, start, end - start) ?
+           (uint32_t *)(pool + (start - SURFACE_ORIGIN)) : NULL;
+}
+
+/* A rectangle that the command draws to. */
+static uint32_t *sx7_2d_target(uint8_t *pool, uint32_t address, uint32_t pitch, uint32_t origin,
+                               uint32_t width, uint32_t height)
+{
+    uint32_t *first = rectangle(pool, address, pitch, origin, width, height);
+    return first && pman_pass(PMAN_GRAPHICS, PMAN_WRITE, SURFACE_ORIGIN + ((uint8_t *)first - pool),
+                              ((uint64_t)(height - 1) * pitch + width) * 4) ? first : NULL;
 }
 
 /* Compare two validated rectangles in bytes. Only walk the sorted row
@@ -416,7 +430,7 @@ static const uint32_t *sx7a_image(uint8_t *pool, const uint32_t *r, unsigned ori
  * seven from bit 16. The guest also loads four filter taps for each of 128
  * phases. Reductions use the same bilinear samples as enlargements here. */
 static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigned w, unsigned h,
-                       unsigned opacity, bool blend)
+                       unsigned opacity, bool blend, uint64_t *bytes)
 {
     uint32_t lo = r[0xa0 / 4], hi = r[0xa4 / 4], flags = r[0xc0 / 4];
     unsigned x0 = (lo >> 16) & 4095u, y0 = lo & 4095u;
@@ -435,6 +449,9 @@ static bool sx7a_scale(uint8_t *pool, const uint32_t *r, uint32_t *dest, unsigne
                              dest, dp * 4, w * 4, h)) {
         return false;
     }
+    /* Estimate one read of the clamped source window, independent of
+     * filter taps or how the host vectorizes a row. */
+    *bytes = 4ULL * (x1 - x0 + 1) * (y1 - y0 + 1) + (blend ? 8ULL : 4ULL) * w * h;
     uint64_t sy = (origin << 16) | (phase & 65535u);
     for (unsigned row = 0; row < h; row++, sy += dy) {
         unsigned y = sx7a_clamp_axis(sy, y0, y1);
@@ -470,7 +487,7 @@ static const uint8_t *sx7a_mask(uint8_t *pool, uint32_t address, uint32_t pitch,
     }
     uint64_t start = base + (uint64_t)y * pitch + x;
     uint64_t end = start + (uint64_t)(height - 1) * pitch + width;
-    if (end > SURFACE_END) {
+    if (end > SURFACE_END || !pman_pass(PMAN_GRAPHICS, PMAN_READ, start, end - start)) {
         return NULL;
     }
     return pool + (start - SURFACE_ORIGIN);
@@ -480,7 +497,7 @@ static const uint8_t *sx7a_mask(uint8_t *pool, uint32_t address, uint32_t pitch,
  * Keep the A8 mask and unscaled straight ARGB source aligned with the
  * visible part of the destination. Validate both surfaces even if hidden. */
 static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h,
-                        unsigned opacity, bool glyph)
+                        unsigned opacity, bool glyph, uint64_t *bytes)
 {
     unsigned dp = r[0x6c / 4], sp = r[0xac / 4];
     uint32_t pos = r[0x38 / 4], lo = r[0x60 / 4], hi = r[0x64 / 4];
@@ -490,7 +507,7 @@ static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h
         left > right || top > bottom || right >= 1920 || bottom >= 1080 || dp != 1920) {
         return false;
     }
-    uint32_t *dest = rectangle(pool, r[0x68 / 4], dp, lo, right - left + 1, bottom - top + 1);
+    uint32_t *dest = sx7_2d_target(pool, r[0x68 / 4], dp, lo, right - left + 1, bottom - top + 1);
     const uint8_t *mask = glyph ? sx7a_mask(pool, r[0xa8 / 4], sp, r[0x3c / 4], w, h) : NULL;
     const uint32_t *image = glyph ? NULL : sx7a_image(pool, r, r[0x3c / 4], w, h);
     if (!dest || (!mask && !image)) {
@@ -517,6 +534,7 @@ static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h
         for (unsigned row = 0; row < h; row++) {
             sx7a_straight_row(dest + row * dp, image + row * sp, w, opacity);
         }
+        *bytes = 12ULL * w * h;
         return true;
     }
     mask += offset;
@@ -524,6 +542,7 @@ static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h
         return false;
     }
     uint32_t rgb = r[0xb4 / 4] & 0xffffff;
+    *bytes = 9ULL * w * h;           /* A8 mask and destination read + write */
     for (unsigned row = 0; row < h; row++) {
         for (unsigned col = 0; col < w; col++) {
             unsigned i = row * dp + col;
@@ -535,8 +554,11 @@ static bool sx7a_banner(uint8_t *pool, const uint32_t *r, unsigned w, unsigned h
 }
 #endif
 
-static bool blit(uint8_t *pool, const uint32_t *r)
+/* Logical surface traffic, before any compression or cache reuse.
+ * Count only accepted work, including clipped and constant sources. */
+static bool sx7_blit(uint8_t *pool, const uint32_t *r, uint64_t *bytes)
 {
+    *bytes = 0;
     uint32_t cmd = r[0x24 / 4], mode = r[0x2c / 4];
     uint32_t size = r[0x40 / 4], pos = r[0x38 / 4];
     uint32_t w = (size >> 16) + 1, h = (size & 0xffff) + 1;
@@ -586,14 +608,15 @@ static bool blit(uint8_t *pool, const uint32_t *r)
                    x + w > (hi >> 16) + 1 || y + h > (hi & 0xffff) + 1;
 #ifdef LUMO_SX7A_488
     if (mode == 0x89192000 || (clipped && !scale && mode == 0x89890700)) {
-        return sx7a_banner(pool, r, w, h, opacity, mode == 0x89192000);
+        return sx7a_banner(pool, r, w, h, opacity, mode == 0x89192000, bytes);
     }
 #endif
-    uint32_t *dest = rectangle(pool, r[0x68 / 4], dp, pos, w, h);
+    uint32_t *dest = sx7_2d_target(pool, r[0x68 / 4], dp, pos, w, h);
     if (!dest || clipped) {
         return false;
     }
     if (fill) {
+        *bytes = 4ULL * w * h;
         uint32_t color = r[0xe4 / 4];
         for (unsigned row = 0; row < h; row++) {
             for (unsigned col = 0; col < w; col++) {
@@ -604,7 +627,7 @@ static bool blit(uint8_t *pool, const uint32_t *r)
     }
 #ifdef LUMO_SX7A_488
     if (scale) {
-        return sx7a_scale(pool, r, dest, w, h, opacity, mix);
+        return sx7a_scale(pool, r, dest, w, h, opacity, mix, bytes);
     }
 #endif
     uint32_t sp = r[0xac / 4];
@@ -620,6 +643,7 @@ static bool blit(uint8_t *pool, const uint32_t *r)
             return false;
         }
     }
+    *bytes = (copy || constant ? 8ULL : 12ULL) * w * h;
     for (unsigned row = 0; row < h; row++) {
         if (copy) {
             memcpy(dest + row * dp, source + row * sp, w * 4);
@@ -638,6 +662,12 @@ static bool blit(uint8_t *pool, const uint32_t *r)
         }
     }
     return true;
+}
+
+static inline bool blit(uint8_t *pool, const uint32_t *r)
+{
+    uint64_t bytes;
+    return sx7_blit(pool, r, &bytes);
 }
 
 #endif

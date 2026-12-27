@@ -30,7 +30,7 @@ enum {
 };
 _Static_assert(SX7A_STARTUP_AT(SX7A_FIRST_COUNT) <= SX7A_REFERENCE, "Startup times overlap clock");
 _Static_assert(SX7A_REFERENCE + sizeof(SX7ClockPace) <= PANEL_PERIOD, "Clock overlaps the panel period");
-_Static_assert(PANEL_RATES + 8u <= 0x7000u, "Panel rates overlap I2C counters");
+_Static_assert(PANEL_BANK + 4u <= 0x7000u, "Panel rates and bank overlap I2C counters");
 
 /* The GIC and mixer run under the ARM process's device lock. Sample
  * distributor state directly, even for a flip in the unmask millisecond.

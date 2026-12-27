@@ -124,12 +124,17 @@ static bool sx7_general_state(SX7Memory *mem, uint32_t root, const uint32_t *sta
     }
     *stage = SX7_STAGE_TEXTURE;
     unsigned available = (state[13] >> 14) & 0x3fff;
-    for (unsigned i = 0; i < SX7_PIXEL_SAMPLERS; ++i) {
-        /* An indexed sampler can only select a unit the draw has bound. */
-        bool bound = i < available || !d->program.indirect_samplers;
-        if ((d->program.samplers & (1u << i)) && bound &&
-            (!sx7_texture(mem, root, (state[12] & ~15u) + 4 * i, &d->texture[i]) ||
-             d->texture[i].format == SX7_TEX_Z24S8)) {
+    /* The external-image program can name three planes but bind only
+     * RGBA. Its other slots contain null pointers. Leave absent units
+     * empty. sx7_pixel_sample rejects any quad that actually uses one. */
+    for (unsigned i = 0; i < available && i < SX7_PIXEL_SAMPLERS; ++i) {
+        if (!(d->program.samplers & (1u << i))) {
+            continue;
+        }
+        uint32_t address;
+        if (!virtual_word(mem, root, (state[12] & ~15u) + 4ULL * i, &address) ||
+            (address && (!sx7_texture_descriptor(mem, root, address, &d->texture[i]) ||
+                         d->texture[i].format == SX7_TEX_Z24S8))) {
             return false;
         }
     }

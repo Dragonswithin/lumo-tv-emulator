@@ -3,6 +3,8 @@
 #ifndef LUMO_FRAME_STATS_H
 #define LUMO_FRAME_STATS_H
 
+#include <stdint.h>
+
 /* Host-only observations, after the connector page. A pulse on the
  * shared IRQ pin can represent several enabled sources and can occur
  * while an earlier source is still latched. Neither is a count of
@@ -48,6 +50,11 @@ enum {
 _Static_assert(SX7A_GIC_MIXER + 4u * MIX_WORDS <= 0x6300u,
                "IRQ report overlaps the Utgard counters");
 
+/* Two aligned host-only 64-bit totals. The pixel worker owns the first,
+ * the ARM register model the second. The decoder can sample both. */
+#define SX7A_GPU_WRITES 0x6350u
+#define SX7A_BLIT_BYTES 0x6358u
+
 #define SX7A_MASK_RX      0x6b00u
 #define SX7A_STARTUP_BASE 0x6b40u
 
@@ -56,9 +63,30 @@ _Static_assert(SX7A_GIC_MIXER + 4u * MIX_WORDS <= 0x6300u,
  * are for the board monitor, in thousandths of a hertz. The mixer reports
  * the picture and the menu layer, which is zero while it has no raster of
  * its own. The display processor reports processor A and the panel. Zero
- * for processor A means that both share the 60 Hz clock. */
+ * for processor A means that both share the 60 Hz clock. PANEL_BANK is the
+ * bank of scaler registers in use (lumo-banks.h), 1 or 2, and 0 before the
+ * first frame. */
 #define PANEL_PERIOD 0x6f10u
 #define BLEND_RATES  0x6f18u
 #define PANEL_RATES  0x6f20u
+#define PANEL_BANK   0x6f28u
+
+/* Beyond both audio rings. One writer per layer, under the ARM device
+ * lock. The host never has to poll faster than the display to see a flip. */
+#define SX7A_LATCH_BASE 0x70000u
+#define SX7A_LATCH_BANK 0x10000u
+#define SX7A_LATCH_V1   0x3154414cu /* LAT1 */
+#define SX7A_LATCH_ROWS 1024u
+#define SX7A_LATCH_SIZE 44u
+#define SX7A_LATCH_MENU 0x80000000u
+_Static_assert(16 + SX7A_LATCH_ROWS * SX7A_LATCH_SIZE <= SX7A_LATCH_BANK,
+               "Layer timing history exceeds its bank");
+_Static_assert(SX7A_LATCH_BASE + 2 * SX7A_LATCH_BANK <= 0x100000u,
+               "Layer timing histories exceed sx7video");
+
+typedef struct {
+    uint64_t count;
+    uint32_t prior, raster, segment, edges, skipped;
+} SX7Latches;
 
 #endif

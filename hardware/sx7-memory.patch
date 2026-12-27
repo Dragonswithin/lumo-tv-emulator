@@ -1,0 +1,213 @@
+Lumo TV Emulator changes to QEMU 11.1.4, 2026-12-27.
+Upstream files retain their original notices and licenses. See NOTICE.md.
+
+QEMU ignores how the guest maps its memory. On the Cortex-A9 that decides
+whether an access works at all and how long it takes.
+
+- The walk of a short page table notes the memory type: cached, buffered,
+  device or strongly ordered (hardware/lumo-memory-types.h). The memory guard
+  reads it from the bus attributes.
+- Unaligned access to device or strongly ordered memory faults, as QEMU
+  already does it for long page tables.
+- Each load and store outside the cache goes through tlb_uncached_access,
+  where the machine takes the time for it (hardware/lumo-uncached.h).
+- Neon loads and stores of small elements keep the alignment of an element
+  on such memory. QEMU asked for that of the whole register.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1676,7 +1676,8 @@
+         flags |= TLB_FORCE_SLOW;
+     }
+ 
+-    *phost = (flags & ~(TLB_WATCHPOINT | TLB_NOTDIRTY | TLB_CHECK_ALIGNED)
++    *phost = (flags & ~(TLB_WATCHPOINT | TLB_NOTDIRTY | TLB_CHECK_ALIGNED |
++                        TLB_UNCACHED)
+               ? NULL
+               : (void *)((uintptr_t)addr + entry->addend));
+     return flags;
+@@ -1893,6 +1894,10 @@
+ }
+ #endif
+ 
++void (*tlb_uncached_access)(CPUState *cpu, uint64_t physical, unsigned type,
++                            bool store, vaddr address, unsigned size, bool io,
++                            uintptr_t place);
++
+ /*
+  * Probe for a load/store operation.
+  * Return the host address and into @flags.
+@@ -1962,6 +1967,14 @@
+         }
+     }
+ 
++    if (unlikely(flags & TLB_UNCACHED) && tlb_uncached_access &&
++        access_type != MMU_INST_FETCH) {
++        tlb_uncached_access(cpu, full->phys_addr | (addr & ~TARGET_PAGE_MASK),
++                            full->attrs.requester_id,
++                            access_type == MMU_DATA_STORE, addr, data->size,
++                            flags & TLB_MMIO, ra);
++    }
++
+     data->full = full;
+     data->flags = flags;
+     /* Compute haddr speculatively; depending on flags it might be invalid. */
+--- a/include/exec/tlb-flags.h
++++ b/include/exec/tlb-flags.h
+@@ -53,10 +53,12 @@
+ #define TLB_DISCARD_WRITE    (1 << 3)
+ /* Set if TLB entry is an IO callback.  */
+ #define TLB_MMIO             (1 << 4)
++/* Set if the guest maps the page without a cache, for tlb_uncached_access. */
++#define TLB_UNCACHED         (1 << 5)
+ 
+ #define TLB_SLOW_FLAGS_MASK \
+     (TLB_BSWAP | TLB_WATCHPOINT | TLB_CHECK_ALIGNED | \
+-     TLB_DISCARD_WRITE | TLB_MMIO)
++     TLB_DISCARD_WRITE | TLB_MMIO | TLB_UNCACHED)
+ 
+ /*
+  * Flags stored in CPUTLBEntry.addr_idx[x].
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1252,4 +1252,14 @@
+ 
+ typedef struct CPUCoreCaches CPUCoreCaches;
+ 
++/*
++ * Called for each load and store to a page with TLB_UNCACHED, before the
++ * access. The type is what the page walk left in requester_id, and io says
++ * that no plain RAM answers. The place tells one access of the generated
++ * code from another.
++ */
++extern void (*tlb_uncached_access)(CPUState *cpu, uint64_t physical,
++                                   unsigned type, bool store, vaddr address,
++                                   unsigned size, bool io, uintptr_t place);
++
+ #endif
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -20,6 +20,7 @@
+ #include "cpu.h"
+ #include "internals.h"
+ #include "cpu-features.h"
++#include "hw/misc/lumo-memory-types.h"
+ 
+ typedef struct S1Translate {
+     /*
+@@ -1254,6 +1255,46 @@
+     return false;
+ }
+ 
++/*
++ * The memory type of a short descriptor, from its TEX, C and B bits. The
++ * Cortex-A9 only caches write-back memory, and none while SCTLR.C is clear.
++ */
++static unsigned v6_memory_type(CPUARMState *env, ARMMMUIdx mmu_idx,
++                               unsigned tex, unsigned cb)
++{
++    uint64_t sctlr = regime_sctlr(env, mmu_idx);
++    unsigned inner;
++
++    if (sctlr & SCTLR_TRE) {
++        /* PRRR and NMRR are the short-descriptor names of MAIR0 and MAIR1. */
++        bool ns = regime_el(mmu_idx) == 1;
++        uint32_t prrr = ns ? env->cp15.mair0_ns : env->cp15.mair0_s;
++        uint32_t nmrr = ns ? env->cp15.mair1_ns : env->cp15.mair1_s;
++        unsigned shift = 2 * ((tex & 1) << 2 | cb);
++
++        switch (extract32(prrr, shift, 2)) {
++        case 0:
++            return MEMORY_ORDERED;
++        case 1:
++            return MEMORY_DEVICE;
++        }
++        inner = extract32(nmrr, shift, 2);
++    } else if (tex & 4) {
++        inner = cb;
++    } else if (tex == 0) {
++        if (cb < 2) {
++            return cb ? MEMORY_DEVICE : MEMORY_ORDERED;
++        }
++        inner = cb;
++    } else if (tex == 1) {
++        inner = cb == 3 ? 1 : 0;
++    } else {
++        return MEMORY_DEVICE;
++    }
++    /* 1 and 3 are write-back, 2 is write-through. */
++    return (inner & 1) && (sctlr & SCTLR_C) ? MEMORY_CACHED : MEMORY_BUFFERED;
++}
++
+ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
+                              uint32_t address, MMUAccessType access_type,
+                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+@@ -1264,6 +1305,7 @@
+     uint32_t table;
+     uint32_t desc;
+     uint32_t xn;
++    unsigned memory_type;
+     uint32_t pxn = 0;
+     int type;
+     int ap;
+@@ -1326,6 +1368,8 @@
+             phys_addr = (desc & 0xfff00000) | (address & 0x000fffff);
+             result->f.lg_page_size = 20;  /* 1MB */
+         }
++        memory_type = v6_memory_type(env, mmu_idx, extract32(desc, 12, 3),
++                                     extract32(desc, 2, 2));
+         ap = ((desc >> 10) & 3) | ((desc >> 13) & 4);
+         xn = desc & (1 << 4);
+         pxn = desc & 1;
+@@ -1365,6 +1409,9 @@
+             /* Never happens, but compiler isn't smart enough to tell.  */
+             g_assert_not_reached();
+         }
++        memory_type = v6_memory_type(env, mmu_idx,
++                                     extract32(desc, desc & 2 ? 6 : 12, 3),
++                                     extract32(desc, 2, 2));
+     }
+     out_space = ptw->cur_space;
+     if (ns) {
+@@ -1405,6 +1452,10 @@
+     }
+     result->f.attrs.space = out_space;
+     result->f.attrs.secure = arm_space_is_secure(out_space);
++    result->f.attrs.requester_id = memory_type;
++    result->f.tlb_fill_flags = memory_type == MEMORY_CACHED ? 0 :
++        memory_type == MEMORY_BUFFERED ? TLB_UNCACHED :
++        TLB_UNCACHED | TLB_CHECK_ALIGNED;
+     result->f.phys_addr = phys_addr;
+     return true;
+ do_fault:
+@@ -3941,7 +3992,16 @@
+                                   memop, result, fi);
+     } else if (arm_feature(env, ARM_FEATURE_V7) ||
+                regime_sctlr(env, mmu_idx) & SCTLR_XP) {
+-        return get_phys_addr_v6(env, ptw, address, access_type, result, fi);
++        if (!get_phys_addr_v6(env, ptw, address, access_type, result, fi)) {
++            return false;
++        }
++        /* As for LPAE: the Cortex-A9 takes this fault on device memory. */
++        if ((result->f.tlb_fill_flags & TLB_CHECK_ALIGNED) &&
++            (address & ((1 << memop_tlb_alignment_bits(memop, true)) - 1))) {
++            fi->type = ARMFault_Alignment;
++            return false;
++        }
++        return true;
+     } else {
+         return get_phys_addr_v5(env, ptw, address, access_type, result, fi);
+     }
+--- a/target/arm/tcg/translate-neon.c
++++ b/target/arm/tcg/translate-neon.c
+@@ -529,8 +529,8 @@
+      */
+     if (interleave == 1 && endian == MO_LE) {
+         /* Retain any natural alignment. */
+-        if (align == MO_ALIGN) {
+-            align = pow2_align(size);
++        if ((align & MO_AMASK) == MO_ALIGN) {
++            align = pow2_align(size) | (align & MO_ALIGN_TLB_ONLY);
+         }
+         size = 3;
+     }

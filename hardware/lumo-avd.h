@@ -40,15 +40,17 @@
 /* Word indexes at AVD_PAGE in the 1 MiB sx7video file. The core writes
  * EPOCH, BASE, COMMANDS and the SCAN words: the frame that the scan-out
  * engine (hardware/lumo-mpegdisp.h) reads for the main picture, the field of
- * it, and the three fields shown before. SCAN is odd during an update. The
- * engine writes READY and EVENTS. The HEVC and VP9 decoders have words 12
- * to 16 (hardware/lumo-vdsp.h, hardware/lumo-g2.h). */
+ * it, the three fields shown before and the period of one scan. SCAN is
+ * odd during an update. The engine writes READY and EVENTS. The HEVC and
+ * VP9 decoders have words 12 to 16 (hardware/lumo-vdsp.h, hardware/lumo-g2.h).
+ * CLOCK and DEADLINE are aligned pairs of words in AV virtual ns. */
 #define AVD_PAGE 0x8000u
 #define AVD_V1   0x31445641u
 enum {
     AVD_READY, AVD_EPOCH, AVD_BASE, AVD_COMMANDS, AVD_EVENTS,
     AVD_SCAN = 8, AVD_SCAN_LUMA, AVD_SCAN_CHROMA, AVD_SCAN_BLANK,
-    AVD_SCAN_FIELD = 17, AVD_SCAN_PAST, AVD_WORDS = AVD_SCAN_PAST + 3,
+    AVD_SCAN_FIELD = 17, AVD_SCAN_PAST, AVD_SCAN_PERIOD = 21,
+    AVD_CLOCK = 22, AVD_DEADLINE = 24, AVD_WORDS = 26,
 };
 enum { AVD_FRAME, AVD_FIELD_TOP, AVD_FIELD_BOTTOM }; /* AVD_SCAN_FIELD */
 
@@ -57,6 +59,7 @@ struct avd_scan {
     bool blank;
     uint32_t field;   /* AVD_FRAME for a progressive scan */
     uint32_t past[3]; /* luma of the fields shown one, two and three fields ago */
+    uint32_t period;  /* ns per frame or field */
 };
 
 typedef struct {
@@ -72,6 +75,35 @@ static inline void avd_wake(uint32_t *words)
     syscall(SYS_futex, words + AVD_COMMANDS, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
 }
 
+/* The AV core supplies time even while idle. Virtual zero is represented
+ * by one so a paused core differs from a standalone decoder with no core.
+ * Only the worker posts deadlines. Claim a due deadline once, leaving
+ * any newer one alone. The normal media poll covers a newly posted one. */
+static inline void avd_tick(SX7Avd *d, int64_t now)
+{
+    if (!d->words) {
+        return;
+    }
+    __atomic_store_n((uint64_t *)(d->words + AVD_CLOCK), (uint64_t)now + 1, __ATOMIC_RELEASE);
+    uint64_t *alarm = (uint64_t *)(d->words + AVD_DEADLINE);
+    uint64_t due = __atomic_load_n(alarm, __ATOMIC_ACQUIRE);
+    if (due && due <= (uint64_t)now &&
+        __atomic_compare_exchange_n(alarm, &due, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        avd_wake(d->words);
+    }
+}
+
+static inline int64_t avd_deadline(const SX7Avd *d, int64_t now, int64_t wake)
+{
+    if (d->words) {
+        uint64_t due = __atomic_load_n((uint64_t *)(d->words + AVD_DEADLINE), __ATOMIC_ACQUIRE);
+        if (due > (uint64_t)now && due < (uint64_t)wake) {
+            return due;
+        }
+    }
+    return wake;
+}
+
 static inline bool avd_pending(const SX7Avd *d)
 {
     return d->words && __atomic_load_n(d->words + AVD_EVENTS, __ATOMIC_ACQUIRE) != d->seen;
@@ -83,7 +115,7 @@ static inline void avd_scan(SX7Avd *d, struct avd_scan s)
 {
     uint32_t *w = d->words;
     if (!w || (w[AVD_SCAN_LUMA] == s.luma && w[AVD_SCAN_CHROMA] == s.chroma && w[AVD_SCAN_BLANK] == s.blank &&
-               w[AVD_SCAN_FIELD] == s.field)) {
+               w[AVD_SCAN_FIELD] == s.field && w[AVD_SCAN_PERIOD] == s.period)) {
         return;
     }
     __atomic_add_fetch(w + AVD_SCAN, 1, __ATOMIC_SEQ_CST);
@@ -91,6 +123,7 @@ static inline void avd_scan(SX7Avd *d, struct avd_scan s)
     w[AVD_SCAN_CHROMA] = s.chroma;
     w[AVD_SCAN_BLANK] = s.blank;
     w[AVD_SCAN_FIELD] = s.field;
+    w[AVD_SCAN_PERIOD] = s.period;
     for (unsigned i = 0; i < 3; i++) {
         w[AVD_SCAN_PAST + i] = s.past[i];
     }

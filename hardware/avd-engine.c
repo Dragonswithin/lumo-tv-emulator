@@ -30,11 +30,15 @@
  * or a free frame store (hardware/avd-stores.h) and complete in order. A
  * picture of a new size also waits until the firmware has attached memory
  * again. Its driver does so during a request only after a resolution event.
- * libavcodec produces the pixels (hardware/avd-codec.h), so decoding time,
- * bus load and the performance counters in the picture table are not
- * modeled. Encrypted input, JPEG, VC-1, AVS, RealVideo and VP6/VP8 are not
- * supported. Their requests stay outstanding, as for a stream with no
- * recognizable start.
+ * libavcodec produces the pixels (hardware/avd-codec.h). H.264 completion
+ * also waits for the decoder and memory bus (hardware/avd-timing.h).
+ * The picture table's unverified performance words stay zero. MPEG-2 and
+ * MPEG-4 have no timing model. The other two decoders hold back their own
+ * pictures. Memory goes through the chip's guard (hardware/avd-guest.h), and
+ * work that is left out enters the ledger (hardware/lumo-ledger.h).
+ * Encrypted input, JPEG, VC-1, AVS,
+ * RealVideo and VP6/VP8 are not supported. Their requests stay
+ * outstanding, as for a stream with no recognizable start.
  *
  * The firmware dates pictures itself, by the read pointer that it finds
  * after each one. Input in PES packets carries its own time stamps
@@ -48,20 +52,23 @@
 #include "avd-pes.h"
 #include "avd-present.h"
 #include "avd-stores.h"
+#include "avd-timing.h"
 #include "avd-vdsp.h"
 #include "lumo-avd.h"
+#include "lumo-clock.h"
+#include "lumo-frame-stats.h"
 #include <errno.h>
 #include <sys/mman.h>
 #include <time.h>
 
 #define PAGE_BYTES (1u << 20)
+#define BUS_BYTES (256u << 20)
 
 /* The decoder's window onto the transport processor's memory. The stock
  * firmware subtracts 0x15080000 from a descriptor's bus address. */
 #define TSP_WINDOW 0x10000u
 #define TSP_BYTES  0x8000u
 #define TSP_FILE   0x05090000        /* 0x15090000 in the sx7io file */
-#define STREAMS 3u
 #define CHUNK 65536u
 #define IDLE_NS 2000000
 
@@ -96,7 +103,7 @@ enum { SLOT_TIME = 0x10, SLOT_HEAD = 0x60 };
 #define STORE_END  0x666u
 #define STORE_SKIPPED 0x100u
 
-enum want { NOTHING, HEADER, PICTURE };
+enum want { NOTHING, HEADER, PICTURE, DECODING };
 
 struct stream {
     struct codec codec;
@@ -105,10 +112,13 @@ struct stream {
     enum want want;
     enum command filter;        /* the parse command that finds the same pictures */
     struct coded_picture next;  /* valid while held */
+    uint64_t ring_bytes, stamp; /* of next, including PES headers */
     struct sequence sequence;
     uint32_t fetch, read;       /* input pointers with their wrap counters; read as last published */
     uint8_t *data;              /* copied from the ring, not yet parsed */
     unsigned have, used;
+    uint32_t avc_tail;          /* last four elementary stream bytes */
+    bool end_nal;
     struct stores stores;
     unsigned columns, rows;     /* picture size for which memory was attached */
 };
@@ -116,7 +126,51 @@ struct stream {
 static uint32_t *transport;
 static uint32_t block;
 static uint32_t *picture;
-static struct stream streams[STREAMS];
+static struct stream streams[AVD_STREAMS];
+static struct avd_timing timing = {
+    .blocks_s = AVD_BLOCKS_S, .bus_mb_s = AVD_BUS_MB_S, .shared_mb_s = AVD_SHARED_MB_S,
+};
+static bool av_clock;
+static unsigned divisor;
+static struct picture_rate shown_rate;
+
+/* Select a time base at boot, before taking any jobs. A standalone
+ * process (and an older CPU build) has no AV clock or alarm. */
+static uint64_t decoder_now(void)
+{
+    if (av_clock) {
+        uint64_t stamp = __atomic_load_n((uint64_t *)(page + AVD_CLOCK), __ATOMIC_ACQUIRE);
+        return stamp ? stamp - 1 : 0;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return ((uint64_t)now.tv_sec * 1000000000 + now.tv_nsec) / divisor;
+}
+
+/* A host-only snapshot at sx7video + 0x8100. Neither guest addresses nor
+ * stream contents belong here. See sim/board_counters.py. */
+static void report(void)
+{
+    uint32_t *out = page + 0x100 / 4;
+    __atomic_add_fetch(out, 1, __ATOMIC_SEQ_CST);
+    out[1] = 0x31545641; /* AVT1 */
+    out[2] = av_clock;
+    out[3] = timing.count;
+    out[4] = timing.blocks_s;
+    out[5] = timing.bus_mb_s;
+    memcpy(out + 6, &timing.scan_bytes_s, sizeof(uint64_t));
+    memcpy(out + 8, &timing.totals, sizeof(timing.totals));
+    const uint64_t shared[] = {timing.shared_mb_s, timing.graphics.bytes_s};
+    memcpy((uint8_t *)(out + 8) + sizeof(timing.totals), shared, sizeof(shared));
+    __atomic_add_fetch(out, 1, __ATOMIC_RELEASE);
+}
+
+static void schedule(void)
+{
+    uint64_t due = av_clock && timing.count ? timing.jobs[0].due : 0;
+    __atomic_store_n((uint64_t *)(page + AVD_DEADLINE), due, __ATOMIC_RELEASE);
+    report();
+}
 
 static void trace_words(unsigned stream, const char *kind, unsigned code, unsigned count, const uint32_t *words)
 {
@@ -141,6 +195,7 @@ static void send(unsigned stream, enum event event, unsigned count, const uint32
         }
         if (tries == 100) {
             trace("avd: message ring full, event %u lost\n", event);
+            ledger_refused(PMAN_DECODER, REFUSED_EVENT, event);
             return;
         }
         usleep(1000);
@@ -222,6 +277,29 @@ static void input_follow(struct stream *s, const struct input *in)
     if (read != s->read) {
         s->read = s->fetch = read;
         s->have = s->used = 0;
+        s->avc_tail = UINT32_MAX;
+        s->end_nal = false;
+    }
+}
+
+static bool h264(const struct stream *s)
+{
+    return s->codec.format == AVD_AVC || s->codec.format == AVD_MVC;
+}
+
+/* The parser can hold the last access unit even after an Annex B
+ * end_of_stream NAL (type 11). Recognize the complete marker at the
+ * end of the payload, across ring writes and PES headers. Ignore zero
+ * padding. A gap or end_of_sequence (type 10) alone can precede more
+ * pictures and must leave the parser running. */
+static void avc_tail(struct stream *s)
+{
+    for (unsigned i = 0; i < s->have; i++) {
+        uint8_t byte = s->data[i];
+        if (byte) {
+            s->end_nal = s->avc_tail == 0x0000010b && byte == 0x80;
+        }
+        s->avc_tail = s->avc_tail << 8 | byte;
     }
 }
 
@@ -255,7 +333,10 @@ static bool look_ahead(struct stream *s)
                 if (!s->have) {
                     continue; /* nothing but packet headers */
                 }
-            } else if (s->ended || !(get(block + IF_CONFIG + 4 * (s - streams)) & CONFIG_END)) {
+                if (h264(s)) {
+                    avc_tail(s);
+                }
+            } else if (s->ended || (!s->end_nal && !(get(block + IF_CONFIG + 4 * (s - streams)) & CONFIG_END))) {
                 return false;
             }
         }
@@ -264,13 +345,18 @@ static bool look_ahead(struct stream *s)
             return false;
         }
         s->used += used;
-        if (!s->have && !s->held) {
+        /* An H.264 unit returned by flushing the parser is the last
+         * picture. Release reordered frames with its timed completion.
+         * Some players never issue a further decode to ask for STORE_END. */
+        if (!s->have && (!s->held || h264(s))) {
             codec_drain(&s->codec);
             s->ended = true;
             s->fetch = in.write; /* skips the start of a cut packet header */
         }
     }
     s->announced = false;
+    s->stamp = PES_UNDATED;
+    s->ring_bytes = s->pes.on ? pes_pass(&s->pes, s->next.bytes, &s->stamp) : s->next.bytes;
     if (s->next.sequence) {
         codec_sequence(&s->codec, &s->sequence);
     }
@@ -333,7 +419,7 @@ static void announce(struct stream *s)
     unsigned id = s - streams;
     const struct sequence *q = &s->sequence;
     if (s->next.sequence) {
-        bool avc = s->codec.format == AVD_AVC || s->codec.format == AVD_MVC;
+        bool avc = h264(s);
         uint32_t words[SEQUENCE_STRIDE / 4] = {
             q->references, q->buffers, q->progressive, q->height, q->width, q->sar_width, q->sar_height,
             rate_code(q->rate_x100), aspect_code(s), avc ? q->profile << 8 | q->level : q->profile << 4 | q->level,
@@ -364,6 +450,7 @@ static void attach_memory(struct stream *s)
     stores_attach(&s->stores, &layout, base, good ? size : 0);
     if (!s->stores.count) {
         trace("avd: no frame store fits in %08x+%x\n", base, size);
+        ledger_refused(PMAN_DECODER, REFUSED_STORES, size);
     }
     s->columns = (s->sequence.width + 15) / 16;
     s->rows = (s->sequence.height + 15) / 16;
@@ -401,11 +488,18 @@ static void show(struct stream *s)
         if (store < STORES) {
             uint32_t at = stores_luma(&s->stores, store);
             uint8_t *luma = guest(at, l->bytes);
+            if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
+                ledger_refused(PMAN_DECODER, REFUSED_FORMAT, f->format); /* the store keeps its old pixels */
+            }
             if (luma) {
                 codec_store(f, luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows);
                 picture_keep(&(struct picture_source){
                     luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows, f->width, f->height,
                 });
+            }
+            if (h264(s)) {
+                timing.totals.ready++;
+                report();
             }
             send(s - streams, EV_FRAME_READY, 7, (uint32_t[7]){store, at, l->chroma, [5] = date(s, store)});
         }
@@ -420,15 +514,15 @@ static void show(struct stream *s)
 static uint64_t leave(struct stream *s)
 {
     struct input in;
-    uint64_t left = s->held ? s->next.bytes : 0, time = PES_UNDATED;
-    if (left && s->pes.on) {
-        left = pes_pass(&s->pes, left, &time);
-    }
+    uint64_t left = s->held ? s->ring_bytes : 0, time = s->held ? s->stamp : PES_UNDATED;
     if (input_open(s, &in)) {
         while (left) {
             uint32_t part = left < in.size ? left : in.size;
             s->read = input_add(&in, s->read, part);
             left -= part;
+        }
+        if (s->want == DECODING) {
+            timing.totals.remaining = input_used(&in, s->read);
         }
         input_consumed(&in, s->read);
     }
@@ -450,6 +544,11 @@ static void finish(struct stream *s, uint32_t store)
     if (store < STORES) {
         s->stores.at[store].time = time;
     }
+    if (h264(s)) {
+        timing.totals.ends += store == STORE_END;
+        timing.totals.skipped += store == STORE_SKIPPED;
+        schedule(); /* publish the new deadline and ring count before EV_DECODED */
+    }
     s->want = NOTHING;
     send(id, EV_DECODED, 0, NULL);
 }
@@ -460,11 +559,38 @@ static bool passed_over(const struct stream *s)
            (s->filter == CMD_PARSE_IP && s->next.type == AVD_B && !s->next.entry);
 }
 
-static bool advance(struct stream *s)
+static void decoded(struct stream *s, unsigned store)
 {
-    if (s->want == NOTHING) {
+    finish(s, store);
+    if (s->next.lost) {
+        s->stores.at[store].state = FREE;
+    }
+    show(s);
+}
+
+/* An alarm only wakes the worker. Handle commands first, so a flush or
+ * reset can still withdraw work before any completion becomes visible. */
+static bool complete(void)
+{
+    if (!timing.count) {
         return false;
     }
+    unsigned id = timing.jobs[0].stream, store = timing.jobs[0].store;
+    if (!avd_retire(&timing, decoder_now())) {
+        return false;
+    }
+    decoded(&streams[id], store);
+    return true;
+}
+
+static bool advance(struct stream *s)
+{
+    if (s->want == NOTHING || s->want == DECODING) {
+        return false;
+    }
+    /* Host parsing and reconstruction can overlap the modeled work.
+     * Waiting for more bytes, an attach or a free store cannot. */
+    uint64_t start = decoder_now();
     if (!look_ahead(s)) {
         if (s->want == PICTURE && s->ended) {
             show(s);
@@ -480,6 +606,10 @@ static bool advance(struct stream *s)
     }
     s->low = false;
     if (passed_over(s)) {
+        if (h264(s)) {
+            timing.totals.filtered++;
+            report();
+        }
         leave(s);
         show(s);
         return true;
@@ -504,19 +634,45 @@ static bool advance(struct stream *s)
     if (!s->announced) {
         announce(s);
     }
-    finish(s, store);
-    if (s->next.lost) {
-        s->stores.at[store].state = FREE;
+    if (h264(s)) {
+        struct avd_work work = {
+            .width = s->sequence.coded_width, .height = s->sequence.coded_height,
+            .directions = s->next.type == AVD_B ? 2 : s->next.type == AVD_P,
+            .rate_x100 = s->sequence.rate_x100,
+            .input = s->ring_bytes, .payload = s->next.bytes, .lost = s->next.lost,
+        };
+        if (!avd_submit(&timing, start, s - streams, store, work)) {
+            s->stores.at[store].state = FREE;
+            return false;
+        }
+        s->want = DECODING;
+        schedule();
+    } else {
+        decoded(s, store);
     }
-    show(s);
     return true;
+}
+
+static void withdraw(struct stream *s)
+{
+    if (s->want == DECODING) {
+        unsigned store = avd_withdraw(&timing, s - streams, decoder_now());
+        if (store < STORES) {
+            s->stores.at[store].state = FREE;
+        }
+        s->want = PICTURE;
+        schedule();
+    }
 }
 
 static void cancel(struct stream *s)
 {
+    withdraw(s);
     s->want = NOTHING;
     s->held = s->low = s->ended = false;
     s->have = s->used = 0;
+    s->avc_tail = UINT32_MAX;
+    s->end_nal = false;
     pes_reset(&s->pes, s->pes.on);
     codec_reset(&s->codec);
     stores_cancel(&s->stores);
@@ -545,6 +701,9 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
 {
     struct stream *s = &streams[id];
     trace_words(id, "command", op, count, words);
+    if (s->want == DECODING && op >= CMD_PARSE_SEQUENCE && op <= CMD_DECODE) {
+        return; /* one outstanding picture per stream */
+    }
     switch (op) {
     case CMD_START: {
         uint32_t config = get(block + IF_CONFIG + 4 * id);
@@ -554,6 +713,7 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
         attach_input(s, false);
         if (!s->open) {
             trace("avd: unsupported stream configuration %08x\n", config);
+            ledger_refused(PMAN_DECODER, REFUSED_CODEC, config);
         }
         send(id, EV_START_DONE, 0, NULL);
         break;
@@ -582,15 +742,21 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
         s->filter = op;
         break;
     case CMD_DECODE:
+        if (h264(s)) {
+            timing.totals.requests++;
+            report();
+        }
         s->want = PICTURE;
         s->filter = words[0] == DECODE_I ? CMD_PARSE_I : words[0] == DECODE_IP ? CMD_PARSE_IP : CMD_PARSE_ANY;
         break;
     case CMD_SKIP:
         if (s->held) {
+            withdraw(s);
             finish(s, STORE_SKIPPED);
         }
         break;
     case CMD_ATTACH_MEMORY:
+        withdraw(s); /* never retire a store from an earlier layout */
         attach_memory(s);
         /* Frame stores, then macroblock information buffers. The firmware
          * refuses a stream unless the stores exceed its reference frames
@@ -603,6 +769,7 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
         break;
     default:
         trace("avd: unknown command %u\n", op);
+        ledger_refused(PMAN_DECODER, REFUSED_COMMAND, op);
     }
 }
 
@@ -616,13 +783,14 @@ static bool commands(void)
         if (count >= 16 || count + 1 > ring_used(&r)) {
             put(r.at + 4, r.write);
             trace("avd: damaged command %08x\n", head);
+            ledger_refused(PMAN_DECODER, REFUSED_COMMAND, head);
             return any;
         }
         for (unsigned i = 0; i < count; i++) {
             words[i] = get(ring_at(&r, r.read, 1 + i));
         }
         put(r.at + 4, ring_at(&r, r.read, 1 + count));
-        if (head >> 24 < STREAMS) {
+        if (head >> 24 < AVD_STREAMS) {
             command(head >> 24, head & 0xffff, count, words);
         }
         any = true;
@@ -643,9 +811,11 @@ static bool scanned_frame(uint32_t address, struct picture_source *frame)
 static bool present(uint32_t sequence)
 {
     static struct fields fields;
+    bool torn;
     uint32_t address = __atomic_load_n(page + AVD_SCAN_LUMA, __ATOMIC_RELAXED);
     uint32_t blank = __atomic_load_n(page + AVD_SCAN_BLANK, __ATOMIC_RELAXED);
     uint32_t field = __atomic_load_n(page + AVD_SCAN_FIELD, __ATOMIC_RELAXED);
+    uint32_t period = __atomic_load_n(page + AVD_SCAN_PERIOD, __ATOMIC_RELAXED);
     uint32_t past[3];
     for (unsigned i = 0; i < 3; i++) {
         past[i] = __atomic_load_n(page + AVD_SCAN_PAST + i, __ATOMIC_RELAXED);
@@ -655,16 +825,27 @@ static bool present(uint32_t sequence)
         return false;
     }
     struct picture_source frame, earlier[3];
-    if (blank || !scanned_frame(address, &frame)) {
+    bool known = !blank && scanned_frame(address, &frame) && picture_fits(&frame);
+    uint64_t rate = known ? avd_scan_rate(frame.width, frame.height, period, field) : 0;
+    if (timing.scan_bytes_s != rate) {
+        timing.scan_bytes_s = rate;
+        report();
+    }
+    if (!known) {
         fields = (struct fields){0};
+        shown_rate = (struct picture_rate){0};
         if (picture[PICTURE_COLUMNS]) {
-            picture_show(picture, NULL, NULL);
+            picture_show(picture, NULL, NULL, false);
         }
         return true;
     }
-    if (!field || !picture_fits(&frame)) {
+    torn = picture_torn(&shown_rate, &frame, decoder_now());
+    if (torn) {
+        ledger_refused(PMAN_DECODER, REFUSED_TORN, frame.pitch);
+    }
+    if (!field) {
         fields = (struct fields){0};
-        picture_show(picture, &frame, NULL);
+        picture_show(picture, &frame, NULL, torn);
         return true;
     }
     const struct picture_source *before = NULL;
@@ -682,25 +863,43 @@ static bool present(uint32_t sequence)
     } else if (fields.whole) {
         return true; /* the second field of a whole frame adds nothing */
     }
-    picture_show(picture, &frame, &fields);
+    picture_show(picture, &frame, &fields, torn);
     return true;
 }
 
-static void boot(uint32_t base)
+static uint64_t graphics_bytes(const uint8_t *video)
 {
-    for (unsigned i = 0; i < STREAMS; i++) {
+    return __atomic_load_n((const uint64_t *)(video + SX7A_GPU_WRITES), __ATOMIC_RELAXED) +
+           __atomic_load_n((const uint64_t *)(video + SX7A_BLIT_BYTES), __ATOMIC_RELAXED);
+}
+
+static void boot(uint32_t base, const uint8_t *video)
+{
+    av_clock = __atomic_load_n((uint64_t *)(page + AVD_CLOCK), __ATOMIC_ACQUIRE) != 0;
+    timing.totals.cancelled += timing.count;
+    timing.count = 0;
+    /* The picture is blanked below. No scan event is required at a halt. */
+    timing.scan_bytes_s = 0;
+    timing.graphics = (struct avd_graphics){.since = decoder_now(), .bytes = graphics_bytes(video)};
+    schedule();
+    for (unsigned i = 0; i < AVD_STREAMS; i++) {
         struct stream *s = &streams[i];
         uint8_t *data = s->data;
         codec_close(&s->codec);
         *s = (struct stream){.data = data};
     }
-    picture_show(picture, NULL, NULL);
-    block = guest(base, 0x2000) ? base : 0;
+    picture_show(picture, NULL, NULL, false);
+    block = base && guest(base, 0x2000) ? base : 0; /* no base before the first start */
     trace("avd: boot %08x\n", base);
     if (block) {
         put(block + IF_VERSION, 0x00010000);
         send(0, EV_RESET_DONE, 0, NULL);
     }
+}
+
+static uint32_t decoder_ms(void)
+{
+    return decoder_now() / 1000000;
 }
 
 int main(int argc, char **argv)
@@ -709,16 +908,20 @@ int main(int argc, char **argv)
         return 2;
     }
     tracing = getenv("LUMO_AVD_TRACE") != NULL;
+    divisor = sx7a_clock_divisor();
     ram = mmap(NULL, RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
     uint8_t *video = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[2]), 0);
     picture = mmap(NULL, (size_t)PICTURE_MIB << 20, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[3]), 0);
     transport = mmap(NULL, TSP_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[4]), TSP_FILE);
-    if (ram == MAP_FAILED || video == MAP_FAILED || (void *)picture == MAP_FAILED ||
+    uint8_t *registers = mmap(NULL, BUS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[4]), 0);
+    if (ram == MAP_FAILED || video == MAP_FAILED || registers == MAP_FAILED || (void *)picture == MAP_FAILED ||
         (void *)transport == MAP_FAILED || !vdsp_open(atoi(argv[4])) || !g2_open(atoi(argv[4]))) {
         return 2;
     }
     page = (uint32_t *)(video + AVD_PAGE);
-    for (unsigned i = 0; i < STREAMS; i++) {
+    pman_attach(registers, video, decoder_ms);
+    ledger_attach(video, decoder_ms);
+    for (unsigned i = 0; i < AVD_STREAMS; i++) {
         streams[i].data = malloc(CHUNK + AV_INPUT_BUFFER_PADDING_SIZE);
         if (!streams[i].data) {
             return 2;
@@ -726,6 +929,7 @@ int main(int argc, char **argv)
     }
     av_log_set_level(AV_LOG_QUIET);
     uint32_t epoch = 0, scanned = 0;
+    report();
     __atomic_store_n(page + AVD_READY, AVD_V1, __ATOMIC_RELEASE);
     for (;;) {
         /* Sample the doorbell first. Work that arrives later changes it. */
@@ -734,28 +938,55 @@ int main(int argc, char **argv)
         bool busy = false;
         if (now != epoch) {
             epoch = now;
-            boot(__atomic_load_n(page + AVD_BASE, __ATOMIC_ACQUIRE));
+            boot(__atomic_load_n(page + AVD_BASE, __ATOMIC_ACQUIRE), video);
+        }
+        /* The same wake can carry a new scan and a decode command,
+         * or release the engine for a queued stream. Account for a
+         * published scan before assigning the next picture's budget. */
+        uint32_t scan = __atomic_load_n(page + AVD_SCAN, __ATOMIC_ACQUIRE);
+        if ((scan != scanned || picture_rests(&shown_rate, decoder_now())) && present(scan)) {
+            scanned = scan;
         }
         if (block) {
+            if (timing.shared_mb_s && avd_graphics_sample(&timing, decoder_now(), graphics_bytes(video))) {
+                report();
+            }
             busy = commands();
-            for (unsigned i = 0; i < STREAMS; i++) {
+            if (__atomic_load_n(page + AVD_EPOCH, __ATOMIC_ACQUIRE) != epoch) {
+                continue;
+            }
+            busy |= complete();
+            for (unsigned i = 0; i < AVD_STREAMS; i++) {
                 busy |= advance(&streams[i]);
             }
         }
         busy |= vdsp_poll();
         busy |= g2_poll();
-        uint32_t scan = __atomic_load_n(page + AVD_SCAN, __ATOMIC_ACQUIRE);
-        if (scan != scanned && present(scan)) {
-            scanned = scan;
-        }
         if (!busy) {
             /* New input bytes arrive without a doorbell. So do all the
              * commands of the HEVC decoder. */
             bool waiting = vdsp_runs & 1;
-            for (unsigned i = 0; i < STREAMS; i++) {
-                waiting |= streams[i].want != NOTHING;
+            for (unsigned i = 0; i < AVD_STREAMS; i++) {
+                waiting |= streams[i].want == PICTURE || streams[i].want == HEADER;
             }
-            struct timespec limit = {0, waiting ? IDLE_NS : 50 * IDLE_NS};
+            /* With a core the AV timer rings the doorbell. Otherwise
+             * shorten the interruptible wait to our next completion. The
+             * other two decoders have no such alarm. */
+            uint64_t delay = waiting ? IDLE_NS : 50 * IDLE_NS;
+            const uint64_t deadlines[] = {timing.count && !av_clock ? timing.jobs[0].due : 0,
+                                          vdsp_pace.due, g2_pace.due};
+            for (unsigned i = 0; i < 3; i++) {
+                uint64_t current = decoder_now(), due = deadlines[i];
+                if (due) {
+                    /* A frame that is due can still wait for its store. */
+                    uint64_t left = due > current ? (due - current) * divisor : i ? IDLE_NS : 0;
+                    delay = left < delay ? left : delay;
+                }
+            }
+            if (!delay) {
+                continue;
+            }
+            struct timespec limit = {0, delay};
             syscall(SYS_futex, page + AVD_COMMANDS, FUTEX_WAIT, rung, &limit, NULL, 0);
         }
     }

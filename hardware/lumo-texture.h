@@ -59,10 +59,10 @@ static inline unsigned sx7_last_level(const SX7Texture *t)
     return (t->max_lod + 15u) >> 4;
 }
 
-static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Texture *tex)
+static bool sx7_texture_descriptor(SX7Memory *mem, uint32_t root, uint32_t address, SX7Texture *tex)
 {
-    uint32_t address, d[16];
-    if (!virtual_word(mem, root, table, &address) || !gpu_words(mem, root, address, d, 8)) {
+    uint32_t d[16];
+    if (!gpu_words(mem, root, address, d, 8)) {
         return false;
     }
     *tex = (SX7Texture){0};
@@ -159,6 +159,12 @@ static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Textur
     return (!layout || layout == 3) && tex->address &&
            tex->width && tex->height && tex->width <= tex->pitch && tex->pitch <= SX7_TEXTURE_SIDE &&
            tex->height <= SX7_TEXTURE_SIDE && (!tex->tiled || !(tex->pitch & 15));
+}
+
+static bool sx7_texture(SX7Memory *mem, uint32_t root, uint32_t table, SX7Texture *tex)
+{
+    uint32_t address;
+    return virtual_word(mem, root, table, &address) && sx7_texture_descriptor(mem, root, address, tex);
 }
 
 /* Return the number of translated pages, zero on failure. */
@@ -315,6 +321,13 @@ static inline uint32_t sx7_unpack(unsigned format, uint32_t p)
     }
     default: return p;
     }
+}
+
+/* Precompute the column at row zero. Within a tile, XOR with the
+ * row's first texel to get the element offset on that row. */
+static inline unsigned sx7_column(const SX7Texture *t, unsigned col)
+{
+    return t->tiled ? (col >> 4) * 256 + sx7_texel(col, 0) : col;
 }
 
 /* The bytes of one texel in the low bits of a word, with others above them. */

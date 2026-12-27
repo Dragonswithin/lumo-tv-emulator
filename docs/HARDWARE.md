@@ -9,6 +9,7 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | --- | --- | --- |
 | CPU and storage | Four Cortex-A9 cores, memory banks, interrupts, timers, SDHCI and eMMC transfers | The boot handoff models the first twelve sectors. Cycle accuracy and complete OS boot remain unverified. |
 | Media processors | Separate MIPS display and AV processors with shared RAM and register windows, three [video decoders](#video-decoding-and-scan-out) backed by FFmpeg, PCM sound in and out and the [optical output](#optical-output) | Several older codecs and broadcast input are missing. No protected playback. |
+| Memory guard | The [region tables](#memory-guard) of all three memory channels for every requester, and a [list of what no model answers](#what-no-model-answers) | A stopped read gives zeros, by assumption. Sound outputs and scan-out are not checked. |
 | Controller | C52 code uploaded by the guest on a [core of its own](#standby-controller), keypad ladders, IR waveforms, power events and panel signals | The bench directly samples the device models. It does not execute the C52 program. |
 | Graphics | 2D operations, the parts of the Utgard graphics pipeline that the [stock interface and apps](STARTUP.md#stock-features) use, plane flips and timing | No function calls in pixel programs, which the stock compiler never makes. A chart does not exercise the entire GPU. |
 | HDMI 1–4 | Shared receiver, cable sensing, timing, AVI packets, the [HDMI 1 retimer](#hdmi-1-retimer), [late lines](#green-bars-without-game-low-latency), sound status and a [test tone](#hdmi-sound) in PCM, AC-3 or E-AC-3 | One receiver can lock at a time. Synthetic EDID and source choices may exceed real support. |
@@ -31,7 +32,7 @@ Lumo TV was timed once on the TV against the emulator. These also differ:
 
 | Action | TV | Emulator |
 | --- | --- | --- |
-| One 64-bit write to the memory of the screen layer | 150 ns, so about 155 ms for a full 1080p page by calculation | 11 to 13 ns |
+| One 64-bit write to the memory of the screen layer | 127 to 150 ns, so about 0.15 s for a full 1080p page | The same, since the model of [uncached memory](#memory-outside-the-caches) |
 | Most calls to the display and AV processors | 0.2 to 0.5 ms | 20 to 40 ms |
 
 A few calls take long on the TV as well: choosing the main source up to
@@ -338,6 +339,9 @@ do not establish that a decoder ran or an audio stream reached the
 speakers. Standby clears both live reports. Older engines can show
 **No counter report** even while running.
 
+The [H.264 report](#h264-timing-and-memory-traffic) on the same page
+comes directly from the optional decoder worker.
+
 **Panel output** separates screen blanking from the color the converter
 places behind the graphics. A selected graphics page can be transparent.
 **Cover count** includes repeated requests for the same color. **Recent
@@ -401,8 +405,57 @@ path both planes share the main mixer and the overlay stays on top.
 
 The driver scales a 1080p page on plane 0 or 1 to the active picture of
 the main mixer. An overlay therefore targets 1920 × 1080 or 3840 × 2160,
-depending on the input, from the same origin. The [plane checks](../tests/sx7b_flip.c)
+depending on the input, from the same origin. While HDMI 5 is shown, plane 1 is
+not visible, because its picture does not pass the main chip. On the direct path
+that holds for all graphics. The [plane checks](../tests/sx7b_flip.c)
 cover both sizes and the [desktop checks](../tests/desktop_check.py) both orders.
+
+Plane 1 also accepts a **1280 × 720 ARGB source** on the M60-D1.
+The archived profile 488 driver in a private guest programmed the
+following layouts for both targets. A row contains 5,120 active bytes.
+
+| 720p source | Bytes between rows | Pitch word | Storage for 720 rows |
+| --- | ---: | ---: | ---: |
+| Packed | 5,120 | `0x01400140` | 3,686,400 B |
+| Top left of a 1080p page | 7,680 | `0x014001e0` | 5,529,600 B |
+
+The [mixer](../hardware/lumo-flip.h) checks both copies of the pitch,
+rectangle and address, the graphics pool bounds and the scaling word.
+The observed scaling words were `0x02ab02aa` for 1080p and `0x01550155`
+for 2160p. The secondary switch's low two bits identify off (0), 1080p
+(1), 720p (2) or startup (3). For 720p the host report records the
+completed stride in bytes alongside the address. The viewer reads
+both around the copy and strips the unused end of each padded row.
+It holds the previous image if the pending request has a different layout.
+
+In an offline guest the driver switched from 1080p to packed 720p,
+then padded 720p and back to 1080p. The test hid the overlay before
+each change and used separate pages for successive frames. Virtual
+HDMI 1 and HDMI 5 used explicit 1080p and 2160p targets respectively.
+All 23,961,600 active source pixels and 3,686,400 pixels across sixteen
+640 × 360 captures matched the generated quadrants. The guard color
+outside the padded image never appeared. All eight hides removed the
+overlay. This verifies placement and visibility in the emulator.
+The physical scaler's filter, timing and buffer ownership remain untested.
+
+At one exchange per refresh the driver can leave the **next** page
+pending for most of the current picture. The [desktop reader](../sim/sx7b_display.py)
+uses the last address acknowledged by the mixer while it sees a complete
+request for a separate, non-overlapping dynamic page. It verifies the
+pixels, address and flip count again before showing the result. The
+[viewer](../sim/sx7a_mixer.py) retries both planes once if the flip count
+changed during a failed read. It keeps the last stable picture on a torn
+descriptor, overlapping pages or another failure. The
+[scanout tests](../tests/test_scanout.py) cover both planes.
+In a separate synchronous check with one sample per flip, three rotating
+1080p pages and a pending request at every sample, Qt capture read all
+600 distinct frame numbers in order. The old reader rejected all 600.
+An independently timed desktop poll can still miss short frames. In
+two offline 720p60 Cast runs, the mixer latched 589 and 595 distinct
+numbers out of 600. Before the pending-page fix, a separate 320-pixel
+Qt capture saw 46. With that fix, it saw 478. These runs preceded the
+bounded retry and used different engine builds with the same latch
+logic. Use the mixer count to measure exchanges.
 
 The saved profile 488 driver's `prolx_show_plane` sets local OSD1 bit 2
 at `0xf9540840` and global bit 25 at `0xf9541800` to show plane 1. It
@@ -412,7 +465,7 @@ The emulator reads their mirrors at `0x09540840` and `0x09541800`.
 Bit 26 represents the converter primary. Its local enable is bit 2
 at `0xf9500040`.
 
-For a full-size converter overlay, **gate on** means both secondary
+For a full-screen converter overlay, **gate on** means both secondary
 bits are set. When both clear, **gate off** hides the secondary page
 if it was previously enabled or if a valid primary is latched with
 both primary enables set. This also works when the first secondary
@@ -429,7 +482,7 @@ that touch the byte containing either gate, including repeated values.
 **Both on/off** counts writes that complete the matching pair, using the
 other bit sampled just before the write. Concurrent processor writes can
 race. **With full overlay latched** restricts both counts to times when
-the full-size secondary surface is selected. The counts start over with the
+a 720p or 1080p secondary surface is selected. The counts start over with the
 main processors and include transitions too brief for the desktop to sample.
 They describe register activity only and never control the preview. Older
 engines without this report omit the section.
@@ -833,7 +886,8 @@ only sends it settings:
 | `0x060d`, `0x060e` | Auto Brightness curve (0 off, 1 to 3) and the light sensor's reading |
 | `0x060f` | Active LED Zones, and HDR for the values 3 and 4 |
 | `0x0610`, `0x0319` | Clear Action, and the LED current with and without it |
-| `0x031f` | HDR state of the source |
+| `0x031f` | HDR state of the source. Any HDR also halves the colors of the graphics layer that the converter adds, and SDR restores them |
+| `0x0622` | Another factor for that layer, in 1/2048, until the next `0x031f` |
 | `0x0612` | The panel's limits and curves, 52 words. `0x0611` reads them back |
 
 The stock software also calculates a checksum of these settings, stores it
@@ -854,6 +908,11 @@ for the lamps, or a dash if it named none. The readings of the last boot add
 **Power was cut with the panel on** if the board lost power before the guest
 sent `0x0127`. The stock software always sends it first. The half second
 that the panel needs to switch off is not modeled.
+
+The factor of the graphics layer was read in the converter's program and not
+measured on a panel. The window shows the layer with it, except on the direct
+path, where the main chip adds the graphics. **Panel output** names it while it
+is not 100%.
 
 The viewer dims the picture to match. **Session > Panel backlight** turns
 that off. The 1:1 view, the captures for assistants and the guest never
@@ -1045,14 +1104,16 @@ once. The panel clock starts independently of the ARM mixer. Neither
 interrupt count measures how fast a TV application renders.
 
 The CPU viewer checks the converter and direct display paths at each
-completed switch. The direct path can target 1080p or 4K with a 1080p
-source. The startup plane uses 480 × 270 pixels from the running guest,
+completed switch. A 1080p source and the M60-D1's
+[720p overlay](#comparing-hdmi-5-layers) can target 1080p or 4K.
+The startup plane uses 480 × 270 pixels from the running guest,
 centered over one quarter of the panel width and height. No startup artwork
 is included in the source tree.
 
 The viewer checks both switch counters around the whole pair of layers.
-A change during a read keeps the preceding frame until a stable pair is
-available. The CPU viewer maps the graphics pool read-only and compares
+After a switch interrupts a read it [retries once](#comparing-hdmi-5-layers)
+and keeps the preceding frame until a stable pair is available.
+The CPU viewer maps the graphics pool read-only and compares
 the bytes at each selected address twice. It can reuse an unchanged
 image while still picking up edits made without a flip.
 When either plane or its controls change mid-copy the status line says
@@ -1064,7 +1125,7 @@ anonymous memory.
 The status line describes the last stable graphics pair. A transparent
 page can flip successfully while leaving the input or a solid converter
 color visible. **Black overlay** and **Black primary** mean every pixel
-of the indicated 1080p page is opaque black. For example, **Black overlay
+in the active image is opaque black. For example, **Black overlay
 covers green fill** explains why the converter reports green while the
 screen looks black. Screen power blanks the entire panel. The **Board monitor**
 shows C52 time, watchdog requests seen by the controller, primary and
@@ -1120,12 +1181,100 @@ core overtakes the release in 2,048 wake-ups, and it reads every free lock
 twice. The [wake-up](../tests/sx7a_wakeup.c) and [lock](../tests/sx7a_locks.c)
 tests cover the details without a guest.
 
+### Memory guard
+
+The SX7 checks every access to RAM. One hub sits before each of the three
+memory channels, at `0xf5005000`, `0xf5008000` and `0xf5036000`. The stock
+drivers call it **pman**. Its table says which requesters may read, write or
+run code in which part of RAM. The requester counts, not the program: the
+ARM cores, the display processor, the AV processor, the GPU, the decoders and
+each controller have groups of their own. For example, the ARM may write the
+buffer for compressed video and never read it.
+
+[lumo-pman.h](../hardware/lumo-pman.h) keeps the table that the stock loader
+programs and applies it to all of them. It equals the list read from a running
+M60-D1. A stopped read gives zeros, a stopped write is lost, and interrupt 52,
+53 or 96 reports it, so the stock kernel prints its own error. That a stopped
+access causes no bus error is an assumption, except for writes of the AV
+processor. The sound outputs and the scan-out do not ask yet.
+
+**A cached write needs to read.** The ARM's cache fills a line before it
+changes part of it. Where a program may only write, that fill is stopped.
+On the TV a cached mapping of the video buffer ended in a restart. QEMU has no
+cache. The [sx7-memory](../hardware/sx7-memory.patch) patch passes on how each
+page is mapped, and the guard takes the first cached write to a line for a
+fill. MIPS code carries no such mark.
+
+A second guard, which the kernel calls DCSN, protects
+[register pages of secure code](../hardware/lumo-dcsn.h). The model refuses the
+pages that the stock kernel itself reaches only through its secure monitor.
+What the TV answers there is not measured.
+
+**Hardware → Board → Memory**, or the topic `memory`, lists each stopped
+access with its requester, address, count and the program address.
+
+### What no model answers
+
+Most registers are plain storage in the emulator, and an address with nothing
+behind it reads as zero. On a TV the same can hang a bus or restart the board.
+The topic `memory` therefore also lists:
+
+- accesses to addresses without memory or registers, with the program address,
+- register blocks that neither the stock system nor Lumo is known to use,
+- registers in a page that a program maps as ordinary memory. On a TV such
+  writes can be lost, merged or late,
+- work that a decoder or the 2D engine left out, and why,
+- a stop of the display or AV processor through its run bit, because the model
+  lets it go on,
+- the engines' own warnings.
+
+An empty list does not prove that a program will run on a TV. These parts
+are known to differ:
+
+| Subject | In the emulator |
+| --- | --- |
+| Speed of the ARM cores | A fast computer runs them faster than the TV does, about 2.5 times in one comparison. Only [uncached memory](#memory-outside-the-caches), the GPU and the decoders take the TV's time |
+| Caches | None. Forgotten cache maintenance goes unnoticed |
+| Reference frames | FFmpeg keeps its own copies. A frame store that is overwritten or given back too early does no harm here and damages later pictures on a TV |
+| Faults of the GPU | No MMU faults and no full polygon heap |
+| Dolby Vision | No source, no metadata extractor and no mapping. The fuse that allows it is not set |
+| HDR on the panel | The display firmware computes its curve. The window shows the picture without it |
+| Storage and network | No transfer errors. The Ethernet counters stay zero |
+| Sensors | CPU temperature and faults on the I2C buses are not modeled |
+| Power-on | Memory is empty, not random |
+| CEC | A device that never answers or answers late is not modeled |
+
+### Memory outside the caches
+
+The display layer, the buffers of the media processors and those of the GPU
+are mapped without a cache. There an ARM core of the TV is slower than
+ordinary memory by more than a factor of ten. The
+[model](../hardware/lumo-uncached.h) makes each such access take the TV's
+time. It was fitted to readings from an M60-D1 in December 2026:
+
+| Access, 8 bytes | TV | Model |
+| --- | ---: | ---: |
+| Store to an own mapping of the display layer | 127 to 148 ns | 143 ns |
+| `write` call to the same layer | 25 to 30 ns | 27 ns |
+| The same call from four cores together, each | 29 ns | 24 to 29 ns |
+| Read of the display layer | 75 to 93 ns | 90 ns |
+
+A program that draws with plain stores looks fast without this model and
+misses every refresh on the TV. The price depends on the memory type of the
+mapping. That it holds for all RAM is an assumption. Stores wider than eight
+bytes cost as much as several of eight. On the TV, 32-byte Neon stores were a
+third faster.
+
 ### ARM engine
 
 QEMU translates the guest's ARM code for the host and keeps the TLB in
 software. With the stock software most of the host's time went into the work
 around the translated code. Five patches reduce that work. They are meant to
-change nothing for the guest but the speed.
+change nothing for the guest but the speed. A sixth,
+[sx7-memory](../hardware/sx7-memory.patch), is for accuracy: it serves the
+[memory guard](#memory-guard) and the price of
+[uncached memory](#memory-outside-the-caches), and lets an unaligned access to
+such memory fault as on the processor.
 
 | Patch | Host work that it saves |
 | --- | --- |
@@ -1223,12 +1372,26 @@ checks](../tests/sx7a_writeback.c) cover each of them:
 - **Untouched tiles.** Flag bit 0 leaves a tile alone that no draw of the
   job reached. `glCopyTexSubImage2D` uses it to change part of a texture.
   An earlier version ignored the bit and overwrote the rest of the
-  texture. That was one cause of YouTube's black first page.
+  texture. That was one cause of YouTube's black first page. A single
+  textured reload with this flag also preserves pixels outside the
+  destination rectangle **within** edge tiles. In the ARM guest an
+  off-center 1,171 × 837 copy used one such rectangle, no vertex list
+  and zero for both heap bounds. The old tile rule alone lost 135 of
+  1,536 sampled channels. Clipping each store to the destination passed
+  all 1,536, and another 1,536 with a different source origin. The
+  [command checks](../tests/sx7a_primitives.c) continue to require a
+  heap for vertex work.
 - **Bounding box.** Flag bit 1 limits the output to the box in frame words
   10 and 11, for a linear image whose size is not a multiple of 16.
 - **Averaging.** Setting `0x1100` averages 2 x 2 pixels into one. The driver
   builds the next level of a texture pyramid this way.
-- **Component order.** Flag bit 2 exchanges red and blue.
+- **Component order.** Flag bit 2 exchanges red and blue on output.
+  The M60-D1 driver separately packs the clear color with red in the
+  low byte. For RGBA (19, 119, 201, 255) the ARM guest submitted
+  `0xffc97713`. The raster uses `0xff1377c9` before blending. This
+  applies both to [draws over a clear](../tests/sx7a_raster.c) and to
+  a clear with no draws. Treating the raw word as a raster pixel
+  reversed red and blue wherever the background showed through.
 
 A frame that is interrupted continues from saved images. The driver draws
 the saved color as a texture, and the saved depth and stencil as a texture
@@ -1237,6 +1400,340 @@ stencil buffer. The model copies those words unchanged. Xumo Play depends
 on this. The driver's reload program also leaves the texture coordinate in
 a register that nothing reads. The model refused that at first, and the app
 went black after its start screen.
+
+### Time of a GPU job
+
+The model draws a pass as fast as the computer can and then holds the interrupt
+back until the TV would have finished. [lumo-gpu-time.h](../hardware/lumo-gpu-time.h)
+adds up the pixels times the instructions of each shader, the bytes of the
+textures and the tiles that are stored. The prices were fitted to one program
+that ran on an M60-D1 in December 2026:
+
+| Whole picture in 1080p | TV | Model |
+| --- | ---: | ---: |
+| Controls: 0.97 million blended pixels from small textures | 6.55 ms | 6.1 ms |
+| Upload of a picture and a blended layer | 9.63 ms | 9.2 ms |
+| Second pass that reloads its target first | 21.5 ms | 20.8 ms |
+
+Vertex shaders and the fixed time of a job are guesses. Small triangles that
+touch many tiles cost more on the TV. Heavy shaders take a computer longer than
+the TV. The topic `gpu` counts these late jobs. Run such a program with a slower
+clock before you judge its speed.
+
+### Sharing finished graphics on the M60-D1
+
+These results apply to the saved M60-D1 DirectFB build. The tests ran
+in an isolated emulator with generated graphics and the owner's driver.
+They measure pixel correctness and buffer reuse. They give no physical
+timing, cache-coherency or safety guarantee.
+
+#### Sharing textures within one process
+
+Two GLES2 contexts on one EGL display drew six
+changing 1920 × 1080 patterns per route. A private instrumented build
+compared every translated 4 KiB page of the producer's color output
+with the consumer's texture, in order, including the first byte offset,
+pitch and tiling. Every page matched on every handoff.
+
+| Producer | Consumer | Matching pages per frame |
+| --- | --- | ---: |
+| Texture attached to a framebuffer | Same texture name in a shared context | 2,040 |
+| Texture attached to a framebuffer | EGLImage bound in an independent context | 2,040 |
+| RGBA8 renderbuffer | EGLImage bound in an independent context | 2,040 |
+| Bindable RGBA pbuffer | `eglBindTexImage` and `eglReleaseTexImage` | 2,025 |
+
+The tiled images pad the height to 1,088. The linear pbuffer has 1,080
+rows. The test created each [EGLImage](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_gl_image.txt)
+once and bound it with [`glEGLImageTargetTexture2DOES`](https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt).
+It waited on an [EGL fence](https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt)
+after drawing and finished the consumer before reusing the source.
+Four premultiplied patches with alpha 0, 63, 128 and 255 were composited
+over an opaque texture. All 384 sampled channels matched within one
+level. The test only read back samples to check the final result.
+
+Both EGLImage sources also worked through an
+[external texture](https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image_external.txt)
+in the independent context. The ARM driver declared three texture slots
+but supplied a descriptor only in the first. The RGBA branch used that
+slot, matching all 2,040 pages on each of six frames per source. The
+[interpreter](../hardware/lumo-general.h) now leaves null slots empty.
+An executed fetch from an empty slot still [fails](../tests/sx7a_pixel.c),
+as does a malformed nonzero descriptor. The external texture requires
+an existing EGLImage. It provides no new way to import a window.
+
+As a control, copying a linear pbuffer into a shared tiled texture with
+`glCopyTexSubImage2D` produced the same sampled colors. The extra pass
+read the 2,025 linear pages and wrote a separate 2,040-page texture.
+Over six frames the GPU wrote 149,299,200 bytes across all passes,
+compared with 99,532,800 for direct binding. These are write counts.
+They exclude texture reads.
+
+The four routes also worked in a single restricted renderer with
+Lumo's DirectFB window adapter. The producer updated its controls
+five times while the consumer drew 18 changing synthetic movie frames
+per route. The consumer flushed, swapped and waited for the controller
+to release the completed slot before reusing the controls. The test
+observed the three rotating window slots directly, without sending
+them to a display. All 149,299,200 output pixels matched exactly. Each
+previous slot stayed unchanged. The consumer read the same controls
+pages on all 72 frames, including frames between updates. There were
+92 completed GPU passes, no rejected jobs and no 2D copies.
+
+For this design, both graphics jobs must run in the same process.
+The browser can remain isolated. If it produces pixels itself, getting
+those pixels into the renderer still costs a transfer. Only subsequent
+reuse inside the renderer was demonstrated.
+
+#### Switching window sizes in one context
+
+Two DirectFB windows used
+the same EGL display, configuration and GLES2 context, with separate
+sets of three buffers. The adapter supplied each surface's size, row
+pitch, next address and flip identity independently. The renderer
+selected the same surface for reading and drawing with `eglMakeCurrent`,
+set the viewport and scissor, drew, flushed and swapped. Each surface
+kept its own rotation through slots 2, 0, 1. Switching windows preserved
+all five other pages on every swap. All 24,652,800 active pixels matched
+over 18 frames. An instrumented repeat checked the output mappings of
+all 72 pixel processor jobs.
+
+| Window and drawing area | Tiles touched by drawing | Tiles submitted for output | Color bytes written per swap |
+| --- | ---: | ---: | ---: |
+| 1080p, whole window | 8,160 | 8,160 | 8,294,400 |
+| 1080p, 720p viewport and scissor | 3,600 | 8,160 | 8,294,400 |
+| 720p, whole window | 3,600 | 3,600 | 3,686,400 |
+
+The driver left the [skip-untouched flag](#tile-write-back) clear in
+all three cases. Each of the four scissored clears and draws changed
+all 1,152,000 pixels outside the 720p area of the reused 1080p page.
+The guest reported `EGL_BUFFER_DESTROYED` for the window. Keep the
+two sets of pages disjoint. A smaller [scanout rectangle](#comparing-hdmi-5-layers)
+alone did not reduce the GPU's write traffic in this test.
+
+**A pause on the fourth swap.** Leaving both windows alive exposed
+a driver wait. A separate test submitted 28 frames with four switches
+and acknowledged each flip immediately. The fourth flip after each
+switch took 1,478 to 1,487 ms. The calls to `eglMakeCurrent` and
+`eglSwapBuffers` had already returned. The emulator's pixel processor
+completion counter paused, and the driver's notification thread was
+asleep in the kernel. This happened with no browser, movie or scanout.
+
+The saved DirectFB driver keeps a software job for the displayed buffer
+of each surface. Its callback replaces that job on the next flip of
+the same surface. The driver attaches the job's fence to the buffer.
+The kernel module schedules the oldest pending software job's timeout
+after 150 ticks. A private adapter counted the driver's ordinary calls
+and results without issuing extra commands. Every swap started a type 1
+job. On each of the three returns to an earlier window the delayed
+signal for that window's last job returned `ETIMEDOUT`. The other
+signals succeeded. The wait coincided with the first reuse of a slot
+on the incoming three-buffer window.
+
+With the same sequence, releasing the inactive EGL surface cleared
+the held job. After acknowledging the old flip, bind the incoming
+surface for reading and drawing, destroy the outgoing EGL surface
+and keep the context. Recreate the surface when returning to that
+window. The fourth flips then took 1.39 to 4.16 ms with no timeouts.
+The adapter kept the two sets of backing pages allocated and disjoint.
+Destroying an EGL surface does not establish that a display controller
+has stopped scanning a page.
+
+In a 52-frame repeat with 12 switches, the driver cleared both native
+pointer fields on destruction and requested a new window on each
+recreation. The adapter restarted the rotation for that window.
+Every group of four flips used slots 2, 0, 1, 2. All 80,179,200 active
+pixels matched and the other five pages stayed unchanged on each flip.
+These timings apply only to the offline guest. No emulator timeout
+or completion rule was changed to remove the pause.
+
+#### Native pixmaps and direct import between processes
+
+A texture name or an EGLImage in
+one process does not give another process a handle to the display page.
+No supported zero-copy import of a completed window page into another
+process's texture was found. This conclusion is specific to the saved
+ARM `libMali` and its DirectFB backend. The following checks distinguish
+what the guest advertised from what the driver actually implemented.
+
+- The guest reported `EGL_KHR_image_pixmap`. Of 17 EGL configurations,
+  11 set `EGL_PIXMAP_BIT`, including nine with ES2. The test passed each
+  of the two adapter surface handles to both `eglCreatePixmapSurface`
+  and `eglCreatePlatformPixmapSurfaceEXT` for all 17 configurations.
+  All 44 attempts on the advertised configurations returned
+  `EGL_BAD_NATIVE_PIXMAP`. The other 24 returned `EGL_BAD_MATCH`.
+  The image and copy calls on one handle returned `EGL_BAD_PARAMETER`
+  and `EGL_BAD_NATIVE_PIXMAP`, respectively. Attempting to bind the
+  idle second window with `eglBindTexImage` gave `EGL_BAD_SURFACE`.
+- The two handles alone cannot establish what happens for every pixmap.
+  Tracing
+  `_egl_create_image_KHR_pixmap` through the platform callback table in
+  the disassembly and decompilation shows why every pixmap fails.
+  The ARM instructions in `__egl_platform_pixmap_valid_directfb`
+  set the return register to zero and return immediately. There is no
+  load or branch that depends on the handle. Image creation fails
+  with `EGL_BAD_PARAMETER` before it can use
+  `__egl_platform_pixmap_egl_image_compatible_directfb`, which returns
+  one. The ARM relocation entries for `eglCreatePixmapSurface` and
+  `eglCopyBuffers` also lead to that validity check before their own
+  compatibility checks. When reached, its failure in those paths gives
+  `EGL_BAD_NATIVE_PIXMAP`. The exported `eglCreatePlatformPixmapSurfaceEXT`
+  wrapper calls the same internal surface constructor. The DirectFB
+  mapping and GPU access callbacks also return zero.
+- On the initialized guest display, a read-only check compared 14 active
+  platform callback addresses with their exported DirectFB functions.
+  All 14 matched before and after the 68 surface attempts, including
+  the pixmap validator and the image, surface and copy compatibility
+  checks. The probe did not call private driver functions.
+- The target dispatch in `_egl_create_image_KHR` routes native pixmaps,
+  2D textures, the six cube-map faces and renderbuffers. It rejects
+  other targets. The guest did not advertise [DMA-BUF import](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import.txt).
+  Both `_egl_memory_import_buffer_from_fd` and
+  `_egl_memory_import_buffer_from_name` return no buffer. Their
+  corresponding exporters return −1. The internal
+  `mali_egl_image_get_buffer_secure_id` gives no usable handle.
+- Despite their names, the private external-memory and UMP image helpers
+  provide no demonstrated way to pass a window page between processes.
+  The storage reuse branch in `mali_image_create_from_ump_or_mali_memory`
+  expects a live driver memory object and updates its reference count.
+  The CPU memory branch of `mali_image_create_from_external_memory`
+  allocates a surface.
+- `_egl_create_pbuffer_from_client_buffer` returns no surface. This is a
+  different entry point from creating and binding the driver's own
+  pbuffer above. The window path maps framebuffer memory for display
+  output. That mapping alone gives a second process no texture object.
+
+To repeat the static check, set `MALI` to the path of the local ARM
+library used by the guest. These commands only read the file.
+
+```sh
+readelf -Ws "$MALI" | grep -E ' __egl_platform_pixmap_valid(_directfb)?$'
+llvm-objdump --disassemble-symbols=__egl_platform_pixmap_valid_directfb "$MALI"
+```
+
+In this build the first symbol is a four-byte callback slot. The
+`_directfb` symbol is an eight-byte function that clears `r0` and
+returns. To check the live binding in a guest with an initialized EGL
+display, compare the pointer **stored in** the first symbol with the
+address of the second, using `dlsym` for both lookups. A different
+binding or a different function body requires a fresh check.
+
+#### A GPU copy between processes
+
+A private guest test used two separate ARM processes and six adjacent
+1080p pages reserved for the experiment. Both processes had access to
+the controls pages by design. The test used the graphics driver and a
+temporary extension of the DirectFB adapter. A synthetic controls
+producer stood in for the browser.
+
+The consumer kept a separate address counter for each window. The
+driver used the third address it discovered as the first back buffer.
+The table numbers pages within the test allocation. Each page held
+8,294,400 bytes at a row pitch of 7,680 bytes.
+
+| Consumer window | Pages in discovery order | First back buffer |
+| --- | --- | --- |
+| Movie output | 3, 4, 5 | 5 |
+| Read controls slot 0 | 1, 2, 0 | 0 |
+| Read controls slot 1 | 2, 0, 1 | 1 |
+| Read controls slot 2 | 0, 1, 2 | 2 |
+
+1. The controls process finished drawing a page. Its DirectFB flip waited
+   for the controller to release the page.
+2. The movie process had one output window and three additional window
+   surfaces used only for reads. Each exposed a different slot of the
+   controls ring as its back buffer. All offsets were fixed in advance.
+3. The controller passed the completed slot number to the movie process.
+   With the movie window as the draw surface, the renderer selected that
+   slot's [read surface](https://registry.khronos.org/EGL/specs/eglspec.1.4.pdf#page=52)
+   and called `glCopyTexSubImage2D` into its own texture. It restored
+   the movie surface for reads, blended the texture over the movie,
+   flushed and swapped.
+4. When the movie's flip callback reported its slot, the controller
+   released the controls page. Later movie frames reused the texture
+   until the next update.
+
+Seven controls updates at irregular intervals over 18 movie frames cost
+seven extra GPU passes. A run recorded 32 passes and 265,420,800 bytes
+written. Neither process read back the controls pixels or uploaded the
+page through the CPU. There were no 2D commands. A private trace checked
+all 171 mappings in three runs. The two processes used different GPU
+page tables. Each copy read all 2,025 pages of the selected linear source
+and wrote 2,040 separate tiled pages. Every following draw sampled those
+tiled pages until the next copy.
+
+Six runs on the standard emulator matched all 108 expected frames.
+Deliberately choosing the previous controls slot on one update changed
+all pixels on precisely the two frames before the next update. Eight
+further runs made the producer overwrite all three pages immediately
+after each release. The last three movie pages of every run still matched
+the retained controls.
+
+An early experiment saw an unexpected 4 MiB change to a previous movie
+page. A further 16 runs compared all six pages at GPU completion and
+checked them between submissions. They varied the delays after producer
+and consumer flips, including zero added delay, and repeated the stale
+slot control four times. All 912 mappings and 829,440,000 output pixels
+matched over 512 completed passes. The unexpected change did not recur.
+Its cause remains unresolved.
+
+The consumer never drew into or swapped a controls window. Selecting
+one as `EGL_READ` did not establish write protection. The checks
+found no unexpected change to the sampled controls pages, but did
+not isolate writes during window creation, rebinding or destruction.
+The experiment did not cover two rings separated by memory owned by
+another renderer.
+
+The [window copy regression](../tests/sx7a_primitives.c) uses synthetic
+page tables, a read-only view of the source and a private tiled texture.
+It changes the mapping on each update and checks every texel after
+overwriting the producer's page. It needs no driver or firmware.
+
+This demonstrates a GPU copy in the emulator. It relies on the adapter's
+specific page mapping and on the controller keeping both processes in
+step. [EGL buffer swaps](https://registry.khronos.org/EGL/specs/eglspec.1.4.pdf#page=59)
+alone do not guarantee the contents of a reused back buffer. The test
+does not establish cache visibility, permission to share these pages,
+or the speed and safety of this arrangement on a physical TV.
+
+#### A separate 2D engine
+
+Two isolated ARM window processes rendered
+premultiplied controls and an opaque movie into separate sets of three
+pages. A test controller used the archived 2D library and private
+surface descriptors. It blended into a completed movie page before
+releasing it. No application copied the controls through CPU memory
+or uploaded them as a texture. The test used no extra display plane.
+
+- Holding the controls page until all reads finished worked for 18 movie
+  frames. Delaying acknowledgement also blocks the producer.
+- Copying each of five controls updates to an exclusively reserved page
+  with the 2D engine allowed earlier acknowledgement. The test waited for
+  the copy to finish, released the producer and forced three more flips
+  to overwrite the original page **before** using the saved copy.
+  All 24 blends completed over 18 frames, covering whole pages, an
+  off-center crop and pairs of horizontal strips. All 111,974,400 pixels
+  checked across the overwritten source, saved copy and destination
+  matched. The previous movie page stayed unchanged.
+
+The 2D engine still moves data. Copying a 1080p page requires 8,294,400
+bytes read and the same amount written. Assuming two reads and one
+write per pixel, a full blend at 30 fps moves about 746 MB/s. Restricting
+it to two full-width strips of 180 and 360 rows halves that estimate.
+These are byte counts before any caching or skipped pixels. In the
+retained-page experiment the model reported 315,187,200 bytes written
+by 38 GPU passes and 407,232,360 bytes of traffic from 29 2D operations.
+Both matched the expected counts from the source and destination sizes.
+The emulator completes the 2D operations synchronously and uses
+provisional blend factors. The [H.264 worker](#h264-timing-and-memory-traffic)
+can include this traffic when a shared bus limit is set.
+
+The saved kernel driver handles page management and display flips.
+The review found no
+checked rectangle-blend request equivalent to the library's command
+submission. This experiment establishes a model capability. It supplies
+neither a deployable library nor an allocation contract for a TV.
+The [retained overlay test](../tests/sx7a_draw.c) exercises the copy,
+overwrite and blend in synthetic memory without any vendor software.
 
 ### General pixel programs and primitives
 
@@ -1251,7 +1748,118 @@ now run such programs. Field meanings follow Mesa's Lima driver.
   temporaries, up to eight samplers, indirect uniforms, derivatives and
   destination reads. It is slower, so the fast path still gets the first
   look. The [pixel checks](../tests/sx7a_pixel.c) compare both paths over
-  2,000 generated programs.
+  2,000 generated programs. They also exercise a reciprocal after a
+  minimum or maximum of opposite signed zeros. Both evaluators now
+  retain the sign of the second operand on ties. Interchanging the
+  operands can change a black channel to white.
+- **Three-plane video.** [lumo-planar.h](../hardware/lumo-planar.h)
+  recognizes a straight-line program that samples three 8-bit luminance
+  textures at the same coordinates, applies offsets and a color matrix,
+  and writes opaque pixels. Lumo can use this to display software-decoded
+  I420 video. The model follows the decoded instructions to recover the
+  sampler order, offsets, coefficients and order of addition. It filters
+  each plane separately, rounds to a byte on each axis and looks up the
+  floating-point products of those bytes. The next draw rebuilds the
+  tables and rows, even if it uses the same textures.
+
+  This optimization requires a rectangle with integer corners, unit UVs
+  along the axes, clamp-to-edge sampling, one texture level and a plain
+  color write. Other draws still use the interpreter. Both paths charge
+  the same instruction budget, including quads touched by both triangles.
+  The **Graphics** counters record an accelerated draw as a rectangle
+  group with a general shader. The GPU worker still completes the job
+  and raises its interrupt through the usual path. Its time depends on
+  host load and cannot predict the panel rate of the physical TV.
+
+  The [planar checks](../tests/sx7a_planar.c) compare every pixel and
+  the remaining budget against the interpreter for 512 generated cases,
+  noncontiguous pages and programs that must fall back. A separate
+  offline M60-D1 guest ran the same commands through both paths on color
+  ramps, covering full and limited range BT.601 and BT.709. All 36 draws
+  matched across 52,992,000 output pixels and both paths charged the
+  same number of instruction bundles.
+
+  A separate browser playback check used the same three-second 24 fps
+  H.264 clips with numbered frames before and after this change. At
+  normal clock speed the 720p clip went from 4 to 71 distinct frames
+  on the virtual panel and 1080p went from 4 to 63. The browser handed
+  off all 72 in both runs with the new engine. At 1080p only 63 video
+  draws reached the GPU and all 63 appeared on the panel. These are
+  single runs with software decoding in the guest. They measure a
+  different path from the [stream decoder](#h264-timing-and-memory-traffic).
+- **RGBA overlays.** A plain `texture2D(image, uv)` on a rectangle
+  can reuse the [row filter](../hardware/lumo-raster.h) while keeping
+  the texture's alpha. This requires all four sample channels in order,
+  coordinates from the first varying, integer corners, a single RGBA8888
+  level and clamp-to-edge. A full image can use nearest or bilinear
+  filtering in either direction. For a crop or coordinates beyond the
+  texture edges, the renderer bounds the rounding error at each sample
+  center and checks that the texels and interpolation weights stay
+  the same throughout that range. If the
+  minification and magnification filters differ, it also checks the
+  distance to the filter threshold, including the descriptor's bias.
+  Uncertain cases keep the original expression evaluator. Both paths
+  charge the bounds of each triangle separately, including the extra
+  samples used to choose a filter.
+
+  The [blend unit](../hardware/lumo-color.h) can also combine
+  premultiplied RGB while keeping the destination alpha. The alpha
+  test still uses the source alpha. In **Graphics**, the optimized
+  overlay adds one to both **Rect groups** and **General shader** per
+  strip. Keeping destination alpha also increments **Combined**.
+
+  The [expression checks](../tests/sx7a_fragments.h) compare pixels
+  and remaining work for 512 combinations of layout, channel order,
+  blend, clipping, orientation and filtering, including an extended
+  edge with matching and mixed filters. They also cover short budgets
+  and fallback draws. Run `make gpu-bench` to compare both renderers on
+  two 1080p strips and three overlays reduced to fit a 720p window.
+  The times cover host CPU work for
+  rasterization and blending. They exclude guest uploads, buffer
+  exchanges and panel refresh.
+
+  One ARM guest drew a premultiplied BGRA texture over a changing
+  background. Each median below covers five warm commands through
+  the DirectFB flip callback. A separate instrumented run compared
+  both renderers on the same commands. All 110,592,000 bytes and
+  the remaining work matched across 30 frames, including the first
+  draw of each case.
+
+  | Texture and destination | Minification / magnification | Before | After |
+  | --- | --- | ---: | ---: |
+  | 1920 × 756 to 1280 × 504 | Linear / nearest | 63.76 ms | 6.44 ms |
+  | 1919 × 757 to 1279 × 505, half-texel offsets | Linear / nearest | 63.53 ms | 5.29 ms |
+  | 1920 × 756 to 1280 × 504 | Linear / linear | 5.45 ms | 6.01 ms |
+  | 1920 × 756 to 1280 × 504 | Nearest / nearest | 9.84 ms | 9.19 ms |
+  | 1919 × 757 to 1279 × 505, half-texel offsets | Nearest / linear | 58.36 ms | 9.49 ms |
+
+  **Extending the last column.** When the right side of each row
+  repeats one pixel, the producer can store a shorter texture and use
+  clamp-to-edge to repeat the final column. The coordinate limit uses
+  source texels on each axis. A 512-column texture with U running from
+  0 to 3.75 and a 1024-column texture ending at 1.875 both cover 1920
+  source texels. The earlier limit of two texture widths sent the first
+  case through the slower triangle path. The new limit of 8192 texels
+  keeps the same worst-case interpolation bound as two maximum-width
+  textures. Uncertain samples still use the triangle path.
+
+  A guest tested both widths at 720, 724 and 756 rows with nearest
+  sampling at 1080p and linear sampling at 720p. The 724-row case
+  covered 483 output rows with V ending at 724.5 / 724. All 48 frame
+  hashes matched the previous build. A second run compared all
+  287,539,200 output bytes and the work charged for each draw against
+  the triangle path. All matched. With 512 × 756 stored texels, the
+  median of three warm commands through the flip callback fell from
+  120.39 to 12.77 ms at 1080p and 54.14 to 4.95 ms at 720p. Host load
+  affects these times. Both builds still showed the separate
+  [pause when switching windows](#switching-window-sizes-in-one-context).
+
+  In a separate offline M60-D1 guest, the same browser player with
+  premultiplied blending took a median 83.48 ms to draw a frame with
+  both strips visible before the change and 18.54 ms after it. With
+  the strips hidden the medians were 14.72 and 15.07 ms. Both runs
+  had zero rejected draws. The operator pressed Left at slightly
+  different times, so the runs covered different numbers of frames.
 - **Early exits.** The first field of a flow operation tells a jump from an
   exit. The stock compiler ends a pixel early with the color it has, for
   example a transparent one, and it discards on a comparison or on a
@@ -1470,12 +2078,12 @@ Hantro parts.
 | --- | --- | --- |
 | Transport processor (TSP) start, commands and memory DMA | [lumo-tsp.h](../hardware/lumo-tsp.h) in the ARM machine | Sorts the video and audio packets of a `.ts` file into their rings. Its microcode does not run: no broadcast channels, section filters, recording or descrambling |
 | Stream decoder: boot, doorbell and interrupt 19 | [lumo-avd.h](../hardware/lumo-avd.h) in the AV core | Behavior inferred from the firmware |
-| Stream decoder: command and message rings, stream tables | [avd-engine.c](../hardware/avd-engine.c), a separate sandboxed process | One worker thread. Decode time and bus load are not modeled |
+| Stream decoder: command and message rings, stream tables | [avd-engine.c](../hardware/avd-engine.c), a separate sandboxed process | One worker thread. [H.264](#h264-timing-and-memory-traffic) has decode time and bus contention. MPEG-2 and MPEG-4 have neither |
 | Stream decoder: frame stores | [avd-stores.h](../hardware/avd-stores.h) in the decoder process | |
 | HEVC decoder: run control and interrupt 33 | [lumo-vdsp.h](../hardware/lumo-vdsp.h) in the AV core | Behavior inferred from the firmware |
-| HEVC decoder: task databases, queues and frame regions | [avd-vdsp.h](../hardware/avd-vdsp.h) in the decoder process | No HDR metadata, error reports or input from the hardware demultiplexer's own queues |
+| HEVC decoder: task databases, queues and frame regions | [avd-vdsp.h](../hardware/avd-vdsp.h) in the decoder process | [Upper limit of the speed](#speed-of-hevc-and-vp9). HDR10 brightness, but no dynamic HDR metadata, error reports or input from the hardware demultiplexer's own queues |
 | VP9 decoder: start, result, identity and interrupt 30 | [lumo-g2.h](../hardware/lumo-g2.h) in the AV core | The largest picture size is inferred |
-| VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
+| VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | [Upper limit of the speed](#speed-of-hevc-and-vp9). Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
 | Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
 | Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. The first polarity after a start is an assumption |
 | Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No FIFO errors |
@@ -1523,6 +2131,14 @@ that goes on in the middle of a group starts with its next I picture. The
 decoder keeps the stream's parameter sets across a flush. The fast playback
 modes use the value 5, which the model takes for any picture. That is an
 assumption.
+
+A player can finish an H.264 stream by setting the end bit in its
+configuration or sending an Annex B end-of-stream unit (`00 00 01 0b 80`).
+When the ring runs out, either one releases the last picture held by the
+parser. Its timed completion releases any remaining reordered frames,
+even if the player never asks for an end reply. An empty ring by
+itself, a split marker or an end-of-sequence unit alone leaves the request
+waiting for more input.
 
 A stream can change its picture size, as live channels do for their
 advertisements. The decoder then shows the last frames of the old size,
@@ -1585,6 +2201,182 @@ the firmware uses as its audio clock. The
 [optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
 socket through both transmitters.
 
+#### H.264 timing and memory traffic
+
+The [timing model](../hardware/avd-timing.h) covers the AVC and MVC
+configurations of the M60-D1 stream decoder. The three streams share
+one engine. A picture joins the queue when it has input, an accepted
+header and a free store of the right size. There is at most one request
+per stream. The worker can parse and reconstruct pixels in advance.
+The guest sees the completed picture table, input space, time stamp,
+stored pixels and completion events only once the job is due. Display
+order can delay a frame further. A flush can still cancel a pending job.
+
+The AV processor publishes virtual time and wakes the worker at the
+next deadline. Pausing or slowing the board also pauses or slows the
+decoder. A busy host can deliver a result late. It cannot finish a job
+early. The worker can still serve commands, scan-out and the other
+decoders while a job waits. The standalone test harness can also run
+without the AV processor, using a scaled monotonic clock.
+
+The rates let a guest run out of decoding time or memory bandwidth. An
+M60-D1 with its player's clock at 4 to 8 times normal decoded 1080p H.264 with
+B pictures at 90 to 105 pictures per second. The defaults give 93. How the time
+divides between core and bus is an **estimate**. The model adds two costs.
+
+* The core takes 50 µs per picture, 8 ns per elementary-stream byte
+  and one second per million coded 16 × 16 blocks. Count cropped blocks
+  too. A rejected picture costs only setup, parsing and input transfer.
+* The video bus carries up to 4,000 MB/s (decimal). HEVC on the TV moved
+  about 4,400 MB/s under the same rules, so the bus is at least that fast.
+  Charge input bytes
+  including PES headers and 384 bytes of 8-bit 4:2:0 output per block.
+  Estimate zero, one or two frame reads for intra, P or B pictures.
+  The model accounts for these reads without touching reference memory.
+  At each job start, subtract the main scan's visible 4:2:0 bytes per
+  raster period, or per two periods for interlaced video. A blank scan
+  costs nothing. If the same wake reports a new scan and requests a
+  decode, the new scan applies to that job. Halting the engine clears
+  the picture and its scan charge together. Reserve at least a quarter
+  of the budget for decoding to ensure progress under heavy load.
+
+By default this budget represents the share available to video. An
+optional [combined limit](BUILD.md#h264-load-tests) lets a test account
+for concurrent graphics. The ARM model records two 64-bit totals outside
+guest memory. The first counts GPU color and depth writes on successful
+pixel jobs, including each stored sample, partial rectangles and reduced
+mip levels. The second estimates 2D traffic. Count the source rectangle
+once, read the destination for a blend, and write the result. A fill
+needs no source read. A clipped glyph reads one mask byte per visible
+pixel. A scale counts the source clamp window once, regardless of taps.
+
+The decoder samples both totals over at least 33.33 ms of AV time and
+discards old history after a gap over 100 ms or a counter reset. At
+picture start it takes the lower of the video ceiling and the bandwidth
+left under the combined ceiling, then subtracts scan-out. The same
+quarter-budget floor applies, based on the lower configured ceiling.
+Graphics can use any excess above the video ceiling without delaying
+decoding. A later change affects queued pictures as they start and
+leaves a running picture's deadline intact.
+
+The combined model only slows the decoder. It omits texture fetches,
+cache behavior and other DMA. It cannot predict a board reset or the
+speed of software decoding on the ARM cores. MPEG-2 and MPEG-4 run at host
+speed. The firmware's unverified performance words remain zero.
+
+The **Media processors** panel shows estimates from the worker's
+host-only counters. Bytes and times accumulate on completion.
+Decode calls count accepted commands, including those that get an end
+reply. **Frames ready** counts frames offered to the firmware in display
+order. The ring reading is the unread byte count for the stream that
+last completed a timed job, sampled at that completion.
+Scan and graphics delays are included in bus time. Last and peak picture times cover
+core and transfer time. The comparison with one nominal source frame
+period also includes queue wait and omits streams without a reported
+rate. A buffered player can absorb a slow picture. The maximum worker
+delay past a deadline is separate. Explicit skips and pictures filtered
+out by the requested type have no decode charge. Skipping a job already
+in progress also counts as a cancellation.
+
+The runs below predate that reading and used a video bus of 1,200 MB/s,
+which was the default until December 27, 2026.
+
+An offline M60-D1 guest played a five-second synthetic H.264 clip with
+B pictures at 30 fps. It changed from 720p to 1080p halfway through.
+Only the configured video bus rate differed between these runs.
+
+| Video bus | Peak service | Jobs over one period | Decode calls | Completed | Frames ready | Input left |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,200 MB/s | 16.80 ms | 0 | 150 | 150 | 150 | 0 B |
+| 300 MB/s | 53.83 ms | 64 | 146 | 146 | 144 | 44,368 B |
+
+In both runs the player reported the end and the speaker capture lost
+no samples. Under load the guest stopped asking for pictures while input
+remained. The worker recorded no skips, rejections or cancellations.
+These are guest observations. Counts can depend on the player and host.
+
+A separate comparison replayed the same five-second clip at 850 MB/s.
+Another process in the same guest cleared an offscreen GPU surface 600
+times on a 60 Hz schedule. The GPU totals include the player's own draws.
+
+| Surface | Combined limit | GPU writes | Total bus time | From graphics | Peak service | Jobs over one period |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p | Unset | 5,043,056,656 B | 1,102.36 ms | 0 ms | 20.73 ms | 0 of 150 |
+| 720p | 850 MB/s | 2,278,256,656 B | 1,312.56 ms | 210.20 ms | 26.81 ms | 0 of 150 |
+| 1080p | 850 MB/s | 5,043,056,656 B | 2,253.08 ms | 1,150.71 ms | 52.57 ms | 22 of 150 |
+
+Core time stayed at 901.77 ms and the scan charge at 94.39 ms.
+All three runs delivered all 150 pictures, emptied the ring and kept
+both stereo tone pairs without losing any samples. The player absorbed
+the extra delay. The overlap matters. An earlier 1080p run with the
+same byte totals and combined limit but different pacing added 705.04 ms
+to the bus time and put one job over a period.
+
+Repeating the 1080p pair with the new scan applied before each decode
+command gave the same 5,043,056,656 bytes of GPU writes in both runs.
+Enabling the combined limit added 1,043.46 ms of graphics delay. Peak
+service rose from 20.73 to 52.55 ms and 17 jobs exceeded one frame
+period, up from zero. Both runs still delivered all 150 pictures and
+lost no audio samples. These rates are test inputs and give no estimate
+of the installed memory's speed.
+
+The archived Cast player also played a ten-second 720p30 H.264/AAC clip
+from a loopback HTTP server inside an offline guest. Each run fetched
+all 2,996,301 bytes, played all ten stereo tones without sample loss and
+reported the end at 10.005 s. No run triggered the guest watchdog.
+
+| Video bus | Peak service | Jobs over one period | Decode calls | Completed | Frames ready | Input left |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,200 MB/s | 7.30 ms | 0 | 300 | 300 | 300 | 0 B |
+| 140 MB/s | 45.89 ms | 179 | 287 | 287 | 285 | 109,988 B |
+| 140 MB/s | 45.89 ms | 181 | 289 | 289 | 287 | 95,441 B |
+
+That player uses the playback clock to signal the end of a track. It
+can reach the final time stamp with compressed input still queued and
+reordered frames still waiting. A separate test replayed the same
+2,925,024 video bytes at 140 MB/s, with scan-out starting to compete
+on picture 12. Stepping the clock to each deadline reproduced both
+unread byte counts exactly. Continuing to request pictures brought all
+300 frames out and emptied the ring after 11.95 s of virtual work.
+
+Check **Frames ready** and **Left in ring** alongside the player's end
+signal. The lower rates in both tables deliberately stress the guest.
+
+See [changing the rates](BUILD.md#h264-load-tests), the
+[model checks](../tests/sx7a_avd_timing.c) and the
+[virtual clock tests](../tests/test_avd_timing.py).
+
+#### Speed of HEVC and VP9
+
+An M60-D1 decoded HEVC at 424 pictures per second in 1080p and 117 in 2160p.
+The model holds each picture back by 0.3 ms and one second per 3.97 million
+blocks of 16 × 16 pixels, which gives these two rates. Ten bits cost a quarter
+more: the TV reached 94.7 in 2160p and the model has 95. VP9 is much slower. The
+TV decoded two 2160p clips at 36.0 and 34.5 pictures per second, counting the
+hidden pictures that only serve as references. So 2160p30 just fits and 2160p60
+does not. The model takes one second per 1.15 million blocks, or 35 such
+pictures per second. For 1440p that gives 78, or about 67 shown ones in a clip
+with many hidden pictures, where the TV showed 63.9. These are upper limits
+only. A computer that
+decodes more slowly than the TV, as with 2160p60, still delivers late.
+
+The last picture of an HEVC stream stays in the decoder until something
+follows it, as on the TV. An end-of-stream or end-of-sequence unit releases it.
+
+#### Cover of a new signal
+
+The display firmware hides the picture after every change of its signal, also
+at the start of each film. Bit 1 of `0x19560000` is clear meanwhile, which
+`GetPicStatus` reports. The window shows black for that time, for HDMI 1 to 4
+and for decoded video. The firmware waits for three things: a timer of
+350 ms, 700 ms at 30 pictures per second or less and 200 ms more for
+interlaced video, then its lock on the signal, then the start of a panel
+frame. A film of 1080p60 was visible 529 and 535 ms after the display knew its
+signal. The TV took 535 ms. 720p30 took about 880 ms, on the TV 805 ms.
+
+The AV firmware hides the first five pictures after a start as well. That is
+its own rule and needs no model.
+
 #### Picture placement
 
 [sx7a_window.py](../sim/sx7a_window.py) turns the scaler's registers into
@@ -1600,6 +2392,15 @@ decoded video. Offsets are on the media bus:
 | `0x09601490` | Last line, plus 2 for progressive and 6 for interlaced HDMI up to 1080 lines. The lower half holds the width of the source |
 | `0x09303030`, `0x09303064` | Source samples per panel pixel as 16.16, or the inverse in a picture smaller than its source |
 | `0x09303028` to `0x09303054` | Three zones of a line with a step, slope and curvature each, for the **Panoramic** picture size |
+
+**The scaler has two banks.** The registers from `0x09303000` exist a second
+time from `0x09300440`, and the second half of the picture has its own pair at
+`0x09383000` and `0x09380440`. The firmware fills the bank that is not in use
+and pulses bit 14 of `0x093007f0`. With the next frame the chip takes that bank
+and names it in bit 31 of `0x09302ff8`. [lumo-banks.h](../hardware/lumo-banks.h)
+does the same. The firmware waits up to 250 ms for the change and tries again.
+While the model never changed the bank, each new signal cost it half a second,
+and a film's signal was known after 0.7 s instead of 0.2 s.
 
 The scaler takes about two more samples for its filter on a side that is cut.
 They do not reach the panel, so the steps decide what is visible. 120
@@ -1658,7 +2459,21 @@ where the firmware's code leaves it open:
   samples take five bytes. That the first of them has the lowest bits is an
   assumption.
 - **The pitch is not given.** The low half of a region's stride word is the
-  unit that the pitch is rounded up to, usually 128 bytes.
+  unit that the pitch is rounded up to, usually 128 bytes. The chip does not
+  go below 256: on an M60-D1, rows of 1,920 pixels took 2,048 bytes, or 2,560
+  with ten bits. 512 would explain these as well. Other sizes are not measured.
+- **HDR10 brightness goes through the picture descriptor.** It holds the
+  colors and brightness of the mastering display at `0x10c` and the content's
+  own two values at `0x124`. The display firmware shapes its HDR curve with the
+  greatest values of both, and takes 1,000 cd/m² for a film that names none.
+- **Some ten-bit films look scrambled on purpose.** With rows of 2,560 bytes an
+  M60-D1 showed 1080p60 in ten bits with the top eighth right, a zone of torn
+  lines and displaced blocks below. It was clean at 30 pictures per second,
+  while the clock stood, and at 60 with rows of 6,144 bytes. The AV firmware
+  selects those with two switches in `AVCore_VideoSetDecMode`. The cause is not
+  known. The model shows such a picture whenever more than 40 per second reach
+  the screen from rows of 2,560 bytes, and the topic `memory` counts them. On
+  a computer that cannot show 40 per second the picture stays clean.
 - **Time stamps stay in 45 kHz.** A picture descriptor repeats the value
   from the queue. The firmware halves it for the display, whose time stamps
   count at 22.5 kHz. For a stream without a frame rate it also estimates
@@ -1688,7 +2503,8 @@ them, and libavcodec needs both. The firmware keeps a frame in one piece
 while the block works on it. The model therefore searches the memory
 before the tiles for headers that end exactly there, and prefers those
 that agree with the size, filter and quantizer in the registers
-([avd-vp9.h](../hardware/avd-vp9.h)). The real block never reads them. It
+([avd-vp9.h](../hardware/avd-vp9.h)). The real block never reads them, so the
+search ends where the [memory guard](#memory-guard) closes and reports nothing. It
 writes hidden frames to display memory like any others, because the
 firmware shows them later without its help.
 
@@ -1726,13 +2542,23 @@ main chip shown it describes the picture on the lines between the two chips,
 also with nothing plugged into HDMI 5: number `0x9f` for 1080p, `0x61` for
 2160p, with the rate of the [panel raster](../hardware/lumo-panel-raster.h)
 that the guest programs. This follows the converter's program. One reading on
-a TV fits it. Before any choice the model reports no signal. A change shows
-at once, because the converter's own measuring time is not known, and the
-number of lanes is not checked. In one trial on a TV the first question,
-2.9 s after `0x053a`, already had the full answer for HDMI 1. HDMI 5 with a
-PC at 2160p60 had it 3.4 and 4.9 s after `0x050e` chose it, with about a
-second of "still measuring" before. The model does not follow these times. Bytes 1, 2 and 9 to 12 stay 0, while a TV had
-other values in some of them.
+a TV fits it. Before any choice the model reports no signal. A change on these
+lines shows at once, because the converter's own measuring time is not known.
+In one trial on a TV the first question, 2.9 s after `0x053a`, already had the
+full answer for HDMI 1.
+
+The receiver of HDMI 5 only runs while that input is chosen. With a PC at
+2160p60 a TV had its first answer about a signal 2.6 and 3.8 s after the choice,
+and the full one 3.4 and 4.9 s after it. The model finds the signal after 2.6 s
+and leaves out the "still measuring" between the two. Bytes 1, 2 and 9 to 12 of
+the answer stay 0, while a TV had other values in some of them.
+
+The main chip's picture reaches the converter over 2, 4 or 8 lanes, by its size
+and rate. The software names their number to the converter as well. If the two
+differ, the converter reports no signal, the window stays black and the status
+line says how many lanes the software uses and how many it needs. On an M60-D1
+a picture on eight lanes stayed black while the converter had been told two.
+The other wrong numbers are assumed to act alike.
 
 HDMI 5 also takes PC sizes. The converter reports them with their size but
 with the format number 0. The stock library looks up only the number, so the
@@ -1807,6 +2633,10 @@ way through the TV:
   without gaps. The firmware searches the ring for frames and decodes them.
 - E-AC-3 arrives at four times the sample rate, so the receiver reports
   192 kHz. Its detector code for that rate is an assumption.
+- For the [optical output](#optical-output) the firmware turns E-AC-3 into
+  AC-3. It needs the converter's SNR offset in each frame and drops frames
+  without it. FFmpeg never writes that field, so
+  [make-bursts.py](../tools/make-bursts.py) adds it to the tone.
 
 The stock software played both on the speakers as clean 400 and 600 Hz
 tones, from HDMI 1 and from HDMI 5. For the first seconds after a change of
@@ -1936,9 +2766,16 @@ for lip sync. The firmware delays a bitstream itself, by whole frames. A
 second decoder that some programs mix into the PCM is not modeled.
 
 With AC-3 on an HDMI input and the setting on **Auto**, the firmware sends
-the same AC-3 through transmitter 6. With E-AC-3 it decodes the sound for the
-speakers but leaves its bitstream output off, on **Auto**, **Dolby D** and
-**Bitstream** alike, so the socket is dark. **PCM** works. On a real TV
+the same AC-3 through transmitter 6. With FFmpeg's E-AC-3 it decoded the sound
+for the speakers but left its bitstream output off, on **Auto**, **Dolby D** and
+**Bitstream** alike, so the socket was dark. **PCM** worked. The test tone is
+the likely reason: FFmpeg's encoder leaves out the converter SNR offset
+(`convsnroffste`), and without it the firmware cannot make AC-3. Lumo's base
+showed the difference when it chose the way to transmitter 6 itself. Without
+the offset no burst left in four guests. With it AC-3 at 640 kbit/s left, 272
+of 272 bursts in 8.7 s at divisor 4. At divisor 1 on a busy PC the audio
+processor fell behind with E-AC-3, and only 141 of 274 and 191 of 293 came. The
+stock software has not been tried with the new tone. On a real TV
 a sound bar played AC-3 and was silent with E-AC-3. That agrees, but the bar may also have received a stream that it cannot decode. Transmitters 4, 7 and 11 would pass on HDMI's
 compressed sound unchanged. They are modeled, but the stock software did not
 select them in any of these cases.

@@ -299,11 +299,28 @@ class Hevc(unittest.TestCase):
         self.check(frames, pictures)
         self.assertEqual({(words[39], words[62]) for _, words, _ in pictures}, {(0xFFFFFFFF, 0)})
 
+    def test_last_picture_waits_for_what_follows(self):
+        """Its bytes stay in the queue until more arrives or the stream is drained."""
+        core = self.core
+        frames = gradient(4)
+        stream = encode(frames, "bframes=0", "info=0", form="hevc")
+        core.open()
+        core.order(START, 3)
+        core.feed(stream)
+        last = stream.rindex(b"\0\0\1")
+        core.wait(lambda: core.ram_words(QUEUES + 4) == last)
+        core.feed(b"\0\0")  # not yet a start code
+        time.sleep(0.05)
+        self.assertEqual(core.ram_words(QUEUES + 4), last)
+        core.finish()
+        self.check(frames, core.play())
+        self.assertEqual(core.ram_words(QUEUES + 4), len(stream) + 2)
+
     def test_pitch_is_rounded_up(self):
         core = self.core
         frames = gradient(2)
         stream = encode(frames, form="hevc")
-        for unit, pitch in ((128, 256), (96, 288), (0, 256), (0x1800, 0x1800)):
+        for unit, pitch in ((128, 256), (96, 512), (0, 256), (0x1800, 0x1800)):
             core.open(((LUMA, 1 << 22), (0, 0), (CHROMA, 1 << 21), (0, 0)), unit=unit)
             core.order(START, 3)
             core.feed(stream)
@@ -311,6 +328,22 @@ class Hevc(unittest.TestCase):
             pictures = core.play()
             self.check(frames, pictures)
             self.assertEqual({(words[2], words[4]) for _, words, _ in pictures}, {(pitch, pitch)})
+            core.order(STOP, 2)
+
+    def test_light_of_hdr10(self):
+        """What the stream says about its brightness reaches the picture's record, or a mark that it says nothing."""
+        core = self.core
+        light = ("master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50)", "max-cll=2500,400")
+        for params, words in ((light, (34500 << 16 | 13250, 3000 << 16 | 7500, 16000 << 16 | 34000, 16450 << 16 | 15635,
+                                       40000000, 50, 400 << 16 | 2500)), ((), (0xFFFF, 0, 0, 0, 0, 0, 0))):
+            core.open()
+            core.order(START, 3)
+            core.feed(encode(gradient(2, depth=10), *params, depth=10, form="hevc"))
+            core.finish()
+            records = [picture[1] for picture in core.play()]
+            self.assertEqual(len(records), 2)
+            for record in records:
+                self.assertEqual(record[0x10C // 4:0x128 // 4], words)
             core.order(STOP, 2)
 
     def test_input_that_arrives_in_pieces(self):

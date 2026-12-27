@@ -25,7 +25,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
 
-from sim import board_monitor, commands, launcher, light, machine, optical, profile, sx7_controller as controller
+from sim import board_counters, board_monitor, commands, launcher, light, machine, optical, profile
+from sim import sx7_controller as controller
 from sim import sx7a_cables as cables, sx7a_keypad as contacts, sx7a_remote as infrared
 from sim.commands import BUSY, FAILED, FORBIDDEN, INVALID, NOT_READY
 from tests.test_clock import Processor
@@ -103,6 +104,34 @@ class Playing(Desktop):
 
 
 class Reading(Playing):
+    def test_decoder_load_in_the_last_boot(self):
+        self.ready()
+        report = board_counters.DecoderActivity
+        values = report(**dict.fromkeys(report._fields, 0))._replace(
+            av_clock=True, blocks_s=1000000, bus_mb_s=300, requests=4, completed=3, pending=1,
+            ready=2, rated=3, over_period=1, input_bytes=7168, remaining_bytes=2048,
+            reference_bytes=1382400, output_bytes=4147200, bus_ns=23000000, scan_ns=6000000,
+            shared_mb_s=1000, graphics_bytes_s=820000000, graphics_ns=3000000)
+        raw = board_counters.AVD_REPORT.pack(2, b"AVT1", *values)
+        os.pwrite(self.board.video, raw, board_counters.AVD_OFFSET)
+        os.pwrite(self.board.video, struct.pack("<2Q", 8294400, 24883200), 0x6350)
+        topics = self.ask("emulator_read_board", topics=["media", "gpu"])["topics"]
+        self.assertIn("GPU writes     8,294,400 B", topics["gpu"])
+        self.assertIn("2D traffic     24,883,200 B estimated", topics["gpu"])
+        live = topics["media"]
+        self.assertIn("AV virtual clock", live)
+        self.assertIn("Shared bus    1,000 MB/s", live)
+        self.assertIn("Graphics load 820.00 MB/s", live)
+        self.assertIn("Added delay   3.000 ms from graphics", live)
+        self.assertIn("Left in ring  2,048 B at last picture", live)
+        self.assertIn("Over one source frame period  1 of 3", live)
+        self.standby()
+        self.assertIsNone(board_counters.decoder_activity(self.board.video))
+        previous = self.ask("emulator_read_board", topics=["media"], boot="last-boot")
+        saved = previous["topics"]["media"]
+        # The saved report also starts with the time of the last shutdown.
+        self.assertEqual(saved[saved.index("Display MIPS"):], live)
+
     def test_status_of_a_card(self):
         self.ready()
         answer = self.ask("emulator_status")

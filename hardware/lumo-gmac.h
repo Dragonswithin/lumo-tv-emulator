@@ -6,6 +6,7 @@
 #define SX7_GMAC_H
 
 #include "lumo-net.h"
+#include "lumo-pman.h"
 
 #define LAN_BASE 0xf5030000u
 enum {
@@ -29,10 +30,11 @@ typedef struct {
 #define LAN_REG(s, offset) ((s)->reg[(offset) / 4])
 
 /* Address translation for this profile's three DRAM windows only.
- * A descriptor must never turn an I/O address into a host pointer. */
-static uint8_t *sx7_lan_ram(SX7GMAC *s, uint32_t address, uint32_t size)
+ * A descriptor must never turn an I/O address into a host pointer. The
+ * memory guard (lumo-pman.h) decides about the rest. */
+static uint8_t *sx7_lan_ram(SX7GMAC *s, uint32_t address, uint32_t size, uint32_t kind)
 {
-    if (!address || !size || size > SX7_MTU + 4) {
+    if (!address || !size || size > SX7_MTU + 4 || !pman_pass(PMAN_ETHERNET, kind, address, size)) {
         return NULL;
     }
     if (address <= 0x60000000 - size) {
@@ -63,7 +65,7 @@ static uint32_t *sx7_lan_desc(SX7GMAC *s, unsigned current)
     if (!address || address % 4) {
         return NULL;
     }
-    return (uint32_t *)sx7_lan_ram(s, address, 32);
+    return (uint32_t *)sx7_lan_ram(s, address, 32, PMAN_READ | PMAN_WRITE);
 }
 
 static void sx7_lan_complete(SX7GMAC *s, uint32_t *desc, bool tx, uint32_t status)
@@ -100,7 +102,7 @@ static void sx7_lan_pump(SX7GMAC *s)
             }
             uint32_t size = le32_to_cpu(desc[1]) & 0x1fff;
             uint32_t address = le32_to_cpu(desc[2]);
-            uint8_t *data = sx7_lan_ram(s, address, size);
+            uint8_t *data = sx7_lan_ram(s, address, size, PMAN_READ);
             LAN_REG(s, DMA_TX_BUF) = address;
             if (!data || size < 14 || size > SX7_MTU || (ctrl & 0x30000000) != 0x30000000) {
                 s->link->invalid++;
@@ -128,7 +130,7 @@ static void sx7_lan_pump(SX7GMAC *s)
             }
             uint32_t address = le32_to_cpu(desc[2]);
             uint32_t size = frame.size + 4; /* The driver subtracts the FCS. */
-            uint8_t *data = sx7_lan_ram(s, address, size);
+            uint8_t *data = sx7_lan_ram(s, address, size, PMAN_WRITE);
             if (!data || size > (le32_to_cpu(desc[1]) & 0x1fff)) {
                 s->link->invalid++;
                 break;

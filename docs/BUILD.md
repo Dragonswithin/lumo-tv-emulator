@@ -123,6 +123,61 @@ All commands are tested on the hardware bench or with stand-in processors,
 and most of them have been used with running TV software. The
 [roadmap](ROADMAP.md#remaining-work-in-order) lists what is left to check.
 
+### H.264 load tests
+
+Run `make engines` after updating this checkout. The AV processor supplies
+the [decoder clock](HARDWARE.md#h264-timing-and-memory-traffic). FFmpeg
+still supplies the pixels. The defaults give 1080p the speed that was
+measured on an M60-D1. Lower rates test how a player copes with load. Use whole decimal numbers.
+
+| Variable | Default | Range | Meaning |
+| --- | ---: | ---: | --- |
+| `LUMO_AVD_BLOCKS_S` | 1000000 | 50000 to 10000000 | Coded 16 × 16 blocks per guest second |
+| `LUMO_AVD_BUS_MB_S` | 4000 | 32 to 10000 | MB per guest second shared with video scan-out |
+| `LUMO_AVD_SHARED_MB_S` | unset | 32 to 10000 | Optional combined MB/s ceiling for video, GPU writes and 2D traffic |
+
+Start a fresh process for each run. It compiles its sandboxed worker
+once. No CPU rebuild is needed between settings. For example, compare
+these two headless MCP sessions with the same local H.264 clip.
+
+```sh
+desktop/lumo-tv-emulator mcp --card path/to/card.img
+LUMO_AVD_BUS_MB_S=300 desktop/lumo-tv-emulator mcp --card path/to/card.img
+```
+
+Read **Media processors** in the board monitor or ask
+`emulator_read_board` for `{"topics":["media"]}`. Confirm **AV virtual
+clock** during playback. Compare the picture times, bus time and number
+over a source frame period. At 30 fps one period lasts about 33.3 ms.
+If playback ends early, compare decode calls, completions, end replies,
+skips, cancellations and bytes left in the ring at the last completion.
+The same topic is retained for the last boot after a reset.
+
+To isolate contention from graphics, hold the clip, overlay workload
+and video rate constant. Compare one run with only
+`LUMO_AVD_BUS_MB_S=850` against another with both
+`LUMO_AVD_BUS_MB_S=850` and `LUMO_AVD_SHARED_MB_S=850`. Check
+`emulator_read_board` with `{"topics":["gpu","media"]}` during playback.
+**GPU writes** and **2D traffic** are cumulative bytes. **Graphics load**
+is a recent rate, capped at the shared limit. **Added delay** counts the
+part of completed pictures' bus time that the model attributes to graphics.
+It remains available when the load falls to zero. A shared limit below
+the video rate also reduces idle video throughput.
+
+Check that **Decode calls** increases before comparing the two rates.
+A player that decodes H.264 in software on the guest ARM cores can play
+an entire movie with zero calls to the video decoder. The rate settings
+do not affect that path. For software video drawn through GLES, check
+**Graphics** for completed passes and rejections. An accelerated
+[three-plane draw or RGBA overlay](HARDWARE.md#general-pixel-programs-and-primitives)
+increments both **Rect groups** and **General shader**. Compare the same
+frame with and without controls to separate them. A completed pass alone
+does not tell you whether the mixer displayed the picture on time.
+
+For a deterministic check without a card, run
+`tools/check-models.sh tests/sx7a_avd_timing.c` and
+`python3 -B -m unittest tests.test_avd_timing`.
+
 ## Linux hardware preview
 
 The preview lets someone run the bench without a compiler or source
@@ -210,7 +265,9 @@ installation. Allow 4 GB of free space in `/var/tmp` for the session.
   is required for the latter. Models shared by both boards run once as the
   SX7B comparison board and once with the M60-D1 profile 488 define.
 - `make gpu-bench` times the M60-D1 graphics kernels and checks each
-  result. It is not part of `make check`.
+  result. The **RGBA over** and **RGBA keep alpha** rows also time the
+  original triangle evaluator and compare every byte and work budget.
+  This benchmark runs separately from `make check`.
 - `make check-stress` lets [four bare ARM cores](../demo/sx7_stress.c) remap
   pages, rewrite code and switch address spaces at random on the built
   engine, and checks every result. Run it for a new QEMU version or a changed
@@ -479,9 +536,10 @@ chart and window pixels. HDMI 1 and HDMI 5 each cycle through all nine
 PCM settings. HDMI 5 always uses a 16-bit diagnostic loop at the rate
 reported by the converter. The test silences and unplugs that source
 while HDMI 1 stays locked, then checks the switch back to HDMI 1.
-The synthetic HDMI card also uses Menu to draw a black overlay over
-HDMI 5, Info to clear the same pixels and Exit to hide the overlay without
-erasing it. A fresh viewer must recognize the closed secondary plane
+While HDMI 5 is chosen, the synthetic HDMI card also uses Menu to draw a black
+overlay, Info to clear the same pixels and Exit to hide the overlay without
+erasing it. The page covers HDMI 1 and never HDMI 5, whose picture does not
+pass the main chip. A fresh viewer must recognize the closed secondary plane
 even after missing the initial show and hide. The test checks a return
 through HDMI 1 with an unchanged address and flip count. It checks the
 first valid EDID on all five ports and compares EDID, lock, read and

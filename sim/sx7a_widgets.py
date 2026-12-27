@@ -154,6 +154,8 @@ class Panel(QWidget):
         self.setAccessibleName("Emulated TV display")
         self.setToolTip("Click to use the arrow keys and Enter as a remote. Double-click to expand.")
         self.image = QImage()
+        self.factor = 1
+        self.weak = QImage()  # self.image as graphics() returns it with another factor
         self.direct = False
         self.pattern = QImage()
         self.colors = picture_color.Colors()
@@ -240,6 +242,28 @@ class Panel(QWidget):
             image = self.misread.apply(self.pattern)
             self.recolored[colors] = self.colors.apply(image) if colors else image
         return self.recolored[colors]
+
+    def set_factor(self, factor):
+        """How strong the converter shows its graphics layer (board_counters.layer_factor)."""
+        if self.factor != factor:
+            self.factor = factor
+            self.weak = QImage()
+            if not self.direct:
+                self.changed()
+
+    def graphics(self):
+        """The primary with the converter's factor. On the direct path the main chip adds it without one.
+
+        A factor above 1 would clip on a TV and changes nothing here.
+        """
+        if self.direct or self.factor >= 1 or self.image.isNull():
+            return self.image
+        if self.weak.isNull():
+            self.weak = self.image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            with QPainter(self.weak) as p:
+                p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+                p.fillRect(self.weak.rect(), QColor.fromRgbF(0, 0, 0, 1 - self.factor))
+        return self.weak
 
     def set_cover(self, color):
         if self.color != color:
@@ -346,6 +370,8 @@ class Panel(QWidget):
             return QImage()
         if secondary and len(pixels) == planes.STARTUP_BYTES:
             w, h = planes.STARTUP_SIZE
+        elif secondary and len(pixels) == planes.HD_BYTES:
+            w, h = planes.HD_SIZE
         elif len(pixels) == sx7_display.SIZE:
             w, h = sx7_display.WIDTH, sx7_display.HEIGHT
         else:
@@ -358,6 +384,7 @@ class Panel(QWidget):
         self.direct = direct
         self.color = color
         self.image = self.layer(pixels)
+        self.weak = QImage()
         self.overlay = self.layer(overlay, secondary=True)
         self.changed()
 
@@ -465,7 +492,7 @@ class Panel(QWidget):
     def draw_primary(self, p, rect):
         if not self.image.isNull():
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(rect, self.image)
+            p.drawImage(rect, self.graphics())
 
     def draw_overlay(self, p, rect):
         if self.overlay.isNull():

@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static uint8_t regs[8192], report[0x5008];
+static uint8_t regs[8192], report[0x500c];
 typedef struct {
     uint8_t *registers, *video;
 } SX7;
@@ -23,7 +23,7 @@ static uint8_t *cell(uint8_t *area, uint32_t at, unsigned size)
         assert(at - 0xf9500000u <= 4092);
         return regs + (at & 4095);
     }
-    assert(area == report && (at <= 4 || at == 0x5000 || at == 0x5004));
+    assert(area == report && (at <= 4 || at == 0x5000 || at == 0x5004 || at == 0x5008));
     return report + at;
 }
 
@@ -61,8 +61,71 @@ static void prepare(uint32_t offset, uint32_t base)
     sx7_put(regs, osd + 0x58, 4, base);
 }
 
+#ifdef LUMO_SX7A_488
+/* A 720p overlay has its own slot so a change in source size cannot
+ * reinterpret a 1080p page while the new transfer is pending. */
+static void scaled_overlay(bool padded)
+{
+    const uint32_t osd = SX7B_OVERLAY + 0x800;
+    const uint32_t pitch = padded ? 0x014001e0 : 0x01400140;
+    const uint32_t stride = padded ? 7680 : 5120;
+    const uint32_t page = 0x3300000u - stride * 720 / 16;
+    for (unsigned uhd = 0; uhd < 2; ++uhd) {
+        memset(report, 0, sizeof(report));
+        memset(regs, 0, sizeof(regs));
+        prepare(0x800, page);
+        uint32_t x = uhd ? 0x0f000100 : 0x07800100;
+        uint32_t y = uhd ? 0x0870000c : 0x0438000c;
+        sx7_put(regs, osd, 4, x);
+        sx7_put(regs, osd + 4, 4, y);
+        sx7_put(regs, osd + 0x10, 4, pitch);
+        sx7_put(regs, osd + 0x14, 4, uhd ? 0x01550155 : 0x02ab02aa);
+        sx7_put(regs, osd + 0x30, 4, 0x050002d0);
+        sx7_put(regs, osd + 0x48, 4, pitch);
+        sx7_put(regs, osd + 0x50, 4, x);
+        sx7_put(regs, osd + 0x54, 4, y);
+        const uint32_t fields[] = {0, 4, 8, 0x10, 0x14, 0x20, 0x30, 0x48, 0x50, 0x54, 0x58};
+        for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+            uint32_t at = osd + fields[i], word = sx7_get(regs, at, 4);
+            sx7_put(regs, at, 4, word ^ 1);
+            assert(!sx7b_latch(regs, report, true));
+            assert(sx7_get(regs, osd + 0x20, 4) & SX7B_REQUEST);
+            assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
+            sx7_put(regs, at, 4, word);
+        }
+        assert(sx7b_latch(regs, report, true));
+        assert(sx7_get(report, 4, 4) == 6);
+        assert(sx7_get(report, SX7A_LATCHED_HD_STRIDE, 4) == stride);
+        assert(sx7_get(report, SX7A_LATCHED_OVERLAY, 4) == page << 4);
+        assert(sx7_get(regs, osd + 0x20, 4) == SX7B_FORMAT);
+        assert(sx7b_latch(regs, report, true) && sx7_get(report, 4, 4) == 6);
+        /* A stride change without a request cannot become a new latch. */
+        if (padded) {
+            sx7_put(regs, osd + 0x10, 4, 0x01400140);
+            sx7_put(regs, osd + 0x48, 4, 0x01400140);
+            assert(!sx7b_latch(regs, report, true));
+            assert(!sx7_get(report, SX7A_LATCHED_HD_STRIDE, 4));
+            assert(!sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
+            sx7_put(regs, osd + 0x10, 4, pitch);
+            sx7_put(regs, osd + 0x48, 4, pitch);
+        }
+        sx7_put(regs, osd + 8, 4, 0xc0000000 | (page + 4));
+        sx7_put(regs, osd + 0x58, 4, page + 4);
+        sx7_put(regs, osd + 0x20, 4, SX7B_FORMAT | SX7B_REQUEST);
+        assert(!sx7b_latch(regs, report, true));
+        assert(sx7_get(report, 4, 4) == 4 && !sx7_get(report, SX7A_LATCHED_OVERLAY, 4));
+    }
+    memset(report, 0, sizeof(report));
+    memset(regs, 0, sizeof(regs));
+}
+#endif
+
 int main(void)
 {
+#ifdef LUMO_SX7A_488
+    scaled_overlay(false);
+    scaled_overlay(true);
+#endif
 #ifdef LUMO_SX7A_488
     const uint32_t first_page = 0x2570000, second_page = 0x25ee900, logo = 0x3300001;
 #else

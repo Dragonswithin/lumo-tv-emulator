@@ -91,13 +91,56 @@ static void agreement(void)
                 continue;
             }
             for (unsigned k = 0; k < 4; ++k) {
-                assert(color[k][i] == want[k]);
+                /* The interpreter clears NaN when it returns the color.
+                 * The expression evaluator waits until byte conversion. */
+                float raw = machine.reg[program.output][k][i];
+                if (isnan(want[k])) {
+                    assert(isnan(raw) && color[k][i] == 0 && sx7_unorm(want[k]) == 0);
+                } else {
+                    assert(raw == want[k] && color[k][i] == want[k]);
+                    assert(signbit(raw) == signbit(want[k]));
+                }
             }
             ++compared;
             branched += forward;
         }
     }
     assert(compared > 1000 && branched > 200);
+}
+
+/* min and max choose their second operand on a tie. Taking the reciprocal
+ * makes the sign of zero visible in the final color. */
+static void signed_zero(void)
+{
+    for (unsigned op = 16; op <= 17; ++op) {
+        begin();
+        input = (SX7PixelInput){0};
+        quad(1, -0.0f, -0.0f, -0.0f, -0.0f);
+        varying(0, 0, 1, 0, 1, X | Y);
+        end(false);
+        vector(false, op, 1, SAME, 1, 0x01, 0, X | Y);  /* xy, yx */
+        end(false);
+        unsigned at = vector(false, 31, 1, 0x55, 0, 0, 0, Z);
+        set(now.words, at + 36, 2, 2);                    /* max(y, +0) */
+        end(false);
+        for (unsigned k = 0; k < 3; ++k) {
+            special(0, k, k);
+            end(false);
+        }
+        scalar(false, 0, 1, 4, 3);                        /* infinity * zero */
+        end(true);
+        assert(decode() && run(15) && kept == 15);
+        SX7FragmentProgram fast;
+        SX7Vec v = {{0, -0.0f, 0, 0}};
+        float rgba[4];
+        assert(sx7_pp_decode(&mem, ROOT, CODE | (ram[CODE / 4] & 31), 0, &fast));
+        assert(sx7_pp_eval(&mem, &fast, &v, NULL, NULL, NULL, rgba));
+        assert(isnan(rgba[3]) && sx7_solid(rgba) == 0x0000ffff);
+        for (unsigned i = 0; i < 4; ++i) {
+            assert(color[0][i] == -INFINITY && color[1][i] == INFINITY);
+            assert(color[2][i] == INFINITY && color[3][i] == 0);
+        }
+    }
 }
 
 /* Lanes leave a counted loop at different times, then meet again. */
@@ -620,6 +663,52 @@ static void stages(void)
     }
 }
 
+/* The external-image program chooses a layout before it samples the extra
+ * planes. Only a quad that actually needs an absent plane should fail. */
+static void conditional_sampler(void)
+{
+    SX7Pass pass;
+    begin();
+    load(0, 0, 0);
+    vector(true, 31, UNIFORM, 0, 0, 0, 2, X);
+    end(false);
+    for (unsigned unit = 0; unit < 2; ++unit) {
+        varying(0, 0, 1, 0, 15, X | Y);
+        sampler(unit);
+        vector(true, 31, TEXEL, SAME, 0, 0, 0, XYZW);
+        if (!unit) {
+            leave(1, 1, 2 * 4, C0 * 4);
+            constant(0, 0.5f, 0, 0, 0);
+        }
+        end(unit != 0);
+    }
+    image(0, 0xff223344, 0xff223344, 0xff223344, 0xff223344);
+    SX7Draw *d = scene();
+    /* The driver declares three slots and leaves two pointers null
+     * when the external image is RGBA. */
+    assert(prepare(d) && d->fragment == SX7_FS_GENERAL);
+    assert(render(&pass) && pass.pixels[99] == 0xff223344);
+
+    ram[DATA / 4] = half(1);
+    d = scene();
+    assert(prepare(d) && !render(&pass));
+    ram[DATA / 4] = 0;
+    d = scene();
+    ram[(STATE + 512) / 4 + 1] = UINT32_MAX;
+    assert(!prepare(d) && raster.stage == SX7_STAGE_TEXTURE);
+
+    /* Even if another draw filled the next descriptor, it is outside this
+     * draw's table. Switching the shader to use it must still fail. */
+    image(1, 0xff667788, 0xff667788, 0xff667788, 0xff667788);
+    ram[DATA / 4] = half(1);
+    d = scene();
+    ram[STATE / 4 + 13] = 1 << 14;
+    assert(prepare(d) && !render(&pass));
+    d = scene();
+    ram[STATE / 4 + 13] = 2 << 14;
+    assert(prepare(d) && render(&pass) && pass.pixels[99] == 0xff667788);
+}
+
 /* One shader masks one image with the alpha of another. */
 static void samplers(void)
 {
@@ -869,6 +958,7 @@ int main(void)
     (void)sx7_primitives;
     (void)prepare_tiles;
     (void)clear_tiles;
+    signed_zero();
     agreement();
     loops();
     discards();
@@ -881,6 +971,7 @@ int main(void)
     operations();
     inputs();
     stages();
+    conditional_sampler();
     samplers();
     perspective();
     coverage();

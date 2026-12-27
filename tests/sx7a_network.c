@@ -134,9 +134,9 @@ static void ethernet(void)
     qemu_irq irqs[32] = {[61 - 32] = 61};
     sx7_lan_init(&s, ram, irqs);
     assert(s.link == &link_state && timer.next == 11);
-    assert(!sx7_lan_ram(&s, 0, 1) && !sx7_lan_ram(&s, 0x5ffffffc, 32));
-    assert(!sx7_lan_ram(&s, 0x60000000, 1) && !sx7_lan_ram(&s, 0xbffffffc, 8));
-    assert(!sx7_lan_ram(&s, LAN_BASE, 4) && !sx7_lan_ram(&s, UINT32_MAX, 2));
+    assert(!sx7_lan_ram(&s, 0, 1, PMAN_READ) && !sx7_lan_ram(&s, 0x5ffffffc, 32, PMAN_READ));
+    assert(!sx7_lan_ram(&s, 0x60000000, 1, PMAN_READ) && !sx7_lan_ram(&s, 0xbffffffc, 8, PMAN_READ));
+    assert(!sx7_lan_ram(&s, LAN_BASE, 4, PMAN_READ) && !sx7_lan_ram(&s, UINT32_MAX, 2, PMAN_READ));
 #define OUT(reg, val) sx7_lan_access(&s, LAN_BASE + reg, val, true)
 #define IN(reg) sx7_lan_access(&s, LAN_BASE + reg, 0, false)
     OUT(MII_COMMAND, 0x41);

@@ -21,6 +21,8 @@ static void points(void)
     assert(lit() == 16 + 16 + 9 && at(2, 2) == 0xffff8000 && at(5, 5) == 0xffff8000);
     assert(at(6, 4) == 0xff000000 && at(1, 4) == 0xff000000 && at(13, 15) == 0xffff8000);
     assert(arrays(SX7_POINTS, 2, 1, 1) && lit() == 2 && at(10, 9) == 0xffff8000);
+    gp_regs[4] = gp_regs[5] = 0;
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs));
     /* Sizes from the vertex program, indexed and not. */
     begin(2);
     shade(true);
@@ -142,6 +144,61 @@ static void depth_range(void)
     assert(arrays(SX7_TRIANGLE_FAN, 4, 1, 0) && lit() == 256);
 }
 
+enum { PRODUCER = 0x7000, MAP = 0x8000, WINDOW = 0x9000, SAVED = 0xb000, VIEW = 0x10000 };
+
+static bool save_texture(void *opaque, uint32_t address, const uint32_t *data, unsigned count)
+{
+    assert(opaque == ram && !(address & 3) && address >= SAVED && address + 4 * count <= sizeof(ram));
+    memcpy(ram + address / 4, data, 4 * count);
+    return true;
+}
+
+/* A producer owns two linear window pages. A different page table maps
+ * the completed one for reading and a private tiled texture for writing.
+ * Reusing the window after a copy must leave the texture intact. */
+static void copy_window(uint32_t *descriptor)
+{
+    SX7Memory gpu = mem;
+    gpu.span = save_texture;
+    ram[PRODUCER / 4] = MAP | 1;
+    uint32_t *cmd = ram + ATTRIBUTES / 4;
+    cmd[1] = 0xb8000000;
+    cmd[2] = 0xe0000002 | (LIST >> 3);
+    cmd[3] = 0xb0000000;
+    cmd[5] = 0xbc000000;
+    uint32_t pp[256] = {[0] = ATTRIBUTES, [64] = 2, [65] = SAVED, [66] = 3, [68] = 2, [69] = 1};
+    set(descriptor, 222, 26, VIEW >> 6);
+    for (unsigned frame = 0; frame < 5; ++frame) {
+        uint32_t page = WINDOW + (frame % 2) * 4096;
+        ram[MAP / 4 + VIEW / 4096] = page | 5;
+        ram[TABLE / 4 + VIEW / 4096] = page | 3;
+        uint32_t output, other;
+        assert(virtual_page(&gpu, PRODUCER, VIEW, 5, &output) && output == page);
+        assert(!virtual_page(&gpu, PRODUCER, SAVED, 3, &other));
+        uint32_t pattern = 0xff000000 | (frame << 16);
+        for (unsigned i = 0; i < TILE_PIXELS; ++i) {
+            ram[output / 4 + i] = pattern | i;
+        }
+        assert(sx7_primitives(&gpu, &pass, &raster, ROOT, gp_regs) && pass.copy);
+        assert(sx7_render(&gpu, &pass, &raster, pp));
+        pp[65] = VIEW;
+        assert(!clear_tiles(&gpu, &pass, ROOT, pp));  /* read only */
+        pp[65] = SAVED;
+        assert(clear_tiles(&gpu, &pass, ROOT, pp) && pass.written == TILE_PIXELS * 4);
+        memset(ram + output / 4, 0x55, TILE_PIXELS * 4);
+        SX7Texture saved = raster.draws[0].texture;
+        saved.address = SAVED;
+        saved.tiled = true;
+        uint32_t *mapping = raster.texture_pages, pixel;
+        assert(sx7_map_texture(&gpu, &saved, ROOT, mapping) == 1 && mapping[0] == SAVED);
+        for (unsigned i = 0; i < TILE_PIXELS; ++i) {
+            assert(sx7_fetch(&gpu, &saved, mapping, i % 16, i / 16, &pixel));
+            assert(pixel == (pattern | i));
+        }
+    }
+    set(descriptor, 222, 26, IMAGE >> 6);
+}
+
 /* The reload draws a previous 16x16 image one to one. Three corners come
  * straight from memory and there is no vertex job. The program that Mesa
  * documents also writes the coordinates to register 1. Register 15 drops
@@ -202,6 +259,33 @@ static void reload(unsigned dest)
     for (unsigned i = 0; i < 256; ++i) {
         assert(pass.pixels[i] == (0xff000000 | i * 0x010307));
     }
+    /* A copy of a finished pbuffer can submit just this reload with no
+     * vertex list and no heap. It still needs a well-formed tile list. */
+    gp_regs[4] = gp_regs[5] = 0;
+    assert(sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs) && raster.count == 1);
+    assert(pass.copy && !pass.copy_box.left && !pass.copy_box.top &&
+           pass.copy_box.right == 16 && pass.copy_box.bottom == 16);
+    const uint32_t pp[7] = {[6] = 0xff000000};
+    assert(sx7_render(&mem, &pass, &raster, pp));
+    for (unsigned i = 0; i < 256; ++i) {
+        assert(pass.pixels[i] == (0xff000000 | i * 0x010307));
+    }
+    copy_window(t);
+    ram[LISTS / 4] = 0;
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs));
+    ram[LISTS / 4] = LIST;
+    /* Narrow the destination in both dimensions, without changing
+     * source coordinates. Write-back must use the destination box. */
+    const float region[] = {13, 3, 0, 1, 2, 3, 0, 1, 2, 14, 0, 1};
+    memcpy(ram + RESULTS / 4, region, sizeof(region));
+    assert(sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs) && pass.copy);
+    assert(pass.copy_box.left == 2 && pass.copy_box.right == 13 &&
+           pass.copy_box.top == 3 && pass.copy_box.bottom == 14);
+    memcpy(ram + RESULTS / 4, corners, sizeof(corners));
+    gp_regs[4] = gp_regs[5] = LIST;
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs));
+    gp_regs[5] = 0;
+    assert(!sx7_primitives(&mem, &pass, &raster, ROOT, gp_regs));
     /* A normal draw cannot use the reload setup, nor the reverse. */
     end[-1] = 0x200000 | SX7_TRIANGLES << 16;
     commands = end;

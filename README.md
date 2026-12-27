@@ -150,6 +150,14 @@ decoding, a GPU shader draw and a standby and wake cycle. **Hardware →
 Board → Storage** shows card transfers and USB reads. Run `make engines`
 again to update an older build.
 
+**Hardware → Board → Media processors** shows H.264 decode requests,
+frames ready, estimated timing and video memory traffic. **Graphics**
+shows GPU writes and estimated 2D transfers. For a player that falls
+behind, [test with less bandwidth or a shared limit](docs/BUILD.md#h264-load-tests)
+and compare the input left in the decoder ring.
+For GPU composition, see the [M60-D1 buffer sharing checks](docs/HARDWARE.md#sharing-finished-graphics-on-the-m60-d1)
+and the [720p and 1080p overlay layouts](docs/HARDWARE.md#comparing-hdmi-5-layers).
+
 To keep the emulator off your desktop during testing, run
 `make check-offscreen` after building the engines. It exercises the
 desktop controls and generated guest, including HDMI, USB, memory-only

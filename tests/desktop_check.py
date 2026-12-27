@@ -17,15 +17,18 @@ from sim import profile, sx7a_signals as signals, sx7b_display as planes
 
 
 def overlay_visibility():
+    import struct
     from types import SimpleNamespace
     from PySide6.QtGui import QColor, QImage
-    from sim import sx7_display as display
+    from sim import sx7_display as display, sx7a_cables
     from sim.desktop import Panel, Window
     from tests.test_mixer import MixerHistory
 
     board = MixerHistory()
     try:
         board.setUp()
+        # The main chip's picture is shown, not HDMI 5, which has no overlay.
+        os.pwrite(board.video, struct.pack("<I", 5), sx7a_cables.FRC)
         board.cover = None
         panel = Panel()
         panel.resize(640, 360)
@@ -87,6 +90,34 @@ def overlay_visibility():
             os.pwrite(board.ram, bytes((0, 0, 0, alpha)) * (display.SIZE // 4), board.overlay)
             gates(1, 1, expected, primary=1)
         gates(0, 0, "#00ff00", primary=1)
+        # While the converter shows HDMI 5, only the primary arrives there.
+        os.pwrite(board.video, struct.pack("<I", 6), sx7a_cables.FRC)
+        os.pwrite(board.ram, bytes((0, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
+        gates(1, 1, "#00ff00", primary=1)
+        assert view.overlay_hidden and view.layers == "Transparent graphics"
+        os.pwrite(board.video, struct.pack("<I", 5), sx7a_cables.FRC)
+        gates(1, 1, "#000000", primary=1)
+        gates(0, 0, "#00ff00", primary=1)
+        # Switch the stopped overlay to 720p and back at the same address.
+        # A red guard follows each active blue row in the padded case.
+        for flip, pitch in ((14, 5120), (18, 7680)):
+            board.switches(5, flip)
+            os.pwrite(board.video, struct.pack("<I", pitch), planes.SX7A_LATCHED_HD_STRIDE)
+            row = b"\xff\0\0\xff" * 1280 + b"\0\0\xff\xff" * ((pitch - 5120) // 4)
+            os.pwrite(board.ram, row * 720, board.overlay)
+            word = 0x01400000 | pitch // 16
+            for i, value in ((4, word), (18, word), (5, 0x02ab02aa), (12, 0x050002d0)):
+                os.pwrite(board.bus, struct.pack("<I", value), display.PLANE + 0x800 + 4 * i)
+            gates(1, 1, "#0000ff", primary=1)
+            assert (panel.overlay.width(), panel.overlay.height()) == (1280, 720)
+            gates(0, 0, "#00ff00", primary=1)
+        board.table(display.PLANE + 0x800, board.overlay)
+        os.pwrite(board.video, bytes(4), planes.SX7A_LATCHED_HD_STRIDE)
+        board.switches(5, 21)
+        os.pwrite(board.ram, b"\0\0\xff\xff" * (display.SIZE // 4), board.overlay)
+        gates(1, 1, "#ff0000", primary=1)
+        assert (panel.overlay.width(), panel.overlay.height()) == (1920, 1080)
+        gates(0, 0, "#00ff00", primary=1)
         # Without the converter path both planes share the main mixer,
         # where the overlay is the upper one.
         red, blue = (bytes(p) * (display.SIZE // 4) for p in ((0, 0, 255, 255), (255, 0, 0, 255)))
@@ -133,6 +164,28 @@ def video_window():
     panel.place(None)
     assert colors(*corners) == ["#ff0000", "#0000ff"] * 2
     print("PASS  Video window, source crop, uneven stretch and aspect fit without a window")
+
+
+def decoder_cover():
+    """The firmware's cover also hides decoded video, but not HDMI 5, which passes another mixer."""
+    import struct
+    from types import SimpleNamespace
+    from sim.desktop import Window
+
+    with tempfile.TemporaryFile() as bus:
+        bus.truncate(256 << 20)
+        board = SimpleNamespace(cover=None, driver=False, demo=False, bus=bus.fileno())
+        view = SimpleNamespace(board=board, current=None, frame=(1, 2), hdcp_waits=lambda: False, scaler_unset=lambda: False)
+        for name in ("main_source", "mixed_source"):
+            setattr(view, name, getattr(Window, name).__get__(view))
+        for word, cover in ((0x8000002c, "#000000"), (0x8000002e, None), (0, None)):
+            os.pwrite(board.bus, struct.pack("<I", word), 0x09560000)
+            assert Window.source_cover(view) == cover, hex(word)
+        os.pwrite(board.bus, struct.pack("<I", 0x8000002c), 0x09560000)
+        for current, frame, cover in (((1, 2), None, "#000000"), ((5, 2), (1, 2), None), (None, None, None)):
+            view.current, view.frame = current, frame
+            assert Window.source_cover(view) == cover, (current, frame)
+    print("PASS  Cover over decoded video")
 
 
 def late_lines():
@@ -480,6 +533,7 @@ def main(*, profiles=False, hdmi=False, library=False):
         app = application()
         overlay_visibility()
         video_window()
+        decoder_cover()
         late_lines()
         if profiles:
             second = replace(profile.DEFAULT, code="LAB-2", brand="Test", update_format=None)

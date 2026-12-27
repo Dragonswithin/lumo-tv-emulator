@@ -50,6 +50,7 @@ static bool recovery_flip(SX7 *s)
 #include "lumo-frame-stats.h"
 #ifdef LUMO_SX7B_DRAW
 #include "lumo-startup.h"
+#include "lumo-latches.h"
 #endif
 
 static void blend_count(SX7 *s, unsigned at)
@@ -204,6 +205,7 @@ static bool sx7a_menu_tick(SX7 *s, int64_t now, uint64_t period)
 #ifdef LUMO_SX7B_DRAW
     if (sx7a_menu_page(s->registers)) {
         sx7b_latch(s->registers, s->video, false);
+        sx7a_latch_edge(s, false, true, skipped);
     }
 #endif
     sx7a_blend_edge(s, MENU_SOURCE, now);
@@ -226,7 +228,12 @@ static bool sx7a_picture_tick(SX7 *s, int64_t now, bool menu)
     /* Always sample an OSD request, even when timing is already valid. */
     bool ready = false;
 #ifdef LUMO_SX7B_DRAW
-    ready = sx7b_refresh(s, !menu || !sx7a_menu_page(s->registers));
+    bool primary = !menu || !sx7a_menu_page(s->registers);
+    ready = sx7b_refresh(s, primary);
+    if (primary) {
+        sx7a_latch_edge(s, false, false, skipped);
+    }
+    sx7a_latch_edge(s, true, false, skipped);
 #endif
     if (!ready && !blend_timing(s->registers)) {
         return false;

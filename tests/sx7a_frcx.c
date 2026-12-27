@@ -661,6 +661,20 @@ static void backlight(void)
     assert(backlight_word(1) == BACKLIGHT_V1 && backlight_word(0) == backlight_word(10));
 }
 
+/* HDR halves the graphics layer. A named factor counts until the next HDR command. */
+static void strength(void)
+{
+    uint8_t reply[FRCX_REPLY];
+    static const struct { uint16_t command; uint8_t size, data[4]; uint32_t factor; } steps[] = {
+        {BACKLIGHT_HDR, 1, {1}, 0x400}, {FRCX_OSD_STRENGTH, 4, {0x68, 6}, 0x668}, {BACKLIGHT_HDR, 1, {2}, 0x400},
+        {FRCX_OSD_STRENGTH, 4, {0, 0, 1}, 0xfff}, {FRCX_OSD_STRENGTH, 4, {0}, 0}, {BACKLIGHT_HDR, 1, {0}, 0x800},
+    };
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); i++) {
+        assert(!ask(steps[i].command, steps[i].data, steps[i].size, reply));
+        assert(sx7_get(board.video, FRCX_FACTOR, 4) == (FRCX_FACTOR_SET | steps[i].factor));
+    }
+}
+
 static void hdmi5(void)
 {
     uint8_t reply[FRCX_REPLY];
@@ -702,7 +716,8 @@ static void input_timing(void)
     assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
     i2c_tick(&board, now);
     assert(board.frcx.drive_at && !board.frcx.hdmi.requested);
-    now = board.frcx.drive_at;
+    assert(board.frcx.lock_at > board.frcx.drive_at && board.frcx.lock_at <= now + FRCX_LOCK_NS);
+    now = board.frcx.lock_at;
     i2c_tick(&board, now - 1);
     assert(!board.frcx.hdmi.requested);
     i2c_tick(&board, now);
@@ -917,6 +932,8 @@ static void check_monitor(void)
     assert(!ask(FRCX_VIDEO_BLANK, black, 4, reply));
     input[0] = 6;
     assert(!ask(FRCX_MP_SOURCE, input, sizeof(input), reply));
+    i2c_tick(&board, now);
+    now = board.frcx.lock_at;
     for (unsigned i = 0; i < 3; i++) {
         i2c_tick(&board, now += 50000000);
     }
@@ -984,7 +1001,9 @@ static void hidden_input(void)
     SX7Frcx *f = &board.frcx;
     sx7_put(board.video, SX7A_CABLES, 4, SX7A_HDMI5_5V);
     assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
-    for (unsigned i = 0; i < 3; i++) {
+    i2c_tick(&board, now);
+    now += FRCX_LOCK_NS;
+    for (unsigned i = 0; i < 2; i++) {
         i2c_tick(&board, now);
         now += SX7A_PLUG_NS;
     }
@@ -997,6 +1016,8 @@ static void hidden_input(void)
     i2c_tick(&board, now = woken + FRCX_UNPLUG_NS);
     assert(!f->hdmi.requested);
     i2c_tick(&board, now += SX7A_PLUG_NS);
+    assert(!f->hdmi.requested);
+    i2c_tick(&board, now = f->lock_at);
     i2c_tick(&board, now += SX7A_PLUG_NS);
     assert(f->hdmi.stable);
     i2c_tick(&board, now = woken + FRCX_WAKE_NS);
@@ -1027,6 +1048,28 @@ static void main_timing(void)
         i2c_tick(&board, now);
         assert(sx7_get(board.video, FRCX_NAMED, 4) == (i == 5 ? 0 : i & 1 ? 1 : 3) << 8);
     }
+    /* The right number of lanes shows a picture, any other none. */
+    static const uint8_t needed[] = {2, 4, 2, 8}, lanes[] = {2, 4, 8};
+    for (unsigned i = 0; i < 4 * 3; i++) {
+        uint8_t message[] = {lanes[i % 3], 0, 0};
+        bool right = message[0] == needed[i / 3];
+        panel_total = (cases[i / 3].lines - 1) << 16 | (cases[i / 3].columns - 1);
+        panel_select = cases[i / 3].selector << 3;
+        assert(!ask(FRCX_LANES, message, 3, reply));
+        assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == (right ? cases[i / 3].answer[0] : FRCX_NO_SIGNAL));
+        assert(sx7_get(board.video, FRCX_SCREEN, 4) == !right);
+        assert((sx7_get(board.video, FRCX_LINE, 4) & 0xffff) == (uint32_t)(needed[i / 3] << 8 | message[0]));
+    }
+    /* A new raster can need other lanes without any command. */
+    assert(!sx7_get(board.video, FRCX_SCREEN, 4));
+    panel_total = (cases[0].lines - 1) << 16 | (cases[0].columns - 1);
+    panel_select = cases[0].selector << 3;
+    i2c_tick(&board, now);
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+    /* HDMI 5 does not use these lines. */
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
+    assert(!sx7_get(board.video, FRCX_SCREEN, 4));
+    board.frcx.lanes = 0;
     board.frcx.bus = NULL;
 }
 
@@ -1239,6 +1282,7 @@ static void check_reset(void)
     assert(sx7_get(board.video, FRCX_PANEL, 4) == 1u << 16 && !sx7_get(board.video, FRCX_SCREEN, 4));
     /* Commands wait until the start is over, as far as there is room. */
     uint32_t frames = f->frames;
+    unsigned writes = f->flash_writes;
     write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_DISPLAY, (uint8_t[]){0}, 1));
     for (unsigned i = 0; i < 4; i++) {
         write_sub(FRCX_SUB_COMMAND, frame, build(FRCX_ECHO, (uint8_t[]){0xa0 + i}, 1));
@@ -1250,6 +1294,16 @@ static void check_reset(void)
     assert(ask(FRCX_BOOT_STATUS, NULL, 0, reply) == 1 && reply[0] == FRCX_BOOT_OVER);
     assert(ask(FRCX_WATCHDOG, NULL, 0, reply) == 1 && reply[0] == 1);
     assert(ask(FRCX_CHECKSUM, NULL, 0, reply) == 4 && !memcmp(reply, "\1\2\3\4", 4));
+
+    /* The panel's number is known from the start. The same platform again
+     * does not write the flash, every save does. */
+    assert(ask(FRCX_PARAMETERS, (uint8_t[]){1, 4}, 2, reply) == 3 && reply[0] == 1 && reply[1] == 4 && reply[2] == 27);
+    for (unsigned i = 0; i < 4; i++) {
+        ask(FRCX_PLATFORM, (uint8_t[]){i < 3 ? 2 : 3}, 1, reply);
+    }
+    ask(FRCX_SAVE, NULL, 0, reply);
+    ask(FRCX_SAVE, NULL, 0, reply);
+    assert(f->flash_writes == writes + 4 && sx7_get(board.video, FRCX_LINE, 4) >> 16 == f->flash_writes);
 }
 
 int main(void)
@@ -1422,6 +1476,7 @@ int main(void)
     edid();
     input_timing();
     backlight();
+    strength();
     pictures();
     check_monitor();
     check_picture();

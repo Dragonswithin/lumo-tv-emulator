@@ -3,8 +3,8 @@
  * fields follow Mesa Lima's lima_gpu.h and genxml/common.xml. Accept a
  * complete batch before publishing any tile to the guest framebuffer.
  * Rectangles and the shaders that lumo-fragment.h can decode run here.
- * Every other shader, and any triangle in perspective, goes to
- * lumo-general.h. */
+ * lumo-planar.h accelerates three-plane matrix programs. The remaining
+ * programs and triangles in perspective go to lumo-general.h. */
 #ifndef LUMO_RASTER_H
 #define LUMO_RASTER_H
 
@@ -13,6 +13,7 @@
 #include "lumo-draw.h"
 #include "lumo-general.h"
 #include "lumo-lanes.h"
+#include "lumo-planar.h"
 
 typedef struct {
     uint16_t lo, hi;
@@ -43,7 +44,11 @@ typedef struct {
     uint32_t texture_pages[SX7_MIP_PAGES];
     const uint8_t *texture_ram[SX7_MIP_PAGES];
     unsigned level_pages[SX7_LEVELS];
-    SX7RectLevel levels[2];
+    /* Both filters rebuild their row caches for each rectangle. */
+    union {
+        SX7RectLevel levels[2];
+        SX7Plane planes[3];
+    };
     /* Separate from the mip filter rows and from the previous framebuffer. */
     uint32_t fragments[TILE_COLS * TILE_WIDTH];
     SX7General general;
@@ -95,6 +100,101 @@ static unsigned sx7_pixel_boundary(float edge, unsigned limit)
     return edge <= 0 ? 0 : edge >= limit ? limit : (unsigned)ceil((double)edge - 0.5);
 }
 
+/* These coordinates are affine and axis-aligned. The same derivatives
+ * apply to the entire rectangle, even for a cropped or flipped image. */
+static double sx7_rect_footprint2(const SX7Texture *t, const SX7Vertex *v[4], unsigned uv)
+{
+    double footprint2 = 0;
+    if (t->max_lod || t->min_nearest != t->nearest) {
+        for (unsigned k = 0; k < 2; ++k) {
+            double extent = (double)v[3]->varying[uv].c[k] - v[0]->varying[uv].c[k];
+            double scale = t->unnormalized ? 1 : k ? t->height : t->width;
+            double delta = extent * scale / ((double)v[3]->position.c[k] - v[0]->position.c[k]);
+            footprint2 = fmax(footprint2, delta * delta);
+        }
+    }
+    return footprint2;
+}
+
+/* Check the sampler choice and every non-unit coordinate against the
+ * expression evaluator. A shared row or column must produce the same
+ * texel indices and 8-bit interpolation weight on both triangles. */
+static bool sx7_rgba_filter(const SX7Draw *d, const SX7Vertex *v[4], SX7Scissor clip)
+{
+    const SX7Texture *t = &d->texture;
+    bool nearest = t->nearest;
+    if (nearest != t->min_nearest) {
+        /* A helper lane lies at most one pixel beyond a covered center
+         * in either direction. The sum of absolute barycentric weights
+         * divided by area is at most 1 + 2/w + 2/h <= 5. Rounding the
+         * weights, products, sums and division costs less than 16 float
+         * epsilons times the largest endpoint magnitude on each axis.
+         * At 8192 texels the length error stays below 1/16 texel.
+         * Stay on one side of the minification threshold for every quad. */
+        double span = sqrt(sx7_rect_footprint2(t, v, 0));
+        double threshold = t->lod_bias ? exp2(-t->lod_bias / 16.0) : 1;
+        if (fabs(span - threshold) <= 1.0 / 16) {
+            return false;
+        }
+        nearest = span > threshold ? t->min_nearest : t->nearest;
+    }
+    for (unsigned k = 0; k < 2; ++k) {
+        double a = v[0]->varying[0].c[k], b = v[3]->varying[0].c[k];
+        if (sx7_unit_uv(a, b)) {
+            continue;
+        }
+        unsigned n = k ? t->height : t->width;
+        unsigned start = k ? clip.top : clip.left, end = k ? clip.bottom : clip.right;
+        double p = v[0]->position.c[k], slope = (b - a) / (v[3]->position.c[k] - p);
+        /* At covered centers the weights are exact, nonnegative and
+         * sum to the area. Bound the products, additions, division and
+         * scaling by texture size before cancellation. Clamp-to-edge
+         * gives monotone sample positions throughout this interval. */
+        double error = 6 * FLT_EPSILON * n * fmax(1, fmax(fabs(a), fabs(b)));
+        for (unsigned i = start; i < end; ++i) {
+            double sample = (a + (i + 0.5 - p) * slope) * n;
+            SX7Axis lo = sx7_axis(sample - error, n, SX7_EDGE, nearest);
+            SX7Axis hi = sx7_axis(sample + error, n, SX7_EDGE, nearest);
+            if (lo.lo != hi.lo || lo.hi != hi.hi || lo.weight != hi.weight) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* A bare texture lookup keeps all four channels. Leave its expression
+ * intact so a draw that cannot use the rectangle filter runs unchanged. */
+static bool sx7_rgba_rectangle(const SX7Draw *d, const SX7Vertex *v[4])
+{
+    const SX7FragmentProgram *p = &d->program;
+    const SX7Texture *t = &d->texture;
+    if (p->lod || p->explicit_lod || d->sprite || sx7_color_general(&d->color) ||
+        t->format != SX7_TEX_RGBA8888 || t->texel_bytes != 4 || t->cube || t->unnormalized ||
+        t->max_lod || t->min_lod ||
+        t->wrap[0] != SX7_EDGE || t->wrap[1] != SX7_EDGE) {
+        return false;
+    }
+    for (unsigned k = 0; k < 2; ++k) {
+        SX7Expression coord = p->nodes[p->coord[k]];
+        /* Bound interpolation error in texels. A narrow texture can
+         * extend its edge across the rest of a wider rectangle. */
+        double n = k ? t->height : t->width;
+        double a = v[0]->varying[0].c[k], b = v[3]->varying[0].c[k];
+        if (coord.op != PP_VARYING || coord.a != k ||
+            !(fabs(a) * n <= 2 * SX7_TEXTURE_SIDE && fabs(b) * n <= 2 * SX7_TEXTURE_SIDE)) {
+            return false;
+        }
+    }
+    for (unsigned k = 0; k < 4; ++k) {
+        SX7Expression color = p->nodes[p->color[k]];
+        if (color.op != PP_TEXTURE || color.a != k) {
+            return false;
+        }
+    }
+    return sx7_texture_rectangle(v, 0, false);
+}
+
 static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
 {
     if (d->cull || d->color.depth.active) {
@@ -102,6 +202,9 @@ static bool sx7_rect_program(const SX7Draw *d, const SX7Vertex *v[4])
     }
     if (d->fragment == SX7_FS_SOLID) {
         return true;
+    }
+    if (d->fragment == SX7_FS_PROGRAM) {
+        return sx7_rgba_rectangle(d, v);
     }
     /* A shader clamp can change the sample footprint partway through
      * a rectangle. Use per-quad derivatives when that affects filtering. */
@@ -195,7 +298,14 @@ static void sx7_rect_axis(SX7Axis *out, unsigned start, unsigned end, const SX7D
 {
     unsigned n = k ? t->height : t->width;
     double p = v[0]->position.c[k], a = v[0]->varying[uv].c[k];
-    double slope = (v[3]->varying[uv].c[k] - a) / (v[3]->position.c[k] - p);
+    double b = v[3]->varying[uv].c[k];
+    if (d->fragment == SX7_FS_PROGRAM && sx7_unit_uv(a, b)) {
+        for (unsigned i = start; i < end; ++i) {
+            out[i] = sx7_unit_axis(v, uv, k, i, n, t->nearest);
+        }
+        return;
+    }
+    double slope = (b - a) / (v[3]->position.c[k] - p);
     for (unsigned i = start; i < end; ++i) {
         double coord = a + (i + 0.5 - p) * slope;
         if (d->fragment == SX7_FS_SAMPLE_CLAMP) {
@@ -218,11 +328,6 @@ static inline uint32_t sx7_argb_at(const SX7Raster *r, unsigned at)
     pixel = __builtin_bswap32(pixel);
 #endif
     return pixel;
-}
-
-static inline unsigned sx7_column(const SX7Texture *t, unsigned col)
-{
-    return t->tiled ? (col >> 4) * 256 + sx7_texel(col, 0) : col;
 }
 
 /* map_level checked halfword alignment, so one texel always fits in
@@ -688,19 +793,8 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
     const SX7Texture *t = &d->texture;
     bool edges = d->fragment == SX7_FS_SAMPLE_EDGE || d->fragment == SX7_FS_EDGE;
     unsigned uv = edges ? 2 : 0;
-    /* These coordinates are affine and axis-aligned. The same derivatives
-     * apply to the entire rectangle, even for a cropped or flipped image. */
-    double footprint2 = 0;
-    if (t->max_lod || t->min_nearest != t->nearest) {
-        for (unsigned k = 0; k < 2; ++k) {
-            double extent = (double)v[3]->varying[uv].c[k] - v[0]->varying[uv].c[k];
-            double scale = t->unnormalized ? 1 : k ? t->height : t->width;
-            double delta = extent * scale / ((double)v[3]->position.c[k] - v[0]->position.c[k]);
-            footprint2 = fmax(footprint2, delta * delta);
-        }
-    }
     SX7Sampler sampler;
-    if (!sx7_select_lod(t, footprint2, r->level_pages, &sampler)) {
+    if (!sx7_select_lod(t, sx7_rect_footprint2(t, v, uv), r->level_pages, &sampler)) {
         return false;
     }
     for (unsigned i = 0; i <= (sampler.weight != 0); ++i) {
@@ -708,7 +802,7 @@ static bool sx7_rect_texture(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
     }
     bool rgb = d->fragment == SX7_FS_RGB;
     bool mapped = d->fragment == SX7_FS_SAMPLE_CLAMP || d->fragment == SX7_FS_EDGE;
-    float alpha = rgb ? 1 : d->uniform[mapped ? 8 : 4];
+    float alpha = rgb || d->fragment == SX7_FS_PROGRAM ? 1 : d->uniform[mapped ? 8 : 4];
     unsigned weight = (unsigned)(sx7_clampf(alpha, 0, 1) * 256 + 0.5f);
     if (edges) {
         sx7_rect_weights(r->x_weight, clip.left, clip.right, v, 0, alpha, false);
@@ -740,6 +834,12 @@ static SX7Scissor sx7_rect_bounds(const SX7Pass *pass, const SX7Draw *d, const S
     return (SX7Scissor){x0, y0, x1, y1};
 }
 
+static inline unsigned sx7_fragment_cost(const SX7Draw *d)
+{
+    return 1 + (d->fragment == SX7_FS_PROGRAM ? d->program.length / 8 : 0) +
+           (d->texture.max_lod && d->texture.mip_linear);
+}
+
 static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, const SX7Draw *d,
                           const SX7Vertex *v[4], SX7Scissor clip, unsigned *budget)
 {
@@ -748,11 +848,19 @@ static bool sx7_rect_draw(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r, con
         return true;
     }
     unsigned pixels = (x1 - x0) * (y1 - y0);
-    unsigned cost = d->texture.max_lod && d->texture.mip_linear ? 2 : 1;
-    if (pixels > *budget / cost) {
-        return false;
+    /* The expression evaluator charges both triangles, each with the
+     * same integer bounds. Preserve its charge even if only one fits. */
+    unsigned cost = sx7_fragment_cost(d);
+    unsigned boxes = d->fragment == SX7_FS_PROGRAM ? 2 : 1;
+    if (d->fragment == SX7_FS_PROGRAM && d->texture.min_nearest != d->texture.nearest) {
+        cost *= 3; /* sx7_triangle also charges the helper lanes for implicit derivatives. */
     }
-    *budget -= pixels * cost;
+    for (unsigned i = 0; i < boxes; ++i) {
+        if (pixels > *budget / cost) {
+            return false;
+        }
+        *budget -= pixels * cost;
+    }
     if (d->fragment == SX7_FS_SOLID_EDGE) {
         uint32_t color = sx7_solid(d->uniform);
         unsigned previous = 257;
@@ -939,16 +1047,11 @@ static bool sx7_triangle(SX7Memory *mem, const SX7Pass *pass, SX7Raster *r,
     const SX7Depth *depth = &draw->color.depth;
     unsigned x0 = tri.x0, y0 = tri.y0, x1 = tri.x1, y1 = tri.y1;
     unsigned pixels = (x1 - x0) * (y1 - y0);
-    unsigned cost = draw->fragment == SX7_FS_PROGRAM ? 1 + draw->program.length / 8 : 1;
-    cost += depth->active;
+    unsigned cost = sx7_fragment_cost(draw) + depth->active + (draw->program.lod != 0);
     const SX7Texture *t = &draw->texture;
     SX7Sampler sampler = { .level = { *t }, .offsets = r->level_pages };
     bool gradients = !draw->program.explicit_lod &&
                      (t->max_lod || t->nearest != t->min_nearest) && sx7_textured(draw);
-    cost += draw->program.lod != 0;
-    if (t->max_lod && t->mip_linear) {
-        cost++;
-    }
     bool variable = gradients && (draw->fragment == SX7_FS_PROGRAM ||
                     draw->fragment == SX7_FS_SAMPLE_CLAMP || draw->fragment == SX7_FS_EDGE);
     if (variable) {
@@ -1055,7 +1158,7 @@ static bool sx7_render_sample(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const
                               unsigned *budget)
 {
     r->counts = (SX7DrawCounts){0};
-    uint32_t clear = pp[6];
+    uint32_t clear = sx7_clear_color(pp[6]);
     bool depth = false;
     pass->pixels = pass->depth_pixels = pass->samples = NULL;
     if (!pass->remaining || !pass->width || !pass->height || !r->count || r->count > SX7_DRAW_LIMIT ||
@@ -1110,11 +1213,17 @@ static bool sx7_render_sample(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const
         }
         const SX7Vertex *v[4];
         bool drawn = !(draw->color.hidden >> pass->sample & 1);
-        bool rect = sx7_rectangle(draw, v) && sx7_rect_program(draw, v);
+        bool rectangle = sx7_rectangle(draw, v);
+        SX7PlaneMatrix matrix;
+        bool planar = rectangle && draw->fragment == SX7_FS_GENERAL &&
+                      sx7_planar_match(mem, &r->general, draw, v, &matrix);
+        bool rect = planar || (rectangle && sx7_rect_program(draw, v));
         SX7Scissor clip = {0};
         if (rect) {
             clip = sx7_rect_bounds(pass, draw, v);
-            if (draw->fragment == SX7_FS_SOLID_EDGE) {
+            if (draw->fragment == SX7_FS_PROGRAM) {
+                rect = sx7_rgba_filter(draw, v, clip);
+            } else if (draw->fragment == SX7_FS_SOLID_EDGE) {
                 rect = sx7_rect_weights(r->x_weight, clip.left, clip.right, v, 0, 1, true) &&
                        sx7_rect_weights(r->y_weight, clip.top, clip.bottom, v, 1, 1, true);
             }
@@ -1150,7 +1259,11 @@ static bool sx7_render_sample(SX7Memory *mem, SX7Pass *pass, SX7Raster *r, const
         if (!drawn) {
             continue;
         }
-        if (rect) {
+        if (planar) {
+            if (!sx7_planar_draw(mem, pass, &r->general, draw, v, clip, &matrix, r->planes, r->pixels)) {
+                return false;
+            }
+        } else if (rect) {
             if (!sx7_rect_draw(mem, pass, r, draw, v, clip, budget)) {
                 return false;
             }

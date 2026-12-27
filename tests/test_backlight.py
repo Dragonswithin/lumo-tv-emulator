@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check the backlight record, its lines in the board monitor, the shade and the LED zones.
+"""Check the backlight record, its lines in the board monitor, the shade, the LED zones and the graphics factor.
 
-Covers sim/backlight.py, sim/dimming.py and Panel.shade() in sim/sx7a_widgets.py with a
+Covers sim/backlight.py, sim/dimming.py, Panel.shade() and Panel.set_factor() in sim/sx7a_widgets.py with a
 record written the way hardware/lumo-backlight.h does. The duty calculation
 itself is in tests/sx7a_frcx.c. Qt runs offscreen.
 """
@@ -37,6 +37,29 @@ class Record(unittest.TestCase):
 
 
 class Shade(unittest.TestCase):
+    def test_converter_weakens_its_graphics_layer(self):
+        import struct
+        from PySide6.QtWidgets import QApplication
+        from sim import board_counters, sx7_display
+        from sim.sx7a_widgets import Panel
+
+        video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        self.assertEqual(board_counters.layer_factor(video), 1)
+        os.pwrite(video, struct.pack("<I", 1 << 31 | 0x400), board_counters.FACTOR_OFFSET)
+        self.assertEqual(board_counters.layer_factor(video), .5)
+        self.app = QApplication.instance() or QApplication([])
+        panel = Panel()
+        # Half transparent white over a red source.
+        panel.present(b"\xff\xff\xff\x80" * (sx7_display.SIZE // 4), "#ff0000")
+        def color():
+            return panel.capture(640).pixelColor(320, 180).getRgb()[:3]
+        self.assertEqual(color(), (255, 128, 128))
+        panel.set_factor(.5)  # the source below shines through as before
+        for value, wanted in zip(color(), (191, 64, 64), strict=True):
+            self.assertAlmostEqual(value, wanted, delta=2)
+        panel.present(b"\xff\xff\xff\x80" * (sx7_display.SIZE // 4), "#ff0000", direct=True)
+        self.assertEqual(color(), (255, 128, 128))
+
     def test_view_dims_and_capture_does_not(self):
         from PySide6.QtGui import QImage
         from PySide6.QtWidgets import QApplication

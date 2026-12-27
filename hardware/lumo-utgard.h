@@ -6,15 +6,18 @@
  * A start command copies the core's registers into an SX7GpuJob. gpu_job()
  * draws or writes back from that copy, and gpu_finish() reports the result
  * in the registers and raises the interrupt. On the M60-D1 the job runs on
- * the worker thread of lumo-gpu-jobs.h while the ARM goes on. On the SX7B
+ * the worker thread of lumo-gpu-jobs.h while the ARM goes on, and takes the
+ * time that lumo-gpu-time.h computes. On the SX7B
  * board, whose passes are small, all of it happens in the register write.
  * lumo-sx7.c includes the QEMU headers that this file needs. */
 #ifndef LUMO_UTGARD_H
 #define LUMO_UTGARD_H
 
+#include "lumo-pman.h"
 #include "lumo-writeback.h"
 #ifdef LUMO_SX7A_488
 #include "lumo-commands.h"
+#include "lumo-frame-stats.h"
 #include "lumo-gpu-jobs.h"
 #else
 typedef struct {
@@ -32,6 +35,15 @@ extern uint8_t *sx7b_observation_page;
 #endif
 
 #ifdef LUMO_SX7A_488
+_Static_assert(0x6300u + 4 * (8 + SX7_STAGES) <= SX7A_GPU_WRITES, "GPU totals overlap");
+
+static void sx7a_graphics_bytes(unsigned at, uint64_t bytes)
+{
+    if (sx7b_observation_page && bytes) {
+        __atomic_add_fetch((uint64_t *)(sx7b_observation_page + at), bytes, __ATOMIC_RELAXED);
+    }
+}
+
 /* A pass can span several pixel processors. Only count a completed
  * pass after the last tile has actually been written back. A rejected
  * GP or PP submission is a separate event, even for the same pass. */
@@ -52,6 +64,7 @@ static bool sx7a_gpu_reject(SX7Stage stage)
 
 static void sx7a_gpu_complete(const SX7Batch *batch)
 {
+    sx7a_graphics_bytes(SX7A_GPU_WRITES, batch->pass.written);
     if (batch->pass.remaining) {
         return;
     }
@@ -81,6 +94,8 @@ typedef struct {
     SX7Pass pass;
 #endif
     uint8_t *ram;
+    PmanMap guard;       /* the worker's: what the memory guard grants */
+    uint32_t lost[1024]; /* takes a page of stores that the guard stops */
 } SX7GPU;
 
 static const unsigned gpu_irq[GPU_PAGES] = {
@@ -106,6 +121,13 @@ static void gpu_reset_page(SX7GPU *g, unsigned page)
     }
 }
 
+/* Ask the memory guard about an access inside one page. A stopped read
+ * gives zeros and a stopped store is lost, and the job goes on. */
+static bool gpu_granted(const SX7GPU *g, uint32_t kind, uint32_t addr, uint32_t bytes)
+{
+    return pman_map_pass(&g->guard, PMAN_GRAPHICS, kind, addr, bytes);
+}
+
 /* SX7-only memory access. Do not route tile traffic into any MMIO. */
 static bool gpu_word(void *opaque, uint32_t addr, uint32_t *word)
 {
@@ -113,7 +135,8 @@ static bool gpu_word(void *opaque, uint32_t addr, uint32_t *word)
     if ((addr & 3) || !sx7_dram_page(addr & ~4095u)) {
         return false;
     }
-    *word = ldl_le_p(g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr));
+    *word = gpu_granted(g, PMAN_READ, addr, 4) ?
+            ldl_le_p(g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr)) : 0;
     return true;
 }
 
@@ -123,6 +146,9 @@ static bool gpu_store(void *opaque, uint32_t addr, uint32_t color, unsigned n)
     if ((addr & 3) || !sx7_dram_page(addr & ~4095u) || n > TILE_WIDTH ||
         (addr & 4095) + n * 4 > 4096) {
         return false;
+    }
+    if (!gpu_granted(g, PMAN_WRITE, addr, n * 4)) {
+        return true;
     }
     uint8_t *p = g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr);
     for (unsigned i = 0; i < n; i++) {
@@ -141,7 +167,9 @@ static const uint8_t *gpu_page(void *opaque, uint32_t addr)
     if ((addr & 4095) || !sx7_dram_page(addr)) {
         return NULL;
     }
-    return g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr);
+    static const uint8_t nothing[4096];
+    return gpu_granted(g, PMAN_READ, addr, 4096) ?
+           g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr) : nothing;
 }
 
 #if !HOST_BIG_ENDIAN
@@ -151,7 +179,8 @@ static uint32_t *gpu_target(void *opaque, uint32_t addr)
     if ((addr & 4095) || !sx7_dram_page(addr)) {
         return NULL;
     }
-    return (uint32_t *)(g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr));
+    return gpu_granted(g, PMAN_READ, addr, 4096) && gpu_granted(g, PMAN_WRITE, addr, 4096) ?
+           (uint32_t *)(g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr)) : g->lost;
 }
 #endif
 
@@ -161,6 +190,9 @@ static bool gpu_span(void *opaque, uint32_t addr, const uint32_t *src, unsigned 
     if ((addr & 3) || !sx7_dram_page(addr & ~4095u) || !n || n > TILE_PIXELS ||
         (addr & 4095) + n * 4 > 4096) {
         return false;
+    }
+    if (!gpu_granted(g, PMAN_WRITE, addr, n * 4)) {
+        return true;
     }
     uint8_t *p = g->ram + (addr >= 0x80000000 ? addr - 0x20000000 : addr);
 #if HOST_BIG_ENDIAN
@@ -175,7 +207,7 @@ static bool gpu_span(void *opaque, uint32_t addr, const uint32_t *src, unsigned 
 #endif
 
 /* Run a job. True if the core completes it. Registers stay untouched. */
-static bool gpu_job(SX7GPU *g, unsigned page, const SX7GpuJob *job)
+static bool gpu_job(SX7GPU *g, unsigned page, SX7GpuJob *job)
 {
     SX7Memory mem = { .word = gpu_word, .store = gpu_store, .opaque = g,
 #ifdef LUMO_SX7A_488
@@ -185,7 +217,11 @@ static bool gpu_job(SX7GPU *g, unsigned page, const SX7GpuJob *job)
 #endif
 #endif
     };
+    pman_map_sync(&g->guard, PMAN_GRAPHICS);
     bool pixel = page >= 9;
+#ifdef LUMO_SX7A_488
+    job->ns = GPU_JOB_NS;
+#endif
     uint32_t cmd = job->command, root = job->root;
     const uint32_t *regs = job->registers;
     if (!job->paging) {
@@ -210,14 +246,19 @@ static bool gpu_job(SX7GPU *g, unsigned page, const SX7GpuJob *job)
         batch->order = ++g->passes;
         batch->raster.count = 0;
         batch->raster.stage = SX7_STAGE_COMMAND;
+        batch->work = (SX7GpuWork){0};
         if (cmd == 3 && sx7_primitives(&mem, pass, &batch->raster, root, regs)) {
+            job->ns = gpu_geometry_ns(batch->raster.count);
             return true;
         }
-    } else if (cmd == 64 && batch->raster.count && !pass->pixels &&
-               !sx7_render(&mem, pass, &batch->raster, regs)) {
-        pass->remaining = 0;
-        return sx7a_gpu_reject(SX7_STAGE_RENDER);
+    } else if (cmd == 64 && batch->raster.count && !pass->pixels) {
+        if (!sx7_render(&mem, pass, &batch->raster, regs)) {
+            pass->remaining = 0;
+            return sx7a_gpu_reject(SX7_STAGE_RENDER);
+        }
+        batch->work = gpu_work(pass, &batch->raster);
     }
+    unsigned tiles = pass->remaining;
 #else
     SX7Pass *pass = &g->pass;
 #endif
@@ -232,6 +273,7 @@ static bool gpu_job(SX7GPU *g, unsigned page, const SX7GpuJob *job)
 #endif
     if (pixel && cmd == 64 && clear_tiles(&mem, pass, root, regs)) {
 #ifdef LUMO_SX7A_488
+        job->ns = gpu_pixel_ns(&batch->work, pass->written, tiles - pass->remaining, pass->columns * pass->rows);
         sx7a_gpu_complete(batch);
 #endif
 #ifdef LUMO_SX7B_DRAW
@@ -316,13 +358,14 @@ static unsigned gpu_core_page(unsigned core)
     return core == SX7_GEOMETRY ? 0 : 9 + 2 * (core - SX7_PIXEL);
 }
 
-static bool gpu_run(void *opaque, unsigned core, const SX7GpuJob *job)
+static bool gpu_run(void *opaque, unsigned core, SX7GpuJob *job)
 {
     return gpu_job(opaque, gpu_core_page(core), job);
 }
 
-static void gpu_done(void *opaque, unsigned core, const SX7GpuJob *job)
+static void gpu_done(void *opaque, unsigned core, const SX7GpuJob *job, uint64_t late)
 {
+    gpu_time_report(sx7b_observation_page, core != SX7_GEOMETRY, job->ns, late);
     gpu_finish(opaque, gpu_core_page(core), job);
 }
 #endif

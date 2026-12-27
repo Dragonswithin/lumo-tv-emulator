@@ -98,6 +98,12 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=Fa
     def panel_report():
         return struct.unpack("<3I", os.pread(board.ram, 12, 0x10040))
 
+    def decoder_clock():
+        # lumo-avd.h publishes AV virtual ns plus one, even without FFmpeg.
+        stamp, = struct.unpack("<Q", os.pread(board.video, 8, 0x8000 + 4 * 22))
+        assert stamp, "Rebuild the engines for the AV decoder clock"
+        return stamp - 1
+
     def light_read(level):
         sensor = light.light_status(board.video)
         return (sensor and sensor["measured"] == level and sensor["samples"] and
@@ -625,6 +631,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=Fa
         assert paused_pacing.delay_ms is not None, "Rebuild the engines for shared clock pacing"
         frozen_frame = timing.read(board.video)
         frozen_media = board_counters.media_activity(board.video)
+        frozen_decoder = decoder_clock()
         start = board.started
         before = board.elapsed_ns
         checks = window.inputs.checks
@@ -652,6 +659,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=Fa
         assert controller.clock_ticks(board.link) == ticks and board.elapsed_ns == before
         assert controller.power_trace(board.link, board.power).pacing == paused_pacing
         assert board_counters.media_activity(board.video) == frozen_media
+        assert decoder_clock() == frozen_decoder
         assert not window.remote.bridge.key("ok") and not window.inputs.port.isEnabled()
         resumed_at = time.monotonic()
         window.pause.trigger()
@@ -671,6 +679,7 @@ def exercise(board, window, *, export=None, pause=False, hdmi=False, usb_test=Fa
         elapsed = (controller.clock_ticks(board.link) - ticks) / controller.CLOCK_HZ
         for progress in ((frame.ms - frozen_frame.ms) / 1000,
                          (frame.panel.ms - frozen_frame.panel.ms) / 1000,
+                         (decoder_clock() - frozen_decoder) / 1e9,
                          (media["display"].timers - frozen_media["display"].timers) / 100):
             assert 0 < progress and abs(progress - elapsed) < .075, (progress, elapsed)
         print("PASS  Session pause, three QEMU clocks and C52 stopped, input held off and resume", flush=True)

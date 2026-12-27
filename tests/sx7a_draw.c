@@ -144,7 +144,8 @@ static void scale_test(uint8_t *pool, uint32_t *work, uint32_t *image)
     image[17] = 0xfffefe00;
     image[2] = image[18] = image[32] = 0xffffffff;
     uint32_t *d = work + 3 * 1920 + 5;
-    assert(blit(pool, r));
+    uint64_t bytes;
+    assert(sx7_blit(pool, r, &bytes) && bytes == 2 * 2 * 4 + 4 * 4 * 8);
     assert(!d[-1] && !d[4] && !d[1920 * 4]);
     assert(d[0] == image[0] && d[1] == 0xff7f0000 && d[2] == image[1] && d[3] == image[1]);
     assert(d[1920 + 1] == 0xff7f7f00 && d[3 * 1920 + 3] == image[17]);
@@ -361,6 +362,53 @@ static void background(uint8_t *pool, uint32_t *work, uint32_t *image)
     memset(image, 0, 48 * 40 * sizeof(*image));
 }
 
+/* Keep an independent copy of a premultiplied UI page. The producer may
+ * reuse every byte as soon as the copy completes. Composite the saved
+ * pixels over two different movie frames, first full size, then cropped. */
+static void retained_overlay(uint8_t *pool, uint32_t *movie, uint32_t *ui)
+{
+    static const uint32_t colors[] = {0, 0x3f0a2f17, 0x80320b7a, 0xff11ccdd};
+    static const uint32_t expected[][4] = {
+        {0xff1377c9, 0xff1889ae, 0xff3b46de, 0xff11ccdd},
+        {0xffb36129, 0xff917836, 0xff8b3b8e, 0xff11ccdd},
+    };
+    uint32_t *saved = rectangle(pool, ATLAS, 1920, 0, 1920, 1080);
+    assert(saved);
+    uint32_t r[64] = {
+        [0x24/4] = 0xa0000051, [0x28/4] = 0xcc000000, [0x2c/4] = 0x80800000,
+        [0x40/4] = XY(1919, 1079), [0x64/4] = XY(1919, 1079),
+        [0x68/4] = ATLAS, [0x6c/4] = 1920, [0x70/4] = 0x84e4e400,
+        [0xa8/4] = IMAGE, [0xac/4] = 1920, [0xb0/4] = 0x80e4e400,
+        [0xd8/4] = ATLAS, [0xdc/4] = 1920, [0xe0/4] = 0x80e4e400,
+    };
+    for (unsigned i = 0; i < 1920 * 1080; ++i) {
+        ui[i] = colors[(i + i / 1920) % 4];
+    }
+    uint64_t bytes;
+    assert(sx7_blit(pool, r, &bytes) && bytes == 2 * SX7B_PAGE_BYTES);
+    memset(ui, 0x55, SX7B_PAGE_BYTES);
+    r[0x24/4] = 0xa8000071;
+    r[0x2c/4] = 0x89890400;
+    r[0x68/4] = r[0xd8/4] = WORK;
+    r[0xa8/4] = ATLAS;
+    for (unsigned f = 0; f < 2; ++f) {
+        for (unsigned i = 0; i < 1920 * 1080; ++i) {
+            movie[i] = expected[f][0];
+        }
+        if (f) {
+            r[0x34/4] = r[0x38/4] = r[0x3c/4] = XY(59, 71);
+            r[0x40/4] = XY(1664, 836);
+        }
+        assert(sx7_blit(pool, r, &bytes) && bytes == 12 * (f ? 1665 * 837 : 1920 * 1080));
+        for (unsigned i = 0; i < 1920 * 1080; ++i) {
+            unsigned x = i % 1920, y = i / 1920, k = (x + y) % 4;
+            bool covered = !f || (x >= 59 && x < 1724 && y >= 71 && y < 908);
+            assert(movie[i] == expected[f][covered ? k : 0]);
+            assert(saved[i] == colors[k] && ui[i] == 0x55555555);
+        }
+    }
+}
+
 int main(void)
 {
     row_intersections();
@@ -382,9 +430,10 @@ int main(void)
         [0xa8/4] = WORK, [0xac/4] = 1920, [0xb0/4] = 0x80e4e400,
     };
     work[0] = 1; work[1921] = 2;
-    assert(blit(pool, copy) && work[2] == 1 && work[1923] == 2);
+    uint64_t bytes;
+    assert(sx7_blit(pool, copy, &bytes) && bytes == 32 && work[2] == 1 && work[1923] == 2);
     copy[0x38/4] = XY(1, 1);
-    assert(!blit(pool, copy) && work[1921] == 2);
+    assert(!sx7_blit(pool, copy, &bytes) && !bytes && work[1921] == 2);
     memset(work, 0, 1924 * sizeof(*work));
     background(pool, work, image);
     uint32_t r[64] = {
@@ -395,7 +444,7 @@ int main(void)
         [0xd8/4] = WORK, [0xdc/4] = 1920, [0xe0/4] = 0x80e4e400,
         [0xe4/4] = 0x800000ff,
     };
-    assert(blit(pool, r));
+    assert(sx7_blit(pool, r, &bytes) && bytes == 1920 * 414 * 4);
     assert(work[-1] == 0 && work[0] == 0x800000ff);
     assert(work[414 * 1920 - 1] == 0x800000ff && work[414 * 1920] == 0);
     r[0x24/4] = 0xa8000071;
@@ -646,6 +695,7 @@ int main(void)
     memset(image, 0, 192 * 108 * 4);
     scale_test(pool, work, image);
     photo(pool, work);
+    retained_overlay(pool, work, image);
     free(pool);
     return 0;
 }

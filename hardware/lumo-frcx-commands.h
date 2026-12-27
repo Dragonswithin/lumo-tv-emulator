@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Commands of the panel converter by number, and how many bytes the stock
- * display library reads back for each. The two times belong to FRCX_HDMI_ON.
+ * display library reads back for each, with the times that belong to the
+ * receiver of HDMI 5.
  *
  * lumo-frcx.h carries the commands out and takes the size of a reply from
  * frcx_reply_size(). The backlight's and the picture's commands are in
@@ -8,6 +9,7 @@
 #ifndef LUMO_FRCX_COMMANDS_H
 #define LUMO_FRCX_COMMANDS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define FRCX_ECHO 0x00f0u
@@ -21,14 +23,20 @@
 #define FRCX_LATENCY 0x01f3u
 #define FRCX_LOW_LATENCY 0x1027u
 #define FRCX_PARAMETERS 0x01f0u
+#define FRCX_PANEL_TYPE 0x0401u
+#define FRCX_PANEL_NUMBER 27u /* of the M60-D1, which the converter knows from its flash */
 #define FRCX_VIDEO_BLANK 0x0402u
+#define FRCX_PLATFORM 0x0113u
+#define FRCX_INPUT_PINS 0x01e1u
 #define FRCX_SAVE 0x0102u
 #define FRCX_CHECKSUM_SET 0x031bu
 #define FRCX_CHECKSUM 0x031cu
 #define FRCX_OSD_PLANE 0x0413u
 #define FRCX_OSD_BLANK 0x0418u
+#define FRCX_OSD_STRENGTH 0x0622u /* 4 bytes, lowest first, 0 to 0xfff */
 #define FRCX_DATA_FORMAT 0x0503u
 #define FRCX_INPUT 0x0506u
+#define FRCX_LANES 0x050du
 #define FRCX_MP_SOURCE 0x050eu
 #define FRCX_OSD_SOURCE 0x050fu
 #define FRCX_HDMI_STATUS 0x0512u
@@ -38,6 +46,10 @@
 #define FRCX_HDMI_ON 0x051du
 #define FRCX_WAKE_NS INT64_C(5000000000)
 #define FRCX_UNPLUG_NS INT64_C(800000000) /* hot plug low after FRCX_HDMI_ON */
+/* From switching the receiver of HDMI 5 on to its first answer about a signal.
+ * A TV with a PC there took 2.6 and 3.8 s. The size was right a second later,
+ * which is not modeled. */
+#define FRCX_LOCK_NS INT64_C(2600000000)
 #define FRCX_HDMI5_VOLTAGE 0x053fu
 #define FRCX_SET_EDID 0x0514u
 #define FRCX_GET_EDID 0x0515u
@@ -105,6 +117,13 @@ static const struct {
     {0x1102, 97}, /* customer window */
     {0x1104, 65}, /* customer OSD window */
 };
+
+/* Commands that write the converter's flash memory, which wears it. */
+static inline bool frcx_writes_flash(unsigned command)
+{
+    return command == FRCX_SAVE || command == FRCX_INPUT_PINS || command == FRCX_PLATFORM ||
+           command == FRCX_CHECKSUM_SET || command == 0x0319u || command == 0x0612u;
+}
 
 static unsigned frcx_reply_size(unsigned command)
 {

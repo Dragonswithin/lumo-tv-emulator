@@ -10,11 +10,16 @@ BUFFERS = (0x1f500000, 0x1fce9000)
 SX7A_BUFFERS = (0x25700000, 0x25ee9000)
 SX7A_LATCHED_OVERLAY = 0x5000  # Host observation word in lumo-flip.h.
 SX7A_LATCHED_PRIMARY = 0x5004
+SX7A_LATCHED_HD_STRIDE = 0x5008
 SX7A_LOGO_AREA = 0x33000000
 SX7A_OSD = 0x09500000
 OVERLAY_BUFFER = 0x26a7b300
 PANEL_SIZE = (3840, 2160)
 PANEL_ORIGIN = (256, 12)
+HD_SIZE = (1280, 720)
+HD_ROW = HD_SIZE[0] * 4
+HD_BYTES = HD_ROW * HD_SIZE[1]
+HD_SLOT = 2  # Profile 488 overlay only, see SX7A_OVERLAY_720 in lumo-flip.h.
 STARTUP_SIZE = (480, 270)
 STARTUP_BYTES = STARTUP_SIZE[0] * STARTUP_SIZE[1] * 4
 STARTUP_OFFSET = SX7A_LOGO_AREA + 16
@@ -28,7 +33,13 @@ FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blu
 # Keep these in enum order from SX7Stage in lumo-draw.h.
 GPU_STAGES = ("MMU", "batch", "command", "state", "shader", "uniforms", "texture",
               "vertex", "topology", "render", "writeback")
-GPU_TOTALS = struct.Struct(f"<{8 + len(GPU_STAGES)}I")
+# Preserve the existing 32-bit counters. The two aligned totals at
+# 0x6350 are pixel-processor writes and estimated 2D surface traffic.
+GPU_TOTALS = struct.Struct(f"<{8 + len(GPU_STAGES)}I4xQQ")
+# GPU_TIME_PAGE of lumo-gpu-time.h: jobs, their time on the TV in ns, the same
+# for pixel jobs, the longest job, jobs that this computer finished late, and
+# by how much at most.
+GPU_TIME = struct.Struct("<7Q")
 # Eight complete rows. Compare in chunks to avoid allocating a second
 # 1080p page or scanning each pixel in Python.
 BLACK_ROWS = b"\0\0\0\xff" * (display.WIDTH * 8)
@@ -39,12 +50,15 @@ def graphics_activity(video: int) -> dict:
     data = os.pread(video, GPU_TOTALS.size, 0x6300)
     if len(data) != GPU_TOTALS.size:
         raise ValueError("Incomplete GPU counters")
-    totals = GPU_TOTALS.unpack(data)
+    *totals, written, transferred = GPU_TOTALS.unpack(data)
+    jobs, spent, _, _, longest, late, latest = GPU_TIME.unpack(os.pread(video, GPU_TIME.size, 0x92000))
     rejected = {stage: n for stage, n in zip(GPU_STAGES, totals[6:-2], strict=True) if n}
     return dict(flips=tuple(word >> 2 for word in switches(video)),
                 passes=totals[1], clears=totals[0], rectangles=totals[2],
                 triangles=totals[3], combined=totals[4], programs=totals[5], rejected=rejected,
-                blits=totals[-2], blit_rejections=totals[-1])
+                blits=totals[-2], blit_rejections=totals[-1],
+                gpu_write_bytes=written, blit_bytes=transferred, gpu_jobs=jobs, gpu_ns=spent,
+                gpu_longest_ns=longest, gpu_late=late, gpu_late_ns=latest)
 
 
 def layer_status(primary: bytes | None, overlay: bytes | None, *, direct=False) -> str:
@@ -57,9 +71,9 @@ def layer_status(primary: bytes | None, overlay: bytes | None, *, direct=False) 
     """
     def black(pixels):
         # Only a complete opaque page can hide an entire layer below it.
-        return (pixels is not None and len(pixels) == display.SIZE and
+        return (pixels is not None and len(pixels) in (display.SIZE, HD_BYTES) and
                 all(pixels.startswith(BLACK_ROWS, start)
-                    for start in range(0, display.SIZE, len(BLACK_ROWS))))
+                    for start in range(0, len(pixels), len(BLACK_ROWS))))
 
     def visible(pixels):
         if not pixels:
@@ -107,12 +121,38 @@ def switches(video: int) -> tuple[int, int]:
     return struct.unpack("<2I", data)
 
 
+def _hd_overlay(secondary, frcx_panel, switch):
+    return secondary and frcx_panel == 39 and switch is not None and switch & 3 == HD_SLOT
+
+
+def _dynamic_page(address, size=display.SIZE):
+    """Match sx7b_slot's alignment and bounds for M60-D1 pages."""
+    return (address % 64 == 0 and address >= SX7A_BUFFERS[-1] + display.SIZE
+            and address + size <= SX7A_LOGO_AREA)
+
+
 def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel=None, video=None) -> int | None:
-    """Accept only completed submissions for the observed scanout slots on each plane."""
+    """Return the acknowledged address for a complete scanout descriptor."""
+    page = _selection(bus, switch, secondary=secondary, frcx_panel=frcx_panel, video=video)
+    return page[0] if page is not None else None
+
+
+def _selection(bus, switch, *, secondary, frcx_panel, video):
+    """Return the latched address and byte span, including any row padding."""
     table = display.PLANE + (0x800 if secondary else 0)
     buffers = (OVERLAY_BUFFER,) if secondary else BUFFERS
     targets = (PANEL_SIZE,)
-    dynamic = False
+    latched = None
+    hd = _hd_overlay(secondary, frcx_panel, switch)
+    size = display.SIZE
+    if hd:
+        if video is None:
+            return None
+        word = os.pread(video, 4, SX7A_LATCHED_HD_STRIDE)
+        stride = int.from_bytes(word, "little")
+        if len(word) != 4 or stride not in (HD_ROW, display.PITCH):
+            return None
+        size = stride * HD_SIZE[1]
     if frcx_panel is not None:
         if frcx_panel not in (39, 0xff) or switch is None:
             return None
@@ -120,8 +160,7 @@ def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel
         if frcx_panel == 39:
             if not secondary:
                 table = SX7A_OSD
-            dynamic = secondary or switch & 3 == 3
-            if dynamic:
+            if secondary or switch & 3 == 3:
                 # EGL can alternate allocations under the same slot number.
                 # Require the acknowledged address for this specific plane.
                 if video is None:
@@ -129,11 +168,10 @@ def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel
                 word = os.pread(video, 4, SX7A_LATCHED_OVERLAY if secondary else SX7A_LATCHED_PRIMARY)
                 if len(word) != 4:
                     return None
-                address = int.from_bytes(word, "little")
-                if (address % 64 or address < SX7A_BUFFERS[-1] + display.SIZE
-                        or address + display.SIZE > SX7A_LOGO_AREA):
+                latched = int.from_bytes(word, "little")
+                if not _dynamic_page(latched, size):
                     return None
-                buffers = (address,) if secondary else (*SX7A_BUFFERS, address)
+                buffers = (latched,) if secondary else (*SX7A_BUFFERS, latched)
             # The driver scales the overlay to the mixer's active picture.
             targets = ((1920, 1080), PANEL_SIZE) if secondary else ((1920, 1080),)
         elif secondary:
@@ -146,22 +184,39 @@ def selected(bus: int, switch: int | None = None, *, secondary=False, frcx_panel
     registers = struct.unpack("<23I", data)
     if secondary and (switch is None or registers[2] >> 28 != 12):
         return None
-    if (dynamic and (registers[2] >> 28 != 12 or registers[:2] != registers[20:22]
-                     or registers[4] != registers[18]
-                     or (registers[0] & 65535, registers[1] & 65535) != (PANEL_ORIGIN if secondary else (0, 0)))):
+    if latched is not None and (registers[2] >> 28 != 12 or registers[:2] != registers[20:22]
+                                or registers[4] != registers[18]
+                                or (registers[0] & 65535, registers[1] & 65535) != (PANEL_ORIGIN if secondary else (0, 0))):
         return None
     addr = (registers[2] & 0x0fffffff) << 4
-    if ((registers[0] >> 16, registers[1] >> 16) not in targets
-            or registers[12] != (1920 << 16 | 1080) or registers[4] != 0x1e001e0
-            or addr not in buffers or registers[22] << 4 != addr):
+    target = registers[0] >> 16, registers[1] >> 16
+    if target not in targets or registers[22] << 4 != addr:
+        return None
+    if hd:
+        scale = 0x02ab02aa if target[0] == 1920 else 0x01550155
+        if (registers[12] != (1280 << 16 | 720) or registers[4] != (0x01400000 | stride // 16)
+                or registers[5] != scale):
+            return None
+    elif registers[12] != (1920 << 16 | 1080) or registers[4] != 0x01e001e0:
+        return None
+    if latched is not None and registers[8] == 0x800117:
+        # At one exchange per refresh, the live table can describe the
+        # next request almost all the time. The mixer still scans the
+        # last acknowledged page. Only use it for a disjoint queued page.
+        # stable_plane rechecks the address and generation after the copy.
+        expected = (HD_SLOT if hd else 1) if secondary else 3
+        if switch & 3 != expected or not _dynamic_page(addr, size) or abs(addr - latched) < size:
+            return None
+        return latched, size
+    if addr not in buffers:
         return None
     if switch is None:
         # The original recovery build keeps the request bit asserted after a flip.
         if not registers[8] & 0x100:
             return None
-    elif registers[8] != 0x800017 or switch & 3 != buffers.index(addr) + 1:
+    elif registers[8] != 0x800017 or switch & 3 != (HD_SLOT if hd else buffers.index(addr) + 1):
         return None
-    return addr
+    return addr, size
 
 
 def scanout_map(ram: int) -> mmap.mmap:
@@ -194,15 +249,23 @@ def stable_plane(guest, frcx_panel: int | None = None, *, secondary=False,
     index = int(secondary)
     switch = switches(guest.video)[index] if frcx_panel is not None or secondary else None
     video = guest.video if secondary or frcx_panel == 39 else None
-    address = selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video)
-    if address is None:
+    page = _selection(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video)
+    if page is None:
         return None
-    frame = _pixels(guest.ram, address, display.SIZE, pages if frcx_panel is not None else None, previous)
+    address, size = page
+    frame = _pixels(guest.ram, address, size, pages if frcx_panel is not None else None, previous)
     if frame is None:
         return None
-    if (selected(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video) != address
+    if (_selection(guest.bus, switch, frcx_panel=frcx_panel, secondary=secondary, video=video) != page
             or (switch is not None and switches(guest.video)[index] != switch)):
         return None
+    if size not in (display.SIZE, HD_BYTES):
+        # Both reads covered the same padded span. Expose active pixels
+        # only, so the viewer cannot sample an unused column from RAM.
+        view = memoryview(frame)
+        frame = b"".join(view[y:y + HD_ROW] for y in range(0, size, display.PITCH))
+        if frame == previous:
+            return previous
     return frame
 
 

@@ -42,6 +42,12 @@
 #include "hw/misc/lumo-utgard.h"
 #include "hw/misc/lumo-mcu.h"
 #include "hw/misc/lumo-2d.h"
+#ifdef LUMO_SX7A_488
+#include "hw/misc/lumo-dcsn.h"
+#include "hw/misc/lumo-nothing.h"
+#include "hw/misc/lumo-pman-bus.h"
+#include "hw/misc/lumo-uncached.h"
+#endif
 #ifdef LUMO_SX7B_DRAW
 uint8_t *sx7b_observation_page;
 /* Set only when the host opts in before boot (SX7A_TLS_ACTIVE == 1). */
@@ -63,7 +69,12 @@ unsigned sx7a_turing_offset[4];
 
 #define PRIVATE_BASE 0xf2100000u
 #define IO_BASE 0xf0000000u
+#define MEDIA_RUN 0xf500ee80u   /* a one lets a unit run: bit 15 for the 2D engine */
+#define MEDIA_RUN_BITS 0x60u    /* the two MIPS cores */
 #define EXTERNAL_IRQS 160
+
+/* The bus masters of this process that reach RAM through QEMU. */
+enum { GUARD_ARM, GUARD_ARM_SECURE, GUARD_USB, GUARD_SDIO, GUARD_MASTERS };
 
 typedef struct {
     QEMUTimer *tick;
@@ -80,6 +91,10 @@ typedef struct {
     int64_t i2c_due[4];
 #ifdef LUMO_SX7A_488
     SX7Scan picture, menu; /* the two rasters behind interrupt 116 */
+    SX7Latches latches[2];
+    PmanMaster guard[GUARD_MASTERS]; /* the memory guard, see sx7_guard_init */
+    SX7Nothing nothing;
+    AddressSpace usb;
 #else
     int64_t vblank;
 #endif
@@ -129,6 +144,21 @@ static void trace_access(SX7 *soc, uint32_t reg, bool write, uint32_t value)
 #define CLOCK_IRQ (57 - 32)
 #define NS_PER_TICK 5
 
+#ifdef LUMO_SX7A_488
+/* Bring every master and the three interrupt lines up to date with the
+ * hubs. Other processes can write the tables and record accesses too. */
+static void sx7_guard_update(SX7 *s)
+{
+    static const unsigned line[PMAN_HUBS] = {52 - 32, 53 - 32, 96 - 32};
+    for (unsigned i = 0; i < GUARD_MASTERS; i++) {
+        pman_master_sync(&s->guard[i]);
+    }
+    for (unsigned hub = 0; hub < PMAN_HUBS; hub++) {
+        qemu_set_irq(s->irq[line[hub]], pman_pending(hub));
+    }
+}
+#endif
+
 static const uint32_t display_mail[] = {0xf94c0030, 0xf94c0034, 0xf94c00dc, 0xf94c00e0};
 static const uint32_t av_mail[] = {0xf0014034, 0xf0014038, 0xf00140e0, 0xf00140e4};
 
@@ -153,6 +183,7 @@ static void mail_tick(void *opaque)
 #endif
     controller_irq(&s->controller, s->irq);
 #ifdef LUMO_SX7A_488
+    sx7_guard_update(s);
     if (s->controller.link) {
         const SX7ClockPace *ref = &s->controller.link->sync;
         sx7a_forward_clock((SX7ClockPace *)(s->video + SX7A_REFERENCE), ref);
@@ -356,6 +387,11 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
             return;
         }
     }
+    if (pman_write(reg, size, value)) {
+        sx7_guard_update(s);
+        trace_access(s, reg, true, value);
+        return;
+    }
 #endif
     if (s->controller.link && reg >= MCU_BASE && reg < MCU_BASE + 0x20) {
         for (unsigned i = 0; i < size; i++) {
@@ -403,12 +439,16 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     trace_access(s, reg, true, value);
 #ifdef LUMO_SX7A_488
     sx7a_overlay_write(s->video, s->registers, GATES_ARM, reg, size, value);
+    uint32_t media = sx7_get(s->registers, MEDIA_RUN, 4);
 #endif
     sx7_put(s->registers, reg, size, value);
 #ifdef LUMO_SX7A_488
+    if (media & ~sx7_get(s->registers, MEDIA_RUN, 4) & MEDIA_RUN_BITS) {
+        ledger_refused(PMAN_ARM, REFUSED_HALT, media); /* the MIPS processes go on */
+    }
     if (tsp_write(&s->tsp, s->registers, s->ram, reg)) {
-        for (unsigned port = 0; port < TSP_PORTS; port++) {
-            qemu_set_irq(s->irq[TSP_DMA_IRQ + port], tsp_dma_pending(s->registers, port));
+        for (unsigned dma = 0; dma < TSP_PORTS; dma++) {
+            qemu_set_irq(s->irq[TSP_DMA_IRQ + dma], tsp_dma_pending(s->registers, dma));
         }
     }
 #endif
@@ -417,10 +457,23 @@ static void sx7_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
         for (unsigned i = 0x24 / 4; i < ARRAY_SIZE(words); i++) {
             words[i] = sx7_get(s->registers, BLIT_BASE + 4 * i, 4);
         }
-        bool completed = blit(s->pool, words);
 #ifdef LUMO_SX7A_488
+        uint64_t bytes = 0;
+        /* The driver clears this bit and sets it again to reset the engine.
+         * Bit 2 of 0xf500e928 is its power, but the stock system draws
+         * without ever setting it, so the value at power-on is not known. */
+        bool running = sx7_get(s->registers, MEDIA_RUN, 4) & 0x8000;
+        bool completed = running && sx7_blit(s->pool, words, &bytes);
+        if (!running) {
+            ledger_refused(PMAN_ARM, REFUSED_STOPPED, words[0x24 / 4]);
+        }
+        if (completed) {
+            sx7a_graphics_bytes(SX7A_BLIT_BYTES, bytes);
+        }
         /* Append separate 2D counts after the existing Mali stage counters. */
         sx7a_gpu_add(6 + SX7_STAGES + !completed, 1);
+#else
+        bool completed = blit(s->pool, words);
 #endif
         if (!completed && !s->unhandled_2d) {
             s->unhandled_2d = true;
@@ -481,29 +534,85 @@ static const MemoryRegionOps sx7_uart_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+#ifdef LUMO_SX7A_488
+static uint32_t sx7_ledger_pc(void *opaque)
+{
+    return pman_master_pc(opaque);
+}
+
+/* Enter the block of a register that an ARM core uses into the ledger, and how its page is mapped if that is wrong. */
+static void sx7_ledger(SX7 *s, hwaddr offset, bool write, MemTxAttrs attrs)
+{
+    if (current_cpu) {
+        ledger_register(PMAN_ARM, IO_BASE + offset, write, sx7_ledger_pc, &s->guard[GUARD_ARM]);
+        if (attrs.requester_id == MEMORY_CACHED || attrs.requester_id == MEMORY_BUFFERED) {
+            ledger_mapped(PMAN_ARM, IO_BASE + offset, write, sx7_ledger_pc(&s->guard[GUARD_ARM]));
+        }
+    }
+}
+
+/* Stop the normal world at a register page of secure code. */
+static bool sx7_refused(SX7 *s, hwaddr offset, bool write, MemTxAttrs attrs)
+{
+    uint32_t reg = IO_BASE + offset, *page = (uint32_t *)(s->registers + (DCSN_BASE - IO_BASE));
+    if (attrs.secure || attrs.debug || !current_cpu || !dcsn_secure_only(reg, write)) {
+        return false;
+    }
+    dcsn_refuse(page, reg, write);
+    ledger_secure(PMAN_ARM, reg, write, sx7_ledger_pc(&s->guard[GUARD_ARM]));
+    qemu_set_irq(s->irq[DCSN_IRQ - 32], dcsn_pending(page));
+    return true;
+}
+#endif
+
 /* Every register access takes QEMU's global lock, except the free-running
  * counter. Linux reads it about 35,000 times a second, from all four cores.
  * It is the virtual clock itself, which any thread may read. */
-static uint64_t sx7_io_read(void *opaque, hwaddr offset, unsigned size)
+static MemTxResult sx7_io_read(void *opaque, hwaddr offset, uint64_t *value, unsigned size, MemTxAttrs attrs)
 {
     if (offset == CLOCK_BASE + 4 - IO_BASE && size == 4) {
-        return ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
+        *value = ~(uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NS_PER_TICK);
+        return MEMTX_OK;
     }
     BQL_LOCK_GUARD();
-    return sx7_read(opaque, offset, size);
+#ifdef LUMO_SX7A_488
+    if (sx7_refused(opaque, offset, false, attrs)) {
+        *value = 0;
+        return MEMTX_OK;
+    }
+    sx7_ledger(opaque, offset, false, attrs);
+#endif
+    *value = sx7_read(opaque, offset, size);
+    return MEMTX_OK;
 }
 
-static void sx7_io_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+static MemTxResult sx7_io_write(void *opaque, hwaddr offset, uint64_t value, unsigned size, MemTxAttrs attrs)
 {
     BQL_LOCK_GUARD();
+#ifdef LUMO_SX7A_488
+    if (sx7_refused(opaque, offset, true, attrs)) {
+        return MEMTX_OK;
+    }
+    sx7_ledger(opaque, offset, true, attrs);
+#endif
     sx7_write(opaque, offset, value, size);
+#ifdef LUMO_SX7A_488
+    if (offset >= DCSN_BASE - IO_BASE && offset < DCSN_BASE + 0x1000 - IO_BASE) {
+        SX7 *s = opaque;
+        uint32_t *page = (uint32_t *)(s->registers + (DCSN_BASE - IO_BASE));
+        dcsn_written(page, offset - (DCSN_BASE - IO_BASE), value);
+        qemu_set_irq(s->irq[DCSN_IRQ - 32], dcsn_pending(page));
+    }
+#endif
+    return MEMTX_OK;
 }
 
 static const MemoryRegionOps sx7_ops = {
-    .read = sx7_io_read,
-    .write = sx7_io_write,
+    .read_with_attrs = sx7_io_read,
+    .write_with_attrs = sx7_io_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 8 }, /* LDRD and STRD arrive as two words */
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void sx7_ram(SX7 *s, MachineState *ms, unsigned i, uint64_t addr, uint32_t off, uint32_t size)
@@ -514,7 +623,13 @@ static void sx7_ram(SX7 *s, MachineState *ms, unsigned i, uint64_t addr, uint32_
 
 static BlockBackend *sx7_storage(SX7 *s)
 {
-    DeviceState *host = sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0xfb00a000, s->irq[62 - 32]);
+    DeviceState *host = qdev_new(TYPE_SYSBUS_SDHCI);
+#ifdef LUMO_SX7A_488
+    object_property_set_link(OBJECT(host), "dma", OBJECT(&s->guard[GUARD_SDIO].root), &error_fatal);
+#endif
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(host), 0, 0xfb00a000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(host), 0, s->irq[62 - 32]);
     DriveInfo *image = drive_get(IF_SD, 0, 0);
 
 #ifdef LUMO_SX7A_488
@@ -575,9 +690,17 @@ static void sx7_usb(SX7 *s)
 #ifdef LUMO_SX7A_488
     sx7a_usb_observe(s->video);
 #endif
-    sysbus_create_simple(SX7_EHCI, SX7_EHCI0, s->irq[50 - 32]);
-    sysbus_create_simple(SX7_EHCI, SX7_EHCI1, s->irq[51 - 32]);
+    DeviceState *usb2[] = {
+        sysbus_create_simple(SX7_EHCI, SX7_EHCI0, s->irq[50 - 32]),
+        sysbus_create_simple(SX7_EHCI, SX7_EHCI1, s->irq[51 - 32]),
+    };
+    (void)usb2;
 #ifdef LUMO_SX7A_488
+    /* No transfer starts before the guest runs. */
+    address_space_init(&s->usb, &s->guard[GUARD_USB].root, "sx7.usb");
+    SYS_BUS_EHCI(usb2[0])->ehci.as = &s->usb;
+    SYS_BUS_EHCI(usb2[1])->ehci.as = &s->usb;
+    object_property_set_link(OBJECT(usb3), "dma", OBJECT(&s->guard[GUARD_USB].root), &error_fatal);
     /* Two logical root hubs on one controller, each reporting one
      * port. The faster root alone cannot establish connector wiring. */
     qdev_prop_set_uint32(usb3, "p2", 1);
@@ -657,6 +780,38 @@ static void sx7_prepare(MachineState *ms, SX7 *s)
 #include "hw/misc/lumo-modes.h"
 #include "hw/misc/lumo-wakeup.h"
 
+#ifdef LUMO_SX7A_488
+/* The program counter of an access that the guard looks at. QEMU keeps its
+ * place within the page for each instruction, and the page for the block. */
+static uint32_t sx7_guard_pc(const uint64_t *at)
+{
+    return (ARM_CPU(current_cpu)->env.regs[15] & ~0xfffu) | (at[0] & 0xfff);
+}
+
+/* Put the memory guard before the ARM cores and QEMU's controllers. */
+static void sx7_guard_init(MachineState *ms, SX7 *s)
+{
+    static const PmanWindow windows[] = {
+        {0, 0, GiB, 0},
+        {0x40000000, 0x40000000, 512 * MiB, GiB},
+        {0x80000000, 0x80000000, GiB, 1536 * MiB},
+    };
+    static const unsigned group[GUARD_MASTERS] = {
+        [GUARD_ARM] = PMAN_ARM, [GUARD_ARM_SECURE] = PMAN_ARM_SECURE,
+        [GUARD_USB] = PMAN_USB, [GUARD_SDIO] = PMAN_SDIO,
+    };
+    uint8_t *video = sx7_backend("/objects/sx7video", MiB);
+    pman_attach(sx7_registers(), video, pman_clock_ms);
+    ledger_attach(video, pman_clock_ms);
+    nothing_init(&s->nothing, OBJECT(ms), &s->guard[GUARD_ARM]);
+    uncached_init(video);
+    for (unsigned i = 0; i < GUARD_MASTERS; i++) {
+        pman_master_init(&s->guard[i], OBJECT(ms), group[i], windows, ARRAY_SIZE(windows), s->ram,
+                         i <= GUARD_ARM_SECURE ? sx7_guard_pc : NULL, false);
+    }
+}
+#endif
+
 static void sx7b_cpu_mode(ARMCPU *cpu, void *opaque)
 {
     SX7 *board = opaque;
@@ -731,10 +886,17 @@ static void sx7_common(MachineState *ms, bool installer)
     /* The graphics profile supplies the backing offset for its bounded pool. */
     s->ram = memory_region_get_ram_ptr(ms->ram);
     s->pool = s->ram + SURFACE_OFFSET;
+#ifdef LUMO_SX7A_488
+    sx7_guard_init(ms, s);
+#endif
 
     for (unsigned i = 0; i < n; ++i) {
         Object *cpu = object_new(ms->cpu_type);
         object_property_set_int(cpu, "reset-cbar", PRIVATE_BASE, &error_abort);
+#ifdef LUMO_SX7A_488
+        object_property_set_link(cpu, "memory", OBJECT(&s->guard[GUARD_ARM].root), &error_abort);
+        object_property_set_link(cpu, "secure-memory", OBJECT(&s->guard[GUARD_ARM_SECURE].root), &error_abort);
+#endif
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
         arm_register_pre_el_change_hook(ARM_CPU(cpu), sx7b_cpu_mode, s);
         arm_register_el_change_hook(ARM_CPU(cpu), sx7b_cpu_mode, s);

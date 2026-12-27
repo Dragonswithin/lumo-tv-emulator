@@ -23,8 +23,16 @@
  * so the decoder has to know a packet header by its start code, which no
  * NAL unit can have, and take the time stamp from there.
  *
- * Not modeled: HDR metadata, error reports, decoding times, the starvation
- * count, and input that the hardware demultiplexer queues by itself. */
+ * The end of a picture shows only when the next one starts. A TV therefore
+ * leaves the last 6 to 32 KB of a stream unread. Here the bytes are taken at
+ * once, but vdsp_reported() keeps the queue's read offset at the last start
+ * code until more follows or the firmware drains the stream.
+ *
+ * A frame is due after its decoding time (struct avd_pace), one after the
+ * other for both tasks. A picture's record carries the brightness of an HDR10
+ * stream. Not modeled: dynamic HDR metadata (HDR10+ and Dolby Vision), error
+ * reports, the starvation count, and input that the hardware demultiplexer
+ * queues by itself. */
 #ifndef AVD_VDSP_H
 #define AVD_VDSP_H
 
@@ -33,6 +41,7 @@
 #include "avd-guest.h"
 #include "avd-pes.h"
 #include "avd-present.h"
+#include "avd-timing.h"
 #include "lumo-vdsp.h"
 #include <sys/mman.h>
 
@@ -93,12 +102,14 @@ struct vdsp_task {
     struct codec codec;
     struct pes pes;
     uint32_t base;              /* database */
-    bool running;
+    bool running, blocked;      /* blocked: a finished frame found no store */
     uint8_t *data;              /* copied from the queue, not yet parsed */
     unsigned have, used, empty;
     uint8_t head[PES_HEAD + 255]; /* a packet header that is not complete */
     unsigned held;
     uint32_t fetched;           /* bytes from the queue since the start command */
+    uint32_t next, reported;    /* offsets in the queue: of the next byte, and what the firmware sees */
+    uint32_t unit, passed;      /* bytes since the last start code, and the last three of them */
     struct { uint32_t time, bytes; unsigned type; } coded[VDSP_STORES];
     struct vdsp_store stores[VDSP_STORES];
     uint32_t shown;
@@ -107,6 +118,8 @@ struct vdsp_task {
 static uint32_t *vdsp_memory;
 static struct vdsp_task vdsp_tasks[VDSP_TASKS];
 static uint32_t vdsp_runs, vdsp_beats;
+static struct avd_pace vdsp_pace;
+static unsigned vdsp_working; /* the task whose frame is in work */
 
 static uint32_t vdsp_pointer(unsigned at)
 {
@@ -139,8 +152,12 @@ static void vdsp_say(struct ring *r, unsigned task, uint32_t what)
 static void vdsp_halt(struct vdsp_task *t)
 {
     t->running = false;
+    if (t == &vdsp_tasks[vdsp_working]) {
+        vdsp_pace.due = 0;
+    }
     t->have = t->used = t->empty = t->held = 0;
-    t->fetched = 0;
+    t->fetched = t->next = t->unit = 0;
+    t->reported = t->passed = UINT32_MAX;
     pes_reset(&t->pes, true);
     t->pes.left = PES_OPEN; /* a stream without packets is all payload */
     codec_close(&t->codec);
@@ -172,6 +189,7 @@ static bool vdsp_command(unsigned id, struct vdsp_task *t, uint32_t interface)
         t->running = codec_open(&t->codec, AVD_HEVC);
         if (get(t->base + DB_HARDWARE_INPUT)) {
             trace("vdsp: %u input from the demultiplexer is not supported\n", id);
+            ledger_refused(PMAN_DECODER, REFUSED_DEMUX_INPUT, id);
         }
     }
     put(interface + VI_STATUS, status[op]);
@@ -208,6 +226,17 @@ static void vdsp_coded(struct vdsp_task *t, const struct coded_picture *p)
     vdsp_time(t, start, &t->coded[at].time);
 }
 
+/* The read offset for the firmware after `part` more bytes. A unit of more
+ * than half the queue is not held back, because its rest needs the room. */
+static uint32_t vdsp_reported(struct vdsp_task *t, const uint8_t *bytes, uint32_t part, uint32_t write, uint32_t size)
+{
+    for (uint32_t i = 0; i < part; i++) {
+        t->passed = (t->passed << 8 | bytes[i]) & 0xffffff;
+        t->unit = t->passed == 1 ? 3 : t->unit + 1;
+    }
+    return t->next == write && t->unit <= size / 2 ? (t->next + size - t->unit) % size : t->next;
+}
+
 /* Parse up to one picture. Returns false without input. */
 static bool vdsp_fetch(struct vdsp_task *t)
 {
@@ -216,6 +245,13 @@ static bool vdsp_fetch(struct vdsp_task *t)
     if (t->used == t->have) {
         uint32_t queue = get(t->base + DB_INPUT), start = get(queue + 8), size = get(queue + 12) - start;
         uint32_t write = get(queue), read = get(queue + 4);
+        if (read != t->reported) { /* a new stream, or the firmware dropped bytes */
+            t->next = read;
+            t->unit = 0;
+            t->passed = UINT32_MAX;
+        }
+        t->reported = read;
+        read = t->next;
         if (!queue || get(t->base + DB_HARDWARE_INPUT) || !guest(start, size) || write >= size || read >= size ||
             read == write) {
             return false;
@@ -224,7 +260,9 @@ static bool vdsp_fetch(struct vdsp_task *t)
         part = part < room ? part : room;
         memcpy(t->data, t->head, t->held);
         memcpy(t->data + t->held, guest(start + read, part), part);
-        put(queue + 4, (read + part) % size);
+        t->next = (read + part) % size;
+        t->reported = vdsp_reported(t, guest(start + read, part), part, write, size);
+        put(queue + 4, t->reported);
         t->fetched += part;
         part += t->held;
         uint32_t done = pes_strip(&t->pes, t->data, part, &t->have);
@@ -266,6 +304,9 @@ static bool vdsp_mark(unsigned id, struct vdsp_task *t)
             vdsp_coded(t, &picture);
         }
         codec_drain(&t->codec);
+        if (get(t->base + DB_INPUT)) {
+            put(get(t->base + DB_INPUT) + 4, t->reported = t->next);
+        }
     } else if (get(mark) == MARK_END) {
         struct ring r;
         if (!vdsp_room(&r)) {
@@ -329,12 +370,15 @@ static unsigned vdsp_choose(const struct vdsp_task *t, uint32_t interface, struc
 
 /* Pitch in bytes. The stride word's low half is the unit that it is rounded
  * up to. The firmware asks for 128 bytes, or for 4 or 6 KiB when all frames
- * have to have the same pitch. */
+ * have to have the same pitch. The chip does not go below 256: on the TV,
+ * frames 1920 wide had rows of 2048 bytes, or 2560 in ten bits, and 6144
+ * when asked for. 512 would fit these as well. The firmware rounds to 256
+ * itself where it lays out such frames for a second decoder. */
 static uint32_t vdsp_pitch(uint32_t regions, uint32_t row)
 {
     uint32_t unit = get(regions + 8) & 0xffff;
     unit = unit && !(unit & 15) ? unit : 128;
-    return (row + unit - 1) / unit * unit;
+    return ((row + unit - 1) / unit * unit + 255) & ~255u;
 }
 
 static void vdsp_describe(const struct vdsp_task *t, unsigned n, const AVFrame *f)
@@ -361,7 +405,14 @@ static void vdsp_describe(const struct vdsp_task *t, unsigned n, const AVFrame *
     words[PIC_SIZE / 4] = t->coded[coded].bytes;
     words[PIC_NUMBER / 4] = t->shown;
     words[PIC_RECORD / 4] = s->luma + s->luma_bytes - AVD_RECORD;
-    words[PIC_MASTERING / 4] = words[PIC_DYNAMIC / 4] = 0xffff; /* absent */
+    /* A low half of ffff means that a description is absent. The display
+     * firmware bends its HDR curve by the most light of the mastering display
+     * and of the content, or takes 1000 for both. The order of x and y is
+     * that of the content's two values, which the AV firmware names. */
+    words[PIC_DYNAMIC / 4] = 0xffff;
+    if (!codec_light(f, words + PIC_MASTERING / 4)) {
+        words[PIC_MASTERING / 4] = 0xffff;
+    }
     for (unsigned i = 0; i < PICTURE_BYTES_EACH / 4; i++) {
         put(at + 4 * i, words[i]);
     }
@@ -385,6 +436,7 @@ static bool vdsp_show(unsigned id, struct vdsp_task *t, uint32_t interface, cons
     }
     if (n > VDSP_STORES) {
         trace("vdsp: %u cannot store %dx%d, format %d\n", id, f->width, f->height, f->format);
+        ledger_refused(PMAN_DECODER, REFUSED_FORMAT, f->format);
         codec_release(&t->codec);
         return true;
     }
@@ -426,7 +478,30 @@ static bool vdsp_step(unsigned id, struct vdsp_task *t, uint32_t table)
         return false;
     }
     const AVFrame *f = codec_output(&t->codec);
-    return f ? vdsp_show(id, t, interface, f) : vdsp_fetch(t) || vdsp_mark(id, t);
+    if (!f) {
+        if (vdsp_fetch(t) || vdsp_mark(id, t)) {
+            return true;
+        }
+        if (vdsp_working == id && !vdsp_pace.due) {
+            avd_pace_idle(&vdsp_pace);
+        }
+        return false;
+    }
+    uint64_t now = decoder_now();
+    if (vdsp_pace.due && vdsp_working != id) {
+        return false;
+    }
+    vdsp_working = id;
+    if (!avd_pace_done(&vdsp_pace, now, f->width, f->height, f->format == AV_PIX_FMT_YUV420P10LE ?
+                       AVD_PACE_HEVC10_BLOCKS_S : AVD_PACE_HEVC_BLOCKS_S)) {
+        return false;
+    }
+    bool shown = vdsp_show(id, t, interface, f);
+    if (shown) {
+        avd_pace_next(&vdsp_pace, now, t->blocked);
+    }
+    t->blocked = !shown;
+    return shown;
 }
 
 /* One pass over both tasks. Returns true when there may be more to do. */

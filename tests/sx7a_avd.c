@@ -59,6 +59,30 @@ static void check_events(void)
     assert(!avd_pending(&none) && !avd_write(&none, AVD_RUN, AVD_MAILBOX, 0x0db00000));
 }
 
+static void check_clock(void)
+{
+    _Alignas(uint64_t) uint32_t words[AVD_WORDS] = {0};
+    SX7Avd d = {words, 0}, none = {0};
+    uint64_t *clock = (uint64_t *)(words + AVD_CLOCK);
+    uint64_t *alarm = (uint64_t *)(words + AVD_DEADLINE);
+    avd_tick(&none, 0);
+    assert(avd_deadline(&none, 0, 100) == 100);
+    avd_tick(&d, 0);
+    assert(*clock == 1 && !*alarm);
+    uint64_t now = UINT32_MAX - 10;
+    *alarm = now + 20;
+    assert(avd_deadline(&d, now, now + 5) == (int64_t)now + 5);
+    assert(avd_deadline(&d, now, now + 30) == (int64_t)now + 20);
+    avd_tick(&d, now + 19);
+    assert(*clock == now + 20 && !words[AVD_COMMANDS]);
+    avd_tick(&d, now + 20);
+    avd_tick(&d, now + 50);
+    assert(!*alarm && words[AVD_COMMANDS] == 1 && !avd_pending(&d));
+    *alarm = now + 45;
+    avd_tick(&d, now + 55);
+    assert(!*alarm && words[AVD_COMMANDS] == 2);
+}
+
 static void check_scan(void)
 {
     uint32_t words[AVD_WORDS] = {0};
@@ -82,7 +106,11 @@ static void check_scan(void)
         avd_scan(&d, s);
         assert(words[AVD_SCAN] == 6 + 2 * i && words[AVD_SCAN_FIELD] == s.field);
     }
-    assert(words[AVD_SCAN_PAST] == 0x18000780 && words[AVD_WORDS - 1] == 0x17000780);
+    assert(words[AVD_SCAN_PAST] == 0x18000780 && words[AVD_SCAN_PAST + 2] == 0x17000780);
+    s.period = 16666667;
+    avd_scan(&d, s);
+    avd_scan(&d, s);
+    assert(words[AVD_SCAN_PERIOD] == s.period && words[AVD_SCAN] == 14);
     SX7Avd none = {0};
     avd_scan(&none, s);
 }
@@ -277,6 +305,46 @@ static void check_pictures(void)
     assert(known >= PICTURE_KEPT - 4 && picture_find(memory + 384 * (PICTURE_KEPT - 4), &s));
 }
 
+/* The panel's fault with ten-bit pictures in short rows. */
+static void check_torn(void)
+{
+    static uint8_t memory[3][64], shown[8 * 192 * 4 * 4], whole[sizeof(shown)];
+    struct picture_source s = {memory[0], memory[0], AVD_PACKED, TORN_PITCH, 1088, 1920, 1080};
+    const struct { uint32_t pitch; enum avd_samples form; uint64_t gap; bool torn; } cases[] = {
+        {TORN_PITCH, AVD_PACKED, 16666667, true}, {TORN_PITCH, AVD_PACKED, 33333333, false},
+        {6144, AVD_PACKED, 16666667, false}, {TORN_PITCH, AVD_ROWS, 16666667, false},
+    };
+    for (unsigned c = 0; c < 4; c++) {
+        struct picture_rate rate = {0};
+        uint64_t now = 5000000000;
+        bool torn = false;
+        s.pitch = cases[c].pitch;
+        s.form = cases[c].form;
+        for (unsigned i = 0; i < 60; i++, now += cases[c].gap) {
+            s.luma = memory[i % 3];
+            torn = picture_torn(&rate, &s, now);
+            assert(i || !torn);
+            /* The second refresh of one picture is no new picture. */
+            assert(picture_torn(&rate, &s, now + 1000) == torn);
+        }
+        assert(torn == cases[c].torn && !picture_rests(&rate, now));
+        /* It is clean again once the clock stands. */
+        now += TORN_REST;
+        assert(picture_rests(&rate, now) == torn && !picture_torn(&rate, &s, now) && !picture_rests(&rate, now));
+    }
+
+    const unsigned width = 192, height = 32;
+    for (unsigned i = 0; i < sizeof(whole); i++) {
+        whole[i] = i / 4 % width + i / 4 / width;
+    }
+    memcpy(shown, whole, sizeof(shown));
+    picture_tear(shown, width, height);
+    assert(!memcmp(shown, whole, width * 4 * height / 8));
+    for (unsigned y = height / 8; y < height; y++) {
+        assert(memcmp(shown + y * width * 4, whole + y * width * 4, width * 4));
+    }
+}
+
 static void check_frames(void)
 {
     struct avd_layout l;
@@ -401,12 +469,14 @@ int main(void)
 {
     check_boot();
     check_events();
+    check_clock();
     check_scan();
     check_fields();
     check_vdsp();
     check_g2();
     check_pictures();
     check_frames();
+    check_torn();
     check_stores();
     return 0;
 }

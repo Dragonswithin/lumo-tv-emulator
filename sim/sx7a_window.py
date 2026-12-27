@@ -24,6 +24,11 @@ from typing import NamedTuple
 from . import sx7a_timing as timing
 
 
+# The chip has CROP, STEPS, ZONES and TOTAL twice and uses one bank at a time.
+# These are the addresses in the second bank. BANK is on the host's status page:
+# 1 or 2, and 0 with an older engine, whose firmware only ever wrote the second.
+BANK = 0x6f28
+FIRST_BANK = 0x09303000 - 0x09300440
 CROP = 0x0930305c     # source columns of one path from bit 13, source lines below
 LINES = 0x09560250    # first line, then the line after the last one
 COLUMN = 0x095603a4   # first column in the upper half
@@ -86,12 +91,17 @@ def covered(bus):
     return bool(word & RUNNING) and not word & SHOWN
 
 
-def unset(bus):
+def _bank(video):
+    """What to subtract from an address of the second bank to reach the bank in use."""
+    return FIRST_BANK if video is not None and _word(video, BANK) == 1 else 0
+
+
+def unset(bus, video=None):
     """Whether the scaler still holds the values of its reset.
 
     The firmware leaves it so until the first request for a picture size.
     """
-    return not _word(bus, CROP)
+    return not _word(bus, CROP - _bank(video))
 
 
 def _axis(first, count, step, shown, size):
@@ -158,7 +168,7 @@ def _bands(zones, total, shown):
                         for i, (a, b) in enumerate(zip(edges, edges[1:])))
 
 
-def read(bus, size):
+def read(bus, size, video=None):
     """Placement of a source with this (width, height), or None.
 
     None means that the registers hold no usable window: the scaler is not
@@ -166,8 +176,9 @@ def read(bus, size):
     crop that belongs to an earlier format counts as the whole source.
     """
     def sample():
-        return tuple(_word(bus, at) for at in (CROP, LINES, COLUMN, COLUMNS, INPUT, START, END, WIDE_START, TAKEN,
-                                               STEPS, TOTAL, *range(ZONES, ZONES + 44, 4)))
+        bank = _bank(video)
+        return tuple(_word(bus, at) for at in (CROP - bank, LINES, COLUMN, COLUMNS, INPUT, START, END, WIDE_START, TAKEN,
+                                               STEPS - bank, TOTAL - bank, *range(ZONES - bank, ZONES - bank + 44, 4)))
 
     mode, words = timing.raster(bus), sample()
     width, height = size

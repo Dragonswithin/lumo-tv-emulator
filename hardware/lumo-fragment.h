@@ -50,6 +50,7 @@ typedef struct {
 typedef struct {
     SX7Expression nodes[SX7_PP_NODES];
     uint8_t length, rows, varyings, coord[2], color[4], lod;
+    uint8_t bundles;                    /* instructions of the longest path */
     bool explicit_lod;
 } SX7FragmentProgram;
 
@@ -136,8 +137,9 @@ static uint8_t sx7_pp_alu(SX7FragmentProgram *p, bool acc, unsigned op,
         }
         if (operation > PP_MAX) {
             b = 0;
-        } else if (b < a) {
-            /* These four binary operations commute. */
+        } else if (b < a && (operation == PP_MUL || operation == PP_ADD)) {
+            /* Keep min and max in order. On a tie the sign of the
+             * second zero survives, which a later reciprocal can see. */
             uint8_t t = a;
             a = b;
             b = t;
@@ -495,6 +497,7 @@ static bool sx7_pp_decode(SX7Memory *mem, uint32_t root, uint32_t code, unsigned
             !sx7_pp_instruction(&s, words, length)) {
             return false;
         }
+        p->bundles++;
         if (s.jump) {
             /* Skip whole bundles to an unconditional forward target. */
             if (words[0] & 32) {
@@ -569,10 +572,11 @@ static bool sx7_pp_run(SX7Memory *mem, const SX7FragmentProgram *p, const SX7Vec
             break;
         case PP_MUL: value[i] = value[a] * value[b]; break;
         case PP_ADD: value[i] = value[a] + value[b]; break;
-        case PP_MIN: value[i] = fminf(value[a], value[b]); break;
-        case PP_MAX: value[i] = fmaxf(value[a], value[b]); break;
+        /* Match sx7_pixel_min/max on signed zeros and NaNs. */
+        case PP_MIN: value[i] = value[a] < value[b] || isnan(value[b]) ? value[a] : value[b]; break;
+        case PP_MAX: value[i] = value[a] > value[b] || isnan(value[b]) ? value[a] : value[b]; break;
         case PP_SAT: value[i] = sx7_clampf(value[a], 0, 1); break;
-        case PP_POS: value[i] = fmaxf(value[a], 0); break;
+        case PP_POS: value[i] = value[a] > 0 ? value[a] : 0; break;
         case PP_NEG: value[i] = -value[a]; break;
         case PP_ABS: value[i] = fabsf(value[a]); break;
         case PP_FLOOR: value[i] = floorf(value[a]); break;
@@ -605,7 +609,13 @@ static bool sx7_pp_eval(SX7Memory *mem, const SX7FragmentProgram *p, const SX7Ve
 
 static uint8_t sx7_pp_pair(const SX7FragmentProgram *p, unsigned op, uint8_t a, uint8_t b)
 {
-    return a && b ? sx7_pp_lookup(p, op, a < b ? a : b, a < b ? b : a) : 0;
+    if (!a || !b) {
+        return 0;
+    }
+    /* Both orders of min/max work for a texture coordinate clamp.
+     * The sampler puts both signs of zero at the same texel. */
+    uint8_t id = sx7_pp_lookup(p, op, a, b);
+    return id ? id : sx7_pp_lookup(p, op, b, a);
 }
 
 /* Identify the saturated minimum of all eight edge distances. The

@@ -97,6 +97,27 @@ class Scaler(unittest.TestCase):
         self.assertAlmostEqual(shares[0], shares[-1], places=3)
         self.assertGreater(shares[24], 1.3 * shares[0])
 
+    def test_bank_in_use(self):
+        """The firmware writes the bank that is not in use. The chip changes over at a frame."""
+        video = self.enterContext(media.trial_disk("sx7video", 1 << 20))
+        self.program()
+        banked = window.CROP, window.ZONES + 8, window.STEPS
+        for at, word in zip(banked, (0x00a002d0, 0x3200aaaa, 0x4c00aaaa), strict=True):
+            self.put(at - window.FIRST_BANK, word)
+        for at, word in ((window.END, 0x8307053a), (window.TAKEN, 0x02d20504)):
+            self.put(at, word)
+        self.assertEqual([at - window.FIRST_BANK for at in banked], [0x0930049c, 0x09300470, 0x093004a4])
+        for bank, whole in ((1, 720), (2, 1080), (0, 1080)):
+            os.pwrite(video, struct.pack("<I", bank), window.BANK)
+            size = (1280, 720) if whole == 720 else (1920, 1080)
+            got = window.read(self.bus, size, video)
+            self.assertAlmostEqual(got.source[3] * size[1], whole, delta=.6)
+            self.assertFalse(window.unset(self.bus, video))
+        self.put(window.CROP - window.FIRST_BANK, 0)
+        self.assertFalse(window.unset(self.bus, video))
+        os.pwrite(video, struct.pack("<I", 1), window.BANK)
+        self.assertTrue(window.unset(self.bus, video))
+
     def test_reset_values(self):
         self.program((0, 0x00010000, 0x4c010000, 0x04480010, 0x00fa0f00, 0x00030f00, 0x003804a8, 0x00380049, 0x830707b8,
                       0, 0))

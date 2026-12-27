@@ -12,6 +12,7 @@
 #ifndef LUMO_COMMANDS_H
 #define LUMO_COMMANDS_H
 
+#include "lumo-gpu-time.h"
 #include "lumo-multisample.h"
 #include "lumo-vertex-job.h"
 
@@ -26,6 +27,7 @@
 typedef struct {
     SX7Pass pass;
     SX7Raster raster;
+    SX7GpuWork work;                  /* set when the pass is drawn */
     uint64_t order;                   /* of the geometry jobs, set by the caller */
 } SX7Batch;
 
@@ -499,6 +501,15 @@ static bool sx7_primitives(SX7Memory *mem, SX7Pass *pass, SX7Raster *batch,
             if (reload) {
                 if (!sx7_reload(mem, root, position, indices, render, batch, draw)) {
                     return false;
+                }
+                /* The driver copies a subimage with one textured rectangle
+                 * and no vertex job. Retain its exact bounds for write-back,
+                 * including the portion inside each of the edge tiles. */
+                const SX7Vertex *v[4];
+                pass->copy = gp[0] == gp[1] && batch->count == 1 && sx7_textured(draw) &&
+                             !draw->color.depth.active && sx7_rectangle(draw, v);
+                if (pass->copy) {
+                    pass->copy_box = sx7_rect_bounds(pass, draw, v);
                 }
                 batch->stage = SX7_STAGE_COMMAND;
                 state = position = indices = kept = 0;

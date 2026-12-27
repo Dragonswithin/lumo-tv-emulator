@@ -144,9 +144,12 @@ COMMANDS = {command.name: command for command in (
             "another TV session.", {}, reads=True),
     Command("emulator_read_board", "Read the board monitor",
             "Read one to four topics of the board monitor, most of them as the lines of text that the window "
-            "shows. layers names what covers the picture, rejections counts work that the virtual hardware "
-            "refused, and events lists the last 64 changes. The hardware bench has fewer topics than a TV "
-            "with processors.",
+            "shows. display includes recent mixer latch gaps by layer, media includes H.264 timing "
+            "and bus estimates, gpu includes GPU writes, estimated 2D traffic and the time that the jobs take on "
+            "the TV, memory lists accesses that the TV's memory guard would stop, addresses and registers that "
+            "do not exist, work that a decoder refused and the time that uncached memory cost, layers names what covers the picture, "
+            "rejections counts refused work, and events lists the last 64 changes. The bench has fewer topics "
+            "than a TV with processors.",
             {"topics": _list(TOPICS, MAX_TOPICS, "One to four topics", uniqueItems=True),
              "boot": _choice(("live", "last-boot"), "last-boot returns the readings that were kept when the "
                                                     "main board last lost power. live is the default.")},

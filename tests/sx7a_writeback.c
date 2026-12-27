@@ -72,6 +72,40 @@ static void begin(unsigned width, unsigned height, uint32_t fill)
     cmd[1] = 0xbc000000;
 }
 
+/* A subimage that straddles all four central tile edges. Check the
+ * original content beside the copy, even within a tile it touched. */
+static void subimage(void)
+{
+    enum { W = 32, H = 32 };
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        bool tiled = mode & 1, swap = mode & 2, preserve = mode & 4;
+        begin(W, H, 0x37);
+        pass.copy = true;
+        pass.copy_box = (SX7Scissor){5, 9, 21, 31};
+        memset(pass.touched, 1, pass.blocks);
+        uint32_t pp[256] = {[0] = TEX, [64] = 2, [65] = 0x4fc0, [66] = 3,
+                           [68] = tiled ? 2 : 0, [69] = tiled ? 2 : 16,
+                           [70] = (preserve ? WB_SKIP_UNTOUCHED : 0) | (swap ? WB_SWAP : 0)};
+        for (unsigned i = 0; i < W * H; ++i) {
+            pixels[i] = 0xff446600 | i;
+        }
+        assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
+        assert(pass.written == 4 * (preserve ? 16 * 22 : W * H));
+        for (unsigned y = 0; y < H; ++y) {
+            for (unsigned x = 0; x < W; ++x) {
+                unsigned i = y * W + x;
+                unsigned tile = y / 16 * 2 + x / 16;
+                unsigned at = tiled ? tile * 256 + sx7_texel(x, y) : i;
+                uint32_t want = swap ? sx7_swap_rb(pixels[i]) : pixels[i];
+                if (preserve && (x < 5 || x >= 21 || y < 9 || y >= 31)) {
+                    want = 0x37373737;
+                }
+                assert(ram[((pp[65] + 4 * at) ^ 4096) / 4] == want);
+            }
+        }
+    }
+}
+
 static void packed_tiles(void)
 {
     /* Each source row can start at a different alignment. Reconstruct
@@ -158,7 +192,7 @@ static void writeback(bool tiled, bool clear)
                 }
                 unsigned k = tiled ? i * 256 + sx7_texel(x, y) : 24 * y + x;
                 unsigned p = ((OUT + k * 4) ^ 4096) - 0x4000;
-                expected[p / 4] = clear ? 0xff030201 : sx7_swap_rb(pixels[y * W + x]);
+                expected[p / 4] = clear ? 0xff010203 : sx7_swap_rb(pixels[y * W + x]);
             }
         }
         assert(!memcmp(expected, ram + 0x4000 / 4, sizeof(expected)));
@@ -288,6 +322,7 @@ static void half_size(void)
         pass.width = W;
         assert(ram[0x5400 / 4] == FILL * 0x01010101u);
         assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
+        assert(pass.written == 4 * (W / 2) * (H / 2));
         assert(!memcmp(expected, ram + 0x4000 / 4, sizeof(expected)));
     }
     /* A level that is only cleared keeps its color. */
@@ -298,7 +333,7 @@ static void half_size(void)
     pp[69] = 1;
     assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
     for (unsigned i = 0; i < 2048; ++i) {
-        assert(ram[0x4000 / 4 + i] == (i >= 0x1400 / 4 && i < 0x1800 / 4 ? 0x80102040 : FILL * 0x01010101u));
+        assert(ram[0x4000 / 4 + i] == (i >= 0x1400 / 4 && i < 0x1800 / 4 ? 0x80402010 : FILL * 0x01010101u));
     }
 }
 
@@ -321,6 +356,7 @@ static void depth_only(void)
         assert(!clear_tiles(&mem, &pass, ROOT, pp) && !ram[0x5c00 / 4]);
         ram[TABLE / 4 + 5] = 0x4005;
         assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
+        assert(pass.written == 2 * TILE_PIXELS * 4);
         for (unsigned i = 0; i < 2048; ++i) {
             unsigned at = (i * 4 ^ 4096) - 0xc00;
             uint32_t want = at / 4 >= 2 * TILE_PIXELS ? 0 : drawn ? depth[at / 4] : 0x98fedcba;
@@ -352,19 +388,21 @@ static void box(void)
     }
     assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining);
     for (unsigned i = 0; i < 2048; ++i) {
-        assert(ram[0x4000 / 4 + i] == (i >= 1024 && i - 1024 < W * H ? 0xff282838 : 0x55555555));
+        assert(ram[0x4000 / 4 + i] == (i >= 1024 && i - 1024 < W * H ? 0xff382828 : 0x55555555));
     }
     /* Without a draw, a pass that skips untouched tiles writes nothing. */
     begin(W, H, 0x55);
     pass.pixels = NULL;
     pp[70] = 3;
     assert(clear_tiles(&mem, &pass, ROOT, pp) && !pass.remaining && ram[0x5000 / 4] == 0x55555555);
+    assert(!pass.written);
 }
 
 int main(void)
 {
     (void)prepare_tiles;                /* covered by sx7b_tiles.c */
     packed_tiles();
+    subimage();
     writeback(false, false);
     writeback(true, false);
     writeback(false, true);

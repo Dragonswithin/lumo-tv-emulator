@@ -141,7 +141,21 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
          }
 
          return cpu_mips_get_count_val(env);
-@@ -99,6 +115,8 @@
+@@ -89,6 +105,13 @@
+     if (env->CP0_Cause & (1 << CP0Ca_DC) || !env->timer) {
+         env->CP0_Count = count;
+     } else {
++        /* A scheduler tick that restarts Count at zero loses the time since
++         * the match. That is microseconds on the chip. Here the host may
++         * deliver the match much later, and each such tick would make the
++         * firmware's clock slower. Count that time on, up to half a tick. */
++        if (!count && env->veic_timer && (env->CP0_Cause & (1 << CP0Ca_TI))) {
++            count = MIN(cpu_mips_get_count_val(env) - env->CP0_Compare, env->CP0_Compare / 2);
++        }
+         /* Store new count register */
+         env->CP0_Count = count - (uint32_t)clock_ns_to_ticks(cpu->count_clock,
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+@@ -99,6 +122,8 @@
 
  void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value)
  {
@@ -150,7 +164,7 @@ Upstream files retain their original notices and licenses. See NOTICE.md.
      env->CP0_Compare = value;
      if (!(env->CP0_Cause & (1 << CP0Ca_DC))) {
          cpu_mips_timer_update(env);
-@@ -106,7 +124,7 @@
+@@ -106,7 +131,7 @@
      if (env->insn_flags & ISA_MIPS_R2) {
          env->CP0_Cause &= ~(1 << CP0Ca_TI);
      }

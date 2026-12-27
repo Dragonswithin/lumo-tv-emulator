@@ -42,6 +42,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "lumo-pman.h"
 
 #define TSP_BUS     0xe0000000u /* ARM address minus bus address */
 #define TSP_MEMORY  0xf5090000u
@@ -125,8 +126,13 @@ static inline bool tsp_append(uint8_t *bus, uint8_t *ram, uint32_t ring,
         return false;
     }
     uint32_t first = size < end - head ? size : end - head;
-    memcpy(ram + head, data, first);
-    memcpy(ram + start, data + first, size - first);
+    /* The memory guard can stop the data. The pointers move all the same. */
+    if (pman_pass(PMAN_DEMUX, PMAN_WRITE, head, first)) {
+        memcpy(ram + head, data, first);
+    }
+    if (pman_pass(PMAN_DEMUX, PMAN_WRITE, start, size - first)) {
+        memcpy(ram + start, data + first, size - first);
+    }
     head += size;
     write &= ~TSP_ADDRESS;
     if (head >= end) {
@@ -200,7 +206,11 @@ static inline void tsp_feed(SX7Tsp *t, uint8_t *bus, uint8_t *ram, unsigned port
     while (size) {
         unsigned fill = t->fill[port];
         unsigned take = size < whole - fill ? size : whole - fill;
-        memcpy(packet + fill, ram + source, take);
+        if (pman_pass(PMAN_DEMUX_READ, PMAN_READ, source, take)) {
+            memcpy(packet + fill, ram + source, take);
+        } else {
+            memset(packet + fill, 0, take);
+        }
         source += take;
         size -= take;
         fill += take;
@@ -228,7 +238,8 @@ static inline bool tsp_transfer(SX7Tsp *t, uint8_t *bus, uint8_t *ram, unsigned 
     unsigned routes = tsp_routes(bus, port, route);
     for (unsigned i = 0; i < TSP_MAX_LIST; i++, list += 16) {
         uint32_t entry[4];
-        if (list > TSP_ADDRESS + 1 - sizeof(entry)) {
+        if (list > TSP_ADDRESS + 1 - sizeof(entry) ||
+            !pman_pass(PMAN_DEMUX_READ, PMAN_READ, list, sizeof(entry))) {
             return false;
         }
         memcpy(entry, ram + list, sizeof(entry));

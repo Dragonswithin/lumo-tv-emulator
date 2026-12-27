@@ -202,7 +202,7 @@ static void measure(const char *name, enum Job cores, uint32_t expected)
             }
             assert(!pass.remaining);
         } else {
-            assert(sx7_render(&mem, &pass, &raster, (uint32_t[7]){[6] = 0xff876543}));
+            assert(sx7_render(&mem, &pass, &raster, (uint32_t[7]){[6] = sx7_swap_rb(0xff876543)}));
         }
         double elapsed = milliseconds() - start;
         const uint32_t *pixels = writeback ? ram + OUT / 4 : pass.pixels;
@@ -212,6 +212,118 @@ static void measure(const char *name, enum Job cores, uint32_t expected)
         }
     }
     printf("%-24s %7.3f ms  %08x\n", name, total / RUNS, expected);
+}
+
+enum Overlay { STRIPS_OVER, STRIPS_KEEP, REDUCED, CROPPED, CLAMPED };
+
+/* Two premultiplied strips or one reduced overlay in a tiled texture.
+ * Keep the expression evaluator as the control, including both triangle
+ * bounds. Partial background alpha distinguishes the two equations. */
+static void overlay(enum Overlay mode)
+{
+    const char *names[] = {"RGBA over", "RGBA keep alpha", "RGBA minify", "RGBA minify crop", "RGBA clamped edge"};
+    bool reduced = mode == REDUCED || mode == CROPPED || mode == CLAMPED;
+    SX7Memory mem = {read_word, fill, ram, write_span, read_page, write_page};
+    const uint32_t argb = 0x917657dc;
+    const uint32_t clear[7] = {[6] = sx7_swap_rb(argb)};
+    uint32_t *reference = ram + OUT / 4;
+    scene();
+    SX7Draw *top = raster.draws, *bottom = top + 1;
+    if (reduced) {
+        pass.width = 1280;
+        pass.height = 720;
+        top->texture.min_nearest = false;
+        top->texture.width = mode == CROPPED ? 1919 : 1920;
+        top->texture.height = mode == CROPPED ? 757 : 756;
+        if (mode == CLAMPED) {
+            top->texture.width = top->texture.pitch = 512;
+            top->texture.height = 724;
+            top->texture.nearest = false;
+            top->texture.swap = true;
+        }
+    } else {
+        top->texture.height = 540;
+    }
+    const unsigned size = pass.width * pass.height;
+    top->texture.tiled = true;
+    top->texture.format = SX7_TEX_RGBA8888;
+    /* Include fully transparent and opaque texels as well as every
+     * intermediate alpha, with RGB bounded by alpha on all channels. */
+    unsigned rows = (top->texture.height + 15) & ~15u;
+    for (unsigned i = 0; i < top->texture.pitch * rows; ++i) {
+        unsigned a = i & 255;
+        uint32_t *texel = ram + TEX / 4 + i;
+        *texel = (a << 24) | sx7_mix(0, *texel & 0xffffff, a + (a >> 7));
+    }
+    top->supplied = top->program.varyings = 1;
+    for (unsigned k = 0; k < 2; ++k) {
+        top->program.coord[k] = sx7_pp_emit(&top->program, PP_VARYING, k, 0);
+    }
+    for (unsigned k = 0; k < 4; ++k) {
+        top->program.color[k] = sx7_pp_emit(&top->program, PP_TEXTURE, k, 0);
+    }
+    top->fragment = sx7_pp_classify(&top->program);
+    assert(top->fragment == SX7_FS_PROGRAM);
+    uint32_t state[16] = {[2] = mode == STRIPS_KEEP ? 0xfcb3c2d2 : 0xfc8bc2d2, [3] = 0x3e,
+                          [5] = 7, [6] = 7, [8] = 0xf807};
+    assert(sx7_color_state(state, &top->color, &top->blend));
+    if (mode == CLAMPED) {
+        /* Only the first 512 columns of a 1920-wide strip are stored.
+         * Round 724 source rows to 483 without shifting sample centers. */
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            top->vertices[i].position = (SX7Vec){{x * pass.width, 120 + y * 483, 0, 1}};
+            top->vertices[i].varying[0] = (SX7Vec){{x * 3.75f, y * 724.5f / 724, 0, 1}};
+        }
+    } else if (reduced) {
+        /* Both draws sample the same global grid. The second has
+         * a half-texel shift on each axis from rounding its bounds. */
+        unsigned left = mode == CROPPED, height = 504 + left;
+        for (unsigned i = 0; i < 4; ++i) {
+            int x = i == 1 || i == 2, y = i >= 2;
+            top->vertices[i].position = (SX7Vec){{x ? pass.width : left, left + y * height, 0, 1}};
+            float u = x ? 1 : .5f * left / top->texture.width;
+            float v = y ? 1 : -.5f * left / top->texture.height;
+            top->vertices[i].varying[0] = (SX7Vec){{u, v, 0, 1}};
+        }
+    } else {
+        *bottom = *top;
+        for (unsigned i = 0; i < 4; ++i) {
+            float y = i >= 2;
+            top->vertices[i].position.c[1] = y * 180;
+            top->vertices[i].varying[0].c[1] = y / 3;
+            bottom->vertices[i].position.c[1] = 720 + y * 360;
+            bottom->vertices[i].varying[0].c[1] = (1 + 2 * y) / 3;
+        }
+        raster.count = 2;
+    }
+    pass.remaining = pass.blocks;
+    double triangles = 0, rectangles = 0;
+    for (unsigned i = 0; i <= RUNS; ++i) {
+        unsigned before = SX7_WORK_LIMIT, after = SX7_WORK_LIMIT;
+        double start = milliseconds();
+        assert(sx7_map_mips(&mem, &top->texture, ROOT, raster.texture_pages, raster.level_pages));
+        for (unsigned j = 0; j < size; ++j) {
+            raster.pixels[j] = argb;
+        }
+        for (unsigned j = 0; j < raster.count; ++j) {
+            assert(sx7_triangle(&mem, &pass, &raster, top + j, 0, &before));
+            assert(sx7_triangle(&mem, &pass, &raster, top + j, 3, &before));
+        }
+        double original = milliseconds() - start;
+        memcpy(reference, raster.pixels, size * 4);
+        start = milliseconds();
+        assert(sx7_render_sample(&mem, &pass, &raster, clear, &after));
+        double optimized = milliseconds() - start;
+        assert(raster.counts.rectangles == raster.count && before == after);
+        assert(!memcmp(reference, pass.pixels, size * 4));
+        if (i) {
+            triangles += original;
+            rectangles += optimized;
+        }
+    }
+    printf("%-24s %7.3f ms  %08x  (triangles %7.3f ms)\n", names[mode],
+           rectangles / RUNS, checksum(reference, size), triangles / RUNS);
 }
 
 int main(void)
@@ -326,6 +438,11 @@ int main(void)
     }
     raster.count = 2;
     measure("Rotated 128", DRAW, 0x40cd50b7);
+    overlay(STRIPS_OVER);
+    overlay(STRIPS_KEEP);
+    overlay(REDUCED);
+    overlay(CROPPED);
+    overlay(CLAMPED);
     menu("GE2D premultiplied", 0x89890400, OPAQUE, 0x65835687);
     menu("GE2D opacity", 0x89890780, OPAQUE, 0x777312b3);
     menu("GE2D translucent", 0x89890700, TRANSLUCENT, 0x7f580bd8);

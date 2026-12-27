@@ -22,7 +22,7 @@ import subprocess
 import time
 import unittest
 
-from sim import decoder, isolated, media, process, profile
+from sim import decoder, isolated, media, process, profile, sx7a_ledger
 
 PAGE = 0x8000  # hardware/lumo-avd.h
 READY, EPOCH, BASE, COMMANDS, EVENTS = range(5)
@@ -110,6 +110,7 @@ class Firmware:
     def __init__(self, stack):
         ram = stack.enter_context(media.trial_disk("sx7ram", process.RAM_MIB * profile.MIB))
         video = stack.enter_context(media.trial_disk("sx7video", profile.MIB))
+        self.video_fd = video
         self.ram = mmap.mmap(ram, 0)
         self.video = mmap.mmap(video, 0)
         picture = stack.enter_context(media.trial_disk(decoder.Picture.NAME, decoder.Picture.MIB * profile.MIB))
@@ -192,6 +193,10 @@ class Firmware:
                 raise AssertionError("Memory is attached between requests or after a resolution event")
             self.resized = False
         self.busy |= op == DECODE
+        self.raw_command(op, *words, stream=stream)
+
+    def raw_command(self, op, *words, stream=0):
+        """Write to the ring without enforcing the stock driver's command ordering."""
         write, _, start, end = self.get(0x08, 4)
         for value in (op | len(words) << 16 | stream << 24, *words):
             store_words(self.ram, write, value)
@@ -199,15 +204,20 @@ class Firmware:
         self.put(0x08, write)
         self.bump(COMMANDS)
 
-    def scan(self, luma, blank=0, field=(0, 0, 0, 0)):
-        """Select the frame on screen as the scan-out engine does at a field."""
-        before = self.screen.header()[0]
+    def publish_scan(self, luma, blank=0, field=(0, 0, 0, 0), period=0):
+        """Complete a scan descriptor before the next doorbell."""
         self.bump(SCAN)
         for index, value in enumerate(field, FIELD):
             self.bump(index, value)
+        self.bump(FIELD + 4, period)
         self.bump(SCAN + 1, luma)
         self.bump(SCAN + 3, blank)
         self.bump(SCAN)
+
+    def scan(self, luma, blank=0, field=(0, 0, 0, 0), period=0):
+        """Select the frame on screen as the scan-out engine does at a field."""
+        before = self.screen.header()[0]
+        self.publish_scan(luma, blank, field, period)
         self.bump(COMMANDS)
         return self.wait(lambda: self.screen.read(before))
 
@@ -365,6 +375,49 @@ class Decoder(unittest.TestCase):
         self.assertEqual(table[3:5], (HEIGHT, WIDTH))
         self.assertEqual(table[7], 3)
         self.assertEqual(table[9] >> 8, 100)
+
+    def test_other_sample_formats_are_reported(self):
+        """The firmware hears that the frame is ready, but its store keeps the old pixels."""
+        fw = self.fw
+        fw.feed(encode("libx264", 3, "-pix_fmt", "yuv422p", "-bf", "0", "-qp", "8"))
+        fw.open(1, end=True)
+        while fw.picture()[4] != 0x666:
+            pass
+        refused, = sx7a_ledger.read(fw.video_fd).refused
+        self.assertEqual((refused.place, refused.reads, len(fw.shown)), (2, 3, 3))
+
+    def test_h264_in_band_end(self):
+        """A player can close the stream with NAL 11 and leave CONFIG_END clear."""
+        fw = self.fw
+        data = encode("libx264", 6, "-bf", "2", "-g", "10", "-x264-params", "b-adapt=0", "-qp", "8")
+        for pes in (False, True):
+            with self.subTest(pes=pes):
+                def feed(part):
+                    fw.feed(packet(None, part, sized=True) if pes else part)
+
+                feed(data)
+                fw.open(1 | (PES if pes else 0))
+                for _ in range(5):
+                    self.assertLess(fw.picture()[4], 6)
+                fw.command(DECODE, ANY)
+                fw.expect(LOW)
+                read = fw.input()[1]
+                for part in (b"\0\0\0\1\x0a\x80", b"\0\0\0\1\x0b"):
+                    feed(part)
+                    fw.quiet()
+                    self.assertEqual(fw.input()[1], read)
+                feed(b"\x80\0\0\0")
+                fw.expect(PICTURE)
+                fw.expect(DECODED)
+                self.assertLess(fw.get(0x1420), 6)
+                while len(fw.shown) < 6:
+                    fw.expect(SHOW)
+                self.assertEqual([fw.sample(frame, 5, 7)[0] for frame in fw.shown], list(map(level, range(6))))
+                self.assertEqual(fw.picture()[4], 0x666)
+                self.assertEqual(len(fw.shown), 6)
+                self.assertEqual(*fw.input()[:2])
+                fw.command(STOP)
+                fw.expect(STOPPED)
 
     def packets(self, frames, *options):
         """Encode H.264 and return the packets, one picture each, in coding order."""

@@ -16,6 +16,29 @@ RAM_MIB = 2560
 BUS_MIB = 256
 
 
+class Warnings:
+    """The distinct warnings of the engines, with their counts.
+
+    The engines share one pipe for errors and warnings. Nothing else on it is
+    kept, and no more than LIMIT different lines are.
+    """
+    LIMIT, WIDTH = 32, 160
+    MARK = b": warning: "
+
+    def __init__(self):
+        self.counts = {}
+        self.rest = {}
+
+    def feed(self, name, data):
+        *lines, rest = (self.rest.get(name, b"") + data).split(b"\n")
+        self.rest[name] = rest[-4 * self.WIDTH:]
+        for line in lines:
+            _, mark, text = line.partition(self.MARK)
+            key = name, text[:self.WIDTH].decode("utf-8", "replace").strip()
+            if mark and (key in self.counts or len(self.counts) < self.LIMIT):
+                self.counts[key] = self.counts.get(key, 0) + 1
+
+
 def common(*, single_thread=False) -> list[str]:
     """Select a host scheduling mode without changing guest CPU or device counts."""
     return [

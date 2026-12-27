@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox, QWi
 from . import backlight, board_counters, hdmi, network, profile, sx7a_line_start as line_start, sx7a_hdcp, sx7a_mixer, sx7a_window
 from .machine import CLOCK_DIVISORS
 from .sound import Switch
-from . import sx7a_signals as signals, sx7b_display as planes
+from . import sx7a_cables, sx7a_signals as signals, sx7b_display as planes
 from .sx7a_inputs import Inputs
 from .sx7a_web import WebRemote
 from .sx7a_widgets import Choice, KeyStrip, Panel, button, frame, label, layout, restyle, speed_label
@@ -458,18 +458,22 @@ class Window(QMainWindow):
             return None
         if self.current:
             mode = signals.SOURCES[self.current[0] - 1][self.current[1]].mode
-            return sx7a_window.read(self.board.bus, (mode.width, mode.height))
-        return sx7a_window.read(self.board.bus, self.panel.pattern.size().toTuple())
+            return sx7a_window.read(self.board.bus, (mode.width, mode.height), self.board.video)
+        return sx7a_window.read(self.board.bus, self.panel.pattern.size().toTuple(), self.board.video)
 
     def main_source(self):
         """Whether a guest shows HDMI 1 to 4, which pass its display processor. HDMI 5 does not."""
         return self.current is not None and self.current[0] < 5 and not self.board.driver
 
+    def mixed_source(self):
+        """Whether the display processor's mixer holds the picture: HDMI 1 to 4 or decoded video."""
+        return bool(self.main_source() or self.frame and not self.current and not self.board.driver)
+
     def scaler_unset(self):
         """Whether a guest shows a picture without having set up its scaler. What a TV shows then is not known."""
-        if self.board.driver or self.board.demo or not (self.main_source() or self.frame and not self.current):
+        if self.board.demo or not self.mixed_source():
             return False
-        return not self.panel.pattern.isNull() and sx7a_window.unset(self.board.bus)
+        return not self.panel.pattern.isNull() and sx7a_window.unset(self.board.bus, self.board.video)
 
     def hdcp_waits(self):
         """Whether the source sends no picture because the TV has not answered its request for copy protection."""
@@ -485,7 +489,7 @@ class Window(QMainWindow):
 
     def source_cover(self):
         """The color that covers the source, by the guest's converter or display processor, or black without a picture."""
-        if self.board.cover or not self.main_source():
+        if self.board.cover or not self.mixed_source():
             return self.board.cover
         black = sx7a_window.covered(self.board.bus) or self.scaler_unset() or self.hdcp_waits()
         return sx7a_window.FILL if black else None
@@ -586,7 +590,9 @@ class Window(QMainWindow):
             self.last = None
             self.layers = "Waiting for scanout"
         if board.screen_off and not board.standby:
-            status = "Screen off"
+            line = data.get("converter_line")
+            status = "Screen off" if not (line and line.wrong) else (
+                f"No picture  ·  The TV software uses {line.lanes} lanes to the converter instead of {line.needed}")
         self.panel.blank(board.screen_off or board.standby)
         self.backlight = data.get("backlight")
         self.show_backlight()
@@ -612,9 +618,15 @@ class Window(QMainWindow):
         if message := self.mixer.observe(self.board, before, layers, self.last):
             self.inputs.record(message)
         direct = planes.direct_path(self.board.bus)
+        self.panel.set_factor(board_counters.layer_factor(self.board.video))
         # The panel converter can leave out all graphics, whatever the guest's mixer does.
         osd = board_counters.converter_osd(self.board.video)
         dropped = osd is not None and osd.plane is False
+        # HDMI 5 goes to the converter by itself. The main chip's picture, which
+        # holds the overlay and on the direct path the primary too, stays unseen.
+        bypassed = sx7a_cables.converter_input(self.board.video)
+        hidden = hidden or bypassed
+        dropped = dropped or bypassed and direct
         if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden
                                    or direct != self.panel.direct or dropped != self.graphics_off):
             visible = (None, None) if dropped else (layers[0], None) if hidden else layers

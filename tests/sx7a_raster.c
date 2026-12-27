@@ -66,9 +66,9 @@ static void set(uint32_t *code, unsigned start, unsigned n, unsigned value)
     assert(sx7_field(code, start - n, n) == value);
 }
 
-static bool render(uint32_t clear)
+static bool render(uint32_t argb)
 {
-    const uint32_t pp[7] = {[6] = clear};
+    const uint32_t pp[7] = {[6] = sx7_swap_rb(argb)};
     return sx7_render(&mem, &pass, &raster, pp);
 }
 
@@ -192,6 +192,12 @@ static void quad(void)
         d->vertices[i].position = (SX7Vec){{16 * x, 16 * y, 0.5f, 1}};
         d->vertices[i].varying[0] = (SX7Vec){{x, y, 0, 0}};
     }
+    /* The ARM driver emitted this clear word for RGBA (19,119,201,255).
+     * Compare both the exposed clear and the premultiplied red overlay. */
+    const uint32_t pp[7] = {[6] = 0xffc97713};
+    assert(sx7_render(&mem, &pass, &raster, pp));
+    assert(pass.pixels[0] == 0xff1377c9);
+    assert(pass.pixels[16 + 2] == 0xff893b64);
     assert(render(0xff0000ff));
     for (unsigned i = 0; i < 256; i++) {
         unsigned x = i % 16, y = i / 16;
@@ -810,7 +816,7 @@ static void combined_spans(void)
      * comparison. Include the unaligned ends and guards in every check. */
     const uint32_t controls[] = {
         0xfc8bc412, 0xfc80c412, 0xfcbb5ad2, 0xfc3b1ad2, 0xfc8bc2d2,
-        0xfc8b4412, 0xfc8bc410, 0xfc00001b | (6u << 6) | (9u << 16)
+        0xfcb3c2d2, 0xfc8b4412, 0xfc8bc410, 0xfc00001b | (6u << 6) | (9u << 16)
     };
     uint32_t state[16] = {0x00550033, 0x00110077, 0, 0x3e, 0, 7, 7, 0, 0xf807};
     uint32_t dst[267], src[267], expected[267];
@@ -899,7 +905,7 @@ static void depth_stencil(void)
      * The green surface tests against it, with distinct stencil operations
      * for front and back faces. Its two triangles have opposite winding. */
     pass = (SX7Pass){.width = 19, .height = 17, .remaining = 4, .directory = ROOT};
-    const uint32_t pp[7] = {[4] = 0xffffff, [5] = 0xa1, [6] = 0xff0000ff};
+    const uint32_t pp[7] = {[4] = 0xffffff, [5] = 0xa1, [6] = 0xffff0000};
     uint32_t state[16] = {[2] = 0xfc3b1ad2, [3] = 0x33, [5] = 7, [6] = 7, [8] = 0xf807};
     SX7Draw *a = raster.draws, *b = a + 1;
     *a = (SX7Draw){.fragment = SX7_FS_SOLID, .indices = {0, 1, 2, 0, 2, 3},
@@ -1831,6 +1837,7 @@ int main(void)
     pp_chain();
     pp_branch();
     pp_sampling();
+    pp_rgba();
     for (SX7Fragment type = SX7_FS_SOLID; type < SX7_FS_PROGRAM; type++) {
         pp_equivalence(type);
     }

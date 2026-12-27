@@ -27,7 +27,10 @@ static inline void sx7a_overlay_write(uint8_t *video, uint8_t *regs, unsigned ba
     if ((!global && l >= size) || !video) {
         return;
     }
-    bool full = (sx7_get(video, 4, 4) & 3) == 1;
+    /* Full overlay coverage includes both source sizes. Off and
+     * the small startup layer do not cover the active picture. */
+    unsigned slot = sx7_get(video, 4, 4) & 3;
+    bool full = slot == 1 || slot == 2;
     sx7a_gate_count(video, base + (global ? 8 : 12));
     if (full) {
         sx7a_gate_count(video, base + (global ? 32 : 36));

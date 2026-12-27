@@ -18,7 +18,11 @@
  * Conversion assumes 8-bit limited range, BT.709 above 576 lines and
  * BT.601 below, with chroma repeated. Interlaced video goes through
  * hardware/avd-fields.h, one picture per field. The TV's own scaler and
- * picture settings are not modeled. */
+ * picture settings are not modeled.
+ *
+ * One fault of the TV is shown on purpose. picture_torn() decides when, and
+ * picture_tear() scrambles the converted picture. Guest memory stays as it
+ * is, and so does the frame that later frames refer to. */
 #ifndef AVD_PRESENT_H
 #define AVD_PRESENT_H
 
@@ -123,9 +127,74 @@ static inline bool picture_alike(const struct picture_source *a, const struct pi
     return a->form == b->form && a->width == b->width && a->height == b->height && picture_fits(a);
 }
 
+/* Ten-bit pictures that the panel shows scrambled. This is a measured rule
+ * and not a model of a cause, which is unknown. Seen on the panel of the
+ * M60-D1 on 2026-12-27 with HEVC in 1920 x 1080: rows of 2560 bytes are
+ * scrambled at 60 pictures per second, and clean at 30 and while the clock
+ * stands. Rows of 6144 bytes, which the AV firmware's two decoder switches
+ * select, are clean at 60. The border between 30 and 60 is not measured, so
+ * TORN_NS lies between them. Other row lengths are not measured and count
+ * as clean. */
+#define TORN_PITCH 2560u
+#define TORN_NS    25000000u   /* mean time per picture, 40 per second */
+#define TORN_REST  100000000u  /* longest time that counts, and the clock stands */
+
+struct picture_rate {
+    const uint8_t *luma; /* the picture on screen */
+    uint64_t since, mean; /* when it came, mean time per picture, both in ns */
+    bool torn;
+};
+
+/* Note what is on screen at a time of the TV's clock. Returns whether the
+ * panel shows it scrambled. */
+static inline bool picture_torn(struct picture_rate *r, const struct picture_source *s, uint64_t now)
+{
+    uint64_t gap = now - r->since;
+    if (!r->luma || gap >= TORN_REST) {
+        r->mean = TORN_REST;
+    } else if (r->luma != s->luma) {
+        r->mean = (7 * r->mean + gap) / 8;
+    }
+    if (r->luma != s->luma) {
+        r->luma = s->luma;
+        r->since = now;
+    }
+    return r->torn = s->form == AVD_PACKED && s->pitch == TORN_PITCH && r->mean < TORN_NS;
+}
+
+/* Whether a scrambled picture has been standing and has to be shown again. */
+static inline bool picture_rests(const struct picture_rate *r, uint64_t now)
+{
+    return r->torn && now - r->since >= TORN_REST;
+}
+
+/* The look of the fault: the top eighth is right, a quarter of the height
+ * has torn lines, and blocks are displaced below. Only the look is meant,
+ * not the exact place of each block. */
+static inline void picture_tear(uint8_t *out, unsigned width, unsigned height)
+{
+    static uint8_t row[4 * PICTURE_WIDTH];
+    const unsigned block = 64, blocks = width / block;
+    for (unsigned y = height / 8; blocks > 1 && y < height; y++) {
+        uint8_t *line = out + (size_t)y * width * 4;
+        memcpy(row, line, (size_t)width * 4);
+        if (y < height * 3 / 8) {
+            size_t shift = (size_t)(1 + y * 37 % (width - 1)) * 4;
+            memcpy(line, row + shift, width * 4 - shift);
+            memcpy(line + width * 4 - shift, row, shift);
+            continue;
+        }
+        for (unsigned x = 0; x < blocks; x++) {
+            unsigned from = (x + 1 + (x ^ y / block) % (blocks - 1)) % blocks;
+            memcpy(line + x * block * 4, row + from * block * 4, block * 4);
+        }
+    }
+}
+
 /* Publish a frame, or nothing at all for a NULL source. fields is NULL
  * unless the scan is interlaced. */
-static inline void picture_show(uint32_t *file, const struct picture_source *s, const struct fields *fields)
+static inline void picture_show(uint32_t *file, const struct picture_source *s, const struct fields *fields,
+                                bool torn)
 {
     unsigned width = s && picture_fits(s) ? s->width : 0, height = width ? s->height : 0;
     uint32_t sequence = __atomic_load_n(file + PICTURE_SEQUENCE, __ATOMIC_RELAXED) & ~1u;
@@ -144,6 +213,9 @@ static inline void picture_show(uint32_t *file, const struct picture_source *s, 
                 }
             }
             picture_row(out + (size_t)y * width * 4, luma, chroma, width, height > 576);
+        }
+        if (torn) {
+            picture_tear(out, width, height);
         }
     }
     file[PICTURE_COLUMNS] = width;

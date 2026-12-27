@@ -38,7 +38,8 @@ class Devices(unittest.TestCase):
         self.assertEqual(len(board.monitor.read(0, signals.DEFAULT)), 1920 * 1080 * 4)
         board.cables.connect(board.video, cables.packet(4, signals.DEFAULT))
         self.assertTrue(board.remote.submit("hdmi5"))
-        last = self.step(1000)
+        self.assertNotIn("active", self.step(1000))
+        last = self.step(2000)  # the receiver of HDMI 5 needs 2.6 s, FRCX_LOCK_NS
         self.assertEqual(last["active"], 5)
         self.assertEqual(last["route"], "converter")
         self.assertEqual(board.remote.transmitted, 1)

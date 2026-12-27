@@ -155,7 +155,12 @@ class Visibility:
 
     def capture(self, board, previous):
         before = gates(board)
+        flips = planes.switches(board.video)
         layers, self.waiting = planes.capture_layers(board, previous)
+        if layers is None and planes.switches(board.video) != flips:
+            # A refresh interrupted the read. Start both planes again at
+            # the new edge, once, without waiting for the next Qt poll.
+            layers, self.waiting = planes.capture_layers(board, previous)
         if layers is None:
             return None
         if gates(board) != before:
@@ -163,7 +168,7 @@ class Visibility:
             return None
         # Leave the startup logo and direct path alone. The two show writes
         # can straddle a poll. Only suppress a surface when both bits agree.
-        if before.direct or not layers[1] or len(layers[1]) != sx7_display.SIZE:
+        if before.direct or not layers[1] or len(layers[1]) not in (sx7_display.SIZE, planes.HD_BYTES):
             self.enabled_seen = False
             self.hidden = False
             return layers, False
@@ -199,7 +204,7 @@ def sample(board, picture):
             or os.pread(board.video, 4, planes.FRCX_SCREEN) != bytes(4)):
         return None
     switches = planes.switches(board.video)
-    if (switches[1] & 3) not in (0, 1):
+    if (switches[1] & 3) not in (0, 1, planes.HD_SLOT):
         return None
     address = os.pread(board.video, 4, planes.SX7A_LATCHED_OVERLAY)
     if len(address) != 4 or bool(switches[1] & 3) != any(address):
