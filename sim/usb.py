@@ -46,7 +46,9 @@ def _publish(video, index, drive):
     """Reset counters only with no device in the socket or before launch."""
     region = bytearray(SLOT)
     if drive:
-        first, second = drive.files
+        # The observation page has two slots, regardless of the
+        # number of files on the disk. An empty range counts no bytes.
+        first, second = (drive.files + ((0, 0), (0, 0)))[:2]
         LAYOUT.pack_into(region, 0, drive.root, *first, *second)
     if os.pwrite(video, region, _slot(index)) != SLOT:
         raise OSError("Could not initialize USB read counters")

@@ -23,7 +23,7 @@ class Drive:
     label: str
     size: int
     root: int
-    files: tuple  # two (offset, length) pairs in bytes, excluding cluster padding
+    files: tuple  # (offset, length) for each file in bytes, excluding cluster padding
 
 
 def _put(fd, data, offset):

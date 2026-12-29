@@ -133,6 +133,21 @@ class Volumes(unittest.TestCase):
         self.assertEqual(ports.observe([]), (0, 0))
         self.assertEqual(ports.stats, [None, None])
 
+    def test_report_slots_do_not_limit_drive_contents(self):
+        one, two, three = (8192, 6000), (16384, 91), (20480, 20)
+        with tempfile.TemporaryFile() as video:
+            fd = video.fileno()
+            for entries, slots in [
+                ((one, two, three), (*one, *two)),
+                ((one,), (*one, 0, 0)),
+                ((), (0, 0, 0, 0)),
+            ]:
+                drive = media.Drive(-1, "Sample", 32768, 4096, entries)
+                usb._publish(fd, 0, drive)
+                data = os.pread(fd, usb.SLOT, usb._slot(0))
+                self.assertEqual(usb.LAYOUT.unpack_from(data), (4096, *slots))
+                self.assertFalse(any(data[usb.LAYOUT.size:]))
+
     def test_completed_usb_reads_are_per_insertion(self):
         self.make_zip(self.name.encode())
         ports = usb.Ports(self.stack, profile.DEFAULT, self.package)
