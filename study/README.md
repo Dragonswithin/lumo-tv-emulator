@@ -46,6 +46,25 @@ needs to turn off. If a window stays open, the proposed Hub asks for up
 to 30 seconds before closing anyway. A power cut, a crash or a forced close
 can lose unsaved work.
 
+## Desktop image
+
+`study/prepare.sh desktop OUT`, run under `project_step.py`, writes
+`desktop.squashfs`, its receipt and a checksum list from locked inputs
+([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
+store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
+program and no TV startup. Those have to provide this:
+
+* Mount the image read-only and use it as the desktop root (`/data/desktop`),
+  with private `/dev`, `/proc`, `/tmp`, `/run` and a writable `/home/Home`
+  owned by user 7349.
+* Start `/usr/local/bin/lumo-session WIDTH LAYOUT VARIANT 12|24 [TZ]` as 7349
+  in its own memory and freezer groups, and watch `/run/user/lumo-ready`.
+* Show the headless Wayland output, pass input and serve `bridge-guest --return`.
+* Bind `/usr/lib/lumo-web` to `/data/lumo-extras/web` under `/data/browser-root`
+  and run its `launch` as `bridge/src/browser.rs` does, with users 26189 to
+  26191, an app folder in `web-apps`, and `desktop/{profile,cookies,Downloads}`.
+* Audio, network access and a firewall are not in the image.
+
 ## Offline browser
 
 The guest uses WPE WebKit 2.54.6 and the desktop variant of the TV launcher

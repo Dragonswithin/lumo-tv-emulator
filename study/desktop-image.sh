@@ -188,7 +188,6 @@ mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-
     echo "host $(clang --version | head -1)"
     echo "host $(cargo --version)"
     echo "host $(mksquashfs -version | head -1)"
-    echo "host $(gtk-update-icon-cache --version 2>/dev/null | head -1 || true)"
 } >"$out/desktop.receipt"
 step "done"
 cat "$out/desktop.receipt"
