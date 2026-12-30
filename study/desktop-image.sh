@@ -117,6 +117,7 @@ toolbar() {
     bash "$S/qtbuild.sh" desktop-settings
 }
 view() { bash "$S/wpe-build.sh"; }
+mesa() { bash "$S/mesa.sh"; }
 helper() {
     # The one bridge program that lives in the desktop: "Return to TV".
     CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target \
@@ -136,12 +137,21 @@ done
 step "build"
 job toolbar toolbar
 job view view
+job mesa mesa
 job helper helper
 join
 
 step "assemble"
 root=$TMPDIR/image
 cp -a desktop-extra/root "$root"
+# Mesa without LLVM in place of Alpine's, under the same names.
+for name in mesa-root/usr/lib/{*.so.*,libgallium-*.so,gbm/dri_gbm.so}; do
+    [[ -L $name ]] && continue
+    target=$root/usr/lib/${name#mesa-root/usr/lib/}
+    [[ -f $target ]] || { echo "Alpine's Mesa has no ${name#mesa-root/}" >&2; exit 1; }
+    install -m755 "$name" "$target"
+done
+rm "$root"/usr/lib/libLLVM* "$root"/usr/lib/libSPIRV-Tools* "$root"/usr/bin/spirv-*
 install -m755 browser-ui desktop-settings "$root/usr/local/bin/"
 install -m755 target/armv7-alpine-linux-musleabihf/release/examples/guest "$root/usr/local/bin/bridge-guest"
 web=$root/usr/lib/lumo-web
@@ -179,6 +189,7 @@ mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-
     echo "build_seconds $((SECONDS - started))"
     echo "repository $(git -C "$E" rev-parse HEAD)$(git -C "$E" diff --quiet HEAD || echo +changes)"
     echo "tv_view_revision $(sed -n 's/^rev=//p' "$S/wpe-build.sh")"
+    echo "mesa_lock_sha256 $(sha256sum "$S/mesa.lock" | cut -d' ' -f1)"
     echo "desktop_lock_sha256 $(sha256sum "$S/desktop.lock" | cut -d' ' -f1)"
     echo "build_lock_sha256 $(sha256sum "$S/build.lock" | cut -d' ' -f1)"
     echo "cargo_lock_sha256 $(sha256sum "$E/bridge/Cargo.lock" | cut -d' ' -f1)"

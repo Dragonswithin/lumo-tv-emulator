@@ -53,8 +53,11 @@ def place(kind, name, version, path):
     if kind == 'alpine' and path.startswith('releases/'):
         # extra.py looks for a release signature next to the release itself.
         return Path('alpine') / Path(path).name, ALPINE + path
-    if kind == 'alpine':
+    # 'mesa' and 'source' rows are mesa.lock's (mesa_lock.py).
+    if kind in ('alpine', 'mesa'):
         return Path('alpine') / path, ALPINE + path
+    if kind == 'source':
+        return Path('source') / Path(path).name, path
     # 'guest' rows serve only image-guest.sh and never enter the image.
     if kind in ('deb', 'view', 'guest'):
         return Path(kind) / Path(path).name, DEBIAN + path
@@ -64,9 +67,13 @@ def place(kind, name, version, path):
 def rows():
     """Every locked file as (store path, url, size or None, sha256)."""
     out = []
-    lines = LOCK.read_text().splitlines()
-    assert lines[0] == HEADER, 'Unknown build.lock format'
-    for line in lines[1:]:
+    lines = []
+    for lock_file in (LOCK, STUDY / 'mesa.lock'):
+        if lock_file.exists():
+            head, *rest = lock_file.read_text().splitlines()
+            assert head == HEADER, f'Unknown {lock_file.name} format'
+            lines += rest
+    for line in lines:
         kind, name, version, size, digest, path = line.split('\t')
         out.append((*place(kind, name, version, path), int(size), digest))
     for line in (STUDY / 'desktop.lock').read_text().splitlines()[1:]:
@@ -112,7 +119,8 @@ def link(tmp):
     fetch()
     for local, *_ in rows():
         folder = {'alpine': tmp / 'alpine', 'deb': tmp / 'deb',
-                  'view': tmp / 'view-deps/downloads', 'guest': tmp / 'deb'}[local.parts[0]]
+                  'view': tmp / 'view-deps/downloads', 'guest': tmp / 'deb',
+                  'source': tmp / 'source'}[local.parts[0]]
         target = folder.joinpath(*local.parts[1:])
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():

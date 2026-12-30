@@ -9,7 +9,7 @@
 # file "gross" that its steps fill Home with. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # "open", alone, times how lumo-tv's owner opens the images named in
-# $LUMO_OPEN from $LUMO_OPEN_DIR (from image-variants.sh); two fit a guest.
+# $LUMO_OPEN from $LUMO_OPEN_DIR (see image-owner.sh); two fit a guest.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
 # pages, then runs "browse --start" (desktop paints, two local tabs),
 # "browse --pauses" (desktop frozen twice while the first frame is due) and

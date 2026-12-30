@@ -53,12 +53,20 @@ can lose unsaved work.
 ([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
 program and no TV startup. It includes `e2fsck` to repair the Home image.
-It is 236 MiB packed (gzip) and 608 MB unpacked. xz made it 43 MiB smaller,
-but the desktop then took 24 s instead of 7.5 s to its first picture in a
-guest, from a mounted image with an empty file cache (the guest's /data is in
-RAM, so flash reading is not in it). 146 MB of that (48 MB packed) is
-LLVM, which Mesa's libraries load into every program even though the desktop
-draws without the GPU. Leaving it out needs a Mesa build without LLVM.
+It is 157 MiB packed (gzip) and 404 MB unpacked, and opened in 3.9 s in a
+guest: first picture, from the mounted image with an empty file cache (the
+guest's /data is in RAM, so flash reading is not in it). Two choices made that:
+
+* gzip, not xz. xz packed the older image 43 MiB smaller, but the first
+  picture took 24.3 s instead of 7.5 s.
+* Mesa built without LLVM ([mesa.sh](mesa.sh), [mesa.lock](mesa.lock)):
+  Alpine's version, source and patches, drawing in software only. Qt and
+  labwc load Mesa at every start although the desktop draws with pixman. LLVM
+  behind it cost 2.8 s of the 7.5. `mesa_lock.py` writes the lock again when
+  Alpine's Mesa changes.
+
+Terminal sessions use ssh and tmux. A save onto a full Home currently leaves
+CorePad's file empty without a message; this must be fixed before TV use.
 
 Those two parts have to provide this:
 

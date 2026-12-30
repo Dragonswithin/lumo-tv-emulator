@@ -46,6 +46,9 @@ key down
 key enter
 settle
 mem
+type stty size
+key enter
+settle
 shot terminal
 type /sbin/e2fsck -V
 key enter
@@ -223,6 +226,91 @@ settle
 key enter
 settle
 shot full-files
+session keys
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type mkdir ziel; echo ALT >brief.txt
+key enter
+settle
+key alt+f4
+settle
+click 33 696
+settle
+key enter
+settle
+key end
+settle
+shot keys-selected
+key ctrl+c
+key home
+key right
+key right
+key enter
+settle
+key ctrl+v
+settle
+shot keys-pasted
+key ctrl+a
+key del
+settle
+shot keys-delete
+key y
+settle
+shot keys-deleted
+session zero full
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type echo ALTER INHALT >brief.txt
+key enter
+type dd if=/dev/zero of=gross bs=1M; echo voll
+key enter
+sleep 90
+settle
+type df -k .
+key enter
+settle
+shot zero-filled
+type clear; dd if=/dev/zero of=rest bs=1k; df -k .
+key enter
+sleep 10
+settle
+shot zero-full
+type corepad brief.txt &
+key enter
+settle
+shot zero-open
+key end
+type  NEU
+key ctrl+s
+settle
+shot zero-save
+# CorePad asks for the name again; Enter, then "y" to replace the file.
+key enter
+settle
+shot zero-replace
+key y
+settle
+shot zero-result
+key esc
+settle
+key alt+f4
+settle
+key alt+tab
+settle
+type clear; wc -c brief.txt; cat brief.txt
+key enter
+settle
+shot zero-after
 session return
 click 33 696
 settle

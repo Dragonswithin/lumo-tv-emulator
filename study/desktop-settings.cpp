@@ -299,13 +299,14 @@ static int startMenu() {
         QString title, icon, program;
         QStringList arguments;
     };
+    const QString sheet = "-stylesheet=/home/Home/.config/lumo.qss";
     const Entry entries[] = {
-        {"Files", "system-file-manager", "/usr/bin/pcmanfm-qt", {"--profile=lxqt", QDir::homePath()}},
-        {"Editor", "accessories-text-editor", "/usr/bin/corepad", {}},
-        {"Pictures", "image-x-generic", "/usr/bin/lximage-qt", {}},
-        {"Terminal", "utilities-terminal", "/usr/bin/qterminal", {}},
+        {"Files", "system-file-manager", "/usr/bin/pcmanfm-qt", {sheet, "--profile=lxqt", QDir::homePath()}},
+        {"Editor", "accessories-text-editor", "/usr/bin/corepad", {sheet}},
+        {"Pictures", "image-x-generic", "/usr/bin/lximage-qt", {sheet}},
+        {"Terminal", "utilities-terminal", "/usr/bin/qterminal", {sheet}},
         {"Browser", "internet-web-browser", "/usr/local/bin/bridge-guest", {"--browser"}},
-        {"Desktop settings", "preferences-system", "/usr/local/bin/desktop-settings", {}},
+        {"Desktop settings", "preferences-system", "/usr/local/bin/desktop-settings", {sheet}},
         {"Return to Hub", "system-shutdown", "/usr/local/bin/lumo-return", {}},
     };
     StartMenu menu;

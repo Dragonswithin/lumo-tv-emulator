@@ -198,9 +198,6 @@ def provision(work, cache, text):
         if not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o6000:
             path.chmod(path.stat().st_mode & 0o777)
     profile(root)
-    # Alpine splits the Perl launcher from mosh-client. The launcher APK
-    # depends on both binaries. Only the client belongs in this image.
-    (root/'usr/bin/mosh-server').unlink(missing_ok=True)
     return root
 
 

@@ -44,9 +44,31 @@ EOF
 cat >.config/qterminal.org/qterminal.ini <<'EOF'
 [General]
 fontFamily=DejaVu Sans Mono
-fontSize=14
+fontSize=12
 colorScheme=Linux
 showMenu=false
+AlwaysShowTabs=false
+HideTabBarWithOneTab=true
+EOF
+# Fusion draws a check box's outline as a darker shade of the window, which is
+# invisible on these colours. No palette entry changes that, so programs get
+# this sheet by their -stylesheet argument. Not the desktop's file manager: it
+# ends at once with one, and it also serves the Files windows.
+cat >.config/lumo-check.svg <<'EOF'
+<svg width="16" height="16" xmlns="http://www.w3.org/2000/svg">
+ <path fill="none" stroke="#7be6c3" stroke-width="2.5" d="M3 8.5l3.5 3.5L13 4.5"/>
+</svg>
+EOF
+cat >.config/lumo.qss <<'EOF'
+QCheckBox::indicator, QRadioButton::indicator, QGroupBox::indicator, QAbstractItemView::indicator {
+    width: 16px; height: 16px; border: 2px solid #a9c4da; background: #132537;
+}
+QRadioButton::indicator { border-radius: 10px; }
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled,
+QGroupBox::indicator:disabled { border-color: #6d879d; }
+QCheckBox::indicator:checked, QGroupBox::indicator:checked,
+QAbstractItemView::indicator:checked { image: url(/home/Home/.config/lumo-check.svg); }
+QRadioButton::indicator:checked { background: #7be6c3; }
 EOF
 cat >.config/lxqt/lxqt.conf <<EOF
 [General]
@@ -121,6 +143,8 @@ BgColor=#122c43
 FgColor=#ffffff
 ShadowColor=#000000
 Font="DejaVu Sans,14,-1,5,400,0,0,0,0,0"
+[Places]
+HiddenPlaces=menu://applications/, network:///, computer:///
 [Volume]
 MountOnStartup=false
 MountRemovable=false
@@ -146,7 +170,7 @@ cat >.config/labwc/rc.xml <<EOF
    <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="356"/></windowRule>
    <windowRule type="normal" identifier="pcmanfm-qt"><action name="ResizeTo" width="500" height="420"/><action name="MoveTo" x="140" y="45"/></windowRule>
    <windowRule type="normal" identifier="cc.cubocore.CorePad"><action name="ResizeTo" width="565" height="510"/><action name="MoveTo" x="654" y="63"/></windowRule>
-   <windowRule type="normal" identifier="qterminal"><action name="ResizeTo" width="440" height="190"/><action name="MoveTo" x="250" y="394"/></windowRule>
+   <windowRule type="normal" identifier="qterminal"><action name="ResizeTo" width="1040" height="625"/><action name="MoveTo" x="120" y="5"/></windowRule>
  </windowRules>
 </labwc_config>
 EOF
@@ -202,12 +226,12 @@ Terminal=false
 Categories=Utility;
 EOF
 }
-entry pcmanfm-qt Files system-file-manager 'pcmanfm-qt --profile=lxqt /home/Home'
-entry cc.cubocore.CorePad Editor accessories-text-editor corepad
-entry lximage-qt Pictures image-x-generic lximage-qt
-entry qterminal Terminal utilities-terminal qterminal
+entry pcmanfm-qt Files system-file-manager 'pcmanfm-qt -stylesheet=/home/Home/.config/lumo.qss --profile=lxqt /home/Home'
+entry cc.cubocore.CorePad Editor accessories-text-editor 'corepad -stylesheet=/home/Home/.config/lumo.qss'
+entry lximage-qt Pictures image-x-generic 'lximage-qt -stylesheet=/home/Home/.config/lumo.qss'
+entry qterminal Terminal utilities-terminal 'qterminal -stylesheet=/home/Home/.config/lumo.qss'
 entry browser Browser internet-web-browser '/usr/local/bin/bridge-guest --browser'
-entry desktop-settings 'Desktop settings' preferences-system /usr/local/bin/desktop-settings
+entry desktop-settings 'Desktop settings' preferences-system '/usr/local/bin/desktop-settings -stylesheet=/home/Home/.config/lumo.qss'
 entry return 'Return to Hub' system-shutdown /usr/local/bin/lumo-return
 cat >.config/menus/lumo.menu <<'EOF'
 <Menu><Name>Applications</Name><AppDir>/home/Home/.local/share/applications</AppDir>
@@ -221,7 +245,7 @@ cat >.config/menus/lumo.menu <<'EOF'
 <Separator/><Filename>return.desktop</Filename></Layout></Menu>
 EOF
 if [[ $desktop_width == 1920 ]]; then
-    sed -i -e 's/y="356"/y="534"/' -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="440" height="190"/width="652" height="244"/' -e 's/x="250" y="394"/x="340" y="690"/' .config/labwc/rc.xml
+    sed -i -e 's/y="356"/y="534"/' -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="1040" height="625"/width="1560" height="938"/' -e 's/x="120" y="5"/x="180" y="8"/' .config/labwc/rc.xml
 fi
 
 if [[ ${4:-24} == 12 ]]; then
