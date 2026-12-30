@@ -126,11 +126,15 @@
 !/bridge/src/session/*.rs
 !/bridge/src/network/
 !/bridge/src/network/*.rs
+!/bridge/src/network/dns/
+!/bridge/src/network/dns/*.rs
 !/bridge/examples/
 !/bridge/examples/*.rs
 !/bridge/examples/browse/
 !/bridge/examples/browse/tls.rs
 !/bridge/examples/browse/netlab.rs
+!/bridge/examples/browse/dns_fixture.rs
+!/bridge/examples/browse/dns_relay.rs
 !/bridge/examples/browse/adapter.rs
 **/.*
 !/.gitignore

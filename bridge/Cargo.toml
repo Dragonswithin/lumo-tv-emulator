@@ -11,6 +11,7 @@ libc = "0.2"
 
 [features]
 relay-fixture = []
+dns-fixture = ["relay-fixture"]
 
 [profile.release]
 lto = true

@@ -159,6 +159,15 @@ impl Routes {
         &self.connected
     }
 
+    pub(super) fn families(&self) -> [bool; 2] {
+        self.defaults
+    }
+
+    pub(super) fn resolver(&self, server: IpAddr) -> bool {
+        self.scope(server, true).is_ok()
+            && (self.reachable(server) || in_networks(server, &self.connected))
+    }
+
     fn scope(&self, addr: IpAddr, home: bool) -> io::Result<Scope> {
         if special(addr) || self.forbidden.contains(&addr) {
             return Err(ErrorKind::PermissionDenied.into());

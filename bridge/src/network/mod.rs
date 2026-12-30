@@ -13,6 +13,7 @@
 //! route changes and session teardown close both classes.
 pub mod address;
 mod connect;
+pub mod dns;
 pub mod firewall;
 mod pump;
 mod queue;

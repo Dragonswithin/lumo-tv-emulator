@@ -24,10 +24,20 @@ const QUEUE: Duration = Duration::from_secs(15);
 const BROWSER_IDLE: Duration = Duration::from_secs(300);
 
 /// A private channel to the trusted name service. It must return the full
-/// A/AAAA set for this absolute name, observe cancellation, and fail closed
-/// on truncation. No search suffix, NSS or fallback to the host resolver.
+/// set from every answering family for this absolute name. Reject incomplete
+/// packets. No search suffix, NSS or fallback to the host resolver.
 pub trait Resolver: Send + Sync + 'static {
     fn lookup(&self, name: &str, grant: &Grant, until: Instant) -> io::Result<Vec<IpAddr>>;
+
+    fn lookup_for(
+        &self,
+        name: &str,
+        grant: &Grant,
+        _peer: BorrowedFd<'_>,
+        until: Instant,
+    ) -> io::Result<Vec<IpAddr>> {
+        self.lookup(name, grant, until)
+    }
 }
 
 struct Budget {
@@ -102,13 +112,14 @@ impl Relay {
         let (watch, wake) = UnixStream::pair()?;
         let service = self.service.clone();
         let grant = self.grant.clone();
+        let client = peer.try_clone_to_owned()?;
         let until = Instant::now() + DNS;
         // A stalled resolver keeps its ticket until it actually stops.
         // The socket becomes readable on completion, including panic.
         task(move || {
             let _ticket = ticket;
             if grant.valid() && Instant::now() < until {
-                let _ = tx.send(service.lookup(&name, &grant, until));
+                let _ = tx.send(service.lookup_for(&name, &grant, client.as_fd(), until));
             }
             drop(wake);
         })?;
