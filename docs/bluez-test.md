@@ -51,7 +51,19 @@ The first 30 seconds target 18 blocks at 60 reports/s. The next 30 target
 37 whole blocks at 125 reports/s, leaving 0.4 s at rest. Expect 5,500 reports
 and zero net movement on completion. Each line gives the block time and
 lateness at its end. An early exit or missed deadline reports the actual
-total. D-Bus timing alone cannot establish link or display latency.
+total and one reason token, for example `state-stale`, `unsubscribed`,
+`link-gone`, `foreign`, `suspended` or `dbus-slow`. The state check is
+asynchronous. Only one reply may be outstanding. The last valid sample
+expires two seconds after its request. A foreign connection signal ends
+the test immediately.
+
+The one-second lines show `submitted_hz` for notifications sent into D-Bus.
+`through` is the submission count before the most recent state request
+answered by BlueZ on that connection. `bluez_fence_hz` is its change per
+second. A delayed reply can move counts between adjacent seconds.
+PropertiesChanged has no per-notification acknowledgement. Only a count
+at the receiver can establish Bluetooth delivery. D-Bus timing alone
+cannot establish link or display latency.
 
 ## Receiver checks
 

@@ -147,4 +147,4 @@ class Agent(dbus.service.Object):
             raise Reject()
         self.live = False
         self.cancel()
-        self.app.stop(True)
+        self.app.stop(True, 'agent-lost')

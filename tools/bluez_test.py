@@ -20,7 +20,7 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib, GLibUnix
 
-from bluez_guard import snapshot, require_ready, cleanup_allowed
+from bluez_guard import DEVICE, snapshot, require_ready, cleanup_allowed
 from bluez_layouts import layout, steady_report
 from bluez_agent import Agent
 
@@ -108,7 +108,7 @@ class Advertisement(Node):
         self.check(sender)
         self.app.on_air = False
         if self.app.peer is None:
-            self.app.stop()
+            self.app.stop(reason='released')
 
 
 class Reference(Node):
@@ -187,6 +187,10 @@ class Application(dbus.service.Object):
         self.began = self.next_report = self.connected_at = None
         self.started = self.block = None
         self.valid_until = 0
+        self.check_at = self.reason = self.latest = None
+        self.rate_time = None
+        self.rate_sent = self.rate_seen = self.seen = 0
+        self.manager = dbus.Interface(bus.get_object(self.owner, '/', introspect=False), MANAGER)
         self.instance = bus.get_object(BLUEZ, before.adapter, introspect=False)
         self.gatt = dbus.Interface(self.instance, SERVER)
         self.adman = dbus.Interface(self.instance, ADMAN)
@@ -256,9 +260,16 @@ class Application(dbus.service.Object):
         if self.dry or self.began is None or not path or str(path) in self.before.devices:
             raise Denied()
         path = str(path)
-        now = state(self.bus)
+        # Initial authorization always checks live state. During timed motion
+        # use only the already authenticated peer and a current snapshot.
+        if self.kind == 'steady' and self.started is not None:
+            if self.reason or self.latest is None or time.monotonic() >= self.valid_until:
+                raise Denied()
+            now = self.latest
+        else:
+            now = state(self.bus)
         if now.connected != {path} or (self.peer and self.peer != path):
-            self.stop()
+            self.stop(True, 'foreign')
             raise Denied()
         self.claim(path)
         values = now.devices[path]
@@ -282,10 +293,20 @@ class Application(dbus.service.Object):
             except dbus.DBusException as e:
                 if e.get_dbus_name() != 'org.bluez.Error.DoesNotExist':
                     log(error_text(e))
-                    self.stop(True)
+                    self.stop(True, 'withdraw')
         return False
 
-    def stop(self, failed=False):
+    def stop(self, failed=False, reason='error'):
+        if self.reason is not None:
+            return False
+        if self.kind == 'steady' and not self.dry:
+            if reason == 'deadline' and self.sent < 5500:
+                failed = True
+                reason = ('link-gone' if not self.peer else 'unsubscribed' if not
+                          self.reports[1].subscribed else 'deadline')
+            self.rate(time.monotonic(), final=True)
+        self.reason = reason
+        log(f'end reason={reason} sent={self.sent}')
         if failed:
             self.failed = True
         self.loop.quit()
@@ -293,7 +314,7 @@ class Application(dbus.service.Object):
 
     def rejected(self, error):
         log(error_text(error))
-        self.stop(True)
+        self.stop(True, 'registration')
 
     def ready(self):
         self.on_air = True
@@ -301,7 +322,7 @@ class Application(dbus.service.Object):
         self.failed = False
         log(f'{self.kind} advertising for up to {self.seconds}s' +
             (' without connections or reports' if self.dry else ''))
-        GLib.timeout_add(self.seconds * 1000, self.stop)
+        GLib.timeout_add(self.seconds * 1000, self.stop, False, 'deadline')
         if not self.dry:
             GLib.timeout_add(50 if self.kind == 'sleep' else 125, self.tick)
 
@@ -319,38 +340,79 @@ class Application(dbus.service.Object):
         except Exception as e:
             self.rejected(e)
 
-    def tick(self):
-        try:
-            return self.advance()
-        except Exception as exc:
-            log(error_text(exc))
-            return self.stop(True)
+    def changed(self, iface, changes, invalidated, path=None):
+        if iface != DEVICE or self.reason:
+            return
+        if changes.get('Connected') and (path in self.before.devices or
+                                         (self.peer and path != self.peer)):
+            self.stop(True, 'foreign')
+        elif path == self.peer and self.peer is not None:
+            if 'Connected' in changes and not changes['Connected']:
+                self.stop(self.started is not None, 'link-gone')
+            elif self.claimed and any(k in changes and not changes[k] for k in ('Paired', 'Bonded')):
+                self.stop(True, 'bond-lost')
+            elif set(invalidated).intersection(('Connected', 'Paired', 'Bonded')):
+                self.valid_until = 0
 
-    def advance(self):
+    def tick(self):
+        # One request in flight, addressed to the original unique bus owner.
+        # Never block GLib waiting for BlueZ while the motion timer is running.
+        if self.reason:
+            return False
+        if self.check_at is not None:
+            if time.monotonic() - self.check_at >= 2:
+                return self.stop(True, 'dbus-slow')
+            return True
+        self.check_at = time.monotonic()
+        previous = self.sent
+
+        def failed(exc):
+            self.check_at = None
+            if not self.reason:
+                log(error_text(exc))
+                self.stop(True, 'dbus-slow' if isinstance(exc, dbus.DBusException) else 'state-error')
+
+        def received(objects):
+            if self.reason:
+                return
+            requested, self.check_at = self.check_at, None
+            try:
+                if time.monotonic() - requested >= 2:
+                    return self.stop(True, 'dbus-slow')
+                self.seen = previous
+                self.advance(snapshot(objects), requested)
+            except Exception as exc:
+                failed(exc)
+        try:
+            self.manager.GetManagedObjects(reply_handler=received, error_handler=failed, timeout=2)
+        except Exception as exc:
+            failed(exc)
+        return self.reason is None
+
+    def advance(self, current, checked_at):
         now = time.monotonic()
-        current = state(self.bus)
-        if self.bus.get_name_owner(BLUEZ) != self.owner:
-            return self.stop(True)
+        self.latest = current
         if not current.connected:
-            return self.stop() if self.peer else True
+            return self.stop(self.started is not None, 'link-gone') if self.peer else True
         if (len(current.connected) != 1 or current.connected.intersection(self.before.devices)
                 or (self.peer and self.peer not in current.connected)):
-            log('unexpected connection, stopping')
-            return self.stop(True)
+            return self.stop(True, 'foreign')
         self.claim(next(iter(current.connected)))
         if (not self.claimed or current.paired - self.before.paired != {self.peer}
-                or self.suspended):
+                or not current.devices[self.peer].get('Bonded') or self.suspended):
             self.valid_until = 0
+            if self.started is not None:
+                return self.stop(True, 'suspended' if self.suspended else 'bond-lost')
             return True
         if self.started is None and now < self.next_report:
             return True
         if self.kind == 'steady':
-            self.valid_until = now + .35
+            self.valid_until = checked_at + 2
             if self.started is None and self.reports[1].subscribed:
                 if self.began + self.seconds - now < 60:
                     log('not enough visit time for 60 seconds of motion')
-                    return self.stop(True)
-                self.started = self.block = now
+                    return self.stop(True, 'deadline')
+                self.started = self.block = self.rate_time = now
                 log('steady start, 18 blocks at 60 Hz then 37 at 125 Hz')
                 GLib.timeout_add(1, self.steady)
             return True
@@ -377,17 +439,35 @@ class Application(dbus.service.Object):
                     self.cycles += 1
                     log(f'sent {self.sent} input reports')
                     if self.kind == 'vanish':
-                        return self.stop()
+                        return self.stop(reason='vanished')
         return True
 
+    def rate(self, now, final=False):
+        if self.rate_time is None:
+            return
+        span = now - self.rate_time
+        if span <= 0 or (not final and span < 1):
+            return
+        # A D-Bus signal has no delivery receipt. A subsequent response on
+        # this connection establishes an ordering point, not an ATT ACK.
+        log(f'rate span_ms={span*1000:.0f} submitted_hz={(self.sent-self.rate_sent)/span:.1f} '
+            f'bluez_fence_hz={(self.seen-self.rate_seen)/span:.1f} through={self.seen}')
+        self.rate_time, self.rate_sent, self.rate_seen = now, self.sent, self.seen
+
     def steady(self):
+        if self.reason:
+            return False
         now = time.monotonic()
-        if (now > self.valid_until or self.suspended or not self.reports[1].subscribed):
-            return self.stop(True)
+        self.rate(now)
+        if self.suspended:
+            return self.stop(True, 'suspended')
+        if not self.reports[1].subscribed:
+            return self.stop(True, 'unsubscribed')
+        if now >= self.valid_until:
+            return self.stop(True, 'state-stale')
         elapsed = now - self.started
         if elapsed >= 60:
-            log(f'steady complete blocks={self.sent//100} reports={self.sent}')
-            return self.stop(self.sent != 5500)
+            return self.stop(self.sent != 5500, 'complete' if self.sent == 5500 else 'dbus-slow')
         if self.sent == 5500:
             return True
         rate = 60 if self.sent < 1800 else 125
@@ -396,10 +476,10 @@ class Application(dbus.service.Object):
             return True
         try:
             if not self.reports[1].send(steady_report(self.sent)):
-                return self.stop(True)
+                return self.stop(True, 'unsubscribed')
         except Exception as e:
             log(error_text(e))
-            return self.stop(True)
+            return self.stop(True, 'dbus-error')
         # No bursts after a scheduling delay. One dispatch emits one value.
         self.sent += 1
         self.next_report = now + .5 / rate
@@ -410,14 +490,29 @@ class Application(dbus.service.Object):
         return True
 
     def run(self):
+        self.bus.add_signal_receiver(self.changed, signal_name='PropertiesChanged',
+            dbus_interface=PROPS, bus_name=self.owner, arg0=DEVICE, path_keyword='path')
+        self.bus.add_signal_receiver(
+            lambda path, ifaces: self.changed(DEVICE, ifaces[DEVICE], (), path)
+            if DEVICE in ifaces else None,
+            signal_name='InterfacesAdded', dbus_interface=MANAGER, bus_name=self.owner)
+        self.bus.add_signal_receiver(
+            lambda path, ifaces: self.stop(True, 'link-gone')
+            if self.peer == path and DEVICE in ifaces else None,
+            signal_name='InterfacesRemoved', dbus_interface=MANAGER, bus_name=self.owner)
+        self.bus.add_signal_receiver(lambda name, old, new: self.stop(True, 'owner-lost')
+            if new != self.owner else None, dbus_interface='org.freedesktop.DBus',
+            signal_name='NameOwnerChanged', bus_name='org.freedesktop.DBus', arg0=BLUEZ)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, self.stop)
-        GLib.timeout_add_seconds(14, lambda: self.stop(True) if not self.on_air and not self.peer else False)
+            GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, lambda: self.stop(False, 'signal'))
+        GLib.timeout_add_seconds(14, lambda: self.stop(True, 'registration') if not self.on_air and not self.peer else False)
         try:
             self.gatt.RegisterApplication(dbus.ObjectPath(APP), dbus.Dictionary({}, signature='sv'),
                 reply_handler=self.registered_ok, error_handler=self.rejected, timeout=7)
             self.loop.run()
         finally:
+            if not self.reason:
+                self.stop(True, 'exception')
             self.withdraw()
             if self.registered:
                 self.gatt.UnregisterApplication(dbus.ObjectPath(APP), timeout=3)
@@ -439,7 +534,7 @@ def worker(guard, before, daemon, args):
         guard.setblocking(False)
 
         def lost(*_):
-            return app.stop(True)
+            return app.stop(True, 'guard')
 
         GLib.io_add_watch(guard.fileno(), GLib.PRIORITY_HIGH,
                           GLib.IO_HUP | GLib.IO_ERR, lost)
@@ -501,6 +596,7 @@ def monitor(args):
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
+    timed_out = False
     while True:
         done, result = os.waitpid(pid, os.WNOHANG)
         if done:
@@ -508,9 +604,13 @@ def monitor(args):
         if time.monotonic() >= deadline:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+            timed_out = True
+            log("end reason=watchdog")
             _, result = os.waitpid(pid, 0)
             break
         time.sleep(0.05)
+    if os.WIFSIGNALED(result) and not timed_out:
+        log('end reason=worker-signal')
     if saved is not None:
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, saved)
     path = parent.recv(512).decode('ascii')

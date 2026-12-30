@@ -71,7 +71,7 @@ class PeripheralTests(unittest.TestCase):
         current = MagicMock(connected={peer}, paired={peer},
                             devices={peer: dict(Paired=True, Bonded=True)})
         with patch.object(lab, 'state', return_value=current), patch.object(lab.GLib, 'idle_add'):
-            app.advance()
+            app.advance(current, lab.time.monotonic())
             self.assertEqual(app.sent, 0)
             app.began = 1
             app.reports[1].ReadValue({'device': peer}, app.owner)
@@ -79,7 +79,7 @@ class PeripheralTests(unittest.TestCase):
             app.guard.send.assert_called_once_with(peer.encode())
             current.connected = {peer, '/second'}
             with patch.object(lab, 'log'):
-                self.assertFalse(app.advance())
+                self.assertFalse(app.advance(current, lab.time.monotonic()))
             self.assertEqual(app.sent, 0)
 
     def test_agent_refuses_unrelated_devices(self):
@@ -129,3 +129,81 @@ class PeripheralTests(unittest.TestCase):
             self.assertEqual(len(blocks), 55)
             now.return_value = 61
             self.assertFalse(app.steady())
+
+    def timed(self):
+        app = self.app('steady')
+        app.manager = MagicMock()
+        app.peer = '/org/bluez/hci0/dev_fixture'
+        app.began = app.started = app.rate_time = app.next_report = app.block = 10
+        app.valid_until = 12
+        app.claimed = True
+        app.reports[1].subscribed = True
+        app.reports[1].PropertiesChanged = MagicMock()
+        return app
+
+    def test_async_state_does_not_block_reports(self):
+        with patch.object(lab.time, 'monotonic') as now, patch.object(lab, 'log') as log:
+            app = self.timed()
+            now.return_value = 10
+            self.assertTrue(app.steady())
+            self.assertTrue(app.tick())
+            now.return_value = 11.1
+            self.assertTrue(app.tick())
+            self.assertTrue(app.steady())
+            self.assertEqual(app.sent, 2)
+            app.manager.GetManagedObjects.assert_called_once()
+            kw = app.manager.GetManagedObjects.call_args.kwargs
+            self.assertEqual(kw['timeout'], 2)
+            current = MagicMock(connected={app.peer}, paired={app.peer},
+                                devices={app.peer: {'Bonded': True}})
+            with patch.object(lab, 'snapshot', return_value=current):
+                kw['reply_handler']({})
+            self.assertEqual(app.seen, 1)
+            self.assertEqual(app.valid_until, 12)
+            self.assertIsNone(app.check_at)
+            now.return_value = 12
+            self.assertFalse(app.steady())
+            self.assertEqual(app.reason, 'state-stale')
+            self.assertIn('submitted_hz', str(log.call_args_list))
+            self.assertIn('bluez_fence_hz', str(log.call_args_list))
+            self.assertFalse(self.bus.get_object.return_value.GetManagedObjects.called)
+
+    def test_single_reason_at_interrupted_block(self):
+        for reason in ('suspended', 'unsubscribed', 'link-gone', 'foreign',
+                       'state-stale', 'dbus-slow', 'bond-lost'):
+            with self.subTest(reason=reason), patch.object(lab.time, 'monotonic', return_value=40.4), \
+                    patch.object(lab, 'log') as log:
+                app = self.timed()
+                app.sent = 1834
+                app.valid_until = 42
+                if reason == 'suspended':
+                    app.suspended = True
+                elif reason == 'unsubscribed':
+                    app.reports[1].StopNotify(app.owner)
+                elif reason == 'link-gone':
+                    app.changed(lab.DEVICE, {'Connected': False}, [], app.peer)
+                elif reason == 'foreign':
+                    app.changed(lab.DEVICE, {'Connected': True}, [], '/other')
+                elif reason == 'state-stale':
+                    app.valid_until = 40
+                elif reason == 'bond-lost':
+                    app.changed(lab.DEVICE, {'Bonded': False}, [], app.peer)
+                else:
+                    app.check_at = 38
+                    self.assertFalse(app.tick())
+                self.assertFalse(app.steady())
+                self.assertFalse(app.stop(True, 'late-error'))
+                self.assertEqual(app.reason, reason)
+                ends = [c.args[0] for c in log.call_args_list if c.args[0].startswith('end ')]
+                self.assertEqual(ends, [f'end reason={reason} sent=1834'])
+                app.reports[1].PropertiesChanged.assert_not_called()
+
+    def test_foreign_connection_veto_survives_late_reply(self):
+        with patch.object(lab.time, 'monotonic', return_value=10), patch.object(lab, 'log'):
+            app = self.timed()
+            app.tick()
+            app.changed(lab.DEVICE, {'Connected': True}, [], '/second')
+            app.manager.GetManagedObjects.call_args.kwargs['reply_handler']({})
+            self.assertFalse(app.steady())
+            self.assertEqual(app.reason, 'foreign')
+            self.assertEqual(app.sent, 0)
