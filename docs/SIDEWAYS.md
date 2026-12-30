@@ -53,7 +53,8 @@ complete the jump and the end.
 The [reader](../tools/sideways_panel.py) finds the active rectangle on
 a 640 × 360 capture, determines orientation from four gray levels and
 checks the four RGB colors repeated inside the transport bar's clear area.
-A channel error above 28 fails. Three stripes must agree on 18 cells
+A channel error above 28 fails. The upright picture's aspect ratio must
+match the rotated square-pixel source within 5%. Three stripes must agree on 18 cells
 encoding the zero-based frame number, clip number and five parity bits.
 A single turned, mirrored, discolored, unreadable or foreign chart fails.
 The checker allows black transitions and the dark Player menus. It checks

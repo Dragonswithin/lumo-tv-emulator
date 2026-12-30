@@ -32,6 +32,16 @@ cp -a --reflink=auto "$E"/{hardware,native,sim,desktop,tools} snap/emulator/
 cp -a --reflink=auto "$E"/build/{bench.so,engines} snap/emulator/build/
 (cd snap/emulator/build/engines/programs; sha256sum --check --quiet SHA256SUMS)
 cp -a --reflink=auto "$REFERENCE/tools" snap/
+# The installed lab helpers refer to their original absolute paths. Run
+# private copies of the closed network and its client for this guest.
+mkdir snap/rig
+cp "$B"/rig/closed/{access,world,session}.py "$B/rig/clean.py" "$R/rig/tv.py" snap/rig/
+cp "$R/rig/session.py" snap/rig/board.py
+cp "$S/rig/guest.py" snap/rig/
+sed -i "s|/var/tmp/lumo-read.938251/rig/session.py|$SNAP/rig/board.py|g" snap/rig/session.py
+sed -i "s|/var/tmp/lumo-read.938251/rig|$SNAP/rig|g" snap/rig/guest.py
+grep -Fq "$SNAP/rig/board.py" snap/rig/session.py
+grep -Fq "$SNAP/rig" snap/rig/guest.py
 export XDG_RUNTIME_DIR=$W/rt XDG_CONFIG_HOME=$W/c XDG_DATA_HOME=$W/d XDG_CACHE_HOME=$W/k
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$W/rt/bus PULSE_SERVER=unix:$W/rt/audio
 mkdir -m700 rt bench bench/{orders,answers}
@@ -71,7 +81,7 @@ install -m755 "$K/say" data/say
 mv tree "os/lumo/r-$version"
 ln -s "r-$version" os/lumo/current
 umask 077
-python3 -BI "$B/rig/clean.py" card.img os data | cut -c1-55
+python3 -BI "$SNAP/rig/clean.py" card.img os data | cut -c1-55
 echo "cable on" > bench/world
 timeout --foreground -k 3s 420 python3 -B "$SNAP/emulator/tools/sideways_guest.py" session "$SNAP/emulator/build/engines/programs" "$W/card.img" "$CTL" 21>&- > bench/log 2>&1 </dev/null & g=$!
 for _ in {1..145}; do [[ -s bench/home && -s bench/leases ]] && break; kill -0 "$g" || exit 2; sleep .5; done

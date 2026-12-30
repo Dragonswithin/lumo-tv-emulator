@@ -19,7 +19,18 @@ class Panel(unittest.TestCase):
         sequence = frames(CLIPS[number])
         for _ in range(frame):
             next(sequence)
-        return np.frombuffer(next(sequence), np.uint8).reshape(400, 400, 3)
+        pixels = np.frombuffer(next(sequence), np.uint8).reshape(400, 400, 3)
+        if number == 0:
+            return pixels[:, np.arange(706) * 400 // 706]
+        return pixels
+
+    def test_stretched_portrait(self):
+        chart = self.chart(10, 1)
+        trial = Trial(CLIPS[10])
+        trial.accept(read(chart[:, np.arange(225) * 400 // 225]))
+        self.assertFalse(trial.faults)
+        trial.accept(read(chart[:, np.arange(711) * 400 // 711]))
+        self.assertEqual(set(trial.faults), {"wrong aspect"})
 
     def test_panel(self):
         for turn in range(4):
@@ -48,6 +59,16 @@ class Panel(unittest.TestCase):
     def test_partial_picture(self):
         panel = np.zeros((400, 720, 3), np.uint8)
         panel[:240, 260:460] = self.chart(10)[:240, ::2]
+        self.assertIn("error", read(panel))
+
+    def test_usb_grid_before_play(self):
+        # The guest browser covers about 40% of the panel with placeholders.
+        panel = np.full((360, 640, 3), (10, 23, 32), np.uint8)
+        for i, color in enumerate(((46, 66, 115), (33, 85, 101), (96, 68, 119),
+                                   (48, 88, 104), (109, 67, 76), (55, 87, 113))):
+            panel[80:240, i * 104:i * 104 + 96] = color
+        self.assertIsNone(read(panel))
+        panel[:100, :160] = self.chart(10)[:100, :160]
         self.assertIn("error", read(panel))
 
     def test_unfinished_or_wrong_time(self):

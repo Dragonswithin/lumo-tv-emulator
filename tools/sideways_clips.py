@@ -15,7 +15,8 @@ import subprocess
 
 SECONDS = 4
 COLORS = ((220, 60, 55), (45, 185, 90), (50, 100, 225), (240, 200, 50))
-BACKGROUND = (53, 85, 108)
+# Keep the fill clear of all six USB cover colors, including after YUV conversion.
+BACKGROUND = (76, 56, 160)
 LIGHT, DARK = (235,) * 3, (30,) * 3
 
 

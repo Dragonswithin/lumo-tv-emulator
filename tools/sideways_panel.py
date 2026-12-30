@@ -10,6 +10,9 @@ from tools.sideways_clips import BACKGROUND, CLIPS, COLORS, Clip, bits
 CORNERS = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
 GRAY = np.array([235, 170, 100, 30])
 CELLS = np.arange(18) * .025 + .2875
+# Dark title card and the six placeholder covers used in the guest USB browser.
+MENU = ((21, 41, 54), (46, 66, 115), (33, 85, 101), (96, 68, 119),
+        (48, 88, 104), (109, 67, 76), (55, 87, 113))
 
 
 def _crop(image):
@@ -55,9 +58,12 @@ def read(image):
         # background. Allow black between pages. Never ignore a damaged
         # chart just because its individual marks are hard to read.
         rgb = sample.astype(int)
-        menu = (np.max(abs(rgb - (9, 22, 31)), axis=2) < 7) | (np.max(rgb, axis=2) <= 20)
+        base = (np.max(abs(rgb - (9, 22, 31)), axis=2) < 7) | (np.max(rgb, axis=2) <= 20)
+        menu = base.copy()
+        for color in MENU:
+            menu |= np.max(abs(rgb - color), axis=2) <= 3
         chart_pixels = np.max(abs(rgb - BACKGROUND), axis=2) < 12
-        if menu.mean() > .72 and chart_pixels.mean() < .025:
+        if base.mean() > .45 and menu.mean() > .85 and chart_pixels.mean() < .025:
             return None
         return {"error": "unrecognized picture"}
 
@@ -79,7 +85,7 @@ def read(image):
     if (np.max(abs(samples - expected[None, :, None])) > 45 or number >= len(CLIPS)
             or frame >= CLIPS[number].count or bits(CLIPS[number], frame) != code):
         return dict(result, error="bad frame code")
-    result.update(clip=number, frame=frame)
+    result.update(clip=number, frame=frame, aspect=upright.shape[1] / upright.shape[0])
     return result
 
 
@@ -129,6 +135,11 @@ class Trial:
             return fault(result["error"])
         if result["clip"] != self.clip.number:
             return fault("other clip")
+        expected = self.clip.width / self.clip.height
+        if self.clip.angle in (90, 270):
+            expected = 1 / expected
+        if abs(result["aspect"] / expected - 1) > .05:
+            fault("wrong aspect")
         index = result["frame"]
         if self.last is None and index > self.clip.fps // 2:
             fault("late first frame")

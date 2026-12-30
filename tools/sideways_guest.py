@@ -15,7 +15,7 @@ from tools.sideways_clips import CLIPS, generate
 
 HERE = Path(__file__).resolve().parent
 CTL = Path(os.environ["CTL"])
-RIG = Path(os.environ["S"]) / "rig"
+RIG = Path(os.environ["SNAP"]) / "rig"
 
 
 def fixtures(names):
