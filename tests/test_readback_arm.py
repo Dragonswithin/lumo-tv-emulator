@@ -3,6 +3,7 @@
 
 Boot four Cortex-A9 cores on a generated card. Each copies 256 bytes in
 ARM state and 256 in Thumb state from a strongly ordered virtual alias.
+One core then copies a 1920 × 1088 NV12 picture with scalar loads.
 The host supplies the same picture record as the decoder and checks both
 the copied bytes and the classes reported by the running instructions.
 """
@@ -20,6 +21,8 @@ from sim import demo, machine, readback, sx7a_pman
 FRAME = 0x12300000
 PICTURE = bytes((i * 17 + (i >> 8)) & 255 for i in range(2048))
 GO, STATUS, COPY = 0x10000, 0x10004, 0x11000
+WIDTH, ROWS, FULL_COPY = 1920, 1088, 0x200000
+FULL_SIZE = WIDTH * ROWS * 3 // 2
 
 PROGRAM = rf"""
 .syntax unified
@@ -36,8 +39,16 @@ boot:
     str     r1, [r0]
     add     r1, r1, #0x100000
     str     r1, [r0, #4]
+    /* Three more write-back sections for FULL_COPY. */
+    .irp offset,8,12,16
+    add     r1, r1, #0x100000
+    str     r1, [r0, #\offset]
+    .endr
     ldr     r1, =({FRAME} | 0xc02)
-    str     r1, [r0, #0xc00]
+    .irp offset,0xc00,0xc04,0xc08
+    str     r1, [r0, #\offset]
+    add     r1, r1, #0x100000
+    .endr
     dsb     sy
     ldr     r0, =0xf502415c
     ldr     r1, =(DEMO_ADDRESS + (run - boot))
@@ -74,6 +85,10 @@ run:
     add     r0, r0, r11, lsl #9
     ldr     r9, ={COPY}
     add     r9, r9, r11, lsl #9
+    /* A distinct read of nine words is outside the measured LDM size. */
+    ldmia   r0, {{r1-r8,r12}}
+    add     r2, r10, #16
+    str     r12, [r2, r11, lsl #2]
 
 .macro copy_half
     /* Eight adjacent word loads must stay distinct from the next LDM. */
@@ -105,8 +120,26 @@ thumb:
     dsb     sy
     mov     r1, #2
     str     r1, [r10, r11, lsl #2]
-2:  wfi
-    b       2b
+    cmp     r11, #0
+    bne     park
+    ldr     r2, ={GO}
+2:  ldr     r1, [r2]
+    cmp     r1, #2
+    bne     2b
+    dmb     sy
+    mov     r0, #0x30000000
+    ldr     r9, ={FULL_COPY}
+    ldr     r2, ={FULL_SIZE // 4}
+3:  ldr     r1, [r0], #4
+    str     r1, [r9], #4
+    subs    r2, r2, #1
+    bne     3b
+    dsb     sy
+    mov     r1, #3
+    str     r1, [r10]
+park:
+    wfi
+    b       park
 .ltorg
 """
 
@@ -121,17 +154,30 @@ def card(work):
 
 @unittest.skipUnless(os.environ.get("LUMO_CHECK_READBACK") == "1", "Needs the rebuilt ARM engine")
 class Readback(unittest.TestCase):
-    def wait(self, board, stage):
+    def wait(self, board, expected):
         deadline = time.monotonic() + 10
-        while (states := struct.unpack("<4I", os.pread(board.ram, 16, STATUS))) != (stage,) * 4:
+        while (states := struct.unpack("<4I", os.pread(board.ram, 16, STATUS))) != expected:
             board.poll()
             if time.monotonic() >= deadline:
-                self.fail(f"Waiting for stage {stage}, cores {states}, loader {machine.read32(board.ram, 0x10100):#x}")
+                self.fail(f"Waiting for {expected}, cores {states}, loader {machine.read32(board.ram, 0x10100):#x}")
             time.sleep(.005)
+
+    def publish(self, board, number, picture, pitch=0, rows=0):
+        # Retire the previous frame. Seed the high half of each new
+        # counter with the picture generation before releasing the cores.
+        slot = readback.PAGE + number * readback.FRAME.size
+        if number > 1:
+            os.pwrite(board.video, bytes(4), slot - readback.FRAME.size + 4)
+        os.pwrite(board.ram, picture, FRAME)
+        record = readback.FRAME.pack(number, number, 0, FRAME, len(picture), 0, pitch, rows, *([number << 32] * 20))
+        os.pwrite(board.video, record, slot)
+        os.pwrite(board.video, struct.pack("<I", number), readback.PAGE + 4)
+        os.pwrite(board.ram, struct.pack("<I", number), GO)
 
     def test_loads(self):
         with tempfile.TemporaryDirectory() as work:
             image = card(Path(work))
+            nv12 = bytes(range(256)) * (WIDTH * ROWS // 256) + bytes([96, 160]) * (WIDTH * ROWS // 4)
             for enabled in (True, False):
                 with patch.dict(os.environ), ExitStack() as stack:
                     if enabled:
@@ -139,20 +185,25 @@ class Readback(unittest.TestCase):
                     else:
                         os.environ.pop("LUMO_READBACK", None)
                     board = machine.Machine(stack, image)
-                    self.wait(board, 1)
-                    os.pwrite(board.ram, PICTURE, FRAME)
-                    # Seed each counter's high half with the picture generation.
-                    record = readback.FRAME.pack(1, 1, 0, FRAME, len(PICTURE), 0, 0, 0, *([1 << 32] * 20))
-                    os.pwrite(board.video, record, readback.PAGE + readback.FRAME.size)
-                    os.pwrite(board.video, struct.pack("<I", 1), readback.PAGE + 4)
-                    os.pwrite(board.ram, struct.pack("<I", 1), GO)
-                    self.wait(board, 2)
+                    self.wait(board, (1,) * 4)
+                    self.publish(board, 1, PICTURE)
+                    self.wait(board, (2,) * 4)
                     self.assertEqual(os.pread(board.ram, len(PICTURE), COPY), PICTURE)
+                    for core in range(4):
+                        i = 512 * core + 32
+                        self.assertEqual(os.pread(board.ram, 4, STATUS + 16 + 4 * core), PICTURE[i:i + 4])
+                    self.publish(board, 2, nv12, WIDTH, ROWS)
+                    self.wait(board, (3, 2, 2, 2))
+                    self.assertEqual(os.pread(board.ram, FULL_SIZE, FULL_COPY), nv12)
                     loads = sx7a_pman.uncached(board.video)["strongly ordered", "loads"]
-                    self.assertEqual(loads.bytes, len(PICTURE) + 4 * 4)
+                    self.assertEqual(loads.bytes, len(PICTURE) + 4 * (4 + 36) + FULL_SIZE)
                     report = readback.read(board.video)
                     if enabled:
-                        # Each half uses 36 scalar, 32 LDM, 96 NEON32, 64 NEON64 and 28 other bytes.
-                        self.assertEqual(report["pictures"][0]["cores"], [[72, 64, 192, 128, 56]] * 4)
+                        small, full = report["pictures"]
+                        # Each half adds 28 other bytes to the nine-word LDM.
+                        self.assertEqual(small["cores"], [[72, 64, 192, 128, 92]] * 4)
+                        self.assertEqual(full["cores"], [[FULL_SIZE, 0, 0, 0, 0]] + [[0] * 5] * 3)
+                        self.assertEqual(full["result"], "MISSED")
+                        self.assertAlmostEqual(full["low_ms"], FULL_SIZE / 20_700)
                     else:
                         self.assertIsNone(report)
