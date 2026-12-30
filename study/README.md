@@ -301,6 +301,27 @@ The burst replay gives only the test tab an 80 MiB hard limit. The usual
 before observing the event, sampled RSS rose from 57,606,144 to 74,444,800
 bytes. The kernel charged 83,886,080 bytes at peak. These are guest timings.
 
+### Adaptive memory replay
+
+In a new guest with the matching owner, view and toolbar, run
+`/data/browse /data/browser-root /data/desktop --grow`. This requires
+enough free space for the whole growth sequence. It fails if the selected
+page never reaches the maximum, even if the pressure message appears.
+The separate `--pressure` and `--burst` controls keep their fixed limits.
+
+With two tabs open, the first went to sleep. The second grew in eight
+16 MiB steps from 128 to 256 MiB. Its RSS stop followed from 96 to
+224 MiB. The last step saw 727.4 MiB free. The owner requested cache
+relief before showing the memory message. The tab peaked at 258,027,520
+bytes. Reopening the first tab loaded a fresh generation and the picture
+changed on scroll. Reload on the stopped tab reached Ready.
+
+The [admission tests](../bridge/src/browser/budget.rs) cover a rejected
+step 1 KiB below the reserve, including unspent capacity, an ineligible
+background tab, missing MemFree and recovery during the grace period.
+The 250 MiB reserve can prevent a new launch or a growth step. No
+software check here reserves physical RAM against other kernel clients.
+
 A real TV reserve, a fixed writable disk budget, per-site storage limits,
 full tab restoration
 and public browsing remain unverified. Internet stays out of Start.

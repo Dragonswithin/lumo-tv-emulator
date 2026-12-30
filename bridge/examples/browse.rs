@@ -271,10 +271,12 @@ else
     wayprobe shot "$HOME/browser-full.ppm"
 fi
 key ctrl+1
-check '0 1 ready'
+first=1
+if [[ $1 == grow ]]; then first=2; fi
+check "0 $first ready"
 sleep .4
 key Down
-check '0 1 scrolled'
+check "0 $first scrolled"
 echo 'surviving tab painted a later scroll position'
 key ctrl+w
 if [[ $1 == test ]]; then
@@ -307,6 +309,7 @@ enum Notice {
     NetLost,
     Full,
     Sleep,
+    Trim,
     Live(OwnedFd),
 }
 
@@ -318,6 +321,7 @@ fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Resu
         Notice::NetLost => (b"NLOS", None),
         Notice::Full => (b"FULL", None),
         Notice::Sleep => (b"SLEP", None),
+        Notice::Trim => (b"TRIM", None),
         Notice::Live(fd) => (b"LIVE", Some(fd)),
     };
     let mut bytes = [id as u8, generation, 0, 0, 0, 0];
@@ -445,6 +449,8 @@ impl<'a> Tab<'a> {
         // sampled threshold. The sampler cannot produce a false pass.
         let child = if run == Run::Burst && name == "pressure" && self.generation == 2 {
             Browser::connect_capped(owner, root, name, 80)
+        } else if matches!(run, Run::Pressure | Run::Burst) {
+            Browser::connect_capped(owner, root, name, 128)
         } else {
             Browser::connect(owner, root, name)
         };
@@ -452,6 +458,9 @@ impl<'a> Tab<'a> {
             Ok(pair) => pair,
             Err(e) => {
                 self.retry = Retry::None;
+                if e.kind() == ErrorKind::OutOfMemory {
+                    return Ok(Notice::Full);
+                }
                 eprintln!("tab open failed {e}");
                 return Ok(Notice::Dead);
             }
@@ -479,6 +488,7 @@ enum Run {
     Interactive,
     Crash,
     Pressure,
+    Grow,
     Burst,
     Gestures,
     Edit(&'static str),
@@ -590,6 +600,45 @@ fn isolated(owner: &Session, tabs: &[Tab<'_>]) -> Result<()> {
     Ok(())
 }
 
+fn sleep_tab(ui: &UnixStream, tabs: &mut [Tab<'_>], id: usize) -> Result<()> {
+    let full = tabs[id].stop()?;
+    notify(
+        ui,
+        id,
+        tabs[id].generation,
+        if full { Notice::Full } else { Notice::Sleep },
+    )
+}
+
+fn balance(ui: &UnixStream, tabs: &mut [Tab<'_>], active: usize) -> Result<()> {
+    let pressing = tabs[active]
+        .live
+        .as_ref()
+        .is_some_and(Browser::needs_memory);
+    for id in 0..tabs.len() {
+        if id != active
+            && tabs[id]
+                .live
+                .as_ref()
+                .is_some_and(|tab| pressing || tab.needs_memory())
+        {
+            sleep_tab(ui, tabs, id)?;
+        }
+    }
+    if let Some(tab) = &mut tabs[active].live {
+        let notice = match tab.balance_visible() {
+            Ok(false) => return Ok(()),
+            Ok(true) => Notice::Trim,
+            Err(_) => {
+                tabs[active].stop()?;
+                Notice::Full
+            }
+        };
+        notify(ui, active, tabs[active].generation, notice)?;
+    }
+    Ok(())
+}
+
 fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut ui = owner.channel();
     // A fixed-size command or acknowledgement must complete promptly,
@@ -603,6 +652,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let start = Instant::now();
     let mut queued = 0;
     let mut burst = Burst::default();
+    let mut reached_max = false;
     loop {
         if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
             return Err(ErrorKind::TimedOut.into());
@@ -660,19 +710,36 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                         }
                     }
                     tabs[id].stop()?;
+                    // Never promise more than 256 MiB in the parent. A grown
+                    // page must retire before the next 128 MiB reservation.
+                    if let Some(old) = tabs
+                        .iter()
+                        .position(|t| t.live.as_ref().is_some_and(Browser::expanded))
+                    {
+                        sleep_tab(ui, &mut tabs, old)?;
+                    }
                     if tabs.iter().filter(|t| t.live.is_some()).count() == 2 {
                         let old = (0..tabs.len())
                             .find(|&i| i != active && tabs[i].live.is_some())
                             .ok_or(ErrorKind::InvalidData)?;
-                        tabs[old].stop()?;
-                        notify(ui, old, tabs[old].generation, Notice::Sleep)?;
+                        sleep_tab(ui, &mut tabs, old)?;
                     }
                     active = id;
                     let tab = &mut tabs[id];
                     tab.open = true;
                     tab.generation = generation;
                     tab.retry = Retry::Fresh(name);
-                    notify(ui, id, generation, tab.launch(owner, root, run, name)?)?;
+                    let mut notice = tab.launch(owner, root, run, name)?;
+                    // A foreground open can release an older reservation.
+                    // A retry in the background cannot displace a live tab.
+                    if matches!(notice, Notice::Full)
+                        && let Some(old) = tabs.iter().position(|t| t.live.is_some())
+                    {
+                        sleep_tab(ui, &mut tabs, old)?;
+                        tabs[id].retry = Retry::Fresh(name);
+                        notice = tabs[id].launch(owner, root, run, name)?;
+                    }
+                    notify(ui, id, generation, notice)?;
                 }
                 b'R' | b'D' => {
                     let Some(name) = tabs[id].take_offer(generation) else {
@@ -682,6 +749,9 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                     // evict it or change the current selection for a retry.
                     if op == b'D'
                         || arg != 0
+                        || tabs
+                            .iter()
+                            .any(|t| t.live.as_ref().is_some_and(Browser::expanded))
                         || tabs.iter().filter(|t| t.live.is_some()).count() >= 2
                     {
                         notify(ui, id, generation, Notice::Dead)?;
@@ -728,6 +798,12 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
         queued = 0;
+        if owner.visible() {
+            balance(ui, &mut tabs, active)?;
+        }
+        if run == Run::Grow && tabs[1].generation == 2 {
+            reached_max |= tabs[1].live.as_ref().is_some_and(|b| b.limit_mib() == 256);
+        }
         if timing && let Some(child) = &tabs[1].live {
             burst.sample(child)?;
         }
@@ -764,7 +840,10 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
     }
-    if (run == Run::Crash && !crashed) || (matches!(run, Run::Pressure | Run::Burst) && !full) {
+    if (run == Run::Crash && !crashed)
+        || (run == Run::Grow && !reached_max)
+        || (matches!(run, Run::Pressure | Run::Burst | Run::Grow) && !full)
+    {
         return Err(Error::other("missing tab lifecycle control"));
     }
     if matches!(run, Run::Gestures | Run::Edit(_)) && !desk {
@@ -794,6 +873,7 @@ fn main() -> Result<()> {
         None => Run::Interactive,
         Some("--test") => Run::Crash,
         Some("--pressure") => Run::Pressure,
+        Some("--grow") => Run::Grow,
         Some("--burst") => Run::Burst,
         Some("--gestures") => Run::Gestures,
         Some("--edit-escape") => Run::Edit("edit-escape"),
@@ -819,6 +899,7 @@ fn main() -> Result<()> {
         Run::Interactive => "interactive",
         Run::Crash => "test",
         Run::Pressure => "pressure",
+        Run::Grow => "grow",
         Run::Burst => "burst",
         Run::Gestures => "gestures",
         Run::Edit(case) => case,

@@ -7,6 +7,7 @@
 //! pipes and processes. Suppress input and stop polling frames until thaw.
 //! Call Browser::start via open or connect on the thread that lives as long
 //! as the session. Linux ties PDEATHSIG to that thread's lifetime.
+mod budget;
 use crate::session::{MIB, Session, TAB_NAMES, TAB_SIZE, retire, set_limit};
 use std::ffi::CStr;
 use std::fs;
@@ -31,10 +32,6 @@ const PRIVATE: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXE
 // web/runtime/ipc.h at cbc13e6 with LUMO_DESKTOP, for launch and relay.
 pub const UI_UID: u32 = 26189;
 pub const NET_UID: u32 = UI_UID + 2;
-
-// On 3.10 memory.stat leaves out shmem. The control hit 128 MiB with
-// only 112 MiB of RSS visible. Reserve room for that gap and another slab.
-const ANON_STOP: u64 = 96 * MIB;
 
 fn freezer(owner: &Session) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", owner.freezer.as_raw_fd()))
@@ -107,15 +104,48 @@ fn anon(stat: &str) -> Result<u64> {
 
 struct Slot {
     path: PathBuf,
+    limit: Mutex<budget::Budget>,
     // A frozen child may outlive its Browser handle. Preserve the directory
     // until reaped so delayed cleanup can never act on a reused fd.
     _budget: fs::File,
 }
 
 impl Slot {
-    fn reserve(owner: &Session, cap: u64) -> Result<Self> {
+    fn admission(owner: &Session) -> Result<()> {
+        let base = PathBuf::from(format!(
+            "/proc/self/fd/{}/browser",
+            owner.budget.as_raw_fd()
+        ));
+        let mut unspent = 0;
+        for name in TAB_NAMES {
+            let path = base.join(name);
+            if !path.try_exists()? {
+                continue;
+            }
+            let read = |field| -> Result<u64> {
+                fs::read_to_string(path.join(field))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| ErrorKind::InvalidData.into())
+            };
+            let cap = read("memory.limit_in_bytes")?;
+            if cap > TAB_SIZE {
+                return Err(ErrorKind::OutOfMemory.into());
+            }
+            unspent += cap.saturating_sub(read("memory.usage_in_bytes")?);
+        }
+        if !budget::admit(budget::available(), unspent) {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        Ok(())
+    }
+
+    fn reserve(owner: &Session, cap: u64, adaptive: bool) -> Result<Self> {
         if !(MIB..=TAB_SIZE).contains(&cap) {
             return Err(ErrorKind::InvalidInput.into());
+        }
+        if adaptive {
+            Self::admission(owner)?;
         }
         let budget = owner.budget.try_clone()?;
         let base = PathBuf::from(format!("/proc/self/fd/{}/browser", budget.as_raw_fd()));
@@ -125,6 +155,7 @@ impl Slot {
                 Ok(()) => {
                     let slot = Self {
                         path,
+                        limit: Mutex::new(budget::Budget::new(cap, adaptive)),
                         _budget: budget,
                     };
                     set_limit(&slot.path, cap)?;
@@ -233,13 +264,13 @@ impl<'a> Browser<'a> {
     /// Both pipes are separate for each tab. The hidden entry below execs
     /// launch in place, so the handle continues to own the actual supervisor.
     pub fn open(owner: &'a Session, root: &Path) -> Result<Self> {
-        Self::start(owner, root, "desk", None, TAB_SIZE)
+        Self::start(owner, root, "desk", None, TAB_SIZE, false)
     }
 
     /// Private Qt to UI channel. No WebKit bytes or filenames are interpreted
     /// by the privileged supervisor. Workers have /dev/null for both streams.
     pub fn connect(owner: &'a Session, root: &Path, name: &str) -> Result<(Self, OwnedFd)> {
-        Self::connect_capped(owner, root, name, (TAB_SIZE / MIB) as u32)
+        Self::pair(owner, root, name, TAB_SIZE, true)
     }
 
     /// A trusted caller can reserve less than a full tab, never more.
@@ -248,6 +279,16 @@ impl<'a> Browser<'a> {
         root: &Path,
         name: &str,
         mib: u32,
+    ) -> Result<(Self, OwnedFd)> {
+        Self::pair(owner, root, name, u64::from(mib) * MIB, false)
+    }
+
+    fn pair(
+        owner: &'a Session,
+        root: &Path,
+        name: &str,
+        cap: u64,
+        adaptive: bool,
     ) -> Result<(Self, OwnedFd)> {
         let mut pair = [-1; 2];
         // SAFETY: socketpair initializes both descriptors on success.
@@ -260,8 +301,26 @@ impl<'a> Browser<'a> {
             ))?;
             (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
         };
+        // Reserve the first packet before handing the socket to Qt. This
+        // is a pressure hint, never permission to increase the cgroup.
+        let hint = budget::hint_mib(budget::available(), adaptive).to_le_bytes();
+        // SAFETY: one packet on a new private socket, with a live peer.
+        let n = unsafe {
+            libc::send(
+                ui.as_raw_fd(),
+                hint.as_ptr().cast(),
+                hint.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n < 0 {
+            return Err(Error::last_os_error());
+        }
+        if n != hint.len() as isize {
+            return Err(ErrorKind::WriteZero.into());
+        }
         Ok((
-            Self::start(owner, root, name, Some(view), u64::from(mib) * MIB)?,
+            Self::start(owner, root, name, Some(view), cap, adaptive)?,
             ui,
         ))
     }
@@ -272,13 +331,14 @@ impl<'a> Browser<'a> {
         name: &str,
         socket: Option<OwnedFd>,
         cap: u64,
+        adaptive: bool,
     ) -> Result<Self> {
         let name = page(name)?;
         if root != Path::new(ROOT) || !cfg!(target_arch = "arm") {
             return Err(ErrorKind::PermissionDenied.into());
         }
         active(owner)?;
-        let slot = Arc::new(Slot::reserve(owner, cap)?);
+        let slot = Arc::new(Slot::reserve(owner, cap, adaptive)?);
         let oom = slot.oom_notification()?;
         let freeze_tasks = fs::File::options()
             .write(true)
@@ -357,9 +417,18 @@ impl<'a> Browser<'a> {
                     continue;
                 }
                 let reason = match fs::read_to_string(&stat).and_then(|data| anon(&data)) {
-                    Ok(n) if n < ANON_STOP && !ended => continue,
                     Ok(n) => {
-                        tripped.store(n >= ANON_STOP, Ordering::Release);
+                        let free = if adaptive { budget::available() } else { None };
+                        let over =
+                            watch_slot
+                                .limit
+                                .lock()
+                                .unwrap()
+                                .should_stop(n, free, Instant::now());
+                        if !ended && !over {
+                            continue;
+                        }
+                        tripped.store(over, Ordering::Release);
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -418,6 +487,66 @@ impl<'a> Browser<'a> {
 
     pub fn pressure_stopped(&self) -> bool {
         self.kernel_stop || self.pressure.load(Ordering::Acquire)
+    }
+
+    /// The owner must sleep this tab before opening another 128 MiB slot.
+    pub fn expanded(&self) -> bool {
+        self.limit_mib() > TAB_SIZE / MIB
+    }
+
+    pub fn limit_mib(&self) -> u64 {
+        self.slot.limit.lock().unwrap().cap / MIB
+    }
+
+    pub fn needs_memory(&self) -> bool {
+        self.slot.limit.lock().unwrap().pending
+    }
+
+    /// The session owner serializes this with selection and app launches.
+    /// Only call for the visible tab, after retiring any background tab.
+    /// Return true once per pressure episode to request cache relief.
+    pub fn balance_visible(&mut self) -> Result<bool> {
+        if !self.needs_memory() || !self.owner.visible() {
+            return Ok(false);
+        }
+        let mut child = self.child.lock().unwrap();
+        if child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        let mut limit = self.slot.limit.lock().unwrap();
+        if !limit.pending || !limit.adaptive {
+            return Ok(false);
+        }
+        let usage = self.slot.usage()?;
+        let old = limit.cap;
+        let free = budget::available();
+        let alone = !TAB_NAMES.iter().any(|name| {
+            let other = self.slot.path.parent().unwrap().join(name);
+            other != self.slot.path && other.try_exists().unwrap_or(true)
+        });
+        if budget::wants_growth(old, usage.anon_bytes)
+            && let Some(cap) = budget::next(old, usage.tab_bytes, free, alone)
+        {
+            if let Err(error) = set_limit(&self.slot.path, cap) {
+                let value = fs::read_to_string(self.slot.path.join("memory.limit_in_bytes"))?;
+                if value.trim() != old.to_string() {
+                    return Err(error);
+                }
+                return Ok(!std::mem::replace(&mut limit.trimmed, true));
+            }
+            *limit = budget::Budget::new(cap, true);
+            drop(limit);
+            drop(child);
+            eprintln!(
+                "tab growth cap={} rss_stop={} charge={} free={}",
+                cap / MIB,
+                budget::threshold(cap) / MIB,
+                usage.tab_bytes,
+                free.unwrap_or_default()
+            );
+            return Ok(false);
+        }
+        Ok(!std::mem::replace(&mut limit.trimmed, true))
     }
 
     /// Readiness is sticky. Never drain from the sampler or count a notification
@@ -695,7 +824,10 @@ mod tests {
             anon("cache 223346688\nrss 67108864\ntotal_rss 67108864\n").unwrap(),
             64 * MIB
         );
-        assert_eq!(anon("rss 92274688\nshmem 8388608\n").unwrap(), ANON_STOP);
+        assert_eq!(
+            anon("rss 92274688\nshmem 8388608\n").unwrap(),
+            budget::threshold(TAB_SIZE)
+        );
         assert!(anon("cache 123\n").is_err());
         assert!(anon("rss -1\n").is_err());
         assert!(anon("rss 18446744073709551615\nshmem 1\n").is_err());

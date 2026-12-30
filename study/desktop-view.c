@@ -425,7 +425,11 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
         count != (ssize_t)(sizeof *h + h->length) || !g_utf8_validate(msg.text, h->length, NULL))
         _exit(21);
     msg.text[h->length] = 0;
-    if (!memcmp(h->tag, "SIZE", 4)) {
+    if (!memcmp(h->tag, "TRIM", 4) && !h->length) {
+        WebKitNetworkSession *net = webkit_web_view_get_network_session(web);
+        webkit_website_data_manager_clear(webkit_network_session_get_website_data_manager(net),
+                                         WEBKIT_WEBSITE_DATA_MEMORY_CACHE, 0, NULL, NULL, NULL);
+    } else if (!memcmp(h->tag, "SIZE", 4)) {
         if (!h->w || h->w > MAX_WIDTH || !h->h || h->h > MAX_HEIGHT || h->length)
             _exit(23);
         gboolean first = !width;
@@ -535,13 +539,13 @@ static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
 #endif
 
 // WPE 2.54 takes a copy at context creation and a separate one for NET.
-// Each process measures its own RSS. Leave 16 MiB for file pages, and
-// trigger cache relief well before the guard's 96 MiB aggregate RSS stop.
+// This is a launch hint. The Rust owner enforces the current aggregate
+// cap and may ask for earlier relief if the free memory changes.
 static WebKitWebContext *tab_context(unsigned tab_mib) {
     g_autoptr(WebKitMemoryPressureSettings) settings = webkit_memory_pressure_settings_new();
     webkit_memory_pressure_settings_set_memory_limit(settings, tab_mib - 16);
-    webkit_memory_pressure_settings_set_conservative_threshold(settings, 0.375);
-    webkit_memory_pressure_settings_set_strict_threshold(settings, 0.5);
+    webkit_memory_pressure_settings_set_conservative_threshold(settings, tab_mib == 256 ? 0.4 : 0.375);
+    webkit_memory_pressure_settings_set_strict_threshold(settings, tab_mib == 256 ? 2. / 3. : 0.5);
     webkit_memory_pressure_settings_set_kill_threshold(settings, 0);
     webkit_memory_pressure_settings_set_poll_interval(settings, 1.0);
     webkit_network_session_set_memory_pressure_settings(settings);
@@ -561,8 +565,16 @@ int main(int argc, char **argv) {
     else
         g_snprintf(location, sizeof location, "desk://%s/index.html", host);
     g_snprintf(profile, sizeof profile, "/profile/%s.zoom", host);
+    // This packet is already queued by the owner before Qt receives the FD.
+    uint32_t hint;
+    ssize_t n;
+    do
+        n = recv(0, &hint, sizeof hint, MSG_TRUNC | MSG_DONTWAIT);
+    while (n < 0 && errno == EINTR);
+    if (n != sizeof hint || (hint != 128 && hint != 256))
+        return 29;
     WPEDisplay *display = wpe_display_headless_new();
-    g_autoptr(WebKitWebContext) context = tab_context(128);
+    g_autoptr(WebKitWebContext) context = tab_context(hint);
     webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
     if (!waiting)
         webkit_web_context_register_uri_scheme(context, "desk", asset, NULL, NULL);

@@ -133,17 +133,28 @@ synthetic HTTPS fixture brings up its own loopback. The `--test` replay
 checks four distinct namespaces with both tabs live.
 
 The 460 MiB session cap splits into 204 MiB for the workspace and 256 MiB
-for the browser. Each tab has a 128 MiB hard limit. A 50 ms watcher ends the
-affected tab at 96 MiB of RSS plus shared memory when the kernel reports it.
+for the browser. Each new live tab starts with 128 MiB. Admission requires
+enough MemFree for 250 MiB plus the new reservation and any unused part of
+the sibling's limit. A visible tab can claim 16 MiB at a time up to the
+browser cap. Each step requires another reserve check after putting the
+background tab to sleep. Opening another tab sleeps an expanded page first.
+Sleeping retires the old processes. Selecting the tab loads its address again.
+
+Every 50 ms the watcher checks the page's RSS plus shared memory where
+available. At 48 MiB below the current limit, or below 266 MiB free, the
+owner retires background work before trying to grow the selected tab or
+asking WebKit to clear its memory cache. The stop threshold tracks the
+limit 32 MiB below it, from 96 to 224 MiB. Above that threshold or below
+250 MiB free there is up to 1.25 s to recover. With only 16 MiB of
+headroom left the watcher stops the tab immediately.
 Linux 3.10 can charge pages that are absent from this statistic. In one
 control the kernel reached the cap with only 112 MiB visible to the sampler.
 Each tab also registers an eventfd with `memory.oom_control` before any
 worker starts. The broker checks readiness on exit before releasing the
 group. This order matters because removing the group can also signal it.
 An explicit close or stop retires the tab without reporting a failure.
-File cache counts toward the hard cap. The partitioning would leave 150 MiB
-from 610 MiB initially free, before accounting for other activity. It cannot
-guarantee that much free memory at all times.
+File cache counts toward the hard cap. The reserve is checked at admission
+and on each sample. Other activity can consume free pages between checks.
 
 ### Messages and ownership
 
@@ -151,7 +162,9 @@ guarantee that much free memory at all times.
   stream. The broker replies with a slot, generation and four-byte status.
   Only LIVE passes a descriptor. The broker drains up to 32 queued commands
   before checking exits so a closed tab's EOF does not race its Close command.
-* Qt and the view exchange bounded packets on that private Unix socket.
+* Before passing the private socket to Qt, the guard queues a little-endian
+  32-bit WebKit budget hint. The view checks it before creating its context.
+  Qt and the view then exchange bounded packets on the same socket.
   The view passes one read-only, unlinked frame file. Qt validates sizes,
   reads the changed rows with `pread` and acknowledges the sequence before
   the view writes again. WPE still compares whole image rows. A 160-byte

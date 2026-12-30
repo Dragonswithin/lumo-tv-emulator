@@ -124,6 +124,8 @@
 !/bridge/README.md
 !/bridge/src/
 !/bridge/src/*.rs
+!/bridge/src/browser/
+!/bridge/src/browser/*.rs
 !/bridge/src/session/
 !/bridge/src/session/*.rs
 !/bridge/src/network/

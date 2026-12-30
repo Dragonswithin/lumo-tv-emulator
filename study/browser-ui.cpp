@@ -230,9 +230,10 @@ class Browser final : public QWidget {
             tab.frameReceived = false;
             tab.state = Loading;
             request('O', id, index);
-        } else if (tab.live()) {
+        } else {
             request('A', id);
-            requestSize(id);
+            if (tab.live())
+                requestSize(id);
         }
         strip->setTabText(strip->currentIndex(), names[index]);
         address->setCurrentIndex(index);
@@ -373,7 +374,15 @@ class Browser final : public QWidget {
             end(id, Full, "memory");
         else if (is("SLEP"))
             end(id, Sleeping, "sleep");
-        else
+        else if (is("TRIM")) {
+            if (tab.live() && !post(id, Header("TRIM")) && tab.live()) {
+                QTimer::singleShot(50, this, [this, id, generation = tab.generation] {
+                    const auto &target = tabs[id];
+                    if (target.generation == generation && target.live() && !post(id, Header("TRIM")))
+                        std::fprintf(stderr, "memory relief deferred slot=%d\n", id);
+                });
+            }
+        } else
             lostBroker("bad-notice");
     }
 
@@ -394,7 +403,7 @@ class Browser final : public QWidget {
         while (n < 0 && errno == EINTR);
         if (n == ssize_t(sizeof h + h.len))
             return true;
-        if (n < 0 && errno == EAGAIN && h.is("MOVE"))
+        if (n < 0 && errno == EAGAIN && (h.is("MOVE") || h.is("TRIM")))
             return false;
         if (n < 0 && (errno == EPIPE || errno == ECONNRESET))
             peerClosed(id, "post-closed");
