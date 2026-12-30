@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// One offline tab. This UI role has no Wayland display, browser broker,
+// network socket, desktop home or access to the system clipboard.
+#define _GNU_SOURCE
+#include <wpe/webkit.h>
+#include <wpe/wpe-platform.h>
+#include <wpe/headless/wpe-headless.h>
+#include <glib-unix.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum { WIDTH = 1280, HEIGHT = 600, LIMIT = 4096 };
+typedef struct {
+    char tag[4];
+    uint16_t x, y, w, h;
+    uint32_t seq, length, arg;
+} Header;
+_Static_assert(sizeof(Header) == 24, "Qt message ABI");
+typedef uint32_t Image[HEIGHT][WIDTH];
+
+static WebKitWebView *web;
+static WPEView *view;
+static char location[64], profile[80];
+static gboolean committed, painted, pressed, waiting;
+static Image *shared, *latest;
+static uint32_t flight, serial;
+static int left = WIDTH, top = HEIGHT, right, bottom;
+
+static void post(Header h, const char *bytes, int fd) {
+    struct iovec parts[] = {{&h, sizeof h}, {(void *)bytes, h.length}};
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct msghdr msg = {.msg_iov = parts, .msg_iovlen = h.length ? 2 : 1};
+    if (fd >= 0) {
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof control.bytes;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof fd);
+        memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    }
+    ssize_t n;
+    do
+        n = sendmsg(1, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)(sizeof h + h.length))
+        _exit(11);
+}
+
+static void frame_file(void) {
+    char path[] = "/dev/shm/frame-XXXXXX";
+    int writer = mkostemp(path, O_CLOEXEC);
+    if (writer < 0 || ftruncate(writer, sizeof(Image)))
+        _exit(12);
+    int reader = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (reader < 0 || unlink(path))
+        _exit(13);
+    shared = mmap(NULL, sizeof(Image), PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
+    close(writer);
+    if (shared == MAP_FAILED)
+        _exit(14);
+    post((Header){.tag = {'F', 'I', 'L', 'E'}, .w = WIDTH, .h = HEIGHT}, NULL, reader);
+    close(reader);
+}
+
+// The writer never changes the file while Qt is using pread. Preserve any
+// newer damaged regions until acknowledgement. WPE owns its buffer only for
+// the duration of the callback. The second image never leaves this process.
+static void present(void) {
+    if (flight || left >= right || top >= bottom)
+        return;
+    for (int y = top; y < bottom; ++y)
+        memcpy(&(*shared)[y][left], &(*latest)[y][left], 4u * (right - left));
+    if (!++serial)
+        ++serial;
+    flight = serial;
+    post((Header){.tag = {'R', 'E', 'C', 'T'},
+                  .x = left,
+                  .y = top,
+                  .w = right - left,
+                  .h = bottom - top,
+                  .seq = serial},
+         NULL, -1);
+    left = WIDTH;
+    right = 0;
+    top = HEIGHT;
+    bottom = 0;
+}
+
+static void paint(WPEView *v, WPEBuffer *buffer, gpointer unused) {
+    if (!committed)
+        return;
+    if (!WPE_IS_BUFFER_SHM(buffer) || wpe_buffer_get_width(buffer) != WIDTH ||
+        wpe_buffer_get_height(buffer) != HEIGHT)
+        _exit(15);
+    WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
+    gsize len;
+    const Image *pixels = g_bytes_get_data(wpe_buffer_shm_get_data(shm), &len);
+    if (!pixels || len != sizeof(Image) || wpe_buffer_shm_get_stride(shm) != WIDTH * 4 ||
+        wpe_buffer_shm_get_format(shm) != WPE_PIXEL_FORMAT_ARGB8888)
+        _exit(16);
+    // This path also handles an engine that reports the entire view dirty.
+    for (int y = 0; y < HEIGHT; ++y) {
+        const uint32_t *row = (*pixels)[y];
+        uint32_t *old = (*latest)[y];
+        int x = 0, end = WIDTH;
+        if (painted) {
+            if (!memcmp(row, old, WIDTH * 4))
+                continue;
+            while (row[x] == old[x])
+                ++x;
+            while (row[end - 1] == old[end - 1])
+                --end;
+        }
+        left = MIN(left, x);
+        right = MAX(right, end);
+        top = MIN(top, y);
+        bottom = y + 1 > bottom ? y + 1 : bottom;
+        memcpy(old + x, row + x, (end - x) * 4u);
+    }
+    painted = TRUE;
+    present();
+}
+
+static void asset(WebKitURISchemeRequest *request, gpointer unused) {
+    const char *url = webkit_uri_scheme_request_get_uri(request);
+    const char *path = webkit_uri_scheme_request_get_path(request);
+    // Only the ready-made test site's index and generated hill images.
+    gboolean index = !g_strcmp0(url, location);
+    gboolean image = path && strlen(path) == 11 && !strncmp(path, "/hill", 5) &&
+                     g_ascii_isdigit(path[5]) && g_ascii_isdigit(path[6]) &&
+                     !strcmp(path + 7, ".png") && url && strlen(url) == strlen(location) &&
+                     !strncmp(url, location, strlen(location) - 10) && g_str_has_suffix(url, path);
+    if ((index || image) && !g_strcmp0(webkit_uri_scheme_request_get_http_method(request), "GET")) {
+        char name[64];
+        g_snprintf(name, sizeof name, "/app%s", index ? "/index.html" : path);
+        char *data = NULL;
+        gsize length = 0;
+        if (g_file_get_contents(name, &data, &length, NULL) && length <= 4 * 1024 * 1024) {
+            GInputStream *s = g_memory_input_stream_new_from_data(data, length, g_free);
+            webkit_uri_scheme_request_finish(request, s, length,
+                                             index ? "text/html; charset=utf-8" : "image/png");
+            g_object_unref(s);
+            return;
+        }
+        g_free(data);
+    }
+    GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Local sample unavailable");
+    webkit_uri_scheme_request_finish_error(request, err);
+    g_error_free(err);
+}
+
+static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *decision,
+                       WebKitPolicyDecisionType type, gpointer unused) {
+    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE &&
+        webkit_response_policy_decision_is_mime_type_supported(
+            WEBKIT_RESPONSE_POLICY_DECISION(decision)))
+        return FALSE;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && !committed) {
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
+            WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        if (!g_strcmp0(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)),
+                       location))
+            return FALSE;
+    }
+    webkit_policy_decision_ignore(decision);
+    return TRUE;
+}
+
+static void uri(WebKitWebView *v, GParamSpec *spec, gpointer unused) {
+    if (committed && g_strcmp0(webkit_web_view_get_uri(v), location))
+        _exit(17);
+}
+
+static void load(WebKitWebView *v, WebKitLoadEvent event, gpointer unused) {
+    if (event != WEBKIT_LOAD_COMMITTED)
+        return;
+    const char *actual = webkit_web_view_get_uri(v);
+    if (committed || g_strcmp0(actual, location))
+        _exit(18);
+    committed = TRUE;
+    post((Header){.tag = {'A', 'D', 'D', 'R'}, .length = strlen(actual)}, actual, -1);
+}
+
+static gboolean denied(WebKitWebView *v, WebKitPermissionRequest *request, gpointer unused) {
+    webkit_permission_request_deny(request);
+    return TRUE;
+}
+
+static gboolean dialog(WebKitWebView *v, WebKitScriptDialog *request, gpointer unused) {
+    return TRUE;
+}
+
+static void died(WebKitWebView *v, WebKitWebProcessTerminationReason why, gpointer unused) {
+    _exit(19);
+}
+
+static gboolean failed(WebKitWebView *v, WebKitLoadEvent event, const char *uri, GError *error,
+                       gpointer unused) {
+    _exit(20);
+}
+
+static void copy_ready(GObject *object, GAsyncResult *result, gpointer data) {
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(web, result, NULL);
+    char *text = v && jsc_value_is_string(v) ? jsc_value_to_string(v) : NULL;
+    size_t n = text ? strlen(text) : 0;
+    if (n > LIMIT || !committed)
+        n = 0;
+    post((Header){.tag = {'C', 'O', 'P', 'Y'}, .seq = GPOINTER_TO_UINT(data), .length = n}, text,
+         -1);
+    g_free(text);
+    g_clear_object(&v);
+}
+
+// The only clipboard source is a text selection in an isolated world.
+// No JS message handler or system pasteboard is exposed to page scripts.
+static const char selection[] =
+    "(()=>{const e=document.activeElement;"
+    "if(e instanceof HTMLInputElement && e.type==='password')return '';"
+    "if(e && typeof e.selectionStart==='number')"
+    "return e.value.slice(e.selectionStart,e.selectionEnd).slice(0,4096);"
+    "return String(getSelection()).slice(0,4096)})()";
+
+static void save_resource(GObject *object, GAsyncResult *result, gpointer unused) {
+    char dest[] = "/Downloads/Page-XXXXXX.html";
+    gsize n = 0;
+    guint8 *page =
+        webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(object), result, &n, NULL);
+    int fd = page && n > 0 && n <= 4 * 1024 * 1024 ? mkostemps(dest, 5, O_CLOEXEC) : -1;
+    gboolean ok = fd >= 0 && write(fd, page, n) == (ssize_t)n && !fsync(fd) && !fchmod(fd, 0660);
+    if (fd >= 0 && close(fd))
+        ok = FALSE;
+    if (!ok && fd >= 0)
+        unlink(dest);
+    g_free(page);
+    post(ok ? (Header){.tag = {'D', 'O', 'N', 'E'}} : (Header){.tag = {'F', 'A', 'I', 'L'}}, NULL,
+         -1);
+}
+
+static uint32_t keyval(const Header *h, const char *text) {
+    switch (h->arg) {
+    case 0x1000000:
+        return XKB_KEY_Escape;
+    case 0x1000001:
+        return XKB_KEY_Tab;
+    case 0x1000003:
+        return XKB_KEY_BackSpace;
+    case 0x1000004:
+    case 0x1000005:
+        return XKB_KEY_Return;
+    case 0x1000007:
+        return XKB_KEY_Delete;
+    case 0x1000010:
+        return XKB_KEY_Home;
+    case 0x1000011:
+        return XKB_KEY_End;
+    case 0x1000012:
+        return XKB_KEY_Left;
+    case 0x1000013:
+        return XKB_KEY_Up;
+    case 0x1000014:
+        return XKB_KEY_Right;
+    case 0x1000015:
+        return XKB_KEY_Down;
+    case 0x1000016:
+        return XKB_KEY_Page_Up;
+    case 0x1000017:
+        return XKB_KEY_Page_Down;
+    case 0x1000020:
+        return XKB_KEY_Shift_L;
+    case 0x1000021:
+        return XKB_KEY_Control_L;
+    case 0x1000023:
+        return XKB_KEY_Alt_L;
+    }
+    if ((h->x & 2) && h->arg >= 'A' && h->arg <= 'Z')
+        return h->arg + 32;
+    if (!h->length)
+        return 0;
+    uint32_t ch = g_utf8_get_char(text);
+    return ch < 32 ? 0 : ch < 256 ? ch : ch | 0x1000000;
+}
+
+static void input(const Header *h, const char *text) {
+    guint32 now = g_get_monotonic_time() / 1000;
+    WPEEvent *e = NULL;
+    gboolean down = !memcmp(h->tag, "DOWN", 4);
+    if (!memcmp(h->tag, "KEY", 3)) {
+        uint32_t sym = keyval(h, text);
+        if (!sym)
+            return;
+        unsigned mods = ((h->x & 1) ? WPE_MODIFIER_KEYBOARD_SHIFT : 0) |
+                        ((h->x & 2) ? WPE_MODIFIER_KEYBOARD_CONTROL : 0) |
+                        ((h->x & 4) ? WPE_MODIFIER_KEYBOARD_ALT : 0);
+        e = wpe_event_keyboard_new(h->tag[3] == 'D' ? WPE_EVENT_KEYBOARD_KEY_DOWN
+                                                    : WPE_EVENT_KEYBOARD_KEY_UP,
+                                   view, WPE_INPUT_SOURCE_KEYBOARD, now, mods, 0, sym);
+    } else if (h->x < WIDTH && h->y < HEIGHT) {
+        WPEModifiers m = pressed ? WPE_MODIFIER_POINTER_BUTTON1 : 0;
+        if (down || !memcmp(h->tag, "UP  ", 4)) {
+            pressed = down;
+            e = wpe_event_pointer_button_new(down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP,
+                                             view, WPE_INPUT_SOURCE_MOUSE, now, m,
+                                             WPE_BUTTON_PRIMARY, h->x, h->y, 1);
+        } else if (!memcmp(h->tag, "MOVE", 4)) {
+            e = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, view, WPE_INPUT_SOURCE_MOUSE,
+                                           now, m, h->x, h->y, 0, 0);
+        } else if (!memcmp(h->tag, "WHEL", 4)) {
+            e = wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, now, m, 0,
+                                     CLAMP((int32_t)h->arg, -1200, 1200) / 120., FALSE, FALSE, h->x,
+                                     h->y);
+        }
+    }
+    if (e) {
+        wpe_view_event(view, e);
+        wpe_event_unref(e);
+    }
+}
+
+static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
+    struct {
+        Header h;
+        char text[LIMIT + 1];
+    } msg;
+    ssize_t count = recv(fd, &msg, sizeof msg, MSG_TRUNC | MSG_DONTWAIT);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN))
+        return TRUE;
+    if (count == 0)
+        _exit(76); // distinguish lost toolbar from a worker's successful exit
+    Header *h = &msg.h;
+    if (count < (ssize_t)sizeof *h || h->length > LIMIT ||
+        count != (ssize_t)(sizeof *h + h->length) || !g_utf8_validate(msg.text, h->length, NULL))
+        _exit(21);
+    msg.text[h->length] = 0;
+    if (!memcmp(h->tag, "SEEN", 4)) {
+        if (!flight || flight != h->seq)
+            _exit(22);
+        flight = 0;
+        present();
+    } else if (waiting && !memcmp(h->tag, "LOAD", 4)) {
+        waiting = FALSE;
+        webkit_web_view_load_uri(web, location);
+    } else if (!committed)
+        return TRUE;
+    else if (!memcmp(h->tag, "COPY", 4)) {
+        webkit_web_view_evaluate_javascript(web, selection, -1, "Desktop selection", NULL, NULL,
+                                            copy_ready, GUINT_TO_POINTER(h->seq));
+    } else if (!memcmp(h->tag, "PSTE", 4) && h->length) {
+        webkit_web_view_execute_editing_command_with_argument(web, "InsertText", msg.text);
+    } else if (!memcmp(h->tag, "ZOOM", 4) && h->arg >= 50 && h->arg <= 200) {
+        webkit_web_view_set_zoom_level(web, h->arg / 100.);
+        char level[8];
+        int n = g_snprintf(level, sizeof level, "%u", h->arg);
+        g_file_set_contents(profile, level, n, NULL);
+    } else if (!memcmp(h->tag, "SAVE", 4)) {
+        WebKitWebResource *resource = webkit_web_view_get_main_resource(web);
+        if (resource)
+            webkit_web_resource_get_data(resource, NULL, save_resource, NULL);
+        else
+            post((Header){.tag = {'F', 'A', 'I', 'L'}}, NULL, -1);
+    } else
+        input(h, msg.text);
+    return TRUE;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || getuid() != 26189 || getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))
+        return 1;
+    const char *host = argv[1];
+    waiting = !strcmp(host, "secure");
+    if (!waiting && strcmp(host, "plain") && strcmp(host, "medium") && strcmp(host, "heavy") &&
+        strcmp(host, "desk") && strcmp(host, "pressure"))
+        return 2;
+    if (waiting)
+        g_strlcpy(location, "https://127.0.0.1:8443/plain/index.html", sizeof location);
+    else
+        g_snprintf(location, sizeof location, "desk://%s/index.html", host);
+    g_snprintf(profile, sizeof profile, "/profile/%s.zoom", host);
+    frame_file();
+    latest = g_malloc(sizeof(Image));
+    WPEDisplay *display = wpe_display_headless_new();
+    WebKitWebContext *context = webkit_web_context_get_default();
+    webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+    if (!waiting)
+        webkit_web_context_register_uri_scheme(context, "desk", asset, NULL, NULL);
+    char *data = g_strdup_printf("/cookies/%s", host);
+    char *cache = g_strdup_printf("/cookies/%s/cache", host);
+    char *cookies = g_strdup_printf("/cookies/%s.sqlite", host);
+    WebKitNetworkSession *net = webkit_network_session_new(data, cache);
+    webkit_network_session_set_tls_errors_policy(net, WEBKIT_TLS_ERRORS_POLICY_FAIL);
+    webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(net),
+                                                 cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    webkit_network_session_set_itp_enabled(net, TRUE);
+    WebKitWebsitePolicies *policy_set =
+        webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
+    web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
+                       "website-policies", policy_set, NULL);
+    WebKitSettings *s = webkit_web_view_get_settings(web);
+    webkit_settings_set_javascript_can_access_clipboard(s, FALSE);
+    webkit_settings_set_enable_webrtc(s, FALSE);
+    webkit_settings_set_enable_media(s, FALSE);
+    webkit_settings_set_enable_webaudio(s, FALSE);
+    webkit_settings_set_enable_fullscreen(s, FALSE);
+    webkit_settings_set_enable_webgl(s, FALSE);
+    webkit_settings_set_enable_developer_extras(s, FALSE);
+    webkit_settings_set_allow_file_access_from_file_urls(s, FALSE);
+    webkit_settings_set_allow_universal_access_from_file_urls(s, FALSE);
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    for (gsize i = 0; i < webkit_feature_list_get_length(features); ++i) {
+        WebKitFeature *f = webkit_feature_list_get(features, i);
+        const char *id = webkit_feature_get_identifier(f);
+        if (!g_strcmp0(id, "AcceleratedCompositing") || !g_strcmp0(id, "HardwareAcceleration") ||
+            !g_strcmp0(id, "ForceCompositingMode") || !g_strcmp0(id, "ThreadedScrolling"))
+            webkit_settings_set_feature_enabled(s, f, FALSE);
+    }
+    webkit_feature_list_unref(features);
+    view = webkit_web_view_get_wpe_view(web);
+    wpe_toplevel_resize(wpe_view_get_toplevel(view), WIDTH, HEIGHT);
+    g_signal_connect(web, "permission-request", G_CALLBACK(denied), NULL);
+    g_signal_connect(web, "decide-policy", G_CALLBACK(policy), NULL);
+    g_signal_connect(web, "script-dialog", G_CALLBACK(dialog), NULL);
+    g_signal_connect(web, "load-changed", G_CALLBACK(load), NULL);
+    g_signal_connect(web, "notify::uri", G_CALLBACK(uri), NULL);
+    g_signal_connect(web, "load-failed", G_CALLBACK(failed), NULL);
+    g_signal_connect(web, "web-process-terminated", G_CALLBACK(died), NULL);
+    g_signal_connect(view, "buffer-rendered", G_CALLBACK(paint), NULL);
+    g_unix_fd_add(0, G_IO_IN | G_IO_HUP | G_IO_ERR, commands, NULL);
+    if (!waiting)
+        webkit_web_view_load_uri(web, location);
+    g_main_loop_run(g_main_loop_new(NULL, FALSE));
+    return 0;
+}
