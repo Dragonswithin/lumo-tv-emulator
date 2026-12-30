@@ -79,6 +79,22 @@ sample and a 15,008 KiB photo peak. These exclude Base's decoder allocations.
 photo peak including shared pages. The guest replay simulates an incoming
 app reservation. It does not reproduce a whole-TV low memory event.
 
+## Process budget and filter
+
+The session enters the memory cgroup with oom_score_adj 500. This biases
+the kernel toward a desktop process under pressure. No OOM score guarantees
+survival under a system-wide shortage. The guest control uses a bounded
+allocator under a separate 32 MiB hard limit. The launcher, display owner,
+sound and network processes stay outside the desktop group.
+
+After setting no_new_privs, the launcher installs the inherited ARM
+seccomp filter before dropping privileges. It denies tracing and cross-process
+memory operations, namespace creation and entry, mounts, keyrings, performance
+events, module loading, kexec, reboot and swap changes. Only local, IPv4
+and IPv6 socket families are allowed. No netlink exception is required.
+The normal desktop has a new network namespace with no configured links.
+Only the private test fixture brings up its isolated loopback.
+
 ## Focused checks
 
 Build in private project_step scratch with Cargo offline. To cross-link for

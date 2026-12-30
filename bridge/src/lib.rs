@@ -14,6 +14,7 @@ mod frame;
 mod hid;
 mod input;
 pub mod pcm;
+mod policy;
 pub mod session;
 pub mod windows;
 mod wire;

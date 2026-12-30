@@ -150,6 +150,32 @@ pub(super) fn prepare(root: &Path, limit: u32) -> Result<(Group, File)> {
     Ok(group)
 }
 
+/// The optional test sshd and its client live together in the already
+/// unshared network namespace. No interface or route leads out of it.
+pub(super) fn test_loopback() -> Result<()> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: zeroed ifreq contains only integer fields/opaque union;
+    // the kernel reads a fixed NUL-terminated name and sets ifr_flags.
+    unsafe {
+        let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        check(sock)?;
+        let owned = OwnedFd::from_raw_fd(sock);
+        let mut nic: libc::ifreq = std::mem::zeroed();
+        nic.ifr_name[..2].copy_from_slice(&[b'l' as _, b'o' as _]);
+        check(libc::ioctl(
+            owned.as_raw_fd(),
+            libc::SIOCGIFFLAGS as _,
+            &mut nic,
+        ))?;
+        nic.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
+        check(libc::ioctl(
+            owned.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &nic,
+        ))
+    }
+}
+
 // No allocation or locks between fork and exec.
 pub(super) fn enter(
     tasks: RawFd,
@@ -158,6 +184,7 @@ pub(super) fn enter(
     writer: RawFd,
     pcm: Option<RawFd>,
 ) -> Result<()> {
+    crate::policy::oom()?;
     mount(c"proc", c"proc", PRIVATE | libc::MS_RDONLY, c"")?;
     // SAFETY: only process-local changes and writes to our own cgroup.
     unsafe {
@@ -170,6 +197,7 @@ pub(super) fn enter(
         check(libc::chroot(c".".as_ptr()))?;
         check(libc::chdir(c"/home/Home".as_ptr()))?;
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+        crate::policy::protect()?;
         check(libc::setgroups(0, std::ptr::null()))?;
         check(libc::setgid(USER))?;
         check(libc::setuid(USER))?;
