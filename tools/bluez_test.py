@@ -1,0 +1,484 @@
+#!/usr/bin/python3 -B
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""One temporary BlueZ test peripheral. No adapter changes or real input.
+Run from tools via python3 -B bluez_test.py mouse --dry-run. The live
+procedure and limits are in docs/bluez-test.md. No peer identifier is logged.
+"""
+import argparse
+import contextlib
+import fcntl
+import os
+import re
+import signal
+import socket
+import sys
+import time
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib, GLibUnix
+
+from bluez_guard import snapshot, require_ready, cleanup_allowed
+from bluez_layouts import layout
+
+BLUEZ = 'org.bluez'
+MANAGER = 'org.freedesktop.DBus.ObjectManager'
+PROPS = 'org.freedesktop.DBus.Properties'
+SERVER = 'org.bluez.GattManager1'
+ADV = 'org.bluez.LEAdvertisement1'
+ADMAN = 'org.bluez.LEAdvertisingManager1'
+SERVICE = 'org.bluez.GattService1'
+CHAR = 'org.bluez.GattCharacteristic1'
+DESC = 'org.bluez.GattDescriptor1'
+APP = '/org/lumo/fixture'
+BEACON = '/org/lumo/beacon'
+BASE = '0000{}-0000-1000-8000-00805f9b34fb'
+KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered',
+         'no-code', 'alternate', 'no-name', 'long-name', 'scan-name',
+         'battery', 'sleep', 'vanish', 'heart-rate', 'speaker')
+START = time.monotonic()
+
+
+def log(message):
+    print(f'{time.monotonic() - START:6.2f}s {message}', flush=True)
+
+
+def error_text(exc):
+    if isinstance(exc, dbus.DBusException):
+        msg = f'{exc.get_dbus_name()}: {exc.get_dbus_message()}'
+    elif isinstance(exc, ValueError):
+        msg = str(exc)
+    else:
+        return type(exc).__name__
+    return re.sub(r'(?i)(?:[a-f0-9]{2}[:_-]){5}[a-f0-9]{2}', '[peer]', msg)
+
+
+def state(bus):
+    obj = bus.get_object(BLUEZ, '/', introspect=False)
+    return snapshot(dbus.Interface(obj, MANAGER).GetManagedObjects(timeout=3))
+
+
+class Denied(dbus.DBusException):
+    _dbus_error_name = 'org.bluez.Error.NotAuthorized'
+
+
+class Unknown(dbus.DBusException):
+    _dbus_error_name = 'org.freedesktop.DBus.Error.UnknownProperty'
+
+
+def binary(data):
+    return dbus.ByteArray(data)
+
+
+def strings(items):
+    return dbus.Array(items, signature='s')
+
+
+class Node(dbus.service.Object):
+    def __init__(self, app, path, iface, **items):
+        self.app, self.path = app, dbus.ObjectPath(path)
+        self.iface, self.props = iface, dbus.Dictionary(items, signature='sv')
+        super().__init__(app.bus, self.path)
+
+    def check(self, sender):
+        if sender != self.app.owner:
+            raise Denied('BlueZ only')
+
+    @dbus.service.method(PROPS, in_signature='s', out_signature='a{sv}', sender_keyword='sender')
+    def GetAll(self, iface, sender=None):
+        self.check(sender)
+        if iface != self.iface:
+            raise Unknown()
+        return self.props
+
+    @dbus.service.method(PROPS, in_signature='ss', out_signature='v', sender_keyword='sender')
+    def Get(self, iface, key, sender=None):
+        self.check(sender)
+        if iface != self.iface or key not in self.props:
+            raise Unknown()
+        return self.props[key]
+
+
+class Advertisement(Node):
+    @dbus.service.method(ADV, in_signature='', out_signature='', sender_keyword='sender')
+    def Release(self, sender=None):
+        self.check(sender)
+        self.app.on_air = False
+        if self.app.peer is None:
+            self.app.stop()
+
+
+class Reference(Node):
+    def __init__(self, app, char, rid):
+        self.value = bytes((rid, 1))
+        super().__init__(app, str(char.path) + '/reference', DESC,
+                         UUID=BASE.format('2908'), Characteristic=char.path, Flags=strings(['read']))
+
+    @dbus.service.method(DESC, in_signature='a{sv}', out_signature='ay', sender_keyword='sender')
+    def ReadValue(self, options, sender=None):
+        self.check(sender)
+        self.app.accept(options, False)
+        return binary(self.value[int(options.get('offset', 0)):])
+
+
+class Value(Node):
+    def __init__(self, app, service, index, uuid, data, flags, protected):
+        self.value, self.uuid = data, uuid
+        self.protected, self.subscribed = protected, False
+        super().__init__(app, f'{service.path}/c{index}', CHAR, UUID=BASE.format(uuid),
+                         Service=service.path, Flags=strings(flags))
+
+    @dbus.service.method(CHAR, in_signature='a{sv}', out_signature='ay', sender_keyword='sender')
+    def ReadValue(self, options, sender=None):
+        self.check(sender)
+        if 'read' not in self.props['Flags']:
+            raise Denied()
+        self.app.accept(options, self.protected)
+        return binary(self.value[int(options.get('offset', 0)):])
+
+    @dbus.service.method(CHAR, in_signature='aya{sv}', out_signature='', sender_keyword='sender')
+    def WriteValue(self, data, options, sender=None):
+        self.check(sender)
+        if self.uuid != '2a4c' or bytes(data) not in (b'\0', b'\1') or options.get('offset'):
+            raise Denied()
+        self.app.accept(options, self.protected)
+        self.app.suspended = data[0] == 0
+
+    @dbus.service.method(CHAR, in_signature='', out_signature='', sender_keyword='sender')
+    def StartNotify(self, sender=None):
+        self.check(sender)
+        if self.app.dry or 'notify' not in self.props['Flags']:
+            raise Denied()
+        self.subscribed = True
+
+    @dbus.service.method(CHAR, in_signature='', out_signature='', sender_keyword='sender')
+    def StopNotify(self, sender=None):
+        self.check(sender)
+        self.subscribed = False
+
+    @dbus.service.signal(PROPS, signature='sa{sv}as')
+    def PropertiesChanged(self, iface, changes, invalidated):
+        pass
+
+    def send(self, value):
+        self.value = value
+        if not self.subscribed:
+            return False
+        self.PropertiesChanged(CHAR, {'Value': binary(value)}, [])
+        return True
+
+
+class Application(dbus.service.Object):
+    def __init__(self, bus, guard, before, kind, dry, seconds):
+        self.bus, self.guard, self.before = bus, guard, before
+        self.owner = bus.get_name_owner(BLUEZ)
+        self.kind, self.dry = kind, dry
+        self.seconds = 5 if dry else seconds
+        self.loop = GLib.MainLoop()
+        self.on_air = self.registered = self.suspended = self.claimed = False
+        self.peer = None
+        self.failed = True
+        self.sent = self.batteries = self.step = self.cycles = 0
+        self.pending = []
+        self.nodes, self.reports = [], {}
+        self.began = self.next_report = self.connected_at = None
+        self.instance = bus.get_object(BLUEZ, before.adapter, introspect=False)
+        self.gatt = dbus.Interface(self.instance, SERVER)
+        self.adman = dbus.Interface(self.instance, ADMAN)
+        super().__init__(bus, APP)
+        self.configure()
+
+    def service(self, uuid):
+        service = Node(self, f'{APP}/s{uuid}', SERVICE, UUID=BASE.format(uuid),
+                       Primary=dbus.Boolean(True))
+        self.nodes.append(service)
+        return service
+
+    def char(self, service, uuid, data, flags='read', *, secure=True):
+        flags = flags.split()
+        if secure:
+            level = 'encrypt-authenticated' if self.kind == 'keyboard' else 'encrypt'
+            flags.append(level + ('-read' if 'read' in flags else '-write'))
+        val = Value(self, service, len(self.nodes), uuid, data, flags, secure)
+        self.nodes.append(val)
+        return val
+
+    def configure(self):
+        kind = self.kind
+        self.hid = kind not in ('heart-rate', 'speaker')
+        role = kind if kind in ('plain-mouse', 'keyboard', 'controller', 'remote',
+                                'reordered', 'alternate', 'no-code') else 'mouse'
+        self.layout = f = layout(role)
+        label = f.name
+        appearance = f.appearance
+        if self.hid:
+            svc = self.service('1812')
+            self.char(svc, '2a4a', b'\x11\x01\x00\x02')
+            self.char(svc, '2a4b', f.report_map)
+            self.char(svc, '2a4c', b'', 'write-without-response')
+            for rid, neutral in f.neutral.items():
+                val = self.char(svc, '2a4d', neutral, 'read notify')
+                self.nodes.append(Reference(self, val, rid))
+                self.reports[rid] = val
+            self.char(self.service('180a'), '2a50', f.pnp)
+            uuids = ['1812', '180f']
+        elif kind == 'heart-rate':
+            label, appearance = 'Lumo test pulse', 0x0340
+            self.char(self.service('180d'), '2a37', bytes((0, 70)), 'read notify', secure=False)
+            uuids = ['180d', '180f']
+        else:
+            label, appearance = 'Lumo test speaker', 0x0841
+            uuids = ['180f']  # Appearance filter only. No audio profile or endpoint.
+        battery = 100 if kind == 'battery' else 80
+        self.battery = self.char(self.service('180f'), '2a19', bytes([battery]), 'read notify')
+        props = dict(Type='broadcast' if self.dry else 'peripheral',
+                     ServiceUUIDs=strings([BASE.format(u) for u in uuids]),
+                     Appearance=dbus.UInt16(appearance), Timeout=dbus.UInt16(self.seconds))
+        if kind == 'long-name':
+            label = 'Lumo test été à la côte · clavier et souris de démonstration'
+        if kind != 'no-name':
+            props['LocalName'] = label
+        self.ad = Advertisement(self, BEACON, ADV, **props)
+
+    @dbus.service.method(MANAGER, in_signature='', out_signature='a{oa{sa{sv}}}', sender_keyword='sender')
+    def GetManagedObjects(self, sender=None):
+        if sender != self.owner:
+            raise Denied()
+        return {n.path: {n.iface: n.props} for n in self.nodes}
+
+    def accept(self, options, protected):
+        path = options.get('device')
+        if self.dry or self.began is None or not path or str(path) in self.before.devices:
+            raise Denied()
+        path = str(path)
+        now = state(self.bus)
+        if now.connected != {path} or (self.peer and self.peer != path):
+            self.stop()
+            raise Denied()
+        self.claim(path)
+        values = now.devices[path]
+        if protected and values.get('Paired') and values.get('Bonded') and not self.claimed:
+            self.guard.send(str(path).encode('ascii'))
+            self.claimed = True
+            self.next_report = time.monotonic() + 1
+            log('one encrypted, bonded test peer confirmed')
+
+    def claim(self, path):
+        if self.peer is None:
+            self.peer = path
+            self.connected_at = time.monotonic()
+            GLib.idle_add(self.withdraw)
+
+    def withdraw(self):
+        if self.on_air:
+            self.on_air = False
+            try:
+                self.adman.UnregisterAdvertisement(self.ad.path, timeout=2)
+            except dbus.DBusException as e:
+                if e.get_dbus_name() != 'org.bluez.Error.DoesNotExist':
+                    log(error_text(e))
+                    self.stop(True)
+        return False
+
+    def stop(self, failed=False):
+        if failed:
+            self.failed = True
+        self.loop.quit()
+        return False
+
+    def rejected(self, error):
+        log(error_text(error))
+        self.stop(True)
+
+    def ready(self):
+        self.on_air = True
+        self.began = time.monotonic()
+        self.failed = False
+        log(f'{self.kind} advertising for up to {self.seconds}s' +
+            (' without connections or reports' if self.dry else ''))
+        GLib.timeout_add(self.seconds * 1000, self.stop)
+        if not self.dry:
+            GLib.timeout_add(50 if self.kind == 'sleep' else 125, self.tick)
+
+    def registered_ok(self):
+        self.registered = True
+        log('GATT application registered')
+        self.adman.RegisterAdvertisement(self.ad.path, dbus.Dictionary({}, signature='sv'),
+            reply_handler=self.ready, error_handler=self.rejected, timeout=6)
+
+    def tick(self):
+        try:
+            return self.advance()
+        except Exception as exc:
+            log(error_text(exc))
+            return self.stop(True)
+
+    def advance(self):
+        now = time.monotonic()
+        current = state(self.bus)
+        if self.bus.get_name_owner(BLUEZ) != self.owner:
+            return self.stop(True)
+        if not current.connected:
+            return self.stop() if self.peer else True
+        if (len(current.connected) != 1 or current.connected.intersection(self.before.devices)
+                or (self.peer and self.peer not in current.connected)):
+            log('unexpected connection, stopping')
+            return self.stop(True)
+        self.claim(next(iter(current.connected)))
+        if (not self.claimed or current.paired - self.before.paired != {self.peer}
+                or self.suspended or now < self.next_report):
+            return True
+        if self.kind == 'battery' and self.battery.value != bytes([5]):
+            self.batteries += int(self.battery.send(bytes([5])))
+        if not self.hid or self.kind == 'no-code':
+            return True
+        if not self.pending:
+            if self.cycles and self.kind != 'sleep':
+                return True
+            if self.kind == 'sleep':
+                if now < self.connected_at + (self.cycles + 1) * 20:
+                    return True
+                self.pending = [(1, bytes((0, dx, 0, 0))) for dx in [1, 255] * 10]
+            else:
+                self.pending = list(self.layout.events)
+        if self.pending:
+            rid, data = self.pending[0]
+            if self.reports[rid].send(data):
+                self.pending.pop(0)
+                self.sent += 1
+                self.next_report = now + (0.04 if self.kind == 'sleep' else 0.32)
+                if not self.pending:
+                    self.cycles += 1
+                    log(f'sent {self.sent} input reports')
+                    if self.kind == 'vanish':
+                        return self.stop()
+        return True
+
+    def run(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, self.stop)
+        GLib.timeout_add_seconds(14, lambda: self.stop(True) if not self.on_air and not self.peer else False)
+        try:
+            self.gatt.RegisterApplication(dbus.ObjectPath(APP), dbus.Dictionary({}, signature='sv'),
+                reply_handler=self.registered_ok, error_handler=self.rejected, timeout=7)
+            self.loop.run()
+        finally:
+            self.withdraw()
+            if self.registered:
+                self.gatt.UnregisterApplication(dbus.ObjectPath(APP), timeout=3)
+                log('GATT application unregistered')
+            log(f'total input={self.sent} battery={self.batteries}')
+        return int(self.failed)
+
+
+def worker(guard, before, daemon, args):
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus(private=True)
+    try:
+        current = state(bus)
+        require_ready(current)
+        if (bus.get_name_owner(BLUEZ) != daemon or current.settings != before.settings
+                or current.devices != before.devices):
+            raise ValueError('Bluetooth state changed before registration')
+        app = Application(bus, guard, current, args.role, args.dry_run, args.seconds)
+        guard.setblocking(False)
+
+        def lost(*_):
+            return app.stop(True)
+
+        GLib.io_add_watch(guard.fileno(), GLib.PRIORITY_HIGH,
+                          GLib.IO_HUP | GLib.IO_ERR, lost)
+        return app.run()
+    finally:
+        bus.close()
+
+
+def monitor(args):
+    # No inherited BlueZ connection. The supervisor never registers anything.
+    # Closing the worker bus drops its objects even on an unhandled exception.
+    with contextlib.closing(dbus.SystemBus(private=True)) as bus:
+        daemon = bus.get_name_owner(BLUEZ)
+        before = state(bus)
+        require_ready(before)
+        log(f'before {before!r}')
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pid = os.fork()
+    if not pid:
+        parent.close()
+        try:
+            status = worker(child, before, daemon, args)
+        except BaseException as e:
+            log(error_text(e))
+            status = 1
+        os._exit(status)
+    child.close()
+    deadline = time.monotonic() + (16 if args.dry_run else min(300, args.seconds + 12))
+
+    def cancel(*_):
+        nonlocal deadline
+        deadline = min(deadline, time.monotonic() + 3)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, cancel)
+    while True:
+        done, result = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() >= deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            _, result = os.waitpid(pid, 0)
+            break
+        time.sleep(0.05)
+    path = parent.recv(512).decode('ascii')
+    parent.close()
+    with contextlib.closing(dbus.SystemBus(private=True)) as bus:
+        if bus.get_name_owner(BLUEZ) != daemon:
+            raise ValueError('BlueZ changed, no pairing removed')
+        # A disconnect or Release can precede the manager's property update.
+        for _ in range(25):
+            after = state(bus)
+            if after.settings.radio == before.settings.radio:
+                break
+            time.sleep(.1)
+        if not args.dry_run and path and cleanup_allowed(before, after, path):
+            adapter = bus.get_object(daemon, before.adapter, introspect=False)
+            dbus.Interface(adapter, 'org.bluez.Adapter1').RemoveDevice(dbus.ObjectPath(path), timeout=4)
+            log('removed one new test bond')
+        for _ in range(25):
+            after = state(bus)
+            if before.settings == after.settings and after.connected == before.connected:
+                break
+            time.sleep(.1)
+        log(f'after {after!r}')
+        if before.settings != after.settings or after.connected != before.connected:
+            raise ValueError('State differs, no further device changes attempted')
+        log('adapter and all pre-existing paired devices unchanged')
+    return 0 if os.waitstatus_to_exitcode(result) == 0 else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('role', choices=KINDS)
+    parser.add_argument('--dry-run', action='store_true',
+                        help='nonconnectable GATT registration and advertisement for five seconds')
+    parser.add_argument('--seconds', type=int, default=90, metavar='1..300')
+    args = parser.parse_args()
+    if not 1 <= args.seconds <= 300:
+        parser.error('duration must be between 1 and 300 seconds')
+    if os.geteuid() == 0:
+        parser.error('run as the desktop user')
+    try:
+        with open(__file__, 'rb') as single:
+            fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return monitor(args)
+    except (dbus.DBusException, ValueError, OSError) as exc:
+        log(error_text(exc))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

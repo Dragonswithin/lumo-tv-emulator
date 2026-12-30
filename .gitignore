@@ -21,6 +21,7 @@
 !/docs/ROADMAP.md
 !/docs/SIDEWAYS.md
 !/docs/STARTUP.md
+!/docs/bluez-test.md
 !/hardware/
 !/hardware/lumo-*.c
 !/hardware/lab-hevc.c
@@ -87,6 +88,9 @@
 !/tools/bolt_guest.py
 !/tools/shortcut.py
 !/tools/preview.py
+!/tools/bluez_test.py
+!/tools/bluez_guard.py
+!/tools/bluez_layouts.py
 **/.*
 !/.gitignore
 !/.gitattributes
