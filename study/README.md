@@ -65,6 +65,12 @@ program and no TV startup. Those have to provide this:
   26191, an app folder in `web-apps`, and `desktop/{profile,cookies,Downloads}`.
 * Audio, network access and a firewall are not in the image.
 
+`study/image-guest.sh IMAGE` under `project_step.py` checks an image in one
+headless guest: it must equal a build of the checkout, and the guest runs
+`browse --start` and `browse --pauses` on local pages. It needs the private
+guest rig. The engine libraries are those pinned at the TV revision that the
+page view is built from.
+
 ## Offline browser
 
 The guest uses WPE WebKit 2.54.6 and the desktop variant of the TV launcher
@@ -441,7 +447,10 @@ The unfrozen owner now times each window generation from the later of
 configure and the last return to the desktop. A hidden thaw cannot time
 out. The focused test passed with `cargo test --offline --locked --example
 browse first_frame_needs_two_continuous_seconds_on_screen` in `bridge`.
-**two-pause guest check not yet run**.
+The two-pause
+guest check passed on December 30: `browse --pauses` froze the desktop twice
+for 2.2 s while the first frame was due. Both tabs then opened and closed,
+and the toolbar logged only `window-frame=received`.
 
 ### Offline comparison handoff
 
@@ -486,5 +495,4 @@ project step from this checkout, run
 The desktop browser uses the NEON engine build. It drew identical pixels
 and was faster in the paired run (47.23 against 65.95 ms). Guest ratios do
 not predict a real Cortex-A9, so the figure for the whole browser will be
-measured on the TV. The two-pause check is still open for the next desktop
-guest.
+measured on the TV.
