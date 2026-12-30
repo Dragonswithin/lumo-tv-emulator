@@ -443,8 +443,8 @@ fell outside row matching. The other three shifts were verified.
 
 Decision, provisional after two pages: 96/160 MiB. This is what the view
 already sets when the owner sends the 256 MiB hint. A tab hinted 128 MiB
-keeps 42/56. The outer memory guard is unchanged. Keep LowFree diagnostic pending measurements of
-Normal-zone pressure on the TV. A 64 MiB floor would reject the successful
+keeps 42/56. The outer memory guard is unchanged. Keep LowFree diagnostic
+pending measurements of Normal-zone pressure on the TV. A 64 MiB floor would reject the successful
 clean-cache case even though total MemFree reached only 44 MiB.
 
 Private inputs in `/var/tmp/lumo-e6-replay.HXr9UXOp` (65 MiB on disk,
@@ -464,12 +464,8 @@ project step from this checkout, run
   exec bash'
 ```
 
-The temporary HTTPS replay and sampling harness was removed with the
-build tree. Recreate it before using its batch command below. Compare
-the four pages and profile Debian, MDN and Guardian. Use `v=c`. Keep the same five
-wheel ticks at 6 Hz, five and twenty seconds after load and first paint.
-
-```sh
-bash trace/run-groups.sh bn,b2,"$v",neon cn,c4,"$v",neon dn,d3,"$v",neon en,e3,"$v",neon \
-  bnp,b2,"$v",neon,profile dnp,d3,"$v",neon,profile enp,e3,"$v",neon,profile
-```
+The desktop browser uses the NEON engine build. It drew identical pixels
+and was faster in the paired run (47.23 against 65.95 ms). Guest ratios do
+not predict a real Cortex-A9, so the figure for the whole browser will be
+measured on the TV. The two-pause check is still open for the next desktop
+guest.
