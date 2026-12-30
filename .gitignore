@@ -104,6 +104,7 @@
 !/study/ice.png
 !/study/labwc.png
 !/study/*.cpp
+!/study/launcher-return.patch
 !/study/desktop.lock
 !/study/icons.txt
 !/study/qt*.png

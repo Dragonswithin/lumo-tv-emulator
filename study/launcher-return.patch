@@ -1,0 +1,50 @@
+--- a/web/runtime/launch.c
++++ b/web/runtime/launch.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // Prepare three disjoint Bubblewrap roots. Privileged code never handles page data.
+ #include "ipc.h"
++#include <time.h>
+ #include "films.h"
+ #ifdef LUMO_MEDIA_TEST
+ #include "../gpu/tests/gst/fixture.h"
+@@ -419,6 +420,13 @@
+     return 87;
+ }
+ static pid_t pids[ROLES];
++static long long now_ms(void) {
++    struct timespec t;
++    if (clock_gettime(CLOCK_MONOTONIC, &t) < 0)
++        return -1;
++    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
++}
++
+ static int run(void) {
+     pid_t parent = getpid();
+     CHECK(mkdir("/run", 0755));
+@@ -470,7 +478,24 @@
+     for (int role = 0; role < ROLES; role++)
+         if (done == pids[role])
+             pids[role] = 0;
+-    return done > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 86;
++    int first = done > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 86;
++    // A helper can exit on EOF before waitpid reports the view's status.
++    long long start = now_ms();
++    while (done > 0 && pids[UI] > 0 && !stopping && start >= 0) {
++        pid_t view = waitpid(pids[UI], &st, WNOHANG);
++        if (view > 0) {
++            pids[UI] = 0;
++            return WIFEXITED(st) ? WEXITSTATUS(st) : 86;
++        }
++        if (view < 0 && errno != EINTR)
++            break;
++        long long now = now_ms();
++        if (now < start || now - start >= 500)
++            break;
++        int left = 500 - (int)(now - start);
++        poll(NULL, 0, left < 5 ? left : 5);
++    }
++    return first;
+ }
+ int main(int argc, char **argv) {
+     if (argc == 1) {
