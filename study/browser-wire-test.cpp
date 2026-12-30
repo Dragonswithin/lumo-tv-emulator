@@ -31,19 +31,20 @@ static void rights(int socket, int fd, unsigned count = 1) {
     CHECK(sendmsg(socket, &msg, MSG_NOSIGNAL) == 1);
 }
 
-static void pictures(int tx, int rx) {
+static void pictures(int tx, int rx, int Width, int Height) {
     CHECK(qEnvironmentVariableIsSet("TMPDIR"));
     QTemporaryFile writer;
     CHECK(writer.open() && writer.resize(Width * Height * 4));
     int fd = open(writer.fileName().toLocal8Bit().constData(), O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0 && unlink(writer.fileName().toLocal8Bit().constData()) == 0);
     writer.setAutoRemove(false);
-    CHECK(!pixelFile(writer.handle()) && !tabSocket(fd));
+    CHECK(!pixelFile(writer.handle(), Width, Height) && !tabSocket(fd));
     rights(tx, fd);
     close(fd);
     Descriptor pixels;
     char byte;
-    CHECK(receiveFd(rx, &byte, 1, pixels) == 1 && pixelFile(pixels.fd));
+    CHECK(receiveFd(rx, &byte, 1, pixels) == 1 && pixelFile(pixels.fd, Width, Height));
+    CHECK(!pixelFile(pixels.fd, Width - 1, Height));
     QImage image(Width, Height, QImage::Format_ARGB32_Premultiplied);
     image.fill(0xff112233u);
     Header h("RECT");
@@ -75,7 +76,7 @@ static void pictures(int tx, int rx) {
     CHECK(copyRows(pixels.fd, image, h));
     CHECK(image.pixel(0, h.y) == 0 && image.pixel(0, h.y - 1) == 0xff112233u);
     CHECK(writer.resize(Width * Height * 4 - 1));
-    CHECK(!pixelFile(pixels.fd) && !copyRows(pixels.fd, image, h));
+    CHECK(!pixelFile(pixels.fd, Width, Height) && !copyRows(pixels.fd, image, h));
 }
 
 int main() {
@@ -88,7 +89,7 @@ int main() {
     int stream[2], page[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, stream) == 0);
     CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, page) == 0);
-    CHECK(!tabSocket(stream[0]) && !pixelFile(page[0]));
+    CHECK(!tabSocket(stream[0]) && !pixelFile(page[0], 1, 1));
     Descriptor pending;
     char notice[4];
     rights(stream[0], page[1]);
@@ -135,7 +136,10 @@ int main() {
     got.header = Header("COPY");
     got.header.len = Limit + 1;
     CHECK(!validPacket(got, sizeof(Header) + Limit + 1, false));
-    pictures(tx, rx);
+    CHECK(!validSize(0, 1) && !validSize(1, 0) && !validSize(1921, 600) && !validSize(1280, 1081));
+    pictures(tx, rx, 1260, 533);
+    pictures(tx, rx, 917, 415);
+    pictures(tx, rx, 1920, 1080);
     close(tx);
     CHECK(receiveFd(rx, &got, sizeof got, pending) == 0);
     close(rx);

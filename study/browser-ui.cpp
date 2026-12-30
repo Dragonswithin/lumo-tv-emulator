@@ -42,6 +42,8 @@ struct Tab {
     Descriptor socket, pixels;
     QSocketNotifier *reader = nullptr;
     QImage image;
+    QSize requested, surface;
+    bool sizing = false;
     State state = Loading;
     bool frameReceived = false;
     bool saving = false;
@@ -57,6 +59,8 @@ struct Tab {
         socket.drop(reason);
         pixels.drop(reason);
         image = {};
+        requested = surface = {};
+        sizing = false;
         host = -1;
         saving = false;
         result.clear();
@@ -77,6 +81,7 @@ class Browser final : public QWidget {
     QShortcut *cancelLoad;
     QAction *save;
     QWidget *page = new QWidget;
+    QTimer settled;
     int input, output;
     QSocketNotifier *writer;
     QByteArray requests;
@@ -225,11 +230,13 @@ class Browser final : public QWidget {
             tab.frameReceived = false;
             tab.state = Loading;
             request('O', id, index);
-        } else if (tab.live())
+        } else if (tab.live()) {
             request('A', id);
+            requestSize(id);
+        }
         strip->setTabText(strip->currentIndex(), names[index]);
         address->setCurrentIndex(index);
-        address->setEditText(names[index]);
+        address->setEditText(url(index));
         toolbar();
         page->setFocus();
         page->update();
@@ -291,10 +298,10 @@ class Browser final : public QWidget {
     void networkLost(int id) {
         auto &tab = tabs[id];
         // NLOS follows complete teardown, but can beat a packet on the
-        // independent view socket. Before the first frame only FILE and
-        // ADDR can precede EOF. Require EOF and never replay after a RECT,
+        // independent view socket. Allow for a few resizes producing
+        // additional FILE notices. Require EOF and never replay after a RECT,
         // including one whose SEEN acknowledgement failed.
-        for (int i = 0; i < 3 && tab.socket.fd >= 0 && tab.state == Loading && !tab.frameReceived;
+        for (int i = 0; i < 8 && tab.socket.fd >= 0 && tab.state == Loading && !tab.frameReceived;
              ++i)
             receivePage(id);
         if (tab.state != Loading || tab.frameReceived || tab.socket.fd >= 0) {
@@ -343,6 +350,8 @@ class Browser final : public QWidget {
             if (testing)
                 std::fprintf(stderr, "live slot=%d generation=%u\n", id, tab.generation);
             tab.socket.reset(socket.take());
+            if (!requestSize(id))
+                return;
             auto *r = new QSocketNotifier(tab.socket.fd, QSocketNotifier::Read, this);
             tab.reader = r;
             connect(r, &QSocketNotifier::activated, this, [this, id, r] {
@@ -394,18 +403,19 @@ class Browser final : public QWidget {
         return false;
     }
 
-    QRect viewport() const {
-        QRect r(QPoint(), QSize(Width, Height).scaled(page->size(), Qt::KeepAspectRatio));
-        r.moveCenter(page->rect().center());
-        return r;
-    }
-
-    void damage(const Header &h) {
-        auto r = viewport();
-        int x = h.x * r.width() / Width, y = h.y * r.height() / Height;
-        int x2 = ((h.x + h.w) * r.width() + Width - 1) / Width;
-        int y2 = ((h.y + h.h) * r.height() + Height - 1) / Height;
-        page->update(r.x() + x, r.y() + y, x2 - x, y2 - y);
+    // Negotiate one surface at a time. During a drag keep drawing the old
+    // pixels at their true coordinates. A late FILE cannot resize another tab.
+    bool requestSize(int id) {
+        auto &tab = tabs[id];
+        QSize wanted = page->size().boundedTo(QSize(MaxWidth, MaxHeight)).expandedTo(QSize(1, 1));
+        if (tab.socket.fd < 0 || tab.sizing || tab.requested == wanted)
+            return true;
+        Header size("SIZE");
+        size.w = wanted.width();
+        size.h = wanted.height();
+        tab.requested = wanted;
+        tab.sizing = true;
+        return post(id, size);
     }
 
     void receivePage(int id) {
@@ -425,26 +435,32 @@ class Browser final : public QWidget {
         }
         const Header h = packet.header;
         if (h.is("FILE")) {
-            if (tab.pixels.fd >= 0 || h.w != Width || h.h != Height || !pixelFile(fd.fd)) {
-                const char *why = tab.pixels.fd >= 0              ? "duplicate-file"
-                                  : h.w != Width || h.h != Height ? "file-size"
-                                                                  : "invalid-file";
+            if (!tab.sizing || QSize(h.w, h.h) != tab.requested || !pixelFile(fd.fd, h.w, h.h)) {
+                const char *why = !tab.sizing ? "unexpected-file" : "invalid-file";
                 fd.drop(why);
                 return end(id, Failed, why);
             }
             if (testing)
-                std::fprintf(stderr, "file slot=%d\n", id);
+                std::fprintf(stderr, "file slot=%d width=%u height=%u\n", id, h.w, h.h);
+            bool first = tab.pixels.fd < 0;
             tab.pixels.reset(fd.take());
-            tab.image = QImage(Width, Height, QImage::Format_ARGB32_Premultiplied);
-            if (tab.image.isNull())
-                return end(id, Failed, "image-allocation");
-            tab.image.fill(QColor("#0e1d2d"));
-            if (tab.history[tab.pos] == 5)
-                post(id, Header("LOAD"));
+            tab.surface = tab.requested;
+            tab.sizing = false;
+            if (first && tab.history[tab.pos] == 5 && !post(id, Header("LOAD")))
+                return;
+            if (id == slot() && !settled.isActive())
+                requestSize(id);
         } else if (h.is("RECT")) {
             tab.frameReceived = true;
             if (tab.host < 0)
                 return end(id, Failed, "missing-host");
+            if (tab.image.size() != tab.surface) {
+                if (h.x || h.y || QSize(h.w, h.h) != tab.surface)
+                    return end(id, Failed, "incomplete-resize");
+                tab.image = QImage(tab.surface, QImage::Format_ARGB32_Premultiplied);
+                if (tab.image.isNull())
+                    return end(id, Failed, "image-allocation");
+            }
             if (!copyRows(tab.pixels.fd, tab.image, h))
                 return end(id, Failed, "pixel-read");
             Header ack("SEEN");
@@ -466,7 +482,7 @@ class Browser final : public QWidget {
                     toolbar();
                     page->update();
                 } else
-                    damage(h);
+                    page->update(h.x, h.y, h.w, h.h);
             }
         } else if (h.is("ADDR")) {
             QString value = QString::fromLatin1(packet.data, h.len);
@@ -634,11 +650,11 @@ class Browser final : public QWidget {
     }
 
     void pointer(Header h, QPoint point, int arg) {
-        auto r = viewport();
+        auto r = tabs[slot()].image.rect().intersected(page->rect());
         if (!focused(slot()) || r.isEmpty() || (!dragging && !r.contains(point)))
             return;
-        h.x = qBound(0, (point.x() - r.x()) * Width / r.width(), Width - 1);
-        h.y = qBound(0, (point.y() - r.y()) * Height / r.height(), Height - 1);
+        h.x = qBound(0, point.x(), r.width() - 1);
+        h.y = qBound(0, point.y(), r.height() - 1);
         h.arg = quint32(arg);
         last = QPoint(h.x, h.y);
         if (post(slot(), h)) {
@@ -656,7 +672,7 @@ class Browser final : public QWidget {
         QPainter p(page);
         p.fillRect(page->rect(), QColor("#0e1d2d"));
         if (tab.state == Ready)
-            p.drawImage(viewport(), tab.image);
+            p.drawImage(QPoint(), tab.image);
         else {
             p.setPen(QColor("#ebf5ff"));
             QString text = "Loading…";
@@ -715,6 +731,9 @@ class Browser final : public QWidget {
         if (object != page || !strip->count())
             return QWidget::eventFilter(object, event);
         switch (event->type()) {
+        case QEvent::Resize:
+            settled.start(150);
+            break;
         case QEvent::Paint:
             paint();
             return true;
@@ -829,6 +848,11 @@ class Browser final : public QWidget {
         address->lineEdit()->setMaxLength(100);
         page->setMouseTracking(true);
         page->setFocusPolicy(Qt::StrongFocus);
+        settled.setSingleShot(true);
+        connect(&settled, &QTimer::timeout, this, [this] {
+            if (strip->count())
+                requestSize(slot());
+        });
         page->installEventFilter(this);
         page->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(page, &QWidget::customContextMenuRequested, this, [this](QPoint point) {

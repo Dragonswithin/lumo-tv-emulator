@@ -14,7 +14,10 @@
 #include <utility>
 
 namespace {
-constexpr int Width = 1280, Height = 600, Limit = 64 * 1024;
+constexpr int MaxWidth = 1920, MaxHeight = 1080, Limit = 64 * 1024;
+bool validSize(int width, int height) {
+    return width > 0 && width <= MaxWidth && height > 0 && height <= MaxHeight;
+}
 struct Header {
     char tag[4];
     quint16 x = 0, y = 0, w = 0, h = 0;
@@ -111,23 +114,24 @@ bool tabSocket(int fd) {
            peer.ss_family == AF_UNIX;
 }
 
-bool pixelFile(int fd) {
+bool pixelFile(int fd, int width, int height) {
     struct stat st{};
     int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && !(flags & O_PATH) && (flags & O_ACCMODE) == O_RDONLY && !fstat(fd, &st) &&
-           S_ISREG(st.st_mode) && st.st_size == Width * Height * 4;
+    return validSize(width, height) && flags >= 0 && !(flags & O_PATH) &&
+           (flags & O_ACCMODE) == O_RDONLY && !fstat(fd, &st) &&
+           S_ISREG(st.st_mode) && st.st_size == width * height * 4;
 }
 
 // The producer may truncate an unsealed file. Read only the requested
 // rows into private memory so a short read can fail without a SIGBUS.
 bool copyRows(int fd, QImage &image, const Header &h) {
-    if (image.width() != Width || image.height() != Height || image.depth() != 32 ||
-        image.bytesPerLine() != Width * 4 || !h.w || !h.h || h.x + h.w > Width ||
-        h.y + h.h > Height)
+    int width = image.width(), height = image.height();
+    if (!validSize(width, height) || image.depth() != 32 || image.bytesPerLine() != width * 4 ||
+        !h.w || !h.h || h.x + h.w > width || h.y + h.h > height)
         return false;
-    const int rows = h.w == Width ? h.h : 1;
+    const int rows = h.w == width ? h.h : 1;
     for (int y = h.y; y < h.y + h.h; y += rows) {
-        int offset = (y * Width + h.x) * 4;
+        int offset = (y * width + h.x) * 4;
         int remaining = rows * h.w * 4;
         auto *out = image.scanLine(y) + h.x * 4;
         while (remaining) {

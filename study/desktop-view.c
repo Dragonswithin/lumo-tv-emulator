@@ -18,23 +18,23 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { WIDTH = 1280, HEIGHT = 600, LIMIT = 64 * 1024 };
+enum { MAX_WIDTH = 1920, MAX_HEIGHT = 1080, LIMIT = 64 * 1024 };
 typedef struct {
     char tag[4];
     uint16_t x, y, w, h;
     uint32_t seq, length, arg;
 } Header;
 _Static_assert(sizeof(Header) == 24, "Qt message ABI");
-typedef uint32_t Image[HEIGHT][WIDTH];
 
 static WebKitWebView *web;
 static WPEView *view;
 static char location[64], profile[80];
 static gboolean committed, painted, pressed, waiting;
 static GHashTable *symbols;
-static Image *shared, *latest;
+static uint32_t *shared, *latest;
+static int width, height, pending_width, pending_height;
 static uint32_t flight, serial;
-static int left = WIDTH, top = HEIGHT, right, bottom;
+static int left, top, right, bottom;
 
 static void post(Header h, const char *bytes, int fd) {
     struct iovec parts[] = {{&h, sizeof h}, {(void *)bytes, h.length}};
@@ -60,20 +60,34 @@ static void post(Header h, const char *bytes, int fd) {
         _exit(11);
 }
 
-static void frame_file(void) {
+// A FILE and every RECT that refers to it travel in order. The old file
+// remains untouched until Qt has finished its last read and sent SEEN.
+static void resize_view(void) {
+    if (shared)
+        munmap(shared, (size_t)width * height * 4);
+    width = pending_width;
+    height = pending_height;
+    pending_width = pending_height = 0;
+    size_t bytes = (size_t)width * height * 4;
+    latest = g_realloc(latest, bytes);
+    painted = FALSE;
+    left = width;
+    top = height;
+    right = bottom = 0;
     char path[] = "/dev/shm/frame-XXXXXX";
     int writer = mkostemp(path, O_CLOEXEC);
-    if (writer < 0 || ftruncate(writer, sizeof(Image)))
+    if (writer < 0 || ftruncate(writer, bytes))
         _exit(12);
     int reader = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (reader < 0 || unlink(path))
         _exit(13);
-    shared = mmap(NULL, sizeof(Image), PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
+    shared = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
     close(writer);
     if (shared == MAP_FAILED)
         _exit(14);
-    post((Header){.tag = {'F', 'I', 'L', 'E'}, .w = WIDTH, .h = HEIGHT}, NULL, reader);
+    post((Header){.tag = {'F', 'I', 'L', 'E'}, .w = width, .h = height}, NULL, reader);
     close(reader);
+    wpe_toplevel_resize(wpe_view_get_toplevel(view), width, height);
 }
 
 // The writer never changes the file while Qt is using pread. Preserve any
@@ -83,7 +97,7 @@ static void present(void) {
     if (flight || left >= right || top >= bottom)
         return;
     for (int y = top; y < bottom; ++y)
-        memcpy(&(*shared)[y][left], &(*latest)[y][left], 4u * (right - left));
+        memcpy(shared + y * width + left, latest + y * width + left, 4u * (right - left));
     if (!++serial)
         ++serial;
     flight = serial;
@@ -94,31 +108,34 @@ static void present(void) {
                   .h = bottom - top,
                   .seq = serial},
          NULL, -1);
-    left = WIDTH;
+    left = width;
     right = 0;
-    top = HEIGHT;
+    top = height;
     bottom = 0;
 }
 
 static void paint(WPEView *v, WPEBuffer *buffer, gpointer unused) {
     if (!committed)
         return;
-    if (!WPE_IS_BUFFER_SHM(buffer) || wpe_buffer_get_width(buffer) != WIDTH ||
-        wpe_buffer_get_height(buffer) != HEIGHT)
+    if (!WPE_IS_BUFFER_SHM(buffer))
         _exit(15);
+    // WPE may deliver an already painted old-size buffer after a resize.
+    if (wpe_buffer_get_width(buffer) != width || wpe_buffer_get_height(buffer) != height)
+        return;
     WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
     gsize len;
-    const Image *pixels = g_bytes_get_data(wpe_buffer_shm_get_data(shm), &len);
-    if (!pixels || len != sizeof(Image) || wpe_buffer_shm_get_stride(shm) != WIDTH * 4 ||
+    const uint32_t *pixels = g_bytes_get_data(wpe_buffer_shm_get_data(shm), &len);
+    gsize stride = wpe_buffer_shm_get_stride(shm);
+    if (!pixels || stride < (gsize)width * 4 || stride % 4 || stride > len / height ||
         wpe_buffer_shm_get_format(shm) != WPE_PIXEL_FORMAT_ARGB8888)
         _exit(16);
     // This path also handles an engine that reports the entire view dirty.
-    for (int y = 0; y < HEIGHT; ++y) {
-        const uint32_t *row = (*pixels)[y];
-        uint32_t *old = (*latest)[y];
-        int x = 0, end = WIDTH;
+    for (int y = 0; y < height; ++y) {
+        const uint32_t *row = pixels + y * (stride / 4);
+        uint32_t *old = latest + y * width;
+        int x = 0, end = width;
         if (painted) {
-            if (!memcmp(row, old, WIDTH * 4))
+            if (!memcmp(row, old, width * 4))
                 continue;
             while (row[x] == old[x])
                 ++x;
@@ -365,7 +382,7 @@ static void input(const Header *h, const char *text) {
         e = wpe_event_keyboard_new(key_down ? WPE_EVENT_KEYBOARD_KEY_DOWN
                                             : WPE_EVENT_KEYBOARD_KEY_UP,
                                    view, WPE_INPUT_SOURCE_KEYBOARD, now, mods, 0, sym);
-    } else if (h->x < WIDTH && h->y < HEIGHT) {
+    } else if (h->x < width && h->y < height) {
         WPEModifiers m = pressed ? WPE_MODIFIER_POINTER_BUTTON1 : 0;
         if (down || !memcmp(h->tag, "UP  ", 4)) {
             guint press_count = 0; // WPE requires zero for every release.
@@ -408,11 +425,26 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
         count != (ssize_t)(sizeof *h + h->length) || !g_utf8_validate(msg.text, h->length, NULL))
         _exit(21);
     msg.text[h->length] = 0;
-    if (!memcmp(h->tag, "SEEN", 4)) {
+    if (!memcmp(h->tag, "SIZE", 4)) {
+        if (!h->w || h->w > MAX_WIDTH || !h->h || h->h > MAX_HEIGHT || h->length)
+            _exit(23);
+        gboolean first = !width;
+        pending_width = h->w;
+        pending_height = h->h;
+        if (!flight)
+            resize_view();
+        if (first && !waiting)
+            webkit_web_view_load_uri(web, location);
+    } else if (!width)
+        _exit(23);
+    else if (!memcmp(h->tag, "SEEN", 4)) {
         if (!flight || flight != h->seq)
             _exit(22);
         flight = 0;
-        present();
+        if (pending_width)
+            resize_view();
+        else
+            present();
     } else if (waiting && !memcmp(h->tag, "LOAD", 4)) {
         waiting = FALSE;
         webkit_web_view_load_uri(web, location);
@@ -515,8 +547,6 @@ int main(int argc, char **argv) {
     else
         g_snprintf(location, sizeof location, "desk://%s/index.html", host);
     g_snprintf(profile, sizeof profile, "/profile/%s.zoom", host);
-    frame_file();
-    latest = g_malloc(sizeof(Image));
     WPEDisplay *display = wpe_display_headless_new();
     WebKitWebContext *context = webkit_web_context_get_default();
     webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
@@ -583,7 +613,6 @@ int main(int argc, char **argv) {
     }
     webkit_feature_list_unref(features);
     view = webkit_web_view_get_wpe_view(web);
-    wpe_toplevel_resize(wpe_view_get_toplevel(view), WIDTH, HEIGHT);
     g_signal_connect(web, "permission-request", G_CALLBACK(denied), NULL);
     g_signal_connect(web, "decide-policy", G_CALLBACK(policy), NULL);
     g_signal_connect(web, "script-dialog", G_CALLBACK(dialog), NULL);
@@ -595,8 +624,6 @@ int main(int argc, char **argv) {
     g_signal_connect(view, "buffer-rendered", G_CALLBACK(paint), NULL);
     symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_unix_fd_add(0, G_IO_IN | G_IO_HUP | G_IO_ERR, commands, NULL);
-    if (!waiting)
-        webkit_web_view_load_uri(web, location);
     g_main_loop_run(g_main_loop_new(NULL, FALSE));
     return 0;
 }

@@ -106,6 +106,17 @@ c++ -std=c++17 -fPIC -Wall -Wextra -O1 "$S/browser-wire-test.cpp" \
 "$TMPDIR/browser-wire-test"
 ```
 
+The first version reused the 1280×600 test surface for every window.
+Qt fitted it into 1137×533 pixels inside a 1260×533 page area.
+Qt now sends the actual area, limited to the 1920×1080 display.
+After each resize it waits 150 ms for the last change. A guest probe
+issued four 25 ms changes. The initial full frame was 1260×533, followed
+by one new surface at the settled 917×415 size. Both tabs painted there.
+Qt uses a 1:1 image and matching input coordinates. WPE waits for the
+last reader acknowledgment before replacing a file, then supplies a
+complete first rectangle. The wire check covers odd widths, the bottom
+right pixel, stale dimensions, oversized requests and truncated files.
+
 For the HTTPS test stage Alpine's verified ARM OpenSSL in
 `tls-extra/usr/bin/`, run `https-stage.sh` in the same private step,
 then `browser-tls.sh`. The server joins only its tab's loopback.
