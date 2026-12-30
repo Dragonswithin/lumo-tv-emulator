@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Weekend notes</title>
+<style>
+body { margin:64px 88px; color:#f0f7fb; background:#172938; font:24px/1.5 sans-serif }
+h1 { margin:0; font-size:42px; font-weight:500 }
+p { color:#c9d8e3 }
+input { width:550px; padding:14px 20px; background:#102030; color:white;
+  border:2px solid #7be6c3; border-radius:8px; font:30px sans-serif; caret-color:transparent }
+#mark { display:inline-block; width:24px; height:24px; margin-right:18px; background:#475e70 }
+#cursor { display:inline-block; vertical-align:middle; margin-left:10px; width:2px; height:20px }
+</style>
+<h1><span id="mark"></span>Weekend notes</h1>
+<p>Copy the selected text, delete it and paste it back.</p>
+<input aria-label="Example" value="Lumo sample"><span id="cursor"></span>
+<script>
+"use strict";
+const field = document.querySelector("input");
+const mark = document.querySelector("#mark");
+let bad = false, empty = false, pasted = false;
+function fail() {
+    bad = true;
+    mark.style.background = "#d03457";
+}
+async function blocked() {
+    if (!navigator.clipboard) return true;
+    try { await navigator.clipboard.readText(); } catch { return true; }
+    fail();
+    return false;
+}
+addEventListener("keydown", event => {
+    if (/^[a-z]$/i.test(event.key) && !event.ctrlKey) fail();
+    if (event.key === "ArrowDown" && pasted) {
+        event.preventDefault();
+        document.querySelector("#cursor").style.background = "#8a37df";
+    }
+});
+field.addEventListener("input", async () => {
+    if (bad) return;
+    if (!field.value && !empty) {
+        empty = true;
+        if (await blocked() && !bad) mark.style.background = "#e1aa37";
+    } else if (empty && field.value === "Lumo sample") {
+        pasted = true;
+        mark.style.background = "#1864b3";
+    } else fail();
+});
+addEventListener("load", async () => {
+    if (await blocked() && !bad) {
+        field.focus();
+        field.select();
+        mark.style.background = "#12a961";
+    }
+});
+</script></html>

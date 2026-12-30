@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Disposable ARM guest. See README for the six offline checks.
+//! Qt selects fixed fixtures using four-byte requests. The broker owns the
+//! tab lifetimes. Engine input and pictures travel directly on per-tab sockets.
+use lumo_desktop::{
+    browser::{self, Browser},
+    session::{self, Session},
+};
+use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+#[path = "browse/tls.rs"]
+mod tls;
+
+const START: &str = r#"
+set -eu
+export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XKB_DEFAULT_LAYOUT=us
+export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=lxqt QT_STYLE_OVERRIDE=Fusion
+export QT_QUICK_BACKEND=software NO_AT_BRIDGE=1 QT_FONT_DPI=96
+/bin/bash /usr/local/bin/lumo-session 1280 us '' 24 </dev/null >/dev/null 2>&1 &
+owner=$!
+for ((i=0;i<600;i++)); do
+    [[ -f /run/user/lumo-ready && -S /run/user/wayland-0 ]] && break
+    kill -0 "$owner"
+    sleep .05
+done
+[[ -f /run/user/lumo-ready && -S /run/user/wayland-0 ]]
+if [[ $1 == interactive ]]; then
+    exec /usr/local/bin/browser-ui 2>"$HOME/browser-log"
+fi
+
+# Keep the driver as PID 1. Success requires every paint marker and a
+# clean Qt exit, including the scroll which never goes through the broker.
+export LUMO_BROWSER_TEST=1
+if [[ $1 == https ]]; then export LUMO_BROWSER_TLS=1; fi
+coproc KEYBOARD { exec wayprobe keys; }
+read -r -t 5 -u "${KEYBOARD[0]}" ready
+[[ $ready == ready ]]
+exec 3<&0
+/usr/local/bin/browser-ui <&3 3<&- 2>"$HOME/browser-log" &
+ui=$!
+exec 3<&- </dev/null >"$HOME/browser-check" 2>&1
+check() {
+    echo "waiting for $1"
+    for ((i=0;i<450;i++)); do
+        [[ -f /run/user/browser.phase && $(</run/user/browser.phase) == "$1" ]] && return 0
+        if [[ $1 == *" loading" ]] && grep -q "^paint=$1 " "$HOME/browser-log"; then return 0; fi
+        if [[ $1 != *" failed" && -s /run/user/browser.phase &&
+              $(</run/user/browser.phase) == "${1% *} failed" ]]; then break; fi
+        kill -0 "$ui"
+        sleep .05
+    done
+    echo "timeout last paint=$(</run/user/browser.phase)"
+    grep -v '^rect ' "$HOME/browser-log" | tail -25
+    wayprobe shot "$HOME/browser-timeout.ppm"
+    exit 1
+}
+key() {
+    local result
+    printf '%s\n' "$1" >&"${KEYBOARD[1]}"
+    read -r -t 5 -u "${KEYBOARD[0]}" result
+    [[ $result == ok ]]
+}
+check '0 1 ready'
+# Give the browser, not a newly mapped panel or desktop icon, keyboard focus.
+wayprobe click 430 380
+sleep .25
+if [[ $1 == loss ]]; then
+    # This test closes the broker stream once the first tab has painted.
+    key ctrl+t
+    for ((i=0;i<80;i++)); do
+        if grep -q '^broker-lost reason=broker-eof' "$HOME/browser-log"; then break; fi
+        sleep .025
+    done
+    grep -q '^broker-lost reason=broker-eof' "$HOME/browser-log"
+    sleep .18
+    wayprobe shot "$HOME/browser-lost.ppm"
+    rc=0
+    wait "$ui" || rc=$?
+    [[ $rc == 2 ]]
+    echo "broker loss shown, Qt closed"
+    exit 0
+fi
+if [[ $1 == https ]]; then
+    key ctrl+l
+    for k in s e c u r e; do key "$k"; done
+    key Return
+    check '0 2 ready'
+    sleep 1
+    wayprobe shot "$HOME/browser-tls.ppm"
+    key ctrl+r
+    check '0 3 return'
+    echo 'TLS page restored a synthetic cookie from the previous process'
+    key ctrl+w
+    wait "$ui"
+    exit 0
+fi
+if [[ $1 == gestures ]]; then
+    set -o pipefail
+    # Check synthetic markers in the composited output. Keep the PPM on
+    # the pipe and report only pixel counts, never text or clipboard data.
+    pixels() {
+        wayprobe shot - | perl -e '
+            local $/;
+            my $p = <STDIN>;
+            $p =~ s/\AP6\n1280 720\n255\n// or exit 2;
+            length($p) == 1280 * 720 * 3 or exit 2;
+            sub count {
+                my $rgb = pack("H*", shift);
+                my $n = 0;
+                for (my $i = index($p, $rgb); $i >= 0; $i = index($p, $rgb, $i+1)) {
+                    ++$n unless $i % 3;
+                }
+                return $n;
+            }
+            exit 3 if $ARGV[0] ne "d03457" && count("d03457") > 100;
+            print count($ARGV[0]), "\n";
+        ' "$1"
+    }
+    marker() {
+        local i n
+        for ((i=0;i<24;i++)); do
+            sleep .1
+            n=$(pixels "$1") || return 1
+            if ((n >= $2 && n <= ${3:-921600})); then echo "$n"; return 0; fi
+        done
+        echo "missing marker $1, last count $n" >&2
+        return 1
+    }
+    desk() {
+        key ctrl+l
+        for k in d e s k; do key "$k"; done
+        key Return
+    }
+    # Offline fixture only. Existing files are never opened or replaced.
+    shopt -s nullglob
+    [[ -d $HOME/Downloads && ! -L $HOME/Downloads ]]
+    before=("$HOME"/Downloads/Page-??????.html)
+    desk
+    check '0 2 ready'
+    marker 12a961 100
+    # Enter the same name again, without replacing the page or its selection.
+    # The page turns permanently red if an address letter reaches it.
+    desk
+    sleep .3
+    check '0 2 ready'
+    marker 12a961 100
+    key ctrl+c
+    sleep 1
+    marker 12a961 100
+    key Delete
+    marker e1aa37 100
+    key ctrl+v
+    size=$(marker 1864b3 100)
+    echo 'address isolated, spontaneous clipboard denied, explicit copy and paste matched'
+
+    start=$(wc -l <"$HOME/browser-log")
+    key Down
+    marker 8a37df 8
+    awk -v start="$start" 'NR>start && /^rect slot=0 / && $4=="bytes=160" {ok=1}
+        END {exit !ok}' "$HOME/browser-log"
+    echo 'cursor 2x20 pixels, 160 bytes'
+    key ctrl+equal
+    zoomed=$(marker 1864b3 $((size * 110 / 100)))
+    key ctrl+0
+    restored=$(marker 1864b3 $((size - 5)) $((size + 5)))
+    echo "zoom marker pixels $size $zoomed $restored"
+
+    files=("$HOME"/Downloads/Page-??????.html)
+    ((${#files[@]} == ${#before[@]}))
+    key ctrl+s
+    saved=0
+    for ((i=0;i<100;i++)); do
+        sleep .05
+        files=("$HOME"/Downloads/Page-??????.html)
+        if ((${#files[@]} != ${#before[@]} + 1)); then continue; fi
+        for file in "${files[@]}"; do
+            for old in "${before[@]}"; do [[ $file == "$old" ]] && continue 2; done
+            [[ -f $file && ! -L $file && -r $file ]] || continue
+            if grep -Fq 'Lumo sample' "$file"; then saved=1; break 2; fi
+        done
+    done
+    ((saved))
+    echo 'one explicit sample download verified'
+    key d
+    marker d03457 100
+    echo 'control page detected directly typed letter'
+    key ctrl+w
+    wait "$ui"
+    exit 0
+fi
+key ctrl+t
+check '1 1 loading'
+if [[ $1 == start ]]; then
+    check '1 1 ready'
+    key ctrl+w
+    check '0 1 ready'
+    key ctrl+w
+    wait "$ui"
+    echo 'both tabs ready and closed'
+    exit 0
+fi
+if [[ $1 == test ]]; then
+    key Escape
+    check '1 1 stopped'
+    key ctrl+r
+    check '1 2 ready'
+    sleep .25
+    wayprobe shot "$HOME/browser.ppm"
+    key ctrl+1
+    check '0 1 ready'
+    sleep .4
+    key ctrl+2
+    check '1 2 failed'
+    sleep .25
+    wayprobe shot "$HOME/browser-dead.ppm"
+else
+    check '1 1 ready'
+    key ctrl+l
+    for letter in p r e s s u r e; do key "$letter"; done
+    key Return
+    check '1 2 ready'
+    sleep .4
+    key Down
+    check '1 2 full'
+    sleep .25
+    wayprobe shot "$HOME/browser-full.ppm"
+fi
+key ctrl+1
+check '0 1 ready'
+sleep .4
+key Down
+check '0 1 scrolled'
+echo 'surviving tab painted a later scroll position'
+key ctrl+w
+if [[ $1 == test ]]; then
+    check '1 2 failed'
+else
+    check '1 2 full'
+    key ctrl+r
+    check '1 3 ready'
+fi
+key ctrl+w
+wait "$ui"
+"#;
+
+const PAGES: [&str; 6] = ["plain", "medium", "heavy", "pressure", "desk", "secure"];
+
+enum Notice {
+    Dead,
+    Full,
+    Sleep,
+    Live(OwnedFd),
+}
+
+fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Result<()> {
+    let (tag, socket) = match event {
+        Notice::Dead => (b"DEAD", None),
+        Notice::Full => (b"FULL", None),
+        Notice::Sleep => (b"SLEP", None),
+        Notice::Live(fd) => (b"LIVE", Some(fd)),
+    };
+    let mut bytes = [id as u8, generation, 0, 0, 0, 0];
+    bytes[2..].copy_from_slice(tag);
+    let mut tail = &bytes[..];
+    if let Some(fd) = socket {
+        let mut data = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        let mut control = [0usize; 8];
+        // SAFETY: aligned space for one SCM_RIGHTS int, all buffers and the
+        // descriptor remain live through sendmsg. A partial stream write
+        // has already transferred the FD. Only its byte suffix is retried.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut data;
+            msg.msg_iovlen = 1;
+            let len = size_of::<libc::c_int>() as u32;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(len) as _;
+            let hdr = libc::CMSG_FIRSTHDR(&msg);
+            (*hdr).cmsg_level = libc::SOL_SOCKET;
+            (*hdr).cmsg_type = libc::SCM_RIGHTS;
+            (*hdr).cmsg_len = libc::CMSG_LEN(len) as _;
+            libc::CMSG_DATA(hdr)
+                .cast::<libc::c_int>()
+                .write_unaligned(fd.as_raw_fd());
+            loop {
+                let n = libc::sendmsg(ui.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+                if n > 0 {
+                    tail = &bytes[n as usize..];
+                    break;
+                }
+                if n == 0 {
+                    return Err(ErrorKind::WriteZero.into());
+                }
+                let error = Error::last_os_error();
+                if error.kind() != ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    ui.write_all(tail)?;
+    println!(
+        "tab={id} generation={generation} {}",
+        String::from_utf8_lossy(tag)
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tab<'a> {
+    live: Option<Browser<'a>>,
+    server: Option<tls::Server>,
+    open: bool,
+    generation: u8,
+}
+
+impl Tab<'_> {
+    fn stop(&mut self) -> Result<()> {
+        self.server.take();
+        if let Some(mut child) = self.live.take() {
+            child.stop_now()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Interactive,
+    Crash,
+    Pressure,
+    Gestures,
+    Https,
+    Start,
+    Loss,
+}
+
+fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
+    let mut ui = owner.channel();
+    // A fixed-size command or acknowledgement must complete promptly,
+    // even if a frontend stops reading or sends just part of a request.
+    ui.set_read_timeout(Some(Duration::from_secs(2)))?;
+    ui.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut tabs: [Tab; 3] = Default::default();
+    let mut active = 0;
+    let (mut stopped, mut crashed, mut full) = (false, false, false);
+    let mut desk = false;
+    let start = Instant::now();
+    let mut queued = 0;
+    loop {
+        if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let mut control = libc::pollfd {
+            fd: ui.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized poll descriptor for the borrowed stream.
+        let n = unsafe { libc::poll(&mut control, 1, 50) };
+        if n < 0 {
+            let error = Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if n != 0 {
+            let mut request = [0; 4];
+            ui.read_exact(&mut request)?;
+            let [op, raw, generation, arg] = request;
+            let id = usize::from(raw);
+            if id >= tabs.len() || !b"OACS".contains(&op) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if op != b'O' && (!tabs[id].open || generation != tabs[id].generation) {
+                continue;
+            }
+            println!(
+                "request {} tab={id} generation={generation}",
+                char::from(op)
+            );
+            match op {
+                b'O' => {
+                    if run == Run::Loss && id == 1 {
+                        println!("check broker loss after first tab");
+                        ui.shutdown(std::net::Shutdown::Both)?;
+                        return Ok(());
+                    }
+                    let name = PAGES.get(usize::from(arg)).ok_or(ErrorKind::InvalidInput)?;
+                    if *name == "secure" && run != Run::Https {
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    if run == Run::Gestures {
+                        match (id, generation, *name) {
+                            (0, 1, "medium") if !desk => (),
+                            (0, 2, "desk") if !desk => desk = true,
+                            _ => return Err(Error::other("unexpected gesture navigation")),
+                        }
+                    }
+                    tabs[id].stop()?;
+                    if tabs.iter().filter(|t| t.live.is_some()).count() == 2 {
+                        let old = (0..tabs.len())
+                            .find(|&i| i != active && tabs[i].live.is_some())
+                            .ok_or(ErrorKind::InvalidData)?;
+                        tabs[old].stop()?;
+                        notify(ui, old, tabs[old].generation, Notice::Sleep)?;
+                    }
+                    active = id;
+                    let tab = &mut tabs[id];
+                    tab.open = true;
+                    tab.generation = generation;
+                    match Browser::connect(owner, root, name) {
+                        Ok((child, socket)) => {
+                            if *name == "secure" {
+                                tab.server = Some(
+                                    tls::launch(child.pid())
+                                        .map_err(|e| Error::other(format!("TLS server: {e}")))?,
+                                );
+                                println!("TLS server ready in tab namespace");
+                            }
+                            tab.live = Some(child);
+                            notify(ui, id, generation, Notice::Live(socket))?;
+                        }
+                        Err(e) => {
+                            eprintln!("tab open failed {e}");
+                            notify(ui, id, generation, Notice::Dead)?;
+                        }
+                    }
+                }
+                b'A' => {
+                    active = id;
+                    if run == Run::Crash && id == 0 && stopped && !crashed && tabs[1].live.is_some()
+                    {
+                        tabs[1].stop()?;
+                        notify(ui, 1, tabs[1].generation, Notice::Dead)?;
+                        crashed = true;
+                    }
+                }
+                b'C' | b'S' => {
+                    tabs[id].stop()?;
+                    if op == b'S' {
+                        stopped |= id == 1;
+                    } else {
+                        tabs[id].open = false;
+                        if !tabs.iter().any(|t| t.open) {
+                            break;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        // Qt writes Close before dropping its page socket. Stopping the
+        // previous tab can take long enough for a second Close to arrive.
+        // Drain those requests before diagnosing worker EOF or reading
+        // retired cgroup counters. Bound the batch for a busy frontend.
+        if n != 0 && queued < 32 {
+            // SAFETY: the same borrowed stream remains open.
+            if unsafe { libc::poll(&mut control, 1, 0) } > 0 && control.revents & libc::POLLIN != 0
+            {
+                queued += 1;
+                continue;
+            }
+        }
+        queued = 0;
+        for (id, tab) in tabs.iter_mut().enumerate() {
+            if let Some(child) = &mut tab.live
+                && let Some(status) = child.poll()?
+            {
+                let pressure = child.pressure_stopped();
+                println!("tab={id} ended {status}");
+                if pressure {
+                    println!("tab={id} pressure usage={:?}", child.usage());
+                }
+                full |= id == 1 && pressure;
+                tab.stop()?;
+                notify(
+                    ui,
+                    id,
+                    tab.generation,
+                    if pressure { Notice::Full } else { Notice::Dead },
+                )?;
+            }
+        }
+    }
+    if (run == Run::Crash && !crashed) || (run == Run::Pressure && !full) {
+        return Err(Error::other("missing tab lifecycle control"));
+    }
+    if run == Run::Gestures && !desk {
+        return Err(Error::other("missing gesture fixture"));
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    browser::supervise()?;
+    session::supervise()?;
+    let args: Vec<_> = std::env::args().collect();
+    let run = match args.get(3).map(String::as_str) {
+        None => Run::Interactive,
+        Some("--test") => Run::Crash,
+        Some("--pressure") => Run::Pressure,
+        Some("--gestures") => Run::Gestures,
+        Some("--https") => Run::Https,
+        Some("--start") => Run::Start,
+        Some("--loss") => Run::Loss,
+        _ => return Err(ErrorKind::InvalidInput.into()),
+    };
+    if !(3..=4).contains(&args.len())
+        || args[1] != "/data/browser-root"
+        || args[2] != "/data/desktop"
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mode = match run {
+        Run::Interactive => "interactive",
+        Run::Crash => "test",
+        Run::Pressure => "pressure",
+        Run::Gestures => "gestures",
+        Run::Https => "https",
+        Run::Start => "start",
+        Run::Loss => "loss",
+    };
+    let mut owner = Session::spawn(
+        Path::new(&args[2]),
+        session::BROWSER_SESSION_MIB,
+        &["/bin/bash", "-c", START, "browse", mode],
+    )?;
+    if let Err(error) = drive(&owner, Path::new(&args[1]), run) {
+        eprintln!("first broker error {error:?}");
+        let _ = owner.channel().shutdown(std::net::Shutdown::Both);
+        // Let Qt show its message before the session guard is retired.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && matches!(owner.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        return Err(error);
+    }
+    // On scripted runs the unprivileged driver must finish all assertions.
+    // Closing the last tab alone is not evidence of a successful scroll.
+    let end = Instant::now() + Duration::from_secs(8);
+    while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+        if let Some(status) = owner.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(Error::other(format!("desktop {status}")))
+            };
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    Err(ErrorKind::TimedOut.into())
+}

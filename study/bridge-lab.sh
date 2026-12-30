@@ -41,12 +41,28 @@ sed -e 's@^labwc \&@labwc -d >/run/user/placements 2>\&1 \&@' \
     -e '/^lxqt-panel \&/r demo-init' "$S/session.sh" >"$d/lumo-session"
 chmod 755 "$d/lumo-session" "$d/lumo-profile" "$d/term-echo"
 [[ ${BROWSER:-0} == 1 ]] || exit 0
-b=bench-add/browser-root
-mkdir -p "$b"/{profile,cookies,downloads}
-chmod 700 "$b"/{profile,cookies,downloads}
-cp -a --reflink=auto web-data/lumo-extras "$b/"
-cp wpe-build/launch "$b"/lumo-extras/web/
-for name in WPEWebProcess WPENetworkProcess; do
-    cp wpe-build/relay "$b/lumo-extras/web/foreground/usr/lib/arm-linux-gnueabihf/wpe-webkit-2.0/$name"
+install -m755 "$S/session.sh" "$d/lumo-session"
+install -m755 browser-ui aroot/usr/local/bin/wayprobe "$d/"
+for name in browse roles; do
+    install -m755 "$bin/$name" "bench-add/$name"
+    patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
+        --set-rpath /data/desktop/lib:/data/desktop/usr/lib "bench-add/$name"
 done
-chmod 755 "$b/lumo-extras/web/launch" "$b"/lumo-extras/web/foreground/usr/lib/arm-linux-gnueabihf/wpe-webkit-2.0/WPE*Process
+b=bench-add/browser-root
+[[ ! -e $b && ! -L $b ]] || { echo "Use a fresh browser root" >&2; exit 1; }
+mkdir -p "$b"/desktop/{profile,cookies,Downloads}
+chmod 755 "$b" "$b/desktop"
+chmod 700 "$b"/desktop/{profile,cookies,Downloads}
+cp -a --reflink=auto web-data/lumo-extras "$b/"
+web=$b/lumo-extras/web
+install -m755 wpe-build/launch "$web/"
+install -m755 wpe-build/view "$web/foreground/view"
+install -m644 "$S/gestures.html" "$b/lumo-extras/web-apps/desk/assets/index.html"
+for name in WPEWebProcess WPENetworkProcess; do
+    install -m755 wpe-build/relay "$web/foreground/usr/lib/arm-linux-gnueabihf/wpe-webkit-2.0/$name"
+done
+if [[ ${ROLE_CHECK:-0} == 1 ]]; then
+    for role in foreground/view child-bin/WPEWebProcess child-bin/WPENetworkProcess; do
+        install -m755 wpe-build/role-check "$web/$role"
+    done
+fi

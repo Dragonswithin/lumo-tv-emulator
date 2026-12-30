@@ -508,6 +508,27 @@ int main(int argc,char **argv) {
     wl_registry_add_listener(r,&registry,NULL);
     sync_display();
     if (listing) return 0;
+    if (argc==2 && !strcmp(op,"keys")) {
+        // A single device stays attached like the bridge's keyboard.
+        // Wait for the compositor between each synthetic chord.
+        alarm(180);
+        struct xkb_keymap *map;
+        Proxy *keyboard=keyboard_open(&map);
+        char line[80];
+        puts("ready");
+        fflush(stdout);
+        while (fgets(line,sizeof line,stdin)) {
+            char *end=strchr(line,'\n');
+            if (!end || end==line) errx(2,"Expected one test chord");
+            *end=0;
+            chord(keyboard,map,line,45);
+            puts("ok");
+            fflush(stdout);
+        }
+        xkb_keymap_unref(map);
+        wl_display_disconnect(d);
+        return 0;
+    }
     if ((argc==3 && !strcmp(op,"key")) || (argc==4 && !strcmp(op,"hold"))) {
         send_key(argv[2],argc==4?atoi(argv[3]):30);
         return 0;

@@ -98,6 +98,7 @@
 !/study/*.py
 !/study/*.sh
 !/study/README.md
+!/study/gestures.html
 !/study/readings.tsv
 !/study/desktop.pdf
 !/study/ice.png
@@ -118,6 +119,8 @@
 !/bridge/src/session/*.rs
 !/bridge/examples/
 !/bridge/examples/*.rs
+!/bridge/examples/browse/
+!/bridge/examples/browse/tls.rs
 **/.*
 !/.gitignore
 !/.gitattributes
