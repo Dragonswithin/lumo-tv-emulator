@@ -11,6 +11,8 @@ cat >"$T/cross" <<'CC'
 exec clang --target=armv7-linux-musleabihf -mcpu=cortex-a9 -fuse-ld=lld -Wl,--threads=4 --sysroot="$TMPDIR/asys" -L"$TMPDIR/asys/usr/lib" -L"$TMPDIR/asys/lib" -nostdlib -pie "$TMPDIR/asys/usr/lib/Scrt1.o" "$TMPDIR/asys/usr/lib/crti.o" "$@" -lc -lgcc_s "$TMPDIR/asys/usr/lib/crtn.o"
 CC
 chmod 755 "$T/cross"
+# desktop-image.sh needs only the compiler wrapper.
+[[ ${1:-} != wrapper ]] || exit 0
 mkdir -p aroot/usr/local/bin
 "$T/cross" -O2 -Wall -o aroot/usr/local/bin/meter "$S/meter.c"
 "$T/cross" -O2 -Wall -o aroot/usr/local/bin/damage "$S/damage.c" -lX11 -lXdamage -lXfixes -lXtst

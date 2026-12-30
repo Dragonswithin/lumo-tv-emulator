@@ -1,0 +1,185 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Build the desktop product image from locked inputs: prepare.sh desktop OUT.
+#
+# Writes OUT/desktop.squashfs and OUT/desktop.receipt. Runs inside one
+# project step (all work under TMPDIR) from any checkout of this repository.
+# Inputs: build.lock and desktop.lock through the private store
+# (image_inputs.py), the ARM NEON engine libraries in that store (built by the
+# TV project's web/gpu/tests/wpe-build/build.sh), the TV project at
+# $LUMO_TV (default: the sibling checkout) and its signed web engine release
+# (read only, hash-checked by web.py). No guest, fixture or owner program.
+# The network is used only for a locked file that the store does not hold.
+# study/README.md, "Desktop image", says what the image expects from outside.
+set -euo pipefail
+umask 022
+started=$SECONDS
+[[ $# == 1 ]] || { echo "usage: prepare.sh desktop OUT" >&2; exit 2; }
+S=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+E=${S%/study}
+out=$(realpath -m -- "$1")
+cd "${TMPDIR:?}"
+[[ $PWD == /var/tmp/project-step.* && -O . ]] || { echo "Run under project_step.py" >&2; exit 2; }
+export E S LUMO_TV=${LUMO_TV:-$E/../lumo-tv}
+store=${LUMO_DESKTOP_INPUTS:-$HOME/.local/share/lumo-tv/desktop-inputs}
+export LUMO_DESKTOP_INPUTS=$store
+for tool in clang lld patchelf bsdtar gpg curl cargo git python3 mksquashfs \
+    update-mime-database gtk-update-icon-cache wayland-scanner; do
+    command -v "$tool" >/dev/null || { echo "Missing host tool: $tool" >&2; exit 1; }
+done
+[[ -e $LUMO_TV/.git ]] || { echo "No TV project at $LUMO_TV" >&2; exit 1; }
+pins=$LUMO_TV/web/gpu/tests/wpe-build/platform.sha256
+(cd "$store/neon" && sha256sum --quiet -c "$pins") || {
+    echo "Put the NEON engine libraries of $pins into $store/neon" >&2
+    exit 1
+}
+mkdir -p "$out"
+[[ ! -e $out/desktop.squashfs ]] || { echo "$out already has an image" >&2; exit 1; }
+step() { echo "[$((SECONDS - started)) s] $*"; }
+
+# Background jobs report into their own logs; the first failure stops the build.
+pids=() names=()
+job() {
+    local name=$1
+    shift
+    ("$@") >"log.$name" 2>&1 &
+    pids+=($!) names+=("$name")
+}
+join() {
+    local i failed=0
+    for i in "${!pids[@]}"; do
+        if ! wait "${pids[i]}"; then
+            echo "FAILED ${names[i]}" >&2
+            tail -n 25 "log.${names[i]}" >&2
+            failed=1
+        fi
+    done
+    pids=() names=()
+    ((failed == 0))
+}
+locked() { awk -F'\t' -v k="$1" '$1==k {print $6}' "$S/build.lock"; }
+unapk() { tar -xzf "$1" -C "$2" --no-same-owner --warning=no-unknown-keyword "${@:3}"; }
+
+step "inputs"
+python3 -B "$S/image_inputs.py" link
+
+# The desktop's own files, checked and installed by Alpine's apk.
+desktop_root() { python3 -B "$S/extra.py" install "$S/desktop.lock"; }
+# ARM musl headers and link files for the toolbar and the settings tool.
+arm_tools() {
+    local path
+    mkdir asys
+    unapk alpine/alpine-minirootfs-*-armv7.tar.gz asys
+    for path in $(locked alpine | grep -E '^(main|community)/armv7/' | grep -v '/rust-'); do
+        unapk "alpine/$path" asys --exclude='.[A-Z]*' --exclude='.[a-z]*'
+    done
+}
+# Alpine's x86_64 rustc with its ARM standard library.
+rust_tools() {
+    local path
+    mkdir -p compiler alpine/x86_64
+    unapk alpine/alpine-minirootfs-*-x86_64.tar.gz alpine/x86_64
+    for path in $(locked alpine | grep '/x86_64/'); do
+        unapk "alpine/$path" compiler --exclude='.[A-Z]*' --exclude='.[a-z]*'
+    done
+    for path in $(locked alpine | grep '/armv7/rust-'); do
+        unapk "alpine/$path" compiler usr/lib/rustlib
+    done
+}
+# glibc headers and libraries for the launcher and the page view.
+sysroot() {
+    local path
+    mkdir sysroot
+    for path in $(locked deb); do
+        bsdtar -xOf "deb/${path##*/}" 'data.tar.*' | bsdtar -C sysroot --no-same-owner -xf -
+    done
+}
+engine() { python3 -B "$S/web.py" "$TMPDIR/web-data"; }
+crates() {
+    CARGO_HOME=$store/cargo cargo fetch --locked --manifest-path "$E/bridge/Cargo.toml"
+}
+
+step "extract"
+job desktop desktop_root
+job arm-tools arm_tools
+job rust rust_tools
+job sysroot sysroot
+job engine engine
+job crates crates
+join
+
+toolbar() {
+    bash "$S/cross.sh" wrapper
+    bash "$S/qtbuild.sh" browser-ui
+    bash "$S/qtbuild.sh" desktop-settings
+}
+view() { bash "$S/wpe-build.sh"; }
+helper() {
+    # The one bridge program that lives in the desktop: "Return to TV".
+    CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target \
+        RUSTFLAGS_EXTRA="--remap-path-prefix=$E=/src --remap-path-prefix=$store/cargo=/cargo --remap-path-prefix=$TMPDIR=/build" \
+        bash "$S/bridgebuild.sh" --locked --example guest
+}
+
+step "build"
+job toolbar toolbar
+job view view
+job helper helper
+join
+
+step "assemble"
+root=$TMPDIR/image
+cp -a desktop-extra/root "$root"
+install -m755 browser-ui desktop-settings "$root/usr/local/bin/"
+install -m755 target/armv7-alpine-linux-musleabihf/release/examples/guest "$root/usr/local/bin/bridge-guest"
+web=$root/usr/lib/lumo-web
+cp -a web-data/lumo-extras/web "$web"
+glibc=foreground/usr/lib/arm-linux-gnueabihf
+# The NEON build replaces the release's three scalar engine files.
+install -m755 "$store/neon/WPEWebProcess" "$web/child-bin/WPEWebProcess"
+install -m644 "$store/neon/libWPEWebKit-2.0.so.1" "$web/$glibc/libWPEWebKit-2.0.so.1"
+install -m644 "$store/neon/libWPEInjectedBundle.so" \
+    "$web/$glibc/wpe-webkit-2.0/injected-bundle/libWPEInjectedBundle.so"
+# The desktop launcher, network process, page view and relays.
+install -m755 wpe-build/launch "$web/launch"
+install -m755 wpe-build/net-worker "$web/child-bin/WPENetworkProcess"
+install -m755 wpe-build/view "$web/foreground/view"
+for name in WPEWebProcess WPENetworkProcess; do
+    install -m755 wpe-build/relay "$web/$glibc/wpe-webkit-2.0/$name"
+done
+# Logs and caches carry the build's clock.
+rm -rf -- "$root/var/log/apk.log" "$root"/var/cache/apk/* "$root"/var/cache/misc/*
+chmod -R u+rwX,go+rX "$root"
+chmod 700 "$root/home/Home"
+
+step "pack"
+mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-xattrs \
+    -comp xz -b 128K -processors 4 -mkfs-time 0 -all-time 0 >log.pack
+
+# Per-file checksums let two builds be compared without unpacking either image.
+(cd "$root" && find . -type f ! -path ./home/Home -print0 | sort -z | xargs -0 sha256sum) >"$out/desktop.files"
+{
+    echo "image_sha256 $(sha256sum "$out/desktop.squashfs" | cut -d' ' -f1)"
+    echo "image_bytes $(stat -c %s "$out/desktop.squashfs")"
+    echo "unpacked_bytes $(du -sb "$root" | cut -f1)"
+    echo "web_engine_bytes $(du -sb "$web" | cut -f1)"
+    echo "files $(wc -l <"$out/desktop.files")"
+    echo "build_seconds $((SECONDS - started))"
+    echo "repository $(git -C "$E" rev-parse HEAD)$(git -C "$E" diff --quiet HEAD || echo +changes)"
+    echo "tv_view_revision $(sed -n 's/^rev=//p' "$S/wpe-build.sh")"
+    echo "desktop_lock_sha256 $(sha256sum "$S/desktop.lock" | cut -d' ' -f1)"
+    echo "build_lock_sha256 $(sha256sum "$S/build.lock" | cut -d' ' -f1)"
+    echo "cargo_lock_sha256 $(sha256sum "$E/bridge/Cargo.lock" | cut -d' ' -f1)"
+    for name in "$store"/neon/{libWPEWebKit-2.0.so.1,WPEWebProcess,libWPEInjectedBundle.so}; do
+        echo "neon ${name##*/} $(sha256sum "$name" | cut -d' ' -f1)"
+    done
+    sed -n 's/^WPE /engine /p' log.engine
+    awk -F'\t' '$1!="release" && NR>1 && $2 ~ /^(labwc|lxqt-panel|pcmanfm-qt|qt6-qtbase)$/ {print "version "$2" "$3}' "$S/desktop.lock"
+    awk -F'\t' '$2=="rust" {print "version rustc "$3; exit}' "$S/build.lock"
+    echo "host $(clang --version | head -1)"
+    echo "host $(cargo --version)"
+    echo "host $(mksquashfs -version | head -1)"
+    echo "host $(gtk-update-icon-cache --version 2>/dev/null | head -1 || true)"
+} >"$out/desktop.receipt"
+step "done"
+cat "$out/desktop.receipt"

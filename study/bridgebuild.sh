@@ -25,5 +25,5 @@ ln -sfn alink armlink
 ln -sfn libgcc_s.so.1 compiler/usr/lib/libgcc_s.so
 export RUSTC=$PWD/acomp CARGO_TARGET_X86_64_ALPINE_LINUX_MUSL_LINKER=$PWD/alink
 export CARGO_TARGET_ARMV7_ALPINE_LINUX_MUSLEABIHF_LINKER=$PWD/armlink
-export CARGO_TARGET_ARMV7_ALPINE_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -L native=$PWD/asys/usr/lib"
+export CARGO_TARGET_ARMV7_ALPINE_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -L native=$PWD/asys/usr/lib ${RUSTFLAGS_EXTRA:-}"
 cargo build -j 3 --offline --release --target armv7-alpine-linux-musleabihf --manifest-path "$E/bridge/Cargo.toml" "$@"

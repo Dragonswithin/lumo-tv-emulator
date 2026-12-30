@@ -1,6 +1,10 @@
 #!/bin/bash
 # All inputs live in one project_step. No package maintainer scripts or daemons.
 set -euo pipefail
+# "prepare.sh desktop OUT" builds the desktop product image instead of the lab.
+if [[ ${1:-} == desktop ]]; then
+    exec bash "$(dirname -- "${BASH_SOURCE[0]}")/desktop-image.sh" "${@:2}"
+fi
 cd "${TMPDIR:?}"
 [[ $PWD == /var/tmp/project-step.* && -O . ]]
 export T=$PWD S="$E/study" D=$PWD/deb

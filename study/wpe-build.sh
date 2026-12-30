@@ -5,7 +5,7 @@
 set -euo pipefail
 umask 077
 study=$(cd -- "$(dirname -- "$0")" && pwd -P)
-tv=$(cd -- "$study/../../lumo-tv" && pwd -P)
+tv=$(cd -- "${LUMO_TV:-$study/../../lumo-tv}" && pwd -P)
 rev=cbc13e63841079483199b8bf0e6a80a66e2e2141
 cd "${TMPDIR:?}"
 [[ $PWD == /var/tmp/project-step.* && $(pwd -P) == "$PWD" && -O . ]]
