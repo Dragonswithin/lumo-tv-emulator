@@ -85,22 +85,24 @@
     ori     $9, $9, 0xffff
     sw      $9, 0x104($17)
 
-#ifdef DEMO_MIXER
-    /* The capture handler uses the AVI code or measured PC totals. */
+    /* Even with a shared 60 Hz clock, the converter needs a valid
+     * main link. Start at 1080p60 with the 148.5 MHz panel PLL. */
     lui     $12, 0xb500
     ori     $12, $12, 0xe800
     addiu   $9, $zero, 98
     sb      $9, 0x7b($12)
     addiu   $9, $zero, 16
     sb      $9, 0x92($12)
+#ifdef DEMO_MIXER
+    /* The capture handler uses the AVI code or measured PC totals. */
     lui     $12, 0xb930
     sw      $zero, 4($12)
     addiu   $9, $zero, 0x900
     sw      $9, 0x7f8($12)
     move    $24, $zero             /* last programmed timing */
 #endif
-    lui     $9, 0x0780
-    ori     $9, $9, 1080
+    lui     $9, 1120               /* 1121 lines, 2208 pixels, minus one */
+    ori     $9, $9, 2207
     sw      $9, 0x808($16)
     lui     $9, 1
     sw      $9, 0x130($16)         /* enable panel boundary flag 0 */
@@ -560,8 +562,11 @@ raster:
     bnez    $11, sd480
     addiu   $11, $24, -17
     sltiu   $11, $11, 2
-    beqz    $11, raster_done       /* shared clock for the other tests */
-    nop
+    /* Restore the startup PLL and totals after film, 120 Hz or UHD.
+     * Leave processor A disabled on the shared clock. */
+    lui     $14, 1120
+    beqz    $11, panel_only
+    move    $13, $zero
     lui     $13, 2808              /* 576p50 */
     b       totals
     lui     $14, 1344
@@ -594,14 +599,15 @@ film:
     lui     $14, 1400
 totals:
     ori     $13, $13, 2199
+    sw      $13, 8($12)
+panel_only:
     or      $14, $14, $26
     lui     $11, 0xb500
     ori     $11, $11, 0xe800
     sb      $27, 0x92($11)
-    sw      $13, 8($12)
     sw      $15, 0x814($16)
     sw      $14, 0x808($16)
-    addiu   $11, $zero, 1
+    sltu    $11, $zero, $13        /* only a separate processor raster */
     b       raster_done
     sw      $11, 4($12)
 #endif
