@@ -118,3 +118,43 @@ the shared image and sends a synthetic remote Home. The session example
 checks privilege dropping, cancellation, session cleanup and a PCM pair.
 The launcher tests require the emulator's private guest. Never run them
 against the host's own mounts or the TV.
+
+## Offline browser trial
+
+The [ARM example](examples/browse.rs) owns the desktop and the lifetimes of
+up to two live WebKit instances across three tab slots. Only the desktop user
+runs Qt and connects to labwc. The [tab guard](src/browser.rs) starts a
+separate desktop build of Lumo's launcher. The view, web and network users
+are 26189, 26190 and 26191. Each instance has its own mounts and loopback.
+No role has a route to another machine or to services on the outer guest.
+
+The 460 MiB session cap splits into 204 MiB for the workspace and 256 MiB
+for the browser. Each tab has a 128 MiB hard limit. A 50 ms watcher ends the
+affected tab at 96 MiB of RSS plus shared memory when the kernel reports it.
+Linux 3.10 can charge pages that are absent from this statistic. In one
+control the kernel reached the cap with only 112 MiB visible to the sampler.
+File cache counts toward the hard cap. The partitioning would leave 150 MiB
+from 610 MiB initially free, before accounting for other activity. It cannot
+guarantee that much free memory at all times.
+
+### Messages and ownership
+
+* Qt requests open, activate, close or stop with four bytes on the session
+  stream. The broker replies with a slot, generation and four-byte status.
+  Only LIVE passes a descriptor. The broker drains up to 32 queued commands
+  before checking exits so a closed tab's EOF does not race its Close command.
+* Qt and the view exchange bounded packets on that private Unix socket.
+  The view passes one read-only, unlinked frame file. Qt validates sizes,
+  reads the changed rows with `pread` and acknowledges the sequence before
+  the view writes again. WPE still compares whole image rows. A 160-byte
+  cursor transfer measures the copy across this boundary only.
+* A missing page socket retires input. The last picture remains until FULL,
+  DEAD or SLEP identifies the outcome. An explicit Stop or Reload still works.
+  If the broker goes away, the window displays a message and exits. The other
+  open tabs retain independent workers when just one page fails.
+* The launcher can return zero when interrupted during startup or when its
+  first exiting worker returns zero. The view now reports 76 for toolbar EOF.
+  Worker return codes alone cannot identify the cause of earlier stalls.
+
+See the [guest replay and limits](../study/README.md) for the checks,
+synthetic workloads and which parts still need work before public browsing.

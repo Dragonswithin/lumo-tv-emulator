@@ -4,3 +4,4 @@
 *.patch -text whitespace=-blank-at-eol,-space-before-tab
 LICENSE -text -whitespace
 docs/QEMU-* -text -whitespace
+/study/desktop.pdf binary
