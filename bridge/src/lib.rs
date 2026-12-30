@@ -7,6 +7,7 @@
 //! poll again. Never expose the Wayland socket to Base. Closing the Bridge
 //! drops the connection and all its virtual devices, even mid-capture.
 //! After any transport error, discard the bridge and its pending frame.
+pub mod browser;
 pub mod channel;
 mod exit;
 pub use exit::RemoteExit;

@@ -147,6 +147,9 @@ pub(super) fn prepare(root: &Path, limit: u32) -> Result<(Group, File)> {
     fs::DirBuilder::new().mode(0o700).create("run/user")?;
     chown("run/user", Some(USER), Some(USER))?;
     private_home()?;
+    if limit == BROWSER_SESSION_MIB {
+        crate::browser::downloads()?;
+    }
     Ok(group)
 }
 
