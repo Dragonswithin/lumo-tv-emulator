@@ -742,6 +742,41 @@ reset, even if Wi-Fi immediately rejoins. `sim.network.usb_resets(board.wifi)`
 reads the current count. HCI Reset and USB reset both discard
 pending HCI packets from the previous generation.
 
+### Offline Classic accessories
+
+Use the same dependencies as the LE test, plus FFmpeg with SBC. This
+runs the LE checks and then the [Classic ARM guest](../tests/classic_guest.py).
+
+```sh
+~/AIControl/scripts/project_step.py nice -n 12 tools/check-le.sh --classic
+```
+
+For a guest with the LE phone and all three Classic peers, pass
+`radio=Radio(("phone",), classic=("keyboard", "pad", "headphones"))`.
+Select Classic devices independently of the LE list. Discover them by
+inquiry, connect, authenticate with Secure Simple Pairing and enable
+link encryption. Use `radio.classic_discoverable(name, False)` to hide
+one from inquiry. Pass `True` to make it visible again. The lab keeps
+the bonds only in memory.
+
+After the guest opens both HID channels, wait for
+`radio.classic_status(name)["ready"]`. Send complete input reports with
+`radio.classic_input("keyboard", keys=(4,), modifiers=2)` or
+`radio.classic_input("pad", left=(0, 255), right=(32, 100), dpad=3, buttons=2)`.
+Use the same call with the name alone to release. The keyboard takes up
+to six usages. The pad has two 8-bit sticks centered at 128, a clockwise
+hat from 0 (up) through 7 with 8 neutral, and 14 buttons beginning with
+square, cross, circle and triangle. Its generic HID descriptor omits
+vendor-specific functions.
+
+The headphones offer one SBC sink at 44.1 or 48 kHz.
+`radio.classic_status("headphones")` includes streaming state, rate,
+packet, frame, sample and byte counts, gaps and errors. The test sends
+30 generated frames over six RTP packets and exercises USB ACL fragmentation.
+An independent LocalLink test compares the received SBC and decoded PCM
+byte for byte. The sink accepts complete SBC frames per RTP packet.
+It neither plays audio nor models speaker latency or RF loss.
+
 ### Starting a card
 
 Open `make run` and choose **Firmware…**. The library works even before

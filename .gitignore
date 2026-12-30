@@ -49,6 +49,7 @@
 !/tests/desktop_check.py
 !/tests/ethernet_check.py
 !/tests/le_guest.py
+!/tests/classic_guest.py
 !/tests/hdmi_check.py
 !/tests/preview_check.py
 !/tests/stress_check.py

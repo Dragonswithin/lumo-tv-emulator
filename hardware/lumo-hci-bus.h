@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Private, single-producer queues between the guest USB model and an
- * optional in-memory LE lab. Each record is one H4 packet. No addresses
+ * optional in-memory Bluetooth lab. Each record is one H4 packet. No addresses
  * or contents are copied to status counters, files or a host adapter. */
 #ifndef LUMO_HCI_BUS_H
 #define LUMO_HCI_BUS_H

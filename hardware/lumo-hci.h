@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Optional LE lab transport on the same USB control, interrupt and bulk
+/* Optional dual-mode lab transport on the same USB control, interrupt and bulk
  * endpoints as the standalone controller. No physical HCI transport. */
 #ifndef LUMO_HCI_H
 #define LUMO_HCI_H
@@ -37,7 +37,14 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
     /* The TV host handles SMP. Only link operations need the virtual
      * controller. Retain native answers and validation for local commands. */
     static const SX7BtCommand links[] = {
-        {0x0406, 3, 0, 5}, {0x200d, 25, 26, 4}, {0x200e, 0, 26, 5},
+        /* Inquiry, ACL links, remote information, SSP and encryption. */
+        {0x0401, 5, 0, 0}, {0x0402, 0, 0, 1}, {0x0405, 13, 0, 4}, {0x0406, 3, 0, 5},
+        {0x0409, 7, 1, 0}, {0x040a, 7, 1, 1}, {0x040b, 22, 1, 2}, {0x040c, 6, 1, 3},
+        {0x0411, 2, 1, 7}, {0x0413, 3, 2, 0}, {0x0419, 10, 2, 3}, {0x041b, 2, 2, 5},
+        {0x041c, 3, 2, 6}, {0x041d, 2, 2, 7}, {0x042b, 9, 18, 7}, {0x042c, 6, 19, 0},
+        {0x042d, 6, 19, 1}, {0x0434, 7, 20, 3}, {0x0c45, 1, 12, 7},
+        {0x0c52, 241, 17, 1}, {0x0c7a, 1, 32, 3}, {0x1408, 2, 20, 4},
+        {0x200d, 25, 26, 4}, {0x200e, 0, 26, 5},
         {0x2013, 14, 27, 2}, {0x2016, 2, 27, 5},
         {0x2019, 28, 28, 0}, {0x201a, 18, 28, 1}, {0x201b, 2, 28, 2},
     };
@@ -51,12 +58,13 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
             return false;
         }
         stats->commands++;
-        if (op == 0x200d) {
+        if (op == 0x200d || op == 0x0405) {
             stats->history |= BT_CONNECT_REQUEST;
         }
         return true;
     }
-    bool forward = op == 0x0c01 || op == 0x2001 || op == 0x2005 || op == 0x2006 ||
+    bool forward = op == 0x0c01 || op == 0x0c13 || op == 0x0c1a || op == 0x0c24 ||
+                   op == 0x0c56 || op == 0x2001 || op == 0x2005 || op == 0x2006 ||
                    (op >= 0x2008 && op <= 0x200c) || (op >= 0x2010 && op <= 0x2012);
     if (forward && !sx7_hci_space(&bus->outgoing)) {
         stats->errors++;
@@ -83,6 +91,10 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
         for (unsigned i = 0; i < sizeof(links) / sizeof(*links); i++) {
             bt->event[6 + links[i].octet] |= 1u << links[i].bit;
         }
+    } else if (op == 0x1003 || (op == 0x1004 && !p[3])) {
+        uint8_t *features = bt->event + (op == 0x1003 ? 6 : 8);
+        features[3] |= 0x40; /* inquiry with RSSI */
+        features[6] |= 1;    /* extended inquiry response */
     } else if (op == 0x2003) {
         bt->event[6] |= 1; /* LE encryption on the in-memory lab link */
     }
@@ -101,37 +113,41 @@ static inline bool sx7_hci_acl_out(SX7Net *net, const uint8_t *p, unsigned n)
 static inline bool sx7_hci_event(SX7HciPort *port, SX7Bluetooth *bt,
                                  SX7BluetoothStatus *s, const uint8_t *p, unsigned n)
 {
-    if (n < 2 || n != 2u + p[1] || (p[0] == 5 && n != 6) ||
+    if (n < 2 || n != 2u + p[1] || (p[0] == 3 && n != 13) || (p[0] == 5 && n != 6) ||
         (p[0] == 0x3e && (n < 3 || (p[2] == 1 && n != 21) || (p[2] == 2 && n < 14)))) {
         s->errors++;
         return false;
     }
-    if (p[0] == 0x3e) {
-        if (p[2] == 1 && !p[3]) {
-            port->links++;
-            s->links++;
-            s->state |= BT_PEER_LINK;
-            s->history |= BT_PEER_LINK;
-            if (p[6] == 1) {
-                bt->advertising = false;
-                s->state &= ~BT_ADVERTISING;
-            }
+    if ((p[0] == 3 && !p[2] && p[11] == 1) || (p[0] == 0x3e && p[2] == 1 && !p[3])) {
+        port->links++;
+        s->links++;
+        s->state |= BT_PEER_LINK;
+        s->history |= BT_PEER_LINK;
+        if (p[0] == 0x3e && p[6] == 1) {
+            bt->advertising = false;
+            s->state &= ~BT_ADVERTISING;
         }
-        if (!(bt->mask[7] & 0x20) || !p[2] || p[2] > 8 || !(bt->le_mask[0] & (1u << (p[2] - 1)))) {
+    }
+    if (p[0] == 0x3e) {
+        if (!p[2] || p[2] > 8 || !(bt->le_mask[0] & (1u << (p[2] - 1)))) {
             s->masked++;
             return false;
         }
-        s->reports += p[2] == 2;
     } else if (p[0] == 5 && !p[2] && port->links) {
         if (!--port->links) {
             s->state &= ~BT_PEER_LINK;
         }
         s->drops++;
     }
-    if (p[0] == 5 && !(bt->mask[0] & 0x10)) {
+    /* Command Complete, Command Status and Number Of Completed Packets
+     * are flow control and cannot be masked. */
+    unsigned bit = p[0] - 1u;
+    if (bit < 64 && p[0] != 0x0e && p[0] != 0x0f && p[0] != 0x13 &&
+        !(bt->mask[bit / 8] & (1u << (bit % 8)))) {
         s->masked++;
         return false;
     }
+    s->reports += p[0] == 0x3e && p[2] == 2;
     return true;
 }
 

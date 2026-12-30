@@ -128,9 +128,13 @@ class Accessory:
         return (connection and connection.is_encrypted and not self.suspended and
                 all(c and c.connection is connection and c.state == c.State.OPEN for c in channels))
 
+    @property
+    def ready(self):
+        return bool(self._ready(True))
+
     async def send(self, **kwargs):
         """Send one complete input snapshot. Omit all arguments to release."""
-        if not self._ready(True):
+        if not self.ready:
             raise ValueError("Expected an active, encrypted HID control and interrupt pair")
         self.report = self.encode(**kwargs)
         self.hid.send_data(b"\x01" + self.report)

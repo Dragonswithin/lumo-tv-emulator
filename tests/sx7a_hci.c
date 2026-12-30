@@ -153,6 +153,36 @@ static void links(void)
     assert(!(net.bluetooth.state & BT_PEER_LINK));
 }
 
+static void classic(void)
+{
+    const uint8_t inquiry[] = {1, 4, 5, 0x33, 0x8b, 0x9e, 1, 0};
+    uint8_t connected[13] = {3, 11, 0, 1, [11] = 1};
+    start(false);
+    local(0x1002, 70);
+    assert(!(out[6] & 1)); /* no standalone inquiry */
+    start(true);
+    local(0x1002, 70);
+    assert((out[6] & 0x33) == 0x33 && (out[6 + 19] & 3) == 3);
+    local(0x1003, 14);
+    assert((out[6 + 3] & 0x40) && (out[6 + 6] & 1));
+    assert(sx7_hci_command(&port, &bt, &net, inquiry, sizeof(inquiry)));
+    assert(sx7_hci_get(&net.hci.outgoing, net.hci.epoch, out) == 1 + sizeof(inquiry));
+    assert(out[0] == 1 && !memcmp(out + 1, inquiry, sizeof(inquiry)));
+    event((uint8_t[]){3, 1, 0}, 3);
+    assert(!interrupt(16) && net.bluetooth.errors == 1 && !port.links);
+    connected[2] = 4;
+    event(connected, sizeof(connected));
+    assert(interrupt(16) == 13 && !port.links);
+    connected[2] = 0;
+    event(connected, sizeof(connected));
+    assert(interrupt(16) == 13 && port.links == 1);
+    bt.mask[0] &= ~4;
+    event(connected, sizeof(connected));
+    assert(!interrupt(16) && port.links == 2 && net.bluetooth.masked == 1);
+    local(0x0c03, 6);
+    assert(!port.links && !(net.bluetooth.state & BT_PEER_LINK));
+}
+
 int main(void)
 {
     /* Standalone beacon and phone endpoints are covered by sx7a_network.c. */
@@ -163,5 +193,6 @@ int main(void)
     malformed();
     interleave();
     links();
+    classic();
     return 0;
 }

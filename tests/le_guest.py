@@ -180,7 +180,7 @@ async def exercise(arm, radio):
     await tv.power_off()
 
 
-async def check(board, radio):
+async def check(board, radio, trial=exercise, expected_links=8):
     async with asyncio.timeout(12):
         while machine.read32(board.ram, 0x12000) != 0x600d:
             await asyncio.sleep(.02)
@@ -190,13 +190,13 @@ async def check(board, radio):
         async with asyncio.TaskGroup() as tasks:
             pump = tasks.create_task(arm.pump())
             try:
-                await asyncio.wait_for(exercise(arm, radio), 50)
+                await asyncio.wait_for(trial(arm, radio), 50)
             finally:
                 pump.cancel()
         print(f"PASS  ARM sent {arm.commands} HCI commands and {arm.data} ACL packets")
         stats = network.RADIO_OFFSET + network.RADIO.size
         links, drops = struct.unpack("<II", os.pread(board.wifi, 8, stats + 308))
-        assert (links, drops) == (8, 8), (links, drops)
+        assert (links, drops) == (expected_links, expected_links), (links, drops)
         assert machine.read32(board.wifi, stats + 12) == 0  # HCI errors
     print(f"PASS  No whole-device reset after enumeration ({baseline})")
 

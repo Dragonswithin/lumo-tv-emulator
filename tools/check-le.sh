@@ -20,3 +20,7 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMPDIR/bus" PULSE_SERVER="unix:$TMPD
 tools/check-models.sh tests/sx7a_network.c tests/sx7a_hci.c
 python3 -Bs -m unittest tests.test_network.Radio tests.test_network.Status.test_usb_reset_after_enumeration_even_while_offline tests.test_le_accessories
 timeout --foreground -k 5s 90 python3 -Bsu -m tests.le_guest
+if [[ ${1:-} == --classic ]]; then
+    python3 -Bs -m unittest tests.test_classic_controller tests.test_classic_hid tests.test_classic_audio
+    timeout --foreground -k 5s 90 python3 -Bsu -m tests.classic_guest
+fi
