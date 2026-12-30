@@ -14,10 +14,10 @@
  *
  * AVD_TILES are 4x4-byte tiles in raster order: byte x of row y sits at
  * (y/4)*pitch*4 + (x/4)*16 + (y%4)*4 + x%4. That order is documented by a
- * stock library that samples VP9 frames. Using it for the stream decoder is
- * an assumption. AVD_ROWS and AVD_PACKED are plain rows, for HEVC and, with
- * eight bits, for VP9. The firmware crops 128 columns there by adding 128
- * bytes to a plane's address, or 160 for ten-bit video, so four ten-bit
+ * stock library that samples VP9 frames. Using it for MPEG-2 and MPEG-4 is
+ * an assumption. H.264 and VP9 use AVD_ROWS. HEVC uses AVD_ROWS or
+ * AVD_PACKED. The HEVC firmware crops 128 columns by adding 128 bytes to
+ * a plane's address, or 160 for ten-bit video, so four ten-bit
  * samples take five bytes. That the first one has the lowest bits is an
  * assumption. */
 #ifndef AVD_FRAMES_H

@@ -443,6 +443,8 @@ static void attach_memory(struct stream *s)
     unsigned id = s - streams;
     uint32_t region = block + IF_MEMORY + IF_MEMORY_STRIDE * id;
     uint32_t base = get(region), size = get(region + 4);
+    /* The AVC fixed-pitch setting changes the row length alone. Keep
+     * chroma and the firmware record relative to the coded height. */
     struct avd_layout layout = {.bytes = 1};
     bool good = avd_layout(&layout, get(block + IF_PITCH + 4 * id), s->sequence.coded_height,
                            s->codec.format == AVD_MPEG2 ? 32 : 16) &&
@@ -492,9 +494,10 @@ static void show(struct stream *s)
                 ledger_refused(PMAN_DECODER, REFUSED_FORMAT, f->format); /* the store keeps its old pixels */
             }
             if (luma) {
-                codec_store(f, luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows);
+                enum avd_samples form = h264(s) ? AVD_ROWS : AVD_TILES;
+                codec_store(f, luma, luma + l->chroma, form, l->pitch, l->rows);
                 picture_keep(&(struct picture_source){
-                    luma, luma + l->chroma, AVD_TILES, l->pitch, l->rows, f->width, f->height,
+                    luma, luma + l->chroma, form, l->pitch, l->rows, f->width, f->height,
                 });
             }
             if (h264(s)) {

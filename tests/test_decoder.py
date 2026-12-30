@@ -182,8 +182,8 @@ class Firmware:
         self.expect(BOOTED)
 
     @staticmethod
-    def store_bytes(rows=HEIGHT):
-        pixels = rows * PITCH * 3 // 2
+    def store_bytes(rows=HEIGHT, pitch=PITCH):
+        pixels = rows * pitch * 3 // 2
         return (pixels + 2047 & ~2047) + 2048
 
     def command(self, op, *words, stream=0):
@@ -260,7 +260,7 @@ class Firmware:
 
     def attach(self, stores, rows=HEIGHT):
         """The decoder divides the region and reports how many stores it holds."""
-        self.put(0xCC, (stores + 1) * self.store_bytes(rows) - 1)
+        self.put(0xCC, (stores + 1) * self.store_bytes(rows, self.get(0x44)) - 1)
         self.command(ATTACH)
         if self.expect(MEMORY) != [stores | stores << 16]:
             raise AssertionError("Wrong number of frame stores")
@@ -312,6 +312,8 @@ class Firmware:
         base = luma - 0x30000000
 
         def at(plane, x, y):
+            if (self.get(0x50) & 255) in (1, 11):
+                return self.ram[plane + y * self.get(0x44) + x]
             return self.ram[plane + (y // 4) * PITCH * 4 + (x // 4) * 16 + (y % 4) * 4 + x % 4]
 
         return tuple(at(*where) for where in ((base, x, y), (base + chroma, x & ~1, y // 2),

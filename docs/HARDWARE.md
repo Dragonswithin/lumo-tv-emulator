@@ -2257,6 +2257,39 @@ the firmware uses as its audio clock. The
 [optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
 socket through both transmitters.
 
+#### Reading an H.264 picture back
+
+The AV firmware in the guest handles all three calls. The decoder writes
+linear 8-bit luma rows and interleaved CbCr rows of the same pitch into
+the stores it shares with the ARM. The firmware holds a store until its
+readers let go. The host window uses those same rows.
+
+1. Ask `AVCore_GetVideoMode(0, shared_address, 0x5c)` for 23 words. Words
+   2 and 3 give the visible width and height. Take the byte pitch from
+   `(words[6] >> 6) & 0xffff`. For a 318 × 174 movie, words 0 and 1 said
+   720 × 480 while the actual pitch was 384.
+2. On success `AVCore_VideoGetFrame(0)` returns 1 in word 0. Map the ARM
+   physical addresses in words 1 and 2 read-only through `/dev/hidtvreg`.
+   Copy the visible bytes of each row, with half as many rows for CbCr.
+3. Always give word 5 back to `AVCore_VideoReleaseFrame(0, number)` after
+   a successful acquisition, including when mapping or copying fails.
+
+In a disposable M60-D1 guest, a generated 1280 × 720 H.264 clip at 15 fps
+showed 60 of 60 pictures at both 1280 and 1920 bytes per row. One capture
+while playing and two while paused at each pitch matched all 1,382,400
+visible bytes of FFmpeg's NV12 frame. Each stayed unchanged during a
+185 ms hold. All six releases succeeded. The [decoder test](../tests/test_avc.py)
+compares every picture of a smaller clip, including the reuse of a held
+store after release.
+
+The model places chroma after the coded height rounded up to 16 lines,
+even with the two fixed-pitch switches. On a 318 × 174 clip, forcing 1088
+lines at pitch 1920 gave 60 decodes, no frame to read and 88 memory guard
+events. With 176 lines all 60 came through and each capture matched
+FFmpeg's 82,998 bytes. The actual TV's plane spacing remains unverified.
+Use the two returned addresses. This checks decoded samples before scaling
+and color processing. It cannot establish what the physical panel shows.
+
 #### H.264 timing and memory traffic
 
 The [timing model](../hardware/avd-timing.h) covers the AVC and MVC
