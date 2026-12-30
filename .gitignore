@@ -98,6 +98,7 @@
 !/study/*.py
 !/study/*.sh
 !/study/README.md
+!/study/network.md
 !/study/gestures.html
 !/study/readings.tsv
 !/study/desktop.pdf
