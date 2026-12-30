@@ -10,6 +10,10 @@
 //! Only home/Home persists across sessions. Removing this extra or resetting
 //! the household must remove its private home too, after stopping the session.
 use crate::pcm;
+mod mounts;
+use mounts::{enter, mount, prepare};
+mod park;
+pub use park::{Decision, End, PRESSURE_MIB, Prompt};
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File};
@@ -21,6 +25,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub const USER: u32 = 7349;
 const MODE: &str = "--lumo-desktop-supervisor";
@@ -32,10 +37,16 @@ pub struct Session {
     monitor: Child,
     stop: UnixStream,
     channel: UnixStream,
+    pub(crate) budget: File,
+    pub(crate) freezer: File,
+    pub(crate) hidden: Arc<AtomicBool>,
+    ticket: std::sync::atomic::AtomicU32,
 }
 
 impl Session {
     /// No sound pipe by default. The desktop end of channel() is stdin/stdout.
+    /// Pass BROWSER_SESSION_MIB to reserve 204 MiB for the workspace and
+    /// 256 MiB for two tabs. Other session sizes are desktop-only.
     pub fn spawn(root: &Path, limit_mib: u32, argv: &[&str]) -> Result<Self> {
         Self::start(root, limit_mib, argv, None)
     }
@@ -80,7 +91,35 @@ impl Session {
             let _ = monitor.wait();
             return Err(Error::from_raw_os_error(code));
         }
+        // Pin this monitor's hidden v1 tree. Acknowledge before it can
+        // exit, even when the session command finishes immediately.
+        let mut pin = || -> Result<(File, File)> {
+            let mut bytes = [0; 4];
+            stop.read_exact(&mut bytes)?;
+            let fd = i32::from_ne_bytes(bytes);
+            let group = File::open(format!("/proc/{}/fd/{fd}/lumo-desktop", monitor.id()))?;
+            stop.read_exact(&mut bytes)?;
+            let freezer = File::open(format!(
+                "/proc/{}/fd/{}/lumo-desktop",
+                monitor.id(),
+                i32::from_ne_bytes(bytes)
+            ))?;
+            stop.write_all(b"+")?;
+            Ok((group, freezer))
+        };
+        let (budget, freezer) = match pin() {
+            Ok(group) => group,
+            Err(e) => {
+                drop(stop);
+                let _ = monitor.wait();
+                return Err(e);
+            }
+        };
         Ok(Self {
+            budget,
+            freezer,
+            hidden: Arc::new(AtomicBool::new(false)),
+            ticket: Default::default(),
             monitor,
             stop,
             channel,
@@ -92,10 +131,20 @@ impl Session {
         &self.channel
     }
 
-    /// Held only by the launcher's own input handler. Closing the write
-    /// side revokes the session independently of a blocked display client.
-    pub(crate) fn stop_handle(&self) -> Result<UnixStream> {
-        self.stop.try_clone()
+    /// Includes file pages charged by the v1 controller. This is not PSS.
+    pub fn charged_bytes(&self) -> Result<u64> {
+        fs::read_to_string(format!(
+            "/proc/self/fd/{}/memory.usage_in_bytes",
+            self.budget.as_raw_fd()
+        ))?
+        .trim()
+        .parse()
+        .map_err(|_| ErrorKind::InvalidData.into())
+    }
+
+    /// For the guest supervisor fault fixture and service diagnostics.
+    pub fn monitor_id(&self) -> u32 {
+        self.monitor.id()
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
@@ -107,6 +156,7 @@ impl Session {
     }
 
     pub fn stop(&mut self) -> Result<ExitStatus> {
+        let _ = self.thaw();
         let _ = self.stop.shutdown(Shutdown::Write);
         self.wait()
     }
@@ -142,54 +192,116 @@ fn inherit(fd: RawFd) -> Result<()> {
     check(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) })
 }
 
-fn mount(at: &CStr, kind: &CStr, flags: libc::c_ulong, options: &CStr) -> Result<()> {
-    // SAFETY: all arguments remain live. The bind mount's source is itself.
-    let source = if flags & libc::MS_BIND != 0 { at } else { kind };
-    check(unsafe {
-        libc::mount(
-            source.as_ptr(),
-            at.as_ptr(),
-            kind.as_ptr(),
-            flags,
-            options.as_ptr().cast(),
-        )
-    })
+pub(crate) const MIB: u64 = 1024 * 1024;
+/// Explicit shared budget for desktop sessions that allow the browser.
+pub const BROWSER_SESSION_MIB: u32 = 460;
+pub(crate) const TAB_SIZE: u64 = 128 * MIB;
+pub(crate) const TAB_NAMES: [&str; 2] = ["tab0", "tab1"];
+
+pub(crate) fn set_limit(group: &Path, bytes: u64) -> Result<()> {
+    let path = group.join("memory.limit_in_bytes");
+    fs::write(&path, bytes.to_string())?;
+    if fs::read_to_string(path)?.trim() != bytes.to_string() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+// Only remove an empty group. On 3.10 the last task can linger briefly
+// during teardown. Never signal PIDs collected from a tasks file.
+pub(crate) fn retire(group: &Path) -> Result<()> {
+    for step in 0..=80 {
+        match fs::remove_dir(group) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if step < 80 && e.raw_os_error() == Some(libc::EBUSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 // One cgroup v1 slot. Only remove a group we created, after the child is
 // reaped. A second session cannot share the limit or the desktop user.
-struct Group(Option<File>);
+struct Group(Option<File>, File, File, #[allow(dead_code)] File);
 
 impl Group {
     fn new(limit: u32) -> Result<(Self, File)> {
         // The fresh /dev below hides the controller before any user program.
         mount(c"dev", c"cgroup", PRIVATE, c"memory")?;
         let dir = File::open("dev")?;
-        fs::create_dir("dev/lumo-desktop")?;
-        let group = Group(Some(dir));
-        let path = "dev/lumo-desktop/memory.limit_in_bytes";
-        let bytes = u64::from(limit) * 1024 * 1024;
-        fs::write(path, bytes.to_string())?;
-        if fs::read_to_string(path)?.trim() != bytes.to_string() {
-            return Err(ErrorKind::InvalidData.into());
+        // Only one supervisor across all installations owns the slot. A dead
+        // monitor drops the kernel lock even if its child is still frozen.
+        let lock = File::open("dev")?;
+        // SAFETY: the open cgroup root stays pinned by Group.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::from_raw_os_error(libc::EEXIST));
         }
-        Ok((
-            group,
-            File::options().write(true).open("dev/lumo-desktop/tasks")?,
-        ))
+        mount(c"tmp", c"cgroup", PRIVATE, c"freezer")?;
+        let frozen = File::open("tmp")?;
+        if Path::new("tmp/lumo-desktop").try_exists()? {
+            // A pending PDEATHSIG can run only after the cgroup is thawed.
+            fs::write("tmp/lumo-desktop/freezer.state", "THAWED")?;
+            retire(Path::new("tmp/lumo-desktop"))?;
+        }
+        if Path::new("dev/lumo-desktop").try_exists()? {
+            Self::clear(&dir)?;
+        }
+        fs::create_dir("tmp/lumo-desktop")?;
+        let ft = File::options().write(true).open("tmp/lumo-desktop/tasks")?;
+        let group = Group(Some(dir), frozen, ft, lock);
+        fs::create_dir("dev/lumo-desktop")?;
+        let desktop = Path::new("dev/lumo-desktop");
+        let bytes = u64::from(limit) * MIB;
+        set_limit(desktop, bytes)?;
+        let tasks = if limit == BROWSER_SESSION_MIB {
+            // On v1 child charges only propagate if enabled before creating
+            // any subgroups. Never change the kernel's root controller policy.
+            let hierarchy = desktop.join("memory.use_hierarchy");
+            if fs::read_to_string(&hierarchy)?.trim() == "0" {
+                fs::write(&hierarchy, "1")?;
+            }
+            if fs::read_to_string(hierarchy)?.trim() != "1" {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            // Keep every process in a leaf. No tab can claim memory
+            // reserved for another tab or the desktop UI.
+            let browser_bytes = TAB_SIZE * TAB_NAMES.len() as u64;
+            let browser = desktop.join("browser");
+            fs::create_dir(&browser)?;
+            set_limit(&browser, browser_bytes)?;
+            let workspace = desktop.join("workspace");
+            fs::create_dir(&workspace)?;
+            set_limit(&workspace, bytes - browser_bytes)?;
+            workspace.join("tasks")
+        } else {
+            desktop.join("tasks")
+        };
+        Ok((group, File::options().write(true).open(tasks)?))
     }
     fn remove(&mut self) -> Result<()> {
         let Some(dir) = self.0.take() else {
             return Ok(());
         };
-        // SAFETY: this descriptor still identifies our hidden cgroup mount.
-        check(unsafe {
-            libc::unlinkat(
-                dir.as_raw_fd(),
-                c"lumo-desktop".as_ptr(),
-                libc::AT_REMOVEDIR,
-            )
-        })
+        let freeze =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/lumo-desktop", self.1.as_raw_fd()));
+        let _ = fs::write(freeze.join("freezer.state"), "THAWED");
+        retire(&freeze)?;
+        Self::clear(&dir)
+    }
+    fn clear(dir: &File) -> Result<()> {
+        let desk =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/lumo-desktop", dir.as_raw_fd()));
+        let browser = desk.join("browser");
+        // Fallback for broker death. Normally all slots have already gone.
+        for name in TAB_NAMES {
+            retire(&browser.join(name))?;
+        }
+        retire(&browser)?;
+        retire(&desk.join("workspace"))?;
+        retire(&desk)
     }
 }
 
@@ -198,182 +310,6 @@ impl Drop for Group {
         // Also covers a failed exec and errors during setup.
         let _ = self.remove();
     }
-}
-
-// The installer provides an empty, root-owned directory. Its parent is
-// root-owned and cannot be renamed or modified by the desktop account.
-// Never walk, copy or change ownership of any existing user files.
-fn private_home() -> Result<()> {
-    const HOME: &str = "home/Home";
-    let meta = fs::symlink_metadata(HOME)?;
-    if !meta.is_dir() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    let first = match (meta.uid(), meta.gid()) {
-        (0, 0) if fs::read_dir(HOME)?.next().is_none() => true,
-        (USER, USER) => false,
-        _ => return Err(ErrorKind::PermissionDenied.into()),
-    };
-
-    // The parent is a read-only bind on the writable installation. Only
-    // this nested mount becomes writable. Its settings die with the session.
-    mount(c"home/Home", c"none", libc::MS_BIND, c"")?;
-    mount(
-        c"home/Home",
-        c"none",
-        libc::MS_BIND | libc::MS_REMOUNT | PRIVATE,
-        c"",
-    )?;
-    let dir = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(HOME)?;
-    let current = dir.metadata()?;
-    if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    // SAFETY: the checked descriptor pins the directory, including while
-    // it is handed to its new owner. The restrictive mode is set first.
-    unsafe {
-        check(libc::fchmod(dir.as_raw_fd(), 0o700))?;
-        if first {
-            check(libc::fchown(dir.as_raw_fd(), USER, USER))?;
-        }
-    }
-    let ready = dir.metadata()?;
-    if (ready.uid(), ready.gid(), ready.mode() & 0o7777) != (USER, USER, 0o700) {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
-
-fn prepare(root: &Path, limit: u32) -> Result<(Group, File)> {
-    // SAFETY: early startup of the dedicated single-threaded monitor.
-    unsafe {
-        libc::umask(0);
-        check(libc::unshare(
-            libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID | libc::CLONE_NEWNET,
-        ))?;
-    }
-    mount(c"/", c"none", libc::MS_PRIVATE | libc::MS_REC, c"")?;
-    if fs::canonicalize(root)? != root {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    env::set_current_dir(root)?;
-    // Nonrecursive bind excludes any unrelated submounts of the installation.
-    mount(c".", c"none", libc::MS_BIND, c"")?;
-    env::set_current_dir(root)?;
-    mount(
-        c".",
-        c"none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
-        c"",
-    )?;
-    for dir in [".", "dev", "proc", "tmp", "run", "home"] {
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir()
-            || meta.uid() != 0
-            || (matches!(dir, "." | "home") && meta.mode() & 0o022 != 0)
-            || (dir == "home" && meta.gid() != 0)
-        {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-    }
-    let group = Group::new(limit)?;
-    mount(c"dev", c"tmpfs", QUIET, c"mode=755")?;
-    for (path, minor) in [
-        (c"dev/null", 3),
-        (c"dev/zero", 5),
-        (c"dev/full", 7),
-        (c"dev/random", 8),
-        (c"dev/urandom", 9),
-    ] {
-        // SAFETY: constant relative names under our new /dev only.
-        check(unsafe {
-            libc::mknod(
-                path.as_ptr(),
-                libc::S_IFCHR | 0o666,
-                libc::makedev(1, minor),
-            )
-        })?;
-    }
-    fs::create_dir("dev/pts")?;
-    mount(
-        c"dev/pts",
-        c"devpts",
-        QUIET,
-        c"newinstance,ptmxmode=0666,mode=620,gid=5",
-    )?;
-    if Path::new("dev/pts/ptmx").try_exists()? {
-        symlink("pts/ptmx", "dev/ptmx")?;
-    } else {
-        // The TV's 3.10 also has the older devpts layout. Access to a
-        // slave remains restricted to its owner and the tty group.
-        check(unsafe {
-            libc::mknod(
-                c"dev/ptmx".as_ptr(),
-                libc::S_IFCHR | 0o666,
-                libc::makedev(5, 2),
-            )
-        })?;
-    }
-    // setsid() detaches the former controlling terminal before dropping rights.
-    check(unsafe {
-        libc::mknod(
-            c"dev/tty".as_ptr(),
-            libc::S_IFCHR | 0o666,
-            libc::makedev(5, 0),
-        )
-    })?;
-    symlink("/proc/self/fd", "dev/fd")?;
-    fs::create_dir("dev/shm")?;
-    mount(c"dev/shm", c"tmpfs", PRIVATE, c"mode=1777")?;
-    mount(c"tmp", c"tmpfs", PRIVATE, c"mode=1777")?;
-    mount(c"run", c"tmpfs", PRIVATE, c"mode=755")?;
-    fs::DirBuilder::new().mode(0o700).create("run/user")?;
-    chown("run/user", Some(USER), Some(USER))?;
-    private_home()?;
-    Ok(group)
-}
-
-// No allocation or locks between fork and exec.
-fn enter(tasks: RawFd, watch: RawFd, writer: RawFd, pcm: Option<RawFd>) -> Result<()> {
-    mount(c"proc", c"proc", PRIVATE | libc::MS_RDONLY, c"")?;
-    // SAFETY: only process-local changes and writes to our own cgroup.
-    unsafe {
-        if libc::write(tasks, c"0".as_ptr().cast(), 1) != 1 {
-            return Err(Error::last_os_error());
-        }
-        check(libc::setsid())?;
-        check(libc::chroot(c".".as_ptr()))?;
-        check(libc::chdir(c"/home/Home".as_ptr()))?;
-        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
-        check(libc::setgroups(0, std::ptr::null()))?;
-        check(libc::setgid(USER))?;
-        check(libc::setuid(USER))?;
-        libc::umask(0o077);
-        // Credential changes clear PDEATHSIG. Re-arm after them. The pipe
-        // covers the race before prctl since getppid() in a new PID ns is 0.
-        // Until exec, even CLOEXEC ends are still open in this process.
-        check(libc::close(writer))?;
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
-        let mut fd = libc::pollfd {
-            fd: watch,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if libc::poll(&mut fd, 1, 0) != 0
-            || libc::getpid() != 1
-            || libc::geteuid() != USER
-            || libc::getegid() != USER
-        {
-            return Err(Error::from_raw_os_error(libc::EPERM));
-        }
-    }
-    if let Some(fd) = pcm {
-        inherit(fd)?;
-    }
-    Ok(())
 }
 
 fn launch() -> Result<(Group, Child)> {
@@ -450,7 +386,8 @@ fn launch() -> Result<(Group, Child)> {
         (tasks.as_raw_fd(), watch.as_raw_fd(), writer.as_raw_fd());
     // SAFETY: enter uses only system calls, with descriptors held through spawn.
     unsafe {
-        cmd.pre_exec(move || enter(tasks_fd, watch_fd, writer_fd, pcm));
+        let freezer = group.2.as_raw_fd();
+        cmd.pre_exec(move || enter(tasks_fd, freezer, watch_fd, writer_fd, pcm));
     }
     let child = cmd.spawn()?;
     drop(writer);
@@ -479,7 +416,23 @@ pub fn supervise() -> Result<()> {
     };
     let mut code = 0;
     let mut running = true;
-    if control.write_all(&0i32.to_ne_bytes()).is_ok() {
+    let fd = group.0.as_ref().unwrap().as_raw_fd();
+    let mut ack = [0];
+    let state = format!(
+        "/proc/self/fd/{}/lumo-desktop/freezer.state",
+        group.1.as_raw_fd()
+    );
+    let mut alerted = false;
+    let mut reserve = 0;
+    let mut ticket = 0u32;
+    if control.write_all(&0i32.to_ne_bytes()).is_ok()
+        && control.write_all(&fd.to_ne_bytes()).is_ok()
+        && control
+            .write_all(&group.1.as_raw_fd().to_ne_bytes())
+            .is_ok()
+        && control.read_exact(&mut ack).is_ok()
+        && ack == *b"+"
+    {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -502,12 +455,36 @@ pub fn supervise() -> Result<()> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: one initialized entry. EOF, a stop or an error all revoke.
-            if unsafe { libc::poll(&mut poll, 1, 100) } != 0 {
-                break;
+            // SAFETY: one initialized entry. EOF revokes the session.
+            let n = unsafe { libc::poll(&mut poll, 1, 500) };
+            if n < 0 && Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if n != 0 {
+                let mut command = [0; 8];
+                if n < 0 || control.read_exact(&mut command).is_err() {
+                    break;
+                }
+                ticket = u32::from_ne_bytes(command[..4].try_into().unwrap());
+                reserve = u32::from_ne_bytes(command[4..].try_into().unwrap());
+                alerted = false;
+            }
+            let low = park::pressure(reserve);
+            if !low {
+                alerted = false;
+            }
+            if !alerted && low && fs::read_to_string(&state).is_ok_and(|s| s.trim() == "FROZEN") {
+                if control.write_all(&ticket.to_ne_bytes()).is_err() {
+                    break;
+                }
+                alerted = true;
             }
         }
     }
+    let _ = fs::write(&state, "THAWED");
+    // Wake blocked tab watches before attempting to remove their slots,
+    // including when PID 1 exits without an explicit stop from the parent.
+    let _ = control.shutdown(Shutdown::Write);
     if running {
         let _ = child.kill();
         if child.wait().is_err() {

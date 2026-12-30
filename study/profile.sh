@@ -12,6 +12,17 @@ unset DISPLAY LD_PRELOAD
 export USER=Home LOGNAME=Home HOME=/home/Home XDG_CONFIG_HOME=/home/Home/.config XDG_CACHE_HOME=/home/Home/.cache
 cd "$HOME" || exit 1
 
+# Query before starting Wayland. Diagnostic visits can pin the resolution
+# without changing the saved next-start setting.
+prefs='1280 400 3'
+if [[ -x /usr/local/bin/desktop-settings ]]; then
+    prefs=$(/usr/local/bin/desktop-settings --read) || exit 2
+fi
+pref_format='^(1280|1920) ([2-7][0-9]{2}|800) ([1-9]|1[0-2])$'
+[[ $prefs =~ $pref_format ]] || exit 2
+read -r desktop_width double_ms wheel_lines <<<"$prefs"
+if [[ $1 != auto ]]; then desktop_width=$1; fi
+
 mkdir -p .config/{labwc,lxqt,pcmanfm-qt/lxqt,qterminal.org} .cache Desktop
 echo 'XDG_DESKTOP_DIR="$HOME/Desktop"' >.config/user-dirs.dirs
 if [[ ! -e .config/mimeapps.list ]]; then
@@ -37,13 +48,15 @@ fontSize=14
 colorScheme=Linux
 showMenu=false
 EOF
-cat >.config/lxqt/lxqt.conf <<'EOF'
+cat >.config/lxqt/lxqt.conf <<EOF
 [General]
 __userfile__=true
 icon_theme=breeze-dark
 theme=system
 single_click_activate=false
 [Qt]
+doubleClickInterval=$double_ms
+wheelScrollLines=$wheel_lines
 font="DejaVu Sans,14,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"
 style=Fusion
 [Palette]
@@ -58,28 +71,26 @@ link_visited_color=#a4ccee
 tooltip_base_color=#0e1d2d
 tooltip_text_color=#f4f8ff
 EOF
+# A literal en space after the time gives the same inset as Start (~10 px
+# at 14 pt). Keep it inside Qt date-format quotes so it survives trimming.
 cat >.config/lxqt/panel.conf <<'EOF'
 [General]
 preferred_backend=LXQt:wlroots, labwc:wlroots
 panels=panel1
 [panel1]
-plugins=mainmenu,taskbar,worldclock
+plugins=start,taskbar,worldclock
 position=Bottom
 height=48
 panelSize=48
 iconSize=32
 desktop=0
-[mainmenu]
-type=mainmenu
-menu_file=/home/Home/.config/menus/lumo.menu
-ownIcon=true
-icon=application-menu
-filterMenu=false
-filterShow=false
+[start]
+type=customcommand
+command=echo Start
+repeat=false
+click=/usr/local/bin/desktop-settings --menu
+text=" %1 "
 alignment=Left
-filterClear=true
-showText=true
-text=Start
 [taskbar]
 type=taskbar
 buttonWidth=224
@@ -88,7 +99,7 @@ groupingEnabled=false
 [worldclock]
 type=worldclock
 useAdvancedManualFormat=true
-customFormat=ddd d MMM    HH:mm
+customFormat=ddd d MMM    HH:mm' '
 alignment=Right
 [showdesktop]
 alignment=Right
@@ -126,14 +137,16 @@ SplitterPos=140
 [Thumbnail]
 ShowThumbnails=false
 EOF
-cat >.config/labwc/rc.xml <<'EOF'
+cat >.config/labwc/rc.xml <<EOF
 <labwc_config>
  <core><xwaylandPersistence>no</xwaylandPersistence></core>
+ <mouse><doubleClickTime>$double_ms</doubleClickTime></mouse>
  <theme><name>Lumo</name><titlebar><layout>:iconify,max,close</layout></titlebar><font><name>DejaVu Sans</name><size>14</size></font></theme>
  <windowRules>
-   <windowRule identifier="pcmanfm-qt"><action name="ResizeTo" width="500" height="420"/><action name="MoveTo" x="140" y="45"/></windowRule>
-   <windowRule identifier="cc.cubocore.CorePad"><action name="ResizeTo" width="565" height="510"/><action name="MoveTo" x="654" y="63"/></windowRule>
-   <windowRule identifier="qterminal"><action name="ResizeTo" width="440" height="190"/><action name="MoveTo" x="250" y="394"/></windowRule>
+   <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="400"/></windowRule>
+   <windowRule type="normal" identifier="pcmanfm-qt"><action name="ResizeTo" width="500" height="420"/><action name="MoveTo" x="140" y="45"/></windowRule>
+   <windowRule type="normal" identifier="cc.cubocore.CorePad"><action name="ResizeTo" width="565" height="510"/><action name="MoveTo" x="654" y="63"/></windowRule>
+   <windowRule type="normal" identifier="qterminal"><action name="ResizeTo" width="440" height="190"/><action name="MoveTo" x="250" y="394"/></windowRule>
  </windowRules>
 </labwc_config>
 EOF
@@ -193,7 +206,8 @@ entry pcmanfm-qt Files system-file-manager 'pcmanfm-qt --profile=lxqt /home/Home
 entry cc.cubocore.CorePad Editor accessories-text-editor corepad
 entry lximage-qt Pictures image-x-generic lximage-qt
 entry qterminal Terminal utilities-terminal qterminal
-entry return 'Return to Hub' system-shutdown 'labwc --exit'
+entry desktop-settings 'Desktop settings' preferences-system /usr/local/bin/desktop-settings
+entry return 'Return to Hub' system-shutdown /usr/local/bin/lumo-return
 cat >.config/menus/lumo.menu <<'EOF'
 <Menu><Name>Applications</Name><AppDir>/home/Home/.local/share/applications</AppDir>
 <Include><All/></Include><Layout>
@@ -201,10 +215,11 @@ cat >.config/menus/lumo.menu <<'EOF'
 <Filename>cc.cubocore.CorePad.desktop</Filename>
 <Filename>lximage-qt.desktop</Filename>
 <Filename>qterminal.desktop</Filename>
+<Filename>desktop-settings.desktop</Filename>
 <Separator/><Filename>return.desktop</Filename></Layout></Menu>
 EOF
-if [[ $1 == 1920 ]]; then
-    sed -i -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="440" height="190"/width="652" height="244"/' -e 's/x="250" y="394"/x="340" y="690"/' .config/labwc/rc.xml
+if [[ $desktop_width == 1920 ]]; then
+    sed -i -e 's/y="400"/y="600"/' -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="440" height="190"/width="652" height="244"/' -e 's/x="250" y="394"/x="340" y="690"/' .config/labwc/rc.xml
 fi
 
 if [[ ${4:-24} == 12 ]]; then
@@ -213,11 +228,11 @@ fi
 # The study shot deliberately tiles three windows. Start ordinary visits with
 # a roomier Files window. Keep the user-selected layout across resolutions.
 if [[ -z ${LUMO_TILE_SAMPLE:-} ]]; then
-    if [[ $1 == 1920 ]]; then
+    if [[ $desktop_width == 1920 ]]; then
         sed -i 's/width="760" height="622"/width="1190" height="760"/' .config/labwc/rc.xml
     else
         sed -i 's/width="500" height="420"/width="790" height="500"/' .config/labwc/rc.xml
     fi
 fi
 export QT_FONT_DPI=96
-if [[ $1 == 1920 ]]; then export QT_SCALE_FACTOR=1.5; fi
+if [[ $desktop_width == 1920 ]]; then export QT_SCALE_FACTOR=1.5; fi

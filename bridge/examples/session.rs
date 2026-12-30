@@ -103,9 +103,25 @@ fn main() -> Result<()> {
     session::supervise()?;
     let args: Vec<_> = std::env::args().collect();
     let root = Path::new(args.get(1).ok_or(ErrorKind::InvalidInput)?);
-    if args.get(2).map(String::as_str) == Some("abandon") {
-        let _running = hold(root)?;
-        process::exit(0); // skip Drop deliberately
+    if matches!(args.get(2).map(String::as_str), Some("abandon" | "orphan")) {
+        if !cfg!(target_arch = "arm") {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let running = hold(root)?;
+        running.freeze()?;
+        if args[2] == "orphan" {
+            // SAFETY: only the unreaped child of this disposable test.
+            assert_eq!(
+                unsafe { libc::kill(running.monitor_id() as i32, libc::SIGKILL) },
+                0
+            );
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        // SAFETY: this helper owns no host resources, only synthetic state.
+        unsafe {
+            libc::raise(libc::SIGKILL);
+        }
+        process::exit(125);
     }
     let missing = Session::spawn(root, 610, &["/no-such-program"])
         .err()
@@ -115,32 +131,44 @@ fn main() -> Result<()> {
     private_home(root)?;
     stopped(hold(root)?)?;
     println!("610 MiB limit read back, uid/gid 7349, no capabilities, private run, descendant EOF");
-    let death = Command::new("/proc/self/exe")
-        .arg(root)
-        .arg("abandon")
-        .env("LUMO_SESSION_SENTINEL", "hidden")
-        .status()?;
-    assert!(death.success());
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        match hold(root) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            result => {
-                stopped(result?)?;
-                break;
+    for action in ["abandon", "orphan"] {
+        let death = Command::new("/proc/self/exe")
+            .arg(root)
+            .arg(action)
+            .env("LUMO_SESSION_SENTINEL", "hidden")
+            .status()?;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&death),
+            Some(libc::SIGKILL)
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match hold(root) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                result => {
+                    stopped(result?)?;
+                    break;
+                }
             }
         }
+        println!("{action} frozen SIGKILL recovered, namespace and single slot released");
     }
-    println!("parent death released the single session slot");
     for code in [0x12, 0x23, 0xb5] {
         let mut active = hold(root)?;
         assert!(lumo_desktop::RemoteExit::new(&active)?.remote_down(code)?);
-        assert!(active.wait()?.success());
+        active.freeze()?;
+        assert!(active.frozen()?);
+        active.reserve(1223)?;
+        assert!(active.pressure_pending(Duration::from_secs(2))?);
+        active.resume()?;
+        assert!(active.visible());
+        active.freeze()?;
+        assert!(active.stop()?.success());
         assert_eq!(active.channel().read(&mut [0])?, 0);
     }
-    println!("Remote Home and Exit stopped the desktop through the parent");
+    println!("Remote Home and Exit hid the desktop, freeze and resume, stop from frozen");
     let (mut session, mut audio) = Session::with_pcm(
         root,
         810,

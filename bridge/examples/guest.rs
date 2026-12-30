@@ -11,6 +11,17 @@ use std::time::{Duration, Instant};
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().expect("guest FILE.ppm [ticks]");
+    if path == "--return" {
+        if lumo_desktop::windows::return_to_hub()? {
+            let status = std::process::Command::new("/usr/bin/labwc")
+                .arg("--exit")
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("labwc exit failed"));
+            }
+        }
+        return Ok(());
+    }
     if path == "--channel" {
         let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
         return lumo_desktop::channel::serve(&socket, Bridge::connect()?);

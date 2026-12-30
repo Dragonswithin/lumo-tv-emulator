@@ -156,7 +156,8 @@ def profile(root):
     for name in ['pcmanfm-qt', 'qterminal', 'cc.cubocore.CorePad', 'lximage-qt']:
         shutil.copyfile(dark/f'apps/48/{name}.svg', icons/f'hicolor/scalable/apps/{name}.svg')
     subprocess.run(['gtk-update-icon-cache', '-fqt', icons/'hicolor'], check=True)
-    for source, dest in [('profile.sh', 'lumo-profile'), ('session.sh', 'lumo-session')]:
+    for source, dest in [('profile.sh', 'lumo-profile'), ('session.sh', 'lumo-session'),
+                         ('return.sh', 'lumo-return')]:
         target = root/'usr/local/bin'/dest
         shutil.copyfile(study/source, target)
         target.chmod(0o755)

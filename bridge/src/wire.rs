@@ -19,13 +19,15 @@ pub const SEAT: u32 = 6;
 pub const COPY: u32 = 7;
 pub const POINTER_MANAGER: u32 = 8;
 pub const KEYBOARD_MANAGER: u32 = 9;
-const GLOBALS: [(&str, u32); 6] = [
+pub const TOPLEVEL: u32 = 10;
+const GLOBALS: [(&str, u32); 7] = [
     ("wl_shm", 1),
     ("wl_output", 1),
     ("wl_seat", 1),
     ("zwlr_screencopy_manager_v1", 3),
     ("zwlr_virtual_pointer_manager_v1", 1),
     ("zwp_virtual_keyboard_manager_v1", 1),
+    ("zwlr_foreign_toplevel_manager_v1", 1),
 ];
 
 pub struct Event {
@@ -50,10 +52,17 @@ pub struct Wire {
     globals: [u32; GLOBALS.len()],
     free: Vec<u32>,
     next: u32,
+    queued: std::collections::VecDeque<Event>,
 }
 
 impl Wire {
     pub fn connect(path: &Path) -> Result<Self> {
+        Self::open(path, Instant::now() + Duration::from_secs(3), false)
+    }
+    pub fn connect_until(path: &Path, deadline: Instant) -> Result<Self> {
+        Self::open(path, deadline, true)
+    }
+    fn open(path: &Path, deadline: Instant, windows: bool) -> Result<Self> {
         let stream = UnixStream::connect(path)?;
         stream.set_nonblocking(true)?;
         let mut wire = Self {
@@ -61,11 +70,12 @@ impl Wire {
             pending: vec![],
             globals: [0; GLOBALS.len()],
             free: vec![],
-            next: KEYBOARD_MANAGER + 1,
+            next: TOPLEVEL + 1,
+            queued: Default::default(),
         };
         wire.send(DISPLAY, 1, &[REGISTRY])?;
         wire.send(DISPLAY, 0, &[SYNC])?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+
         loop {
             let event = wire.event(deadline)?.ok_or(io::ErrorKind::TimedOut)?;
             if event.object == SYNC {
@@ -91,6 +101,10 @@ impl Wire {
             }
         }
         for (i, (name, version)) in GLOBALS.iter().enumerate() {
+            if SHM + i as u32 == TOPLEVEL && !windows {
+                wire.next = TOPLEVEL;
+                continue;
+            }
             let global = wire.globals[i];
             if global == 0 {
                 return Err(io::Error::new(
@@ -170,7 +184,7 @@ impl Wire {
             (DISPLAY, 0) => return Err(invalid("Wayland protocol error")),
             (DISPLAY, 1) => {
                 let id = event.arg(0)?;
-                if id > KEYBOARD_MANAGER && id < self.next && !self.free.contains(&id) {
+                if id > TOPLEVEL && id < self.next && !self.free.contains(&id) {
                     self.free.push(id);
                 }
             }
@@ -182,7 +196,30 @@ impl Wire {
         Ok(Some(event))
     }
 
+    pub fn fd(&self) -> i32 {
+        self.stream.as_raw_fd()
+    }
+    // Flush the final releases before freezing. Keep in-flight screencopy events.
+    pub fn sync(&mut self) -> Result<()> {
+        let id = self.id()?;
+        self.send(DISPLAY, 0, &[id])?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while self.queued.len() < 4096 {
+            let e = self.receive(deadline)?.ok_or(io::ErrorKind::TimedOut)?;
+            if e.object == id {
+                return Ok(());
+            }
+            self.queued.push_back(e);
+        }
+        Err(invalid("too many events before seat release"))
+    }
     pub fn event(&mut self, deadline: Instant) -> Result<Option<Event>> {
+        if let Some(event) = self.queued.pop_front() {
+            return Ok(Some(event));
+        }
+        self.receive(deadline)
+    }
+    fn receive(&mut self, deadline: Instant) -> Result<Option<Event>> {
         let mut polled = false;
         loop {
             if let Some(ev) = self.decode()? {
@@ -270,7 +307,8 @@ pub(crate) fn test_pair() -> Result<(Wire, UnixStream)> {
             pending: vec![],
             globals: [0; GLOBALS.len()],
             free: vec![],
-            next: KEYBOARD_MANAGER + 1,
+            next: TOPLEVEL + 1,
+            queued: Default::default(),
         },
         peer,
     ))

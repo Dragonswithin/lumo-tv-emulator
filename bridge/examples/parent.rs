@@ -62,7 +62,8 @@ fn main() -> Result<()> {
     assert!(!exit.remote_down(0x13)?);
     assert!(session.try_wait()?.is_none());
     assert!(exit.remote_down(0x23)?);
-    let status = session.wait()?;
+    assert!(!session.visible());
+    let status = session.stop()?;
     assert!(status.success());
     assert_eq!(session.channel().read(&mut [0])?, 0);
     println!("keyboard Home retained, remote Home ended supervisor and closed frame stream");

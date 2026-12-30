@@ -113,6 +113,8 @@
 !/bridge/README.md
 !/bridge/src/
 !/bridge/src/*.rs
+!/bridge/src/session/
+!/bridge/src/session/*.rs
 !/bridge/examples/
 !/bridge/examples/*.rs
 **/.*

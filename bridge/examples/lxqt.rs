@@ -161,7 +161,8 @@ fn main() -> Result<()> {
     println!("LXQt shared frame from {width} wide to {WIDTH}x{HEIGHT}");
     let result = if keys { keyboard(&session) } else { Ok(()) };
     assert!(exit.remote_down(0x12)?);
-    assert!(session.wait()?.success());
+    assert!(!session.visible());
+    assert!(session.stop()?.success());
     println!("remote Exit closed the desktop");
     result
 }

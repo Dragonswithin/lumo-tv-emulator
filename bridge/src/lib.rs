@@ -15,6 +15,7 @@ mod hid;
 mod input;
 pub mod pcm;
 pub mod session;
+pub mod windows;
 mod wire;
 
 pub use frame::{FRAME_BYTES, Frame, Rect};
@@ -66,6 +67,26 @@ fn private_file(dir: &Path, len: u64) -> Result<(File, File)> {
     Ok((writer, reader))
 }
 
+fn display() -> Result<PathBuf> {
+    let dir = PathBuf::from(
+        env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("missing runtime directory"))?,
+    );
+    let meta = fs::symlink_metadata(&dir)?;
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if !dir.is_absolute()
+        || !meta.is_dir()
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid("private runtime directory required"));
+    }
+    let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+    if Path::new(&display).file_name() != Some(display.as_os_str()) {
+        return Err(invalid("expected a local Wayland socket name"));
+    }
+    Ok(dir.join(display))
+}
+
 pub struct Bridge {
     wire: Wire,
     dir: PathBuf,
@@ -92,23 +113,9 @@ impl Bridge {
     /// Use the person's XKB layout and variant, e.g. ("de", "nodeadkeys").
     /// Provide only the validated preference, never a path or a keymap file.
     pub fn with_layout(layout: &str, variant: &str) -> Result<Self> {
-        let dir = PathBuf::from(
-            env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("missing runtime directory"))?,
-        );
-        let meta = fs::symlink_metadata(&dir)?;
-        // SAFETY: geteuid has no arguments and cannot fail.
-        if !dir.is_absolute()
-            || !meta.is_dir()
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(invalid("private runtime directory required"));
-        }
-        let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-        if Path::new(&display).file_name() != Some(display.as_os_str()) {
-            return Err(invalid("expected a local Wayland socket name"));
-        }
-        let mut wire = Wire::connect(&dir.join(display))?;
+        let path = display()?;
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+        let mut wire = Wire::connect(&path)?;
         let devices = Devices::new(&mut wire, &dir, layout, variant)?;
         let layer = Layer::new(&dir)?;
         Ok(Self {

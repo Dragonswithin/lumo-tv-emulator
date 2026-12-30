@@ -12,23 +12,29 @@ screencopy v3, virtual pointer v1 and virtual keyboard v1.
    threads. Give `Session::spawn` a verified desktop root, a memory budget
    and a fixed startup command. Only the launcher chooses the root and
    command. The guest's Linux 3.10 memory controller enforces the budget.
-2. Keep `RemoteExit::new(&session)` in the parent's remote listener. Route
-   physical remote key-down events from Base to `remote_down` and authenticated
-   remote keypresses to `remote_press`. Home and Exit request teardown on the
-   supervisor socket independently of desktop activity. Wait for the child
-   and release the old channel before starting a new visit.
+2. Keep `RemoteExit::new(&session)` in the parent's remote listener. A
+   physical Home or Exit or an authenticated remote press hides the layer
+   immediately. Drop physical device grabs and the sound grant in Base. Do
+   the same on Quick Start standby. Have the seat worker call
+   `session.park(&mut keys)`. It releases the virtual keys, cancels any drag,
+   synchronizes with labwc, and freezes the private cgroup. The monitor
+   remains outside that group. The card now reads **Open**. Keep the last
+   complete image in Base across idle waits. On return call `resume()` and
+   redisplay that image, or use `retained()` if the receiver still holds it.
+   Check visibility again when presenting on Base's display thread.
 3. Inside the unprivileged session, start labwc with the headless backend,
    pixman and one output. Close inherited input, output and any sound FD for
    all unrelated children. The bridge alone uses the control stream on stdin
    and stdout. Connect with `Bridge::with_layout("de", "nodeadkeys")` for that
    keyboard layout, or set XKB_DEFAULT_LAYOUT and XKB_DEFAULT_VARIANT before
    `Bridge::connect()`. The default is US. Give the result to `channel::serve`.
-4. Attach `channel::Control` to `Session::channel()` on a worker. Forward
+4. Call `channel::Control::for_session(&session)?.split()` once. Give the
+   sender to the input worker and the receiver to the frame worker. Forward
    `Input` reports for one logical seat, including keyboard Home. Merge
    devices before sending and cancel when reports are lost. The compositor
    draws the cursor. Sub-notch wheel steps accumulate and Wayland clients
    own key repeat. Game controllers are ignored. Never log reports.
-5. Poll for updates. Read the damaged rows into Base's ordinary memory
+5. Poll for unsolicited updates. The next poll acknowledges the last image. Read the damaged rows into Base's ordinary memory
    before polling again. Every accepted output is 1,920 × 1,080 opaque
    A8R8G8B8. A 720p source scales by nearest neighbour. The first frame
    covers the screen. Later rectangles include compositor repaints. This
@@ -40,6 +46,38 @@ screencopy v3, virtual pointer v1 and virtual keyboard v1.
    The chosen producer can write stereo signed little-endian 16-bit frames
    at 48 kHz to DESKTOP_PCM_FD. The owner consumes the blocks and drops the
    receiver when the grant ends. No hardware device is passed through.
+
+## Leaving a desktop
+
+Home, Exit and Quick Start pause the desktop. The next visit resumes it.
+SSH can time out while paused. A mosh session using tmux on the server can
+survive a disconnect. A crash or power cut can lose unsaved work.
+
+**Return to Hub** asks windows to close while you can still see their dialogs.
+Cancel in the editor to keep working. For an update or another app, Base
+asks in the background and allows two seconds. If a window stays open,
+**Open Desktop** is selected. **Close Anyway** discards unsaved changes.
+An unattended update waits. In Eco Mode the TV closes the desktop and
+powers off after 30 seconds unless you respond.
+
+Register `session.notification()` in the owner event loop, also in Quick
+Start. On readiness check `pressure_pending(Duration::ZERO)`. Handle a
+current request with `ask_end` on the seat worker before starting the new
+app. A missing or late reply never counts as a successful close. Pass the
+returned prompt, its help text and default selection to Base. Use
+`Prompt::timeout` on its timer. Only an empty desktop or an explicit discard
+permits teardown. Reap the monitor before starting another session.
+The supervisor thaws before killing and recovers abandoned frozen groups
+at the next start. The trusted launcher and monitor must outlive the work.
+A hard kill of both still needs the next launch to reclaim a frozen group.
+
+Use `reserve(mib)` to account for the next app before starting it. The guard
+uses MemFree and keeps a conservative 250 MiB margin. The TV measurements in
+`lumo-tv/docs/changes/player-install.md` report 9,712 KiB RSS in a 1080p24
+sample and a 15,008 KiB photo peak. These exclude Base's decoder allocations.
+`lumo-tv/docs/roadmap.md` reports 150–200 MB for a web app and one 360 MB
+photo peak including shared pages. The guest replay simulates an incoming
+app reservation. It does not reproduce a whole-TV low memory event.
 
 ## Focused checks
 

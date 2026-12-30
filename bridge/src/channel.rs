@@ -2,8 +2,9 @@
 //! Optional process boundary for Session::channel(). Use a dedicated Unix
 //! stream. Only a read-only image FD, damage and typed seat reports cross it.
 //! Local byte order. Start with a single 'L' plus one SCM_RIGHTS descriptor.
-//! Then use requests of three u32s. A poll reply is a count followed by that
-//! many x,y,width,height tuples. A new poll acknowledges the previous frame.
+//! Base sends a separate socket for seat requests (three u32s) with marker I.
+//! Each unsolicited frame has a count and x,y,width,height tuples. The next
+//! poll sends + to release the held frame. Only one may be outstanding.
 //! Any I/O or validation error terminates the session.
 use crate::{Bridge, FRAME_BYTES, HEIGHT, Input, Rect, WIDTH, invalid, wire};
 use std::fs::File;
@@ -12,9 +13,13 @@ use std::mem::{size_of, zeroed};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
-fn image(stream: &UnixStream) -> Result<File> {
+fn descriptor(stream: &UnixStream, expected: u8, image: bool) -> Result<File> {
     let mut marker = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut marker as *mut u8).cast(),
@@ -46,16 +51,16 @@ fn image(stream: &UnixStream) -> Result<File> {
         let fd = libc::CMSG_DATA(hdr).cast::<i32>().read_unaligned();
         let file = File::from_raw_fd(fd);
         if n != 1
-            || marker != b'L'
+            || marker != expected
             || msg.msg_flags & libc::MSG_CTRUNC != 0
-            || libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE != libc::O_RDONLY
+            || (image && libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE != libc::O_RDONLY)
         {
             return Err(invalid("invalid desktop frame descriptor"));
         }
         file
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() != FRAME_BYTES as u64 {
+    if image && (!meta.is_file() || meta.len() != FRAME_BYTES as u64) {
         return Err(invalid("bad frame size"));
     }
     Ok(file)
@@ -71,73 +76,194 @@ fn word(bytes: &mut Vec<u8>, num: u32) {
     bytes.extend(num.to_ne_bytes());
 }
 
-/// Inside the desktop. Give only this process the trusted endpoint.
-pub fn serve(mut stream: &UnixStream, mut bridge: Bridge) -> Result<()> {
-    wire::send_raw(stream, b"L", Some(bridge.layer.reader.as_fd()))?;
+fn wait(fds: &mut [libc::pollfd], millis: i32) -> Result<bool> {
     loop {
-        let op = number(&mut stream)?;
-        let a = number(&mut stream)?;
-        let b = number(&mut stream)?;
-        let event = match op {
-            0 => return Ok(()),
-            1 if a < 768 && b <= 2 => Input::Key {
-                code: a as u16,
-                value: b as i32,
-            },
-            2 => Input::Motion {
-                dx: a as i32,
-                dy: b as i32,
-            },
-            3 => Input::Wheel {
-                x: a as i32,
-                y: b as i32,
-            },
-            4 => Input::Cancel,
-            5 => {
-                let frame = bridge.poll(Duration::from_millis(a.min(250) as u64))?;
-                let damage = frame.as_ref().map_or(&[][..], |f| f.damage);
-                let mut reply = Vec::with_capacity(4 + 16 * damage.len());
-                word(&mut reply, damage.len() as u32);
-                for d in damage {
-                    for value in [d.x, d.y, d.width, d.height] {
-                        word(&mut reply, value);
-                    }
-                }
-                stream.write_all(&reply)?;
-                continue;
-            }
-            _ => return Err(invalid("bad desktop input")),
-        };
-        bridge.input(event)?;
+        // SAFETY: poll writes only the initialized pollfd slice.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) };
+        if n >= 0 {
+            return Ok(n != 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+fn watch(fd: i32) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     }
 }
 
-/// Outside the desktop. Keep this on a worker so a delayed reply cannot
-/// interfere with the owner's separate stop path.
+/// Inside the desktop. Only this client owns the Wayland connection. A frame
+/// in Base's hands prevents further writes to the image, never seat events.
+pub fn serve(mut stream: &UnixStream, mut bridge: Bridge) -> Result<()> {
+    wire::send_raw(stream, b"L", Some(bridge.layer.reader.as_fd()))?;
+    let input = descriptor(stream, b'I', false)?;
+    let mut input = &UnixStream::from(std::os::fd::OwnedFd::from(input));
+    let mut wakes = 0u32;
+    let mut ready = true;
+    loop {
+        if ready {
+            // Drain bytes already buffered in Wire before sleeping. No timer.
+            if let Some(frame) = bridge.poll(Duration::ZERO)? {
+                let mut reply = Vec::with_capacity(4 + 16 * frame.damage.len());
+                word(&mut reply, frame.damage.len() as u32);
+                for d in frame.damage {
+                    for v in [d.x, d.y, d.width, d.height] {
+                        word(&mut reply, v)
+                    }
+                }
+                stream.write_all(&reply)?;
+                ready = false;
+            }
+        }
+        let mut fds = [
+            watch(input.as_raw_fd()),
+            watch(stream.as_raw_fd()),
+            watch(if ready { bridge.wire.fd() } else { -1 }),
+        ];
+        wait(&mut fds, -1)?;
+        wakes = wakes.wrapping_add(1);
+        if fds[0].revents != 0 {
+            let (op, a, b) = (
+                number(&mut input)?,
+                number(&mut input)?,
+                number(&mut input)?,
+            );
+            match op {
+                0 => {
+                    stream.write_all(&0u32.to_ne_bytes())?;
+                    return Ok(());
+                }
+                1 if a < 768 && b <= 2 => bridge.input(Input::Key {
+                    code: a as u16,
+                    value: b as i32,
+                })?,
+                2 => bridge.input(Input::Motion {
+                    dx: a as i32,
+                    dy: b as i32,
+                })?,
+                3 => bridge.input(Input::Wheel {
+                    x: a as i32,
+                    y: b as i32,
+                })?,
+                4 => bridge.input(Input::Cancel)?,
+                6 => {
+                    bridge.input(Input::Cancel)?;
+                    bridge.wire.sync()?;
+                    input.write_all(&1u32.to_ne_bytes())?;
+                }
+                7 => input.write_all(&wakes.to_ne_bytes())?,
+                8 => {
+                    let closed = crate::windows::close_all(Duration::from_secs(2)).unwrap_or(false);
+                    input.write_all(&u32::from(closed).to_ne_bytes())?;
+                }
+                _ => return Err(invalid("bad desktop input")),
+            }
+        }
+        if fds[1].revents != 0 {
+            let mut ack = [0];
+            stream.read_exact(&mut ack)?;
+            if ready || ack != *b"+" {
+                return Err(invalid("unexpected frame acknowledgement"));
+            }
+            ready = true;
+        }
+    }
+}
+
+/// Split after attach. No mutex, response or picture wait in the input path.
 pub struct Control<'s> {
+    keys: Sender,
+    frames: Receiver<'s>,
+}
+pub struct Sender {
+    failed: bool,
+    hidden: Arc<AtomicBool>,
+    stream: UnixStream,
+}
+pub struct Receiver<'s> {
+    hidden: Arc<AtomicBool>,
     stream: &'s UnixStream,
     pixels: File,
+    held: bool,
 }
 
 impl<'s> Control<'s> {
     pub fn attach(stream: &'s UnixStream) -> Result<Self> {
+        Self::attach_inner(stream, Arc::default())
+    }
+    pub fn for_session(session: &'s crate::session::Session) -> Result<Self> {
+        Self::attach_inner(session.channel(), session.hidden.clone())
+    }
+    fn attach_inner(stream: &'s UnixStream, hidden: Arc<AtomicBool>) -> Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-        let pixels = image(stream)?;
+        let pixels = descriptor(stream, b'L', true)?;
+        let (keys, other) = UnixStream::pair()?;
+        wire::send_raw(stream, b"I", Some(other.as_fd()))?;
         let timeout = Some(Duration::from_secs(2));
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
-        Ok(Self { stream, pixels })
+        keys.set_write_timeout(Some(Duration::from_millis(250)))?;
+        keys.set_read_timeout(Some(Duration::from_millis(2250)))?;
+        Ok(Self {
+            keys: Sender {
+                failed: false,
+                stream: keys,
+                hidden: hidden.clone(),
+            },
+            frames: Receiver {
+                hidden,
+                stream,
+                pixels,
+                held: false,
+            },
+        })
     }
-
+    pub fn split(self) -> (Sender, Receiver<'s>) {
+        (self.keys, self.frames)
+    }
+    pub fn input(&mut self, event: Input) -> Result<()> {
+        self.keys.input(event)
+    }
+    pub fn poll(&mut self, timeout: Duration) -> Result<Option<Update<'_>>> {
+        self.frames.poll(timeout)
+    }
+    pub fn stop(self) -> Result<()> {
+        let (keys, mut frames) = self.split();
+        keys.stop()?;
+        // Drain one outstanding frame and the stop marker, so a fixture
+        // can safely reuse its original stream for a second connection.
+        for _ in 0..2 {
+            match frames.read_frame() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(invalid("missing desktop stop marker"))
+    }
+}
+impl Sender {
     fn request(&mut self, op: u32, a: i32, b: i32) -> Result<()> {
+        if self.failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let mut bytes = [0; 12];
         bytes[..4].copy_from_slice(&op.to_ne_bytes());
         bytes[4..8].copy_from_slice(&a.to_ne_bytes());
         bytes[8..].copy_from_slice(&b.to_ne_bytes());
-        self.stream.write_all(&bytes)
+        let result = self.stream.write_all(&bytes);
+        self.failed = result.is_err();
+        result
     }
-
     pub fn input(&mut self, event: Input) -> Result<()> {
+        if self.hidden.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         match event {
             Input::Key { code, value } if code < 768 && (0..=2).contains(&value) => {
                 self.request(1, i32::from(code), value)
@@ -148,18 +274,74 @@ impl<'s> Control<'s> {
             _ => Ok(()),
         }
     }
-
     pub fn stop(mut self) -> Result<()> {
         self.request(0, 0, 0)
     }
-
-    /// Bounded at 250 ms in the bridge. None means no new frame.
+    fn query(&mut self, op: u32) -> Result<u32> {
+        self.request(op, 0, 0)?;
+        // A late release reply must never authorize a close on a later query.
+        let result = number(&mut &self.stream);
+        self.failed = result.is_err();
+        result
+    }
+    pub fn wakeups(&mut self) -> Result<u32> {
+        self.query(7)
+    }
+    pub fn release(&mut self) -> Result<()> {
+        if self.query(6)? != 1 {
+            return Err(invalid("no seat release"));
+        }
+        Ok(())
+    }
+    pub fn close_windows(&mut self) -> Result<bool> {
+        Ok(self.query(8)? == 1)
+    }
+}
+impl Receiver<'_> {
+    /// Acknowledge only after all reads of the previous Update have ended.
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<Update<'_>>> {
-        self.request(5, timeout.as_millis().min(250) as i32, 0)?;
+        if self.hidden.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.held {
+            self.stream.write_all(b"+")?;
+            self.held = false;
+        }
+        if !wait(
+            &mut [watch(self.stream.as_raw_fd())],
+            timeout.as_millis().min(i32::MAX as u128) as i32,
+        )? {
+            return Ok(None);
+        }
+        if self.hidden.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.read_frame()?
+            .map(Some)
+            .ok_or(io::ErrorKind::UnexpectedEof.into())
+    }
+    /// On return to the desktop repaint the retained image immediately,
+    /// before waiting for fresh damage. Only valid while Base holds the frame.
+    pub fn retained(&self) -> Result<Update<'_>> {
+        if self.hidden.load(Ordering::Acquire) || !self.held {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(Update {
+            pixels: &self.pixels,
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            }],
+        })
+    }
+    fn read_frame(&mut self) -> Result<Option<Update<'_>>> {
         let n = number(&mut self.stream)?;
         if n == 0 {
             return Ok(None);
         }
+        self.held = true;
         if n > 4096 {
             return Err(invalid("excessive damage"));
         }
@@ -226,7 +408,8 @@ mod tests {
             code: 102,
             value: 1,
         })?;
-        let mut s = &a;
+        let peer = UnixStream::from(std::os::fd::OwnedFd::from(descriptor(&a, b'I', false)?));
+        let mut s = &peer;
         assert_eq!(
             (number(&mut s)?, number(&mut s)?, number(&mut s)?),
             (1, 102, 1)
@@ -235,7 +418,7 @@ mod tests {
         for field in [1, 1, 0, 1, 1] {
             word(&mut reply, field);
         }
-        s.write_all(&reply)?;
+        (&a).write_all(&reply)?;
         let frame = owner.poll(Duration::ZERO)?.unwrap();
         assert_eq!(frame.damage[0].x, 1);
         let mut pixel = [0];
@@ -250,6 +433,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn delayed_release_is_never_a_close_vote() -> Result<()> {
+        let (stream, mut peer) = UnixStream::pair()?;
+        stream.set_nonblocking(true)?;
+        let mut keys = Sender {
+            stream,
+            hidden: Arc::default(),
+            failed: false,
+        };
+        assert_eq!(
+            keys.release().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        peer.write_all(&1u32.to_ne_bytes())?;
+        assert_eq!(
+            keys.close_windows().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
     #[test]
     fn reject_mutable_frame() -> Result<()> {
         let (a, b) = UnixStream::pair()?;
