@@ -36,6 +36,11 @@ class PeripheralTests(unittest.TestCase):
                 msg.append(objects, signature='a{oa{sa{sv}}}')
                 msg.append(app.ad.props, signature='a{sv}')
                 self.assertEqual(app.ad.props['Timeout'], 5)
+                for ad in (app.ad, self.app(role).ad):
+                    for key in ('MinInterval', 'MaxInterval'):
+                        self.assertIsInstance(ad.props[key], lab.dbus.UInt32)
+                        self.assertEqual(ad.props[key], 100)
+                    self.assertNotIn('Discoverable', ad.props)
                 self.assertEqual(app.ad.props['Type'], 'broadcast')
                 for c in [app.battery, *app.reports.values()]:
                     with self.assertRaises(lab.Denied):

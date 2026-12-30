@@ -37,6 +37,12 @@ returns to the next registered default. The public
 default-agent query. The tool checks that KDE's daemon has the same bus
 owner after the visit. This cannot prove that it answers a new pairing.
 
+Each temporary advertisement requests a 100 ms interval using the two
+uint32 millisecond properties in [BlueZ 5.88](https://github.com/bluez/bluez/blob/5.88/src/advertising.c#L1045-L1050).
+The adapter configuration stays untouched. Registration does not measure
+the air interval. Allow 15 seconds per scan count if the request has no
+observable effect.
+
 ## Measuring motion
 
 Run `python3 -B tools/bluez_test.py steady --seconds 120`. Start the pointer near

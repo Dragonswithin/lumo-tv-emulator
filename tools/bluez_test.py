@@ -242,7 +242,8 @@ class Application(dbus.service.Object):
         self.battery = self.char(self.service('180f'), '2a19', bytes([battery]), 'read notify')
         props = dict(Type='broadcast' if self.dry else 'peripheral',
                      ServiceUUIDs=strings([BASE.format(u) for u in uuids]),
-                     Appearance=dbus.UInt16(appearance), Timeout=dbus.UInt16(self.seconds))
+                     Appearance=dbus.UInt16(appearance), Timeout=dbus.UInt16(self.seconds),
+                     MinInterval=dbus.UInt32(100), MaxInterval=dbus.UInt32(100))
         if kind == 'long-name':
             label = 'Lumo test été à la côte · clavier et souris de démonstration'
         if kind != 'no-name':
@@ -320,7 +321,7 @@ class Application(dbus.service.Object):
         self.on_air = True
         self.began = time.monotonic()
         self.failed = False
-        log(f'{self.kind} advertising for up to {self.seconds}s' +
+        log(f'{self.kind} advertising for up to {self.seconds}s interval_requested_ms=100' +
             (' without connections or reports' if self.dry else ''))
         GLib.timeout_add(self.seconds * 1000, self.stop, False, 'deadline')
         if not self.dry:
