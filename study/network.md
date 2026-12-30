@@ -270,3 +270,134 @@ script, decoded images and internal rendering buffers. Each 1260×533
 ARGB output surface is 2.56 MiB. Neither that calculation nor the network
 sizes measure the decoded image cache. The repeat also changed the page
 geometry, so the 3.5 MiB difference cannot be assigned to cache relief.
+
+### Separating page time from copying
+
+The disposable HTTPS replays served saved responses on loopback with a
+local certificate and no uplink. Neither page data nor the test profile
+is part of this checkout. All times below are guest measurements.
+The outer observer sampled each thread's CPU counters at 100 Hz tick
+resolution every 50 to 100 ms. A tick near a boundary may be assigned
+to the neighboring interval. CPU times across threads can overlap.
+
+On B the server delivered all 24 responses. The logo's intrinsic and
+displayed sizes were both 50×61. The banner clipped a 130 px heading
+inside a 120 px box. Six stylesheets arrived. The document reported all
+16 inline images complete before either burst. A moving image changed
+between bursts. Both started at scroll offset zero.
+
+| B, five ticks at 6 Hz | First burst | Second burst |
+| --- | ---: | ---: |
+| Input after WebKit load end, ms | 5007 | 20025 |
+| First page wheel listener, ms after input | 201 | 42 |
+| First document scroll notification, ms | 522 | 60 |
+| First shifted WPE buffer, ms | 1126 | 799 |
+| First shifted Qt paint completed, ms | 1161 | 833 |
+| Page main thread CPU to movement, ms | 1120 | 790 |
+| Pixels in first reported damage | 671580 | 671580 |
+| Pixels with changed values | 246117 | 184194 |
+| Pixels transferred | 671580 | 671580 |
+| Visible scroll changes | 4 | 4 |
+
+The 1260×533 surface went through the noncomposited CPU path.
+In WPE 2.54.6 `NonCompositedFrameRenderer::updateRendering` updates
+layout and calls `drawRect` on the same thread. There is no separate
+tile worker to time here. The first moving frame covered the entire
+surface in both bursts. WebKit reported no active load at input.
+No image decoder thread accrued a tick before first movement.
+Synchronous image work on the main thread remains possible.
+
+From scroll notification to buffer arrival took 604 and 739 ms.
+These intervals include rendering and dispatch. From buffer arrival to
+Qt paint completion took 36 and 35 ms. That includes the diagnostic
+pixel comparison (4.8 and 4.5 ms), the read-only transfer (3.3 ms
+of `pread` in each), queueing and the final Qt draw (9.6 and 10.6 ms).
+The timings end at Qt drawing. No display scanout was measured.
+
+### Why the first layout on D took seconds
+
+The two shipped faces were both DejaVu Sans. Without an alias, Skia's `FontFamilyNameMatches` rejected that result for `serif`.
+`FontCache::fontForFamily` caches the miss, but `lastResortFallbackFont` still asks `matchFamilyStyle(nullptr, …)` on each fallback.
+With no family in that pattern, `FcPatternGetString` returned `FcResultNoMatch` 65,536 times in the ARM probe (27.824 ms).
+Skia's `AnyStringMatching` stops on `FcResultNoId` or 65,536. A named family gave one match and one `NoId` in 37 µs.
+Use [the aliases](fonts.conf) first. Caching the last-resort result per description until font invalidation is a possible engine follow-up.
+
+Two separate closed replays used the same 43 stored objects. All 44
+requests through the first frame succeeded. Some later requests were
+absent from the archive, including 24 misses in the scripted control.
+Disabling page scripts gave 11,714 ms to first WPE frame versus 11,708
+with scripts enabled. The earlier user-visible load-end signal preceded
+both DOM completion and the first paint.
+
+On the uninstrumented replay, from load end to first buffer the WEB
+main thread used about 10.63 CPU seconds in 10.90 elapsed. NET main
+used 200 ms, NET receive 30 ms, UI main 80 ms, UI pressure 20 ms and
+WEB receive threads 30 ms. CPU ticks are 10 ms. The first animation
+callback preceded the buffer by 143 ms. Delivery and Qt took 38 ms.
+
+An offline guest parent sampled the WEB leader every 50 ms in a
+separate replay. There were 234 program counters from load end to
+first buffer, with 104 ms total sampling overhead. The instrumented
+first buffer arrived at 12.54 s. WPE, Fontconfig and libc debug files
+matched the ARM build IDs. Counts attribute call stubs to their targets.
+The FreeType entry groups two unresolved PCs by library. Possible
+return addresses corroborate the path and carry no extra sample weight.
+
+| Sample location | Count | Share |
+| --- | ---: | ---: |
+| FcPatternObjectPosition | 48 | 20.5% |
+| strcmp | 40 | 17.1% |
+| FcObjectLookupIdByName | 36 | 15.4% |
+| strlen | 30 | 12.8% |
+| FcPatternGetString | 22 | 9.4% |
+| FcPatternObjectGetWithBinding | 14 | 6.0% |
+| FcObjectFromName | 10 | 4.3% |
+| SkFontMgr_fontconfig::AnyStringMatching | 3 | 1.3% |
+| WTF::fastMalloc | 2 | 0.9% |
+| FreeType | 2 | 0.9% |
+
+Both string functions returned into Fontconfig. One PC fell in HarfBuzz.
+There was no separate large group in WOFF2, selector matching or script
+execution. Inotify saw six local TTF opens over 11 ms near the start
+of the gap and one more 774 ms later.
+
+Built-in WEB Sysprof marks counted four style passes from navigation
+through first display. Three short passes occurred around commit and
+loading. The first rendering update after load end included one style
+pass and one layout. Neither run lost a mark. No pressure handler ran
+in the gap. The first later release in the control cost 438 ms.
+The trace identifies the rendering update but cannot identify every
+DOM invalidation or separate drawing from final dispatch.
+
+| D, same capture and instrumentation, ms | Original | Only serif alias |
+| --- | ---: | ---: |
+| Navigation to load end | 817 | 726 |
+| Last style pass, including tree construction | 3822 | 489 |
+| Tree construction within that pass | 3098 | 187 |
+| Layout | 6985 | 260 |
+| Rendering update end to first WPE buffer | 144 | 111 |
+| Navigation to first WPE buffer | 11802 | 1627 |
+
+### Browser fonts and cache
+
+Install the existing regular and bold faces plus `DejaVuSansMono.ttf`
+from Debian `fonts-dejavu-mono` 2.37-9 (343,140 bytes, 204,600 with
+`gzip -n`). The last weak choice keeps later named CSS families eligible.
+The generic math and emoji names have the coverage of DejaVu Sans only.
+The ARM check matched all twelve aliases plus an unknown and an empty
+family. Only the two monospace aliases selected Mono.
+
+Generate the cache with the runtime's ARM Fontconfig 2.17.1 using
+`FONTCONFIG_SYSROOT` at the staging root and `FONTCONFIG_FILE=/fonts.conf`.
+The final font directory must have the same timestamp on installation
+and after updates, including nanoseconds. This guest uses Unix time
+1700000000.000000000. Rebuild for any font or Fontconfig change.
+Ship the 8,208-byte cache read-only under `/usr/share/fontconfig-cache`.
+The private session cache is a fallback if the packaged cache is absent.
+
+Before drawing, cold initialization opened TTFs six times. A fresh
+process read the three-face cache and opened zero TTFs. Advancing
+the directory time one second invalidated the cache and brought back
+six TTF opens. Restoring it returned to zero. Rendering glyphs can
+still open a face. These checks use the guest libraries and user, with
+no persistent writable share between WEB processes.
