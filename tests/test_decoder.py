@@ -8,7 +8,7 @@ synthetic frames, one luma level each, so the level names the frame. Some
 arrive in PES packets with time stamps, cut in ways that a broadcast or a
 damaged file can produce. Others change the picture size, go on elsewhere
 after a flush, or hold pictures that cannot be decoded, as a live channel
-does. Needs a C compiler, FFmpeg and its development files. Otherwise the
+does. VP8 has heads in front of its pictures (hardware/avd-vp8.h). Needs a C compiler, FFmpeg and its development files. Otherwise the
 tests are skipped, because the decoder is optional.
 """
 
@@ -38,9 +38,11 @@ SMALL = 256, 144  # another picture size for the same pitch
 MPEG2_ROWS = HEIGHT + 31 & ~31
 START, PARSE, DECODE, STOP, ABORT, RESET, RELEASE, ATTACH = 16, 1, 5, 17, 18, 19, 21, 22
 INTRA, ANY, REFERENCE = 1, 3, 4  # pictures that a decode command accepts
+I, P, B = 1, 2, 3  # what the decoder calls its pictures, MPEG's coding types
 BOOTED, SEQUENCE, PICTURE, DECODED, LOW, RESIZED, MEMORY, SHOW, CLEARED, STARTED, STOPPED, ABORTED = (
     1, 2, 3, 4, 5, 11, 14, 17, 19, 24, 25, 26)
 END = 1 << 31
+LAST_UNIT = b"\0\0\0\1\x0b" + bytes(59)  # what the firmware feeds when an H.264 stream is over
 PES = 1 << 29
 SLOTS, SLOT = 0x0D900000, 0x1000  # user data buffer, one slot per frame store
 FUTEX = {"x86_64": 202, "aarch64": 98}.get(platform.machine())  # system call, else the decoder's timeout has to do
@@ -50,14 +52,14 @@ def level(n):
     return 40 + 6 * n
 
 
-def encode(codec, frames, *options, form=None, size=(WIDTH, HEIGHT), first=0):
+def encode(codec, frames, *options, form=None, size=(WIDTH, HEIGHT), first=0, rate=25):
     """Return a raw stream. Constant frames survive coding without error."""
     pixels = size[0] * size[1]
     raw = b"".join(bytes([level(n)]) * pixels + bytes([100]) * (pixels // 4) + bytes([150]) * (pixels // 4)
                    for n in range(first, first + frames))
     return subprocess.check_output(
         ["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{size[0]}x{size[1]}",
-         "-r", "25", "-i", "pipe:0", "-c:v", codec, *options, "-f",
+         "-r", str(rate), "-i", "pipe:0", "-c:v", codec, *options, "-f",
          form or ("h264" if codec == "libx264" else "mpeg2video"), "pipe:1"], input=raw, timeout=30)
 
 
@@ -77,6 +79,28 @@ def demultiplex(stream):
         time = ((stamp[0] >> 1 & 7) << 30 | stamp[1] << 22 | stamp[2] >> 1 << 15 | stamp[3] << 7 | stamp[4] >> 1)
         pairs.append((time, packet[9 + packet[8]:]))
     return pairs
+
+
+def head(kind, content, size=(WIDTH, HEIGHT)):
+    """Put the sixteen bytes that a VP8 stream needs in front of its content."""
+    length = len(content) + 12
+    return (b"\0\0\1" + bytes([kind, length >> 16, length >> 8 & 255, 0x4E, length & 255, 0x36, 1])
+            + struct.pack(">HBHB", size[0], 0x58, size[1], 0x50) + content)
+
+
+def begin(size=(WIDTH, HEIGHT)):
+    """Begin a VP8 stream. Its content is the head of an IVF file."""
+    return head(0x31, struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"VP80", *size, 30, 1, 0, 0), size)
+
+
+def pieces(ivf):
+    """Return the pictures of an IVF file."""
+    found, at = [], 32
+    while at < len(ivf):
+        length, = struct.unpack_from("<I", ivf, at)
+        found.append(ivf[at + 12:at + 12 + length])
+        at += 12 + length
+    return found
 
 
 def without_parameters(unit):
@@ -278,12 +302,31 @@ class Firmware:
     def picture(self, kind=ANY):
         """Decode one picture. Headers come first unless a parse command reported them."""
         self.command(DECODE, kind)
+        return self.decoded()
+
+    def decoded(self):
+        """Wait for the picture that was asked for and return its table."""
         while True:
             kind, words = self.wait(self.message)
             if kind == SHOW:
                 self.shown.append(words)
             if kind == DECODED:
                 return self.get(0x1410, 38)
+
+    def goes_on(self, told=True):
+        """Decode one picture, or return False at the end of the stream.
+
+        For H.264 the firmware hears of the end only if CONFIG_END was set at the start.
+        Otherwise its request stays open and all it can see is an empty ring.
+        """
+        self.command(DECODE, ANY)
+        while (message := self.wait(self.message))[0] != DECODED and (told or message[0] != LOW):
+            if message[0] == SHOW:
+                self.shown.append(message[1])
+        reported = message[0] == DECODED and self.get(0x1420) == 0x666
+        if reported and not told:
+            raise AssertionError("The end was reported")
+        return message[0] == DECODED and not reported
 
     def quiet(self, *kinds):
         """Expect that nothing happens now but messages of these kinds."""
@@ -363,11 +406,46 @@ class Decoder(unittest.TestCase):
     def test_mpeg2_reorders_and_ends(self):
         stream = encode("mpeg2video", 12, "-bf", "2", "-g", "6", "-q:v", "2", "-sc_threshold", "1000000000")
         pictures = self.play(2, stream, 12, MPEG2_ROWS)
-        self.assertEqual({p[0] for p in pictures}, {0, 1, 2})
+        self.assertEqual({p[0] for p in pictures}, {I, P, B})
         table = self.fw.get(0x1350, 16)
         self.assertEqual(table[:5], (2, 3, 1, HEIGHT, WIDTH))
         self.assertEqual(table[7:9], (3, 1))
         self.assertEqual(table[10:12], (HEIGHT, WIDTH))
+
+    def test_mpeg2_late_end(self):
+        """A live CONFIG_END releases the last MPEG-2 picture and completes the next request."""
+        fw = self.fw
+        fw.feed(encode("mpeg2video", 3, "-bf", "0", "-g", "3"))
+        fw.open(2, rows=MPEG2_ROWS)
+        for _ in range(2):
+            self.assertLess(fw.picture()[4], 6)
+        fw.command(DECODE, ANY)
+        fw.expect(LOW)
+        fw.put(0x50, 2 | END)
+        self.assertLess(fw.decoded()[4], 6)
+        fw.command(DECODE, ANY)
+        while (message := fw.wait(fw.message))[0] == SHOW:
+            fw.shown.append(message[1])
+        self.assertEqual(message, (DECODED, []))
+        self.assertEqual(fw.get(0x1420), 0x666)
+        self.assertEqual([fw.sample(frame, 5, 7)[0] for frame in fw.shown], list(map(level, range(3))))
+        self.assertEqual(*fw.input()[:2])
+
+    def test_h264_rate_follows_each_sequence_at_the_same_size(self):
+        fw = self.fw
+        stream = b"".join(encode("libx264", 2, "-bf", "0", rate=rate, first=2 * i)
+                          for i, rate in enumerate((24, 60, 30, 60, 24)))
+        fw.feed(stream)
+        fw.open(1, end=True)
+        codes = []
+        for _ in range(5):
+            fw.picture()
+            codes.append(fw.get(0x1350 + 7 * 4))
+            fw.picture()
+            for frame in fw.shown:
+                fw.command(RELEASE, *frame[:3])
+            fw.shown.clear()
+        self.assertEqual(codes, [2, 8, 5, 8, 2])
 
     def test_h264_reorders_and_ends(self):
         if b"libx264" not in subprocess.check_output(["ffmpeg", "-loglevel", "error", "-encoders"]):
@@ -389,7 +467,7 @@ class Decoder(unittest.TestCase):
         self.assertEqual((refused.place, refused.reads, len(fw.shown)), (2, 3, 3))
 
     def test_h264_in_band_end(self):
-        """A player can close the stream with NAL 11 and leave CONFIG_END clear."""
+        """NAL 11 brings out the last pictures. Without CONFIG_END at the start the firmware hears nothing of it."""
         fw = self.fw
         data = encode("libx264", 6, "-bf", "2", "-g", "10", "-x264-params", "b-adapt=0", "-qp", "8")
         for pes in (False, True):
@@ -404,7 +482,7 @@ class Decoder(unittest.TestCase):
                 fw.command(DECODE, ANY)
                 fw.expect(LOW)
                 read = fw.input()[1]
-                for part in (b"\0\0\0\1\x0a\x80", b"\0\0\0\1\x0b"):
+                for part in (b"\0\0\0\1\x0a\x80", b"\0\0\0\1\x0b"):  # the second is cut off behind its first byte
                     feed(part)
                     fw.quiet()
                     self.assertEqual(fw.input()[1], read)
@@ -415,11 +493,73 @@ class Decoder(unittest.TestCase):
                 while len(fw.shown) < 6:
                     fw.expect(SHOW)
                 self.assertEqual([fw.sample(frame, 5, 7)[0] for frame in fw.shown], list(map(level, range(6))))
-                self.assertEqual(fw.picture()[4], 0x666)
+                fw.put(0x50, 1 | (PES if pes else 0) | END)  # the firmware sets it now, which is too late
+                fw.command(DECODE, ANY)
+                fw.expect(LOW)
+                fw.quiet()
                 self.assertEqual(len(fw.shown), 6)
                 self.assertEqual(*fw.input()[:2])
+                for frame in fw.shown:
+                    fw.command(RELEASE, *frame[:3])
+                fw.shown.clear()
+                feed(data)  # the request is still open, so the stream goes on without another one
+                self.assertLess(fw.decoded()[4], 6)
                 fw.command(STOP)
                 fw.expect(STOPPED)
+
+    def test_the_end_of_one_movie_is_not_the_end_of_the_next(self):
+        """The firmware sets END when a movie is over, and a flush leaves it there.
+
+        The decoder reads the word only when it starts. In the next movie an
+        empty ring means that the player is slow, and nothing else.
+        """
+        fw = self.fw
+        pairs, _ = self.packets(12, "-bf", "0", "-g", "6")
+        units = [unit for _, unit in pairs]
+        fw.feed(b"".join(units[:6]))
+        fw.open(1)
+        fw.feed(LAST_UNIT)
+        fw.put(0x50, 1 | END)
+        self.assertEqual(self.finish(told=False), [level(n) for n in range(6)])
+        fw.seek(b"".join(units[6:9]))
+        for _ in range(2):
+            self.assertLess(fw.picture()[4], 6)
+        fw.command(DECODE, ANY)
+        fw.expect(LOW)
+        fw.quiet(SHOW)
+        fw.feed(b"".join(units[9:]) + LAST_UNIT)
+        fw.expect(PICTURE)
+        fw.expect(DECODED)
+        shown = self.levels(fw.shown)
+        for frame in fw.shown:
+            fw.command(RELEASE, *frame[:3])
+        fw.shown.clear()
+        self.assertEqual(shown + self.finish(told=False), [level(n) for n in range(6, 12)])
+
+    def test_a_slow_player_fills_up_words(self):
+        """Zeros fill the last word of a picture, and the next one begins with the short start code.
+
+        A model that closes its parser at each empty ring counts such a zero twice. Its read pointer then runs past the
+        write pointer, one more byte with every picture, and the firmware takes the ring for full.
+        """
+        fw = self.fw
+        pairs, _ = self.packets(12, "-bf", "0", "-g", "6")
+        units = [unit[bool(n):] for n, (_, unit) in enumerate(pairs)]
+        units = [unit + bytes(-len(unit) % 4) for unit in units]
+        self.assertTrue(any(unit.endswith(b"\0") for unit in units))
+        fw.feed(units[0] + units[1])
+        fw.open(1)
+        fw.put(0x50, 1 | END)  # left over from the movie before
+        shown = []
+        for unit in (*units[2:], LAST_UNIT):
+            self.assertLess(fw.picture()[4], 6)
+            self.assertLess(fw.input()[1], fw.input()[0])  # the last picture waits for the start of the next
+            shown += self.levels(fw.shown)
+            for frame in fw.shown:
+                fw.command(RELEASE, *frame[:3])
+            fw.shown.clear()
+            fw.feed(unit)
+        self.assertEqual(shown + self.finish(told=False), [level(n) for n in range(12)])
 
     def packets(self, frames, *options):
         """Encode H.264 and return the packets, one picture each, in coding order."""
@@ -503,16 +643,120 @@ class Decoder(unittest.TestCase):
     def levels(self, frames):
         return [self.fw.sample(frame, 5, 7)[0] for frame in frames]
 
-    def finish(self):
+    def finish(self, told=True):
         """Decode to the end of the stream and return the levels in the order shown."""
-        fw, levels, last = self.fw, [], False
-        while not last:
-            last = fw.picture()[4] == 0x666
+        fw, levels, more = self.fw, [], True
+        while more:
+            more = fw.goes_on(told)
             levels += self.levels(fw.shown)
             for frame in fw.shown:
                 fw.command(RELEASE, *frame[:3])
             fw.shown.clear()
         return levels
+
+    def vp8(self, frames, *hidden, size=(WIDTH, HEIGHT), first=0):
+        """Encode VP8 and return each picture with its head. The hidden ones keep everything but the bit for that."""
+        pictures = pieces(encode("libvpx", frames, "-qmin", "0", "-qmax", "2", "-b:v", "20M", "-g", "6",
+                                 "-auto-alt-ref", "0", form="ivf", size=size, first=first))
+        self.assertEqual(len(pictures), frames)
+        return [head(0x32, bytes(8) + (bytes([picture[0] & ~16]) + picture[1:] if n in hidden else picture), size)
+                for n, picture in enumerate(pictures)]
+
+    def turns(self, count):
+        """Return the levels of the pictures that have come out, None for a hidden one, and give them back."""
+        fw = self.fw
+        while len(fw.shown) < count:
+            fw.expect(SHOW)
+        fw.quiet()
+        frames = fw.shown[:]
+        fw.shown.clear()
+        self.assertEqual(len(frames), count)
+        for frame in frames:
+            if frame[0] == 0x100:
+                self.assertEqual(frame[1:], [0] * 6)
+            else:
+                fw.command(RELEASE, *frame[:3])
+        return [None if frame[0] == 0x100 else self.levels([frame])[0] for frame in frames]
+
+    def test_vp8_comes_out_one_picture_late(self):
+        """The firmware hears of a hidden picture when its turn comes. The begin of a stream brings the last one out."""
+        fw = self.fw
+        units = self.vp8(12, 2, 3, 9)
+        # Neither an end nor a picture before the first begin counts, nor zeros between two pictures.
+        fw.feed(b"\0\0\1\x34" + units[1] + begin() + b"\0\0\0".join(units) + b"\0\0")
+        fw.open(10)
+        self.assertEqual(fw.get(0x1350, 12), (3, 0, 1, HEIGHT, WIDTH, 0, 0, 5, 0, 0, HEIGHT, WIDTH))
+        due = [None if n in (2, 3, 9) else level(n) for n in range(12)]
+        for n in range(12):
+            info = fw.picture()
+            self.assertEqual((info[0], info[7:9]), (P if n % 6 else I, (HEIGHT, WIDTH)))
+            self.assertLess(info[4], 6)
+            self.assertEqual(self.turns(min(n, 1)), due[max(n - 1, 0):n])
+        # The end of the input is no end of the stream.
+        fw.put(0x50, 10 | END)
+        fw.command(DECODE, ANY)
+        fw.expect(LOW)
+        fw.quiet()
+        fw.feed(begin())
+        self.assertEqual(self.turns(1), due[-1:])
+        self.assertEqual(fw.input()[0] - fw.input()[1], 2 + len(begin()))
+        # It goes on with a key picture, and nothing is said about the same size.
+        units = self.vp8(2, first=20)
+        fw.feed(units[1] + units[0] + units[1])
+        fw.expect(PICTURE)
+        fw.expect(DECODED)
+        self.assertEqual(self.turns(0), [])
+        fw.picture()
+        self.assertEqual(self.turns(1), [level(20)])
+
+    def test_vp8_takes_its_size_from_the_begin(self):
+        fw = self.fw
+        large, small = self.vp8(3), self.vp8(3, size=SMALL, first=3)
+        fw.feed(begin() + b"".join(large) + begin(SMALL) + b"".join(small))
+        fw.open(10, stores=8)
+        for n in range(3):
+            fw.picture()
+        self.assertEqual(self.turns(2), [level(0), level(1)])
+        fw.command(DECODE, ANY)
+        for event in (SEQUENCE, RESIZED, PICTURE):
+            fw.expect(event)
+        self.assertEqual(self.turns(1), [level(2)])
+        self.assertEqual(fw.get(0x1350, 5)[3:], SMALL[::-1])
+        fw.attach(8, SMALL[1])
+        fw.expect(DECODED)
+        fw.picture()
+        self.assertEqual(self.turns(1), [level(3)])
+        # A begin of an impossible size is none. So the key picture behind it has another size and never comes out.
+        fw.feed(begin((2064, 1080)) + large[0] + small[1])
+        for due in ([level(4)], [level(5)], []):
+            fw.picture()
+            self.assertEqual(self.turns(len(due)), due)
+
+    def test_vp8_arrives_in_pieces_and_goes_on_after_a_flush(self):
+        fw = self.fw
+        units = self.vp8(6)
+        stream = begin() + b"".join(units)
+        fw.put(0x50, 10)
+        fw.command(START)
+        fw.expect(STARTED)
+        fw.command(PARSE)
+        for n in range(len(begin()) + len(units[0]) - 1):
+            fw.feed(stream[n:n + 1])
+        fw.expect(LOW)
+        fw.quiet()
+        fw.feed(stream[len(begin()) + len(units[0]) - 1:])
+        fw.expect(SEQUENCE)
+        fw.expect(PICTURE)
+        fw.attach(6)
+        for n in range(3):
+            fw.picture()
+            self.assertEqual(self.turns(min(n, 1)), [level(n - 1)] * (n > 0))
+        # The last picture is gone. The begin still counts, and a key picture has to come first.
+        fw.seek(units[4] + b"".join(units[:2]))
+        fw.picture(INTRA)
+        self.assertEqual(self.turns(0), [])
+        fw.picture(REFERENCE)
+        self.assertEqual(self.turns(1), [level(0)])
 
     def test_new_size_waits_for_memory(self):
         """Old frames come out first. Then the decoder needs stores of the new size."""
@@ -624,18 +868,17 @@ class Decoder(unittest.TestCase):
         self.assertGreater(entry, 3)
         for _ in range(8):  # more than there are stores
             fw.seek(b"".join(units[2:]))
-            self.assertGreaterEqual(fw.picture(INTRA)[0], 2)
+            self.assertEqual(fw.picture(INTRA)[0], I)
             self.assertEqual(fw.input()[0] - fw.input()[1], sum(map(len, units[entry + 1:])))
-            self.assertEqual(fw.picture(REFERENCE)[0], 1)
+            self.assertEqual(fw.picture(REFERENCE)[0], P)
         for _ in range(3):
             fw.picture()
         for frame in fw.shown:
             fw.command(RELEASE, *frame[:3])
-        fw.seek(b"".join(units[2:]))
-        fw.put(0x50, 1 | END)
+        fw.seek(b"".join(units[2:]) + LAST_UNIT)
         fw.picture(INTRA)
         fw.picture(REFERENCE)
-        seen = self.finish()
+        seen = self.finish(told=False)
         self.assertEqual(seen, sorted(seen))
         self.assertEqual(seen[-1], level(17))
         # An I picture, two B pictures left out in front of it, and all the others.
@@ -652,7 +895,7 @@ class Decoder(unittest.TestCase):
         fw.open(1)
         fw.picture(INTRA)
         fw.seek(b"".join(rest))
-        self.assertEqual(fw.picture(INTRA)[0], 1)
+        self.assertEqual(fw.picture(INTRA)[0], P)
         self.assertEqual(fw.input()[0] - fw.input()[1], sum(map(len, rest[entry - 1:])))
 
     def test_parameter_sets_outlast_a_flush(self):
@@ -669,10 +912,9 @@ class Decoder(unittest.TestCase):
                 fw.picture(INTRA)
                 fw.command(DECODE, ANY)
                 fw.expect(LOW)
-                fw.seek(rest)
-                fw.put(0x50, 1 | END)
-                self.assertEqual(fw.picture(INTRA)[0], 3)
-                self.assertEqual(self.finish(), [level(n) for n in range(6, 12)])
+                fw.seek(rest + LAST_UNIT)
+                self.assertEqual(fw.picture(INTRA)[0], I)
+                self.assertEqual(self.finish(told=False), [level(n) for n in range(6, 12)])
                 fw.command(STOP)
                 fw.expect(STOPPED)
 

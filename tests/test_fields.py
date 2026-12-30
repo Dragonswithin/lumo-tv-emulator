@@ -15,7 +15,7 @@ import shutil
 import unittest
 
 from sim import decoder
-from tests.test_decoder import HEIGHT, INTRA, PITCH, RELEASE, WIDTH, Firmware
+from tests.test_decoder import HEIGHT, INTRA, LAST_UNIT, PITCH, RELEASE, WIDTH, Firmware
 
 ROWS = HEIGHT + 31 & ~31  # a field has whole macroblocks too
 
@@ -98,11 +98,11 @@ class Fields(unittest.TestCase):
         self.fw = Firmware(self.enterContext(ExitStack()))
         self.fw.boot()
 
-    def check(self, *numbers):
+    def check(self, *numbers, told=True):
         """Decode to the end and expect these frames. Compares every tenth column."""
-        fw, shown, last = self.fw, [], False
-        while not last:
-            last = fw.picture()[4] == 0x666
+        fw, shown, more = self.fw, [], True
+        while more:
+            more = fw.goes_on(told)
             for frame in fw.shown:
                 number = (fw.sample(frame, 0, 0)[0] - level(0, 0)) // 8
                 for y in (0, 1, 2, 3, HEIGHT - 2, HEIGHT - 1):
@@ -166,11 +166,10 @@ class Fields(unittest.TestCase):
                 fw.quiet(5, 17)
                 fw.seek(b"")
                 start = fw.input()[1]
-                fw.feed(frames(4))
+                fw.feed(frames(4) + LAST_UNIT)
                 fw.picture(INTRA)
                 self.assertEqual(fw.input()[1] - start, len(frames(1)))
-                fw.put(0x50, 1 | 1 << 31)
-                self.check(*range(4))
+                self.check(*range(4), told=False)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,10 @@ firmware changes inputs, formats or Game Low Latency. Nothing here writes
 registers or scales pixels. HDMI 5 does not pass this scaler.
 
 The fields come from comparing orders with registers: 120 orders in ten
-HDMI formats, the stock picture sizes and decoded video, all on the genuine
-display firmware in the emulator. The rule in _axis() gives those orders
-back within 1.7 source samples. No TV was compared. What the hardware does
+HDMI formats, the stock picture sizes, decoded video, and decoded video in
+windows that reach beyond the panel, all on the genuine display firmware in
+the emulator. The rule in _axis() gives those orders back within 1.7 source
+samples. No TV was compared. What the hardware does
 with a scaler that nothing set up is not known.
 """
 
@@ -31,7 +32,7 @@ BANK = 0x6f28
 FIRST_BANK = 0x09303000 - 0x09300440
 CROP = 0x0930305c     # source columns of one path from bit 13, source lines below
 LINES = 0x09560250    # first line, then the line after the last one
-COLUMN = 0x095603a4   # first column in the upper half
+COLUMN = 0x095603a4   # first column in the upper half, the scaler's own columns in the lower
 COLUMNS = 0x095603ac  # visible columns in the lower half
 FIRST_LINE = 16
 FIRST_COLUMN = 252
@@ -39,6 +40,7 @@ SLACK = 4             # panel pixels lost to the scaler's rounding
 PATH = (1920, 1080)   # the largest source that takes one path through the scaler
 WIDEST = 3840         # a wider source is reduced to this before the scaler
 MARGIN = 16           # columns that each of two paths reads beyond the middle
+SPARE = 96            # a narrow decoded picture is taken with less than this many columns more
 # The input of the scaler, in the line unit and after it.
 INPUT = 0x09600000    # MEMORY, INTERLACED
 START = 0x09600014    # first column in the upper half
@@ -193,22 +195,27 @@ def read(bus, size, video=None):
     panel = (x / mode.width, y / mode.height, w / mode.width, h / mode.height)
     # The line unit counts the columns of HDMI from 58 and those of a decoded
     # picture from 56. TAKEN ends a few lines later for HDMI. Its columns are
-    # those of the source, or end the first of two paths.
+    # those of the source, or end the first of two paths. A decoded picture of
+    # 640 columns is taken with 672, one of 1280 or 1920 with its own.
     memory = source & MEMORY
-    width, rows = min(width, WIDEST), crop & 0xfff
+    width, rows, spare = min(width, WIDEST), crop & 0xfff, 0
     if width > PATH[0]:
         across, first, extra = 2 * ((crop >> 13) - MARGIN), (wide_start & 0xffff) - 20, 0
         expected = width / 2 + 20 + first
     else:
-        base = 56 if memory else 58
+        base, spare = (56, SPARE) if memory else (58, 0)
         first, across = (start >> 16) - base, (end & 0xffff) - (start >> 16)
         extra = 0 if memory else 6 if source & INTERLACED else 2
         expected = width
-    stretch = _bands(zones, total, w)
-    step = stretch[0] / w if stretch else (zones[2] & STEP) / 65536
-    seen = _axis(first, across, step, w, width)
+    # One path fills a panel of 3840 columns two at a time. It then makes half
+    # of the visible columns, and its steps along a line are those of a pair.
+    made = column & 0xffff
+    stretch = _bands(zones, total, made)
+    step = stretch[0] / made if stretch else (zones[2] & STEP) / 65536
+    seen = _axis(first, across, step, made, width)
     down = _axis((taken >> 16) - rows - extra, rows, (line_step & STEP) / 65536, h, height)
-    if abs((taken & 0xffff) - expected) > 2 * SLACK or not seen or not down:
+    beyond = (taken & 0xffff) - expected
+    if not -2 * SLACK <= beyond <= max(2 * SLACK, spare - 1) or not seen or not down:
         return Window(FULL, panel)
     return Window((seen[0] / width, down[0] / height, seen[1] / width, down[1] / height), panel,
                   stretch[1] if stretch else ())

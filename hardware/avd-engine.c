@@ -30,15 +30,20 @@
  * or a free frame store (hardware/avd-stores.h) and complete in order. A
  * picture of a new size also waits until the firmware has attached memory
  * again. Its driver does so during a request only after a resolution event.
- * libavcodec produces the pixels (hardware/avd-codec.h). H.264 completion
- * also waits for the decoder and memory bus (hardware/avd-timing.h).
+ * libavcodec produces the pixels (hardware/avd-codec.h). H.264 and VP8
+ * completion also waits for the decoder and memory bus (hardware/avd-timing.h).
  * The picture table's unverified performance words stay zero. MPEG-2 and
- * MPEG-4 have no timing model. The other two decoders hold back their own
- * pictures. Memory goes through the chip's guard (hardware/avd-guest.h), and
- * work that is left out enters the ledger (hardware/lumo-ledger.h).
- * Encrypted input, JPEG, VC-1, AVS,
- * RealVideo and VP6/VP8 are not supported. Their requests stay
- * outstanding, as for a stream with no recognizable start.
+ * MPEG-4 have no timing model. The other two decoders hold back
+ * their own pictures. Memory goes through the chip's guard
+ * (hardware/avd-guest.h), and work that is left out enters the ledger
+ * (hardware/lumo-ledger.h). Encrypted input, JPEG, VC-1, AVS, RealVideo and
+ * VP6 are not supported. Their requests stay outstanding, as for a stream
+ * with no recognizable start.
+ *
+ * VP8 (hardware/avd-vp8.h) comes out one picture late, when the next one is
+ * decoded or another stream begins, and has no other end. The firmware
+ * hears of a hidden picture at that moment, too, without a frame. This was
+ * read in the decoder's own program, not measured.
  *
  * The firmware dates pictures itself, by the read pointer that it finds
  * after each one. Input in PES packets carries its own time stamps
@@ -113,13 +118,14 @@ struct stream {
     enum want want;
     enum command filter;        /* the parse command that finds the same pictures */
     struct coded_picture next;  /* valid while held */
+    struct coded_picture last;  /* VP8: has not come out yet, unless it has no bytes */
     uint64_t ring_bytes, stamp; /* of next, including PES headers */
     struct sequence sequence;
     uint32_t fetch, read;       /* input pointers with their wrap counters; read as last published */
     uint8_t *data;              /* copied from the ring, not yet parsed */
     unsigned have, used;
     uint32_t avc_tail;          /* last four elementary stream bytes */
-    bool end_nal;
+    bool end_nal, end_bit;      /* the end is in the stream, or was in the configuration at the start */
     struct stores stores;
     unsigned columns, rows;     /* picture size for which memory was attached */
 };
@@ -288,20 +294,39 @@ static bool h264(const struct stream *s)
     return s->codec.format == AVD_AVC || s->codec.format == AVD_MVC;
 }
 
+static bool vp8(const struct stream *s)
+{
+    return s->codec.format == AVD_VP8;
+}
+
+static void show_last(struct stream *s);
+
 /* The parser can hold the last access unit even after an Annex B
  * end_of_stream NAL (type 11). Recognize the complete marker at the
- * end of the payload, across ring writes and PES headers. Ignore zero
- * padding. A gap or end_of_sequence (type 10) alone can precede more
- * pictures and must leave the parser running. */
+ * end of the payload, across ring writes and PES headers. It is empty: a
+ * player writes a stop bit or, like the stock firmware, zeros behind it.
+ * Ignore zero padding. A gap or end_of_sequence (type 10) alone can precede
+ * more pictures and must leave the parser running. */
 static void avc_tail(struct stream *s)
 {
     for (unsigned i = 0; i < s->have; i++) {
         uint8_t byte = s->data[i];
-        if (byte) {
-            s->end_nal = s->avc_tail == 0x0000010b && byte == 0x80;
+        if (s->avc_tail == 0x0000010b) {
+            s->end_nal = byte == 0x80 || !byte;
+        } else if (byte) {
+            s->end_nal = false;
         }
         s->avc_tail = s->avc_tail << 8 | byte;
     }
+}
+
+/* Whether the end of the ring is the end of the stream. The decoder's own
+ * program reads an H.264 stream's configuration only when it starts. The
+ * firmware sets the bit during a movie, too, and clears it only for another
+ * start. So after a flush it still stands there in the next movie. */
+static bool stream_ends(const struct stream *s)
+{
+    return s->end_nal || (h264(s) ? s->end_bit : get(block + IF_CONFIG + 4 * (s - streams)) & CONFIG_END);
 }
 
 /* Decode ahead until one picture is known. Returns false without input. */
@@ -337,7 +362,7 @@ static bool look_ahead(struct stream *s)
                 if (h264(s)) {
                     avc_tail(s);
                 }
-            } else if (s->ended || (!s->end_nal && !(get(block + IF_CONFIG + 4 * (s - streams)) & CONFIG_END))) {
+            } else if (s->ended || vp8(s) || !stream_ends(s)) {
                 return false;
             }
         }
@@ -346,6 +371,10 @@ static bool look_ahead(struct stream *s)
             return false;
         }
         s->used += used;
+        if (s->codec.renewed) {
+            s->codec.renewed = false;
+            show_last(s);
+        }
         /* An H.264 unit returned by flushing the parser is the last
          * picture. Release reordered frames with its timed completion.
          * Some players never issue a further decode to ask for STORE_END. */
@@ -445,7 +474,7 @@ static void announce(struct stream *s)
         bool avc = h264(s);
         uint32_t words[SEQUENCE_STRIDE / 4] = {
             q->references, q->buffers, q->progressive, q->height, q->width, q->sar_width, q->sar_height,
-            rate_code(q->rate_x100), aspect_code(s), avc ? q->profile << 8 | q->level : q->profile << 4 | q->level,
+            rate_code(q->rate_x100), vp8(s) ? 0 : aspect_code(s), avc ? q->profile << 8 | q->level : q->profile << 4 | q->level,
             q->coded_height, q->coded_width, 0, 1, avc && !q->progressive, avc && !q->progressive,
         };
         write_table(IF_SEQUENCES, SEQUENCE_STRIDE, id, words, SEQUENCE_STRIDE / 4);
@@ -499,38 +528,66 @@ static uint32_t date(const struct stream *s, unsigned store)
     return slot;
 }
 
-/* Hand over the frames that are due. */
-static void show(struct stream *s)
+static void show_frame(struct stream *s, const AVFrame *f)
 {
     const struct avd_layout *l = &s->stores.layout;
+    unsigned store = stores_show(&s->stores, f->pts);
+    if (store < STORES) {
+        uint32_t at = stores_luma(&s->stores, store);
+        uint8_t *luma = guest(at, l->bytes);
+        if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
+            ledger_refused(PMAN_DECODER, REFUSED_FORMAT, f->format); /* the store keeps its old pixels */
+        }
+        if (luma) {
+            enum avd_samples form = h264(s) ? AVD_ROWS : AVD_TILES;
+            codec_store(f, luma, luma + l->chroma, form, l->pitch, l->rows);
+            picture_keep(&(struct picture_source){
+                luma, luma + l->chroma, form, l->pitch, l->rows, f->width, f->height,
+            });
+        }
+        if (h264(s)) {
+            timing.totals.ready++;
+            report();
+        }
+        send(s - streams, EV_FRAME_READY, 7, (uint32_t[7]){store, at, l->chroma, [5] = date(s, store)});
+    }
+}
+
+/* Hand over the frames that are due. Those of VP8 wait for show_last(). */
+static void show(struct stream *s)
+{
     const AVFrame *f;
-    while ((f = codec_output(&s->codec))) {
-        uint64_t number = f->pts;
-        if (s->held && number >= s->next.number) {
+    while (!vp8(s) && (f = codec_output(&s->codec))) {
+        if (s->held && (uint64_t)f->pts >= s->next.number) {
             return; /* decoded ahead, not yet requested */
         }
-        unsigned store = stores_show(&s->stores, number);
-        if (store < STORES) {
-            uint32_t at = stores_luma(&s->stores, store);
-            uint8_t *luma = guest(at, l->bytes);
-            if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
-                ledger_refused(PMAN_DECODER, REFUSED_FORMAT, f->format); /* the store keeps its old pixels */
-            }
-            if (luma) {
-                enum avd_samples form = h264(s) ? AVD_ROWS : AVD_TILES;
-                codec_store(f, luma, luma + l->chroma, form, l->pitch, l->rows);
-                picture_keep(&(struct picture_source){
-                    luma, luma + l->chroma, form, l->pitch, l->rows, f->width, f->height,
-                });
-            }
-            if (h264(s)) {
-                timing.totals.ready++;
-                report();
-            }
-            send(s - streams, EV_FRAME_READY, 7, (uint32_t[7]){store, at, l->chroma, [5] = date(s, store)});
-        }
+        show_frame(s, f);
         codec_release(&s->codec);
     }
+}
+
+/* The last picture of a VP8 stream comes out, or the firmware hears that it
+ * was a hidden one. That has a number in place of the store. */
+static void show_last(struct stream *s)
+{
+    if (!s->last.bytes) {
+        return;
+    }
+    const AVFrame *f;
+    while ((f = codec_output(&s->codec)) && (uint64_t)f->pts < s->last.number) {
+        codec_release(&s->codec); /* passed over */
+    }
+    if (s->last.hidden) {
+        unsigned store = stores_show(&s->stores, s->last.number);
+        if (store < STORES) {
+            s->stores.at[store].state = FREE;
+        }
+        send(s - streams, EV_FRAME_READY, 7, (uint32_t[7]){STORE_SKIPPED});
+    } else if (f && (uint64_t)f->pts == s->last.number) {
+        show_frame(s, f);
+        codec_release(&s->codec);
+    }
+    s->last.bytes = 0;
 }
 
 /* Return the input behind the held picture, if any, to the writer. The
@@ -561,8 +618,11 @@ static void finish(struct stream *s, uint32_t store)
     unsigned id = s - streams;
     const struct sequence *q = &s->sequence;
     uint32_t luma = store < STORES ? stores_luma(&s->stores, store) : 0;
+    /* The coding types of MPEG, as in the HEVC decoder's record. After a flush
+     * the firmware throws away all B pictures before the first other one. */
+    static const uint8_t types[] = {[AVD_B] = 3, [AVD_P] = 2, [AVD_I] = 1, [AVD_IDR] = 1};
     uint32_t words[PICTURE_STRIDE / 4] = {
-        [0] = s->next.type, [1] = 3, [3] = luma, [4] = store,
+        [0] = types[s->next.type], [1] = 3, [3] = luma, [4] = store,
         [5] = !s->next.bottom_first, [6] = s->next.repeat, [7] = q->height, [8] = q->width, [34] = luma,
     };
     write_table(IF_PICTURES, PICTURE_STRIDE, id, words, PICTURE_STRIDE / 4);
@@ -570,7 +630,7 @@ static void finish(struct stream *s, uint32_t store)
     if (store < STORES) {
         s->stores.at[store].time = time;
     }
-    if (h264(s)) {
+    if (h264(s) || vp8(s)) {
         timing.totals.ends += store == STORE_END;
         timing.totals.skipped += store == STORE_SKIPPED;
         schedule(); /* publish the new deadline and ring count before EV_DECODED */
@@ -592,6 +652,14 @@ static void decoded(struct stream *s, unsigned store)
         s->stores.at[store].state = FREE;
     }
     show(s);
+    if (vp8(s)) {
+        show_last(s);
+        if (s->next.lost) {
+            trace("avd: %u damaged VP8 picture\n", (unsigned)(s - streams));
+        } else {
+            s->last = s->next;
+        }
+    }
 }
 
 /* An alarm only wakes the worker. Handle commands first, so a flush or
@@ -622,10 +690,22 @@ static bool advance(struct stream *s)
             return false;
         }
         if (s->want == PICTURE && s->ended) {
+            bool moved = s->read != s->fetch;
             show(s);
             s->read = s->fetch;
-            finish(s, STORE_END);
-            return true;
+            /* MPEG-2 and MPEG-4 got here by observing CONFIG_END, even
+             * when it arrived late. Only H.264 can drain on a NAL alone. */
+            if (!h264(s) || s->end_bit) {
+                finish(s, STORE_END);
+                return true;
+            }
+            /* Without the bit at H.264 start the firmware hears nothing of the
+             * end. Its request stays open for whatever comes next, and it
+             * finds the ring empty. */
+            if (moved) {
+                leave(s);
+                s->low = false;
+            }
         }
         if (!s->low) {
             s->low = true;
@@ -663,12 +743,13 @@ static bool advance(struct stream *s)
     if (!s->announced) {
         announce(s);
     }
-    if (h264(s)) {
+    if (h264(s) || vp8(s)) {
         struct avd_work work = {
             .width = s->sequence.coded_width, .height = s->sequence.coded_height,
             .directions = s->next.type == AVD_B ? 2 : s->next.type == AVD_P,
             .rate_x100 = s->sequence.rate_x100,
             .input = s->ring_bytes, .payload = s->next.bytes, .lost = s->next.lost,
+            .slow = vp8(s),
         };
         if (!avd_submit(&timing, start, s - streams, store, work)) {
             s->stores.at[store].state = FREE;
@@ -698,6 +779,7 @@ static void cancel(struct stream *s)
 {
     withdraw(s);
     s->want = NOTHING;
+    s->last.bytes = 0;
     s->held = s->low = s->ended = s->stalled = false;
     s->have = s->used = 0;
     s->avc_tail = UINT32_MAX;
@@ -738,6 +820,7 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
         uint32_t config = get(block + IF_CONFIG + 4 * id);
         forget(s);
         pes_reset(&s->pes, config & CONFIG_PES);
+        s->end_bit = config & CONFIG_END;
         s->open = codec_open(&s->codec, config & 255);
         attach_input(s, false);
         if (!s->open) {

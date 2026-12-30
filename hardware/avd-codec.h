@@ -6,6 +6,7 @@
  * Input is the elementary stream in arbitrary pieces, without PES headers.
  * The parser cuts it into access units, which are decoded at once. A VP9
  * stream has nothing to cut at, so there every piece is one whole frame.
+ * VP8 has heads in front of its pictures instead (hardware/avd-vp8.h).
  * codec_feed() reports each coded picture with its exact byte length so
  * the caller can follow the stream position. Two field access units count
  * as one picture, except in HEVC, where every field is a picture. Decoded
@@ -26,6 +27,7 @@
 #define AVD_CODEC_H
 
 #include "avd-frames.h"
+#include "avd-vp8.h"
 #include <libavcodec/avcodec.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/log.h>
@@ -41,7 +43,7 @@
 
 /* Low byte of the stream decoder's configuration word. HEVC and VP9 have
  * decoders of their own and numbers that no such byte can reach. */
-enum { AVD_AVC = 1, AVD_MPEG2 = 2, AVD_ASP = 5, AVD_MVC = 11, AVD_HEVC = 256, AVD_VP9 };
+enum { AVD_AVC = 1, AVD_MPEG2 = 2, AVD_ASP = 5, AVD_VP8 = 10, AVD_MVC = 11, AVD_HEVC = 256, AVD_VP9 };
 
 /* Picture types in the order used by the Linux Amphion driver. */
 enum { AVD_B, AVD_P, AVD_I, AVD_IDR };
@@ -52,6 +54,7 @@ struct coded_picture {
     bool sequence;          /* carries a sequence header */
     bool entry;             /* decoding can start here */
     bool lost;              /* the decoder refused it, so no frame comes out */
+    bool hidden;            /* VP8: only there for later ones, so no frame comes out */
     bool interlaced, bottom_first, repeat;
 };
 
@@ -73,6 +76,9 @@ struct codec {
     uint64_t count, bytes;
     struct coded_picture half; /* first field waiting for its pair */
     enum AVPictureStructure parity;
+    struct vp8_input vp8;
+    unsigned told_width, told_height; /* VP8: the last size that a picture has announced */
+    bool renewed;              /* VP8: another stream has begun. The caller clears it. */
 };
 
 static void codec_close(struct codec *c)
@@ -81,6 +87,7 @@ static void codec_close(struct codec *c)
     avcodec_free_context(&c->scan);
     avcodec_free_context(&c->context);
     av_packet_free(&c->packet);
+    vp8_free(&c->vp8);
     for (unsigned i = 0; i < AVD_WAITING; i++) {
         av_frame_free(&c->frames[i]);
     }
@@ -92,6 +99,7 @@ static bool codec_open(struct codec *c, int format)
     enum AVCodecID id = format == AVD_AVC || format == AVD_MVC ? AV_CODEC_ID_H264 :
                         format == AVD_MPEG2 ? AV_CODEC_ID_MPEG2VIDEO :
                         format == AVD_ASP ? AV_CODEC_ID_MPEG4 :
+                        format == AVD_VP8 ? AV_CODEC_ID_VP8 :
                         format == AVD_HEVC ? AV_CODEC_ID_HEVC :
                         format == AVD_VP9 ? AV_CODEC_ID_VP9 : AV_CODEC_ID_NONE;
     codec_close(c);
@@ -201,6 +209,7 @@ static void codec_reset(struct codec *c)
     if (!c->format) {
         return;
     }
+    vp8_clear(&c->vp8);
     /* Bytes without a zero complete whatever start code or header the parser
      * has begun. It hands over its unit at the end of a stream. Either can
      * take a second call. */
@@ -228,14 +237,60 @@ static bool codec_resized(const struct codec *c)
             (p->coded_height + 15) / 16 != (a->coded_height + 15) / 16);
 }
 
+/* The same as codec_feed() for VP8. The end of the input means nothing. The
+ * begin of another stream gives all reference frames back. */
+static int codec_feed_vp8(struct codec *c, const uint8_t *data, int size, struct coded_picture *out, bool *ready)
+{
+    enum vp8_kind kind;
+    int used = vp8_feed(&c->vp8, data, size, AV_INPUT_BUFFER_PADDING_SIZE, &kind);
+    *ready = false;
+    if (used < 0) {
+        return -1;
+    }
+    c->half.bytes += used; /* since the last picture ended */
+    if (kind == VP8_BEGIN) {
+        codec_resume(c);
+        c->renewed = true;
+    } else if (kind == VP8_PICTURE) {
+        struct vp8_picture p = vp8_picture(&c->vp8);
+        *out = (struct coded_picture){
+            .number = c->count++, .bytes = c->half.bytes, .type = p.key ? AVD_I : AVD_P,
+            .sequence = c->told_width != c->vp8.width || c->told_height != c->vp8.height,
+            .entry = p.key, .hidden = p.hidden,
+        };
+        c->half.bytes = 0;
+        c->told_width = c->vp8.width;
+        c->told_height = c->vp8.height;
+        if (av_new_packet(c->packet, p.bytes) < 0) {
+            return -1;
+        }
+        memcpy(c->packet->data, p.data, p.bytes);
+        c->packet->pts = c->packet->dts = out->number;
+        out->lost = !p.fits || avcodec_send_packet(c->context, c->packet) < 0;
+        av_packet_unref(c->packet);
+        codec_collect(c);
+        *ready = true;
+    }
+    return used;
+}
+
 /* Returns the number of input bytes taken, or -1 without memory. *ready is
  * set when *out describes a complete picture. size zero ends the stream:
  * call again until *ready stays clear. data needs libavcodec's padding. */
 static int codec_feed(struct codec *c, const uint8_t *data, int size,
                       struct coded_picture *out, bool *ready)
 {
+    if (c->format == AVD_VP8) {
+        return codec_feed_vp8(c, data, size, out, ready);
+    }
     uint8_t *unit;
     int length;
+    /* For AVC the decoder can keep the opening rate through a change of
+     * sequence at the same size. The parser reports the current header,
+     * but leaves its old value untouched when timing is absent. */
+    if (c->format == AVD_AVC || c->format == AVD_MVC) {
+        c->scan->framerate = (AVRational){0, 1};
+    }
     int used = av_parser_parse2(c->parser, c->scan, &unit, &length, data, size,
                                 AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
     *ready = false;
@@ -346,6 +401,16 @@ static void codec_store(const AVFrame *f, uint8_t *luma, uint8_t *chroma, enum a
 static bool codec_sequence(const struct codec *c, struct sequence *s)
 {
     const AVCodecContext *a = c->context;
+    if (c->format == AVD_VP8) {
+        /* The size of the last begin. All the rest is the same for every stream. */
+        const struct vp8_input *v = &c->vp8;
+        *s = (struct sequence){
+            .references = 3, .width = v->width, .height = v->height,
+            .coded_width = (v->width + 15) & ~15, .coded_height = (v->height + 15) & ~15,
+            .rate_x100 = 3000, .progressive = true,
+        };
+        return true;
+    }
     if (a->width <= 0 || a->height <= 0) {
         return false;
     }
@@ -354,11 +419,12 @@ static bool codec_sequence(const struct codec *c, struct sequence *s)
         {10, 396}, {11, 900}, {13, 2376}, {21, 4752}, {30, 8100}, {31, 18000},
         {32, 20480}, {41, 32768}, {42, 34816}, {50, 110400}, {62, 184320},
     };
+    AVRational rate = (c->format == AVD_AVC || c->format == AVD_MVC) ? c->scan->framerate : a->framerate;
     *s = (struct sequence){
         .references = a->refs > 0 ? a->refs : 1,
         .width = a->width, .height = a->height,
         .coded_width = (a->coded_width + 15) & ~15, .coded_height = (a->coded_height + 15) & ~15,
-        .rate_x100 = a->framerate.den > 0 && a->framerate.num > 0 ? av_rescale(a->framerate.num, 100, a->framerate.den) : 0,
+        .rate_x100 = rate.den > 0 && rate.num > 0 ? av_rescale(rate.num, 100, rate.den) : 0,
         .sar_width = a->sample_aspect_ratio.num, .sar_height = a->sample_aspect_ratio.den,
         .profile = a->profile > 0 ? a->profile & 255 : 0, .level = a->level > 0 ? a->level & 255 : 0,
         .progressive = c->parser->field_order <= AV_FIELD_PROGRESSIVE,
