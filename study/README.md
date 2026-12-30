@@ -375,3 +375,45 @@ headroom, especially when opening sockets and growing page tables.
 A real TV reserve, a fixed writable disk budget, per-site storage limits,
 full tab restoration and public browsing remain unverified. Internet stays
 out of Start.
+
+### Recovering the first Wayland frame
+
+The original writer-first warning `QWaylandShmBuffer: failed: No error`
+remains unexplained. That run had no syscall trace. In Qt 6.12.1 the
+warning covers opening the file and resizing it. The backing store has
+no local size guard but the configure path bounds each dimension below
+by one. A zero-byte mapping failure has a different diagnostic.
+
+The ten-start investigation stopped without a repeat. Six writer-first
+starts succeeded. The writer was already on ext4 outside the desktop
+group. Qt used a temporary file under `/run/user` on private tmpfs.
+At a successful resize it had 610,752 KiB available. The nearest group
+sample, 3.94 ms away, showed 123.38/204 MiB in the workspace and
+124.00/460 MiB in the parent. Both failure counters stayed zero.
+
+Without a writer, delaying configure by 1.3 s still gave 1280×634 with
+a 5,120-byte stride. From the surface configure, Qt requested this size
+at 1.28 ms. At 2.04 ms `ftruncate` succeeded for 3,248,128 bytes
+(return 0, recorded errno 0). The first paint followed at 18.29 ms.
+The compositor observed the acknowledgement at 99.09 ms and the
+buffer at 99.50 ms. These timings cannot reconstruct the original failure.
+
+The toolbar checks for an inactive painter. Independently it requests
+a frame callback on its own surface at Qt's first exposed configure.
+Two seconds without that callback triggers the same recovery. Wayland
+can withhold callbacks for obscured surfaces, so a timeout alone cannot
+prove allocation failure. A minimized or hidden window is left alone.
+The QPA surface lookup depends on the pinned Qt version. When upgrading
+Qt, check both the initial callback and the remap. Only Qt owns the
+Wayland connection. The page and network processes have none.
+
+In a disposable guest, build [wayland-buffer-test.c](wayland-buffer-test.c)
+as an ARM musl shared library. Set `LD_PRELOAD` just on the test
+`browser-ui` command for `--start`. It returned ENOSPC on the first
+3,248,128-byte resize. One remap gave a frame callback and two Ready
+tabs, each still generation one. In a separate test build the callback
+listener ignored its first two notifications. The first timeout remapped
+once. The second displayed “The browser could not draw its window.”
+Only selecting Retry allowed another attempt, which reached both Ready
+markers. These checks cover a failure that returns to Qt's event loop.
+They cannot recover a crash inside Qt.

@@ -250,7 +250,7 @@ def toolbar(mode):
     if mode in count_modes:
         src = change(src, "const char *s = states[tab.state];", "QByteArray s = states[tab.state];")
     start = src.index("            if (tab.host == 5) {")
-    end = src.index("            if (tab.host == 3 &&", start)
+    end = src.index("            if (tab.host == 3) {", start)
 
     def counter(host, marker, label, second):
         return f'''            if (tab.host == {host}) {{
@@ -443,6 +443,7 @@ elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *co
         "study/desktop-view.c": view(),
         "study/browser-ui.cpp": toolbar(sys.argv[1:]),
         "study/browser-wire.h": (study / "browser-wire.h").read_text(),
+        "study/browser-frame.h": (study / "browser-frame.h").read_text(),
         "bridge/examples/browse.rs": broker(sys.argv[1:]),
     }
     with TemporaryDirectory(dir=scratch) as temp:

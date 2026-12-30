@@ -3,6 +3,7 @@
 // six-byte notices. Only LIVE passes a connected socket. Pixel and input
 // packets stay between Qt and that tab's WPE process.
 #include "browser-wire.h"
+#include "browser-frame.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -12,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
 #include <QSet>
@@ -101,6 +103,8 @@ class Browser final : public QWidget {
     int inputTab = -1;
     bool dragging = false;
     QPoint last;
+    FirstFrame firstFrame;
+    bool retryPending = false, retried = false;
 
     int slot() const { return strip->tabData(strip->currentIndex()).toInt(); }
     QString url(int i) const {
@@ -679,6 +683,12 @@ class Browser final : public QWidget {
     void paint() {
         auto &tab = tabs[slot()];
         QPainter p(page);
+        if (!p.isActive()) {
+            bufferFailed("painter");
+            return;
+        }
+        if (retryPending)
+            return;
         p.fillRect(page->rect(), QColor("#0e1d2d"));
         if (tab.state == Ready)
             p.drawImage(QPoint(), tab.image);
@@ -795,6 +805,43 @@ class Browser final : public QWidget {
                 tabs[i].state = Stopped;
             }
         QWidget::closeEvent(e);
+    }
+
+    // Qt 6.12 can commit an empty Wayland surface after a failed allocation.
+    // Wait for the current flush to unwind, then remap and request a full
+    // repaint. The page processes and the contents of every tab stay alive.
+    void bufferFailed(const char *reason) {
+        if (retryPending || disconnected)
+            return;
+        std::fprintf(stderr, "window-buffer=%s\n", reason);
+        firstFrame.cancel();
+        retryPending = true;
+        QTimer::singleShot(0, this, [this] {
+            if (disconnected || !strip->count() || !isVisible() || isMinimized()) {
+                retryPending = false;
+                return;
+            }
+            releaseInput();
+            hide();
+            if (retried) {
+                std::fprintf(stderr, "window-buffer=failed\n");
+                QMessageBox message(QMessageBox::Warning, "Browser",
+                                    "The browser could not draw its window.",
+                                    QMessageBox::Retry | QMessageBox::Close);
+                message.setAttribute(Qt::WA_QuitOnClose, false);
+                message.setDefaultButton(QMessageBox::Retry);
+                if (message.exec() != QMessageBox::Retry || disconnected) {
+                    close();
+                    QCoreApplication::exit(2);
+                    return;
+                }
+            }
+            std::fprintf(stderr, "window-buffer=retry\n");
+            retried = true;
+            retryPending = false;
+            show();
+            update();
+        });
     }
 
   public:
@@ -947,6 +994,8 @@ class Browser final : public QWidget {
         bind("Ctrl++", [zoom] { zoom(10); });
         bind("Ctrl+-", [zoom] { zoom(-10); });
         bind("Ctrl+0", [zoom] { zoom(0); });
+        winId();
+        firstFrame.watch(windowHandle(), [this] { bufferFailed("timeout"); });
         openTab();
     }
 };
