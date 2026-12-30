@@ -6,7 +6,7 @@
 # project step (all work under TMPDIR) from any checkout of this repository.
 # Inputs: build.lock and desktop.lock through the private store
 # (image_inputs.py), the ARM NEON engine libraries in that store (built by the
-# TV project's web/gpu/tests/wpe-build/build.sh), the TV project at
+# TV project's web/gpu/tests/wpe-build/build.sh and pinned there), the TV project at
 # $LUMO_TV (default: the sibling checkout) and its signed web engine release
 # (read only, hash-checked by web.py). No guest, fixture or owner program.
 # The network is used only for a locked file that the store does not hold.
@@ -28,9 +28,12 @@ for tool in clang lld patchelf bsdtar gpg curl cargo git python3 mksquashfs \
     command -v "$tool" >/dev/null || { echo "Missing host tool: $tool" >&2; exit 1; }
 done
 [[ -e $LUMO_TV/.git ]] || { echo "No TV project at $LUMO_TV" >&2; exit 1; }
-pins=$LUMO_TV/web/gpu/tests/wpe-build/platform.sha256
-(cd "$store/neon" && sha256sum --quiet -c "$pins") || {
-    echo "Put the NEON engine libraries of $pins into $store/neon" >&2
+# The engine's pins come from the same TV revision as the page view, so a later
+# change there does not move this image. Raise both together.
+rev=$(sed -n 's/^rev=//p' "$S/wpe-build.sh")
+git -C "$LUMO_TV" show "$rev:web/gpu/tests/wpe-build/platform.sha256" >neon.sha256
+(cd "$store/neon" && sha256sum --quiet -c "$TMPDIR/neon.sha256") || {
+    echo "Put the NEON engine libraries of the TV project at $rev into $store/neon" >&2
     exit 1
 }
 mkdir -p "$out"
