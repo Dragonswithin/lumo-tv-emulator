@@ -14,6 +14,7 @@ pub use exit::RemoteExit;
 mod frame;
 mod hid;
 mod input;
+pub mod network;
 mod offline;
 pub mod pcm;
 mod policy;
