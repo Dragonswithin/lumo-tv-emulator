@@ -44,6 +44,21 @@ def enabled(mode):
     return tuple(kind for kind in KINDS if mode in (kind, "both"))
 
 
+def usb_resets(fd):
+    """Count resets of the combined Wi-Fi and Bluetooth USB device, even offline."""
+    return STATS.unpack(os.pread(fd, STATS.size, 0))[7]  # SX7Net.resets
+
+
+@contextlib.contextmanager
+def unchanged_usb(fd):
+    """Start after enumeration. A USB reset during the check would interrupt Wi-Fi."""
+    before = usb_resets(fd)
+    yield before
+    after = usb_resets(fd)
+    if after != before:
+        raise RuntimeError(f"Wi-Fi and Bluetooth USB reset count changed from {before} to {after}")
+
+
 def link_status(fd, kind):
     """Summarize router counters as one state. No addresses or packet contents."""
     stats = STATS.unpack(os.pread(fd, STATS.size, 0))

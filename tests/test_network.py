@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Optional guest uplinks in sim/network.py, without starting a router or opening sockets."""
+"""Optional guest uplinks and Bluetooth, without starting a router or using a real radio."""
 
 from contextlib import ExitStack
 import os
@@ -24,6 +24,38 @@ class Choices(unittest.TestCase):
             machine.Machine(None, None, network_mode="tap")
 
 
+class Radio(unittest.TestCase):
+    def test_radio_cannot_share_an_uplink(self):
+        for mode in ("ethernet", "wifi", "both"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "offline"):
+                machine.Machine(None, None, radio=object(), network_mode=mode)
+
+    def test_radio_lifetime_includes_arm_on_each_boot(self):
+        events = []
+
+        class Radio:
+            def start(self, fd):
+                events.append(("start", fd))
+
+            def stop(self):
+                events.append("stop")
+
+        class Guest(machine.Machine):
+            def launch(self, name, binary, arguments, descriptors, rom=None):
+                events.append(name)
+                self.cpu.callback(events.append, "halt")
+
+        with (patch.object(machine, "engines", return_value={}),
+              patch.object(machine.decoder, "build", return_value=None),
+              patch.object(machine, "copy_card", return_value=0),
+              patch.object(machine.usb, "Ports") as ports, ExitStack() as stack):
+            ports.return_value.opening.return_value.__enter__.return_value = ([], [])
+            guest = Guest(stack, None, radio=Radio())
+            guest.cpu.close()
+            guest.start_arm()
+        self.assertEqual(events, [("start", guest.wifi), "arm", "halt", "stop"] * 2)
+
+
 class Status(unittest.TestCase):
     def setUp(self):
         self.fd = self.enterContext(media.trial_disk("sx7wifi", profile.MIB))
@@ -32,6 +64,16 @@ class Status(unittest.TestCase):
         names = ("active", "tx", "rx", "missed", "invalid", "phy", "irq", "resets",
                  "packets", "filtered", "replies", "dhcp", "dns", "outbound", "inbound", "tcp")
         os.pwrite(self.fd, network.STATS.pack(*(values.get(name, 0) for name in names)), 0)
+
+    def test_usb_reset_after_enumeration_even_while_offline(self):
+        self.counters(resets=2)
+        with network.unchanged_usb(self.fd) as before:
+            self.assertEqual(before, 2)
+            self.counters(resets=2, tx=8, irq=11)
+        with self.assertRaisesRegex(RuntimeError, "reset count changed from 2 to 3"):
+            with network.unchanged_usb(self.fd):
+                self.counters(resets=3)
+        self.assertEqual(network.usb_resets(self.fd), 3)
 
     def test_state_follows_the_most_advanced_reply(self):
         self.counters()

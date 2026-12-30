@@ -122,11 +122,14 @@ class Machine(Board):
 
     def __init__(self, stack, path, connections=None, level=None, programs=PROGRAMS, *,
                  clock_divisor=1, copy_progress=None, model=profile.DEFAULT,
-                 update=None, update_progress=None, network_mode="offline", cores="full"):
+                 update=None, update_progress=None, network_mode="offline", cores="full", radio=None):
         check_divisor(clock_divisor)
         core_speed.check(cores)
         self.cores = cores
         network.check_mode(network_mode)
+        if radio is not None and network_mode != "offline":
+            raise ValueError("The virtual Bluetooth radio requires an offline guest.")
+        self.radio = radio
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
@@ -225,6 +228,11 @@ class Machine(Board):
         # What the rest of the memory holds at power-on is not known. It is zero.
         os.pwrite(self.ram, b"\xff" * VIDEO_HEADER_BYTES, VIDEO_HEADER)
         self.usb.prepare(self.video)
+        if self.radio is not None:
+            # Start before USB enumeration. The CPU stack stops the ARM first,
+            # then the radio, before _clear_main erases the shared adapter.
+            self.radio.start(self.wifi)
+            self.cpu.callback(self.radio.stop)
         with self.usb.opening(self.cpu) as (extra, fds):
             self.launch("arm", "qemu-system-arm", args + extra,
                         [self.bus, self.card, self.video, self.monitor.fd, self.lan, self.wifi, self.ram, link, *fds])
