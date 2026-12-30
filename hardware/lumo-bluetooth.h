@@ -2,12 +2,10 @@
 /* Controller side of the internal BCM43569's USB HCI. The optional test
  * beacon is local to this virtual adapter. There is no host radio access.
  *
- * The chip documentation says dual-mode Bluetooth 4.1. No HCI response
- * bytes have been measured on the M60-D1 yet. The revision fields and
- * manufacturer code (1001), command bitmap (1002), feature masks (1003,
- * 2003), buffer sizes and counts (1005, 2002), and concurrent LE states
- * (201c) below are assumptions for the virtual controller. In particular,
- * one shared ACL credit says nothing about the TV's LE connection limit. */
+ * Seven HCI read replies are from the M60-D1 measurement at 07:00 UTC.
+ * The bitmap describes the chip. The emulator implements a subset of
+ * those commands and uses a synthetic address. Buffer credits are not
+ * a measurement of the number of simultaneous links. */
 #ifndef SX7_BLUETOOTH_H
 #define SX7_BLUETOOTH_H
 #include "lumo-net.h"
@@ -16,6 +14,7 @@ enum {
     BT_UNKNOWN_COMMAND = 0x01, BT_NO_MEMORY = 0x07, BT_DISALLOWED = 0x0c,
     BT_UNSUPPORTED = 0x11, BT_BAD_PARAMETER = 0x12,
     BT_HARDWARE_FAILURE = 0x03,
+    BT_ACL_BYTES = 1021, BT_ACL_COUNT = 8, BT_LE_BYTES = 27, BT_LE_COUNT = 15,
     /* Lab capacity. No measured entry count for this controller revision. */
     BT_LIST_CAPACITY = 8,
     BT_ADVERTISING = 1, BT_SCANNING = 2,
@@ -34,6 +33,7 @@ typedef struct {
     unsigned sent, size;
     uint8_t mask[8], mask2[8], le_mask[8], name[248], scan_enable, le_host, simple_pairing;
     uint8_t page[4], inquiry[4], device_class[3], host_buffer[7];
+    uint8_t page_scan_type, inquiry_scan_type;
     uint16_t page_timeout, link_policy;
     int8_t inquiry_power;
     uint8_t random[6], adv_params[15], adv[32], response[32], scan_params[7];
@@ -87,6 +87,8 @@ static const SX7BtCommand sx7_bt_commands[] = {
     { 0x0c1d, 0, 8, 2 }, { 0x0c1e, 4, 8, 3 },
     { 0x0c23, 0, 9, 0 }, { 0x0c24, 3, 9, 1 },
     { 0x0c33, 7, 10, 6 },
+    { 0x0c42, 0, 12, 4 }, { 0x0c43, 1, 12, 5 },
+    { 0x0c46, 0, 13, 0 }, { 0x0c47, 1, 13, 1 },
     { 0x0c55, 0, 17, 5 }, { 0x0c56, 1, 17, 6 },
     { 0x0c58, 0, 18, 0 },
     { 0x0c59, 1, 18, 1 },
@@ -102,7 +104,24 @@ static const SX7BtCommand sx7_bt_commands[] = {
     { 0x200f, 0, 26, 6 }, { 0x2010, 0, 26, 7 },
     { 0x2011, 7, 27, 0 }, { 0x2012, 7, 27, 1 },
     { 0x2018, 0, 27, 7 }, { 0x201c, 0, 28, 3 },
+    /* Known LE privacy commands, absent from the measured bitmap. */
+    { 0x202d, 1, 35, 1 }, { 0x202e, 2, 35, 2 },
 };
+
+static const uint8_t sx7_bt_bitmap[64] = {
+    0xff, 0xff, 0xff, 0x03, 0xcc, 0xff, 0xef, 0xff,
+    0xff, 0xff, 0xec, 0x1f, 0xf2, 0x0f, 0xe8, 0xfe,
+    0x3f, 0xf7, 0x8f, 0xff, 0x1c, 0x00, 0x04, 0x00,
+    0x61, 0xf7, 0xff, 0xff, 0x7f, 0xf8, 0xff, 0xff,
+    0xff, 0x3f,
+};
+
+static inline bool sx7_bt_supported(const SX7BtCommand *cmd)
+{
+    return cmd && (cmd->opcode == 0x1002 ||
+                   (cmd->octet < sizeof(sx7_bt_bitmap) && cmd->bit < 8 &&
+                    (sx7_bt_bitmap[cmd->octet] & (1u << cmd->bit))));
+}
 
 static const SX7BtCommand *sx7_bt_lookup(uint16_t opcode)
 {
@@ -387,14 +406,9 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
     uint8_t *out = bt->event + 6;
     unsigned n = 0, status = 0;
     bool scanning = bt->scanning;
-    /* The model implements a subset of the dual-mode 4.1 controller.
-     * Use a lab address, a synthetic revision and no product serial. */
-    static const uint8_t version[] = { 7, 0, 0, 7, 0x0f, 0, 0, 0 };
+    static const uint8_t version[] = { 7, 0x54, 0, 7, 0x0f, 0, 4, 0x23 };
     static const uint8_t address[] = { 3, 5, 0x21, 7, 0x57, 2 };
-    /* Assumed controller capabilities at boot. Report the
-     * BR/EDR prerequisites for SSP, LE support and extended features.
-     * Host support lives on page 1. One virtual central link, no bonding. */
-    static const uint8_t features[] = { 4, 0, 0, 0, 0x40, 0, 0x18, 0x80 };
+    static const uint8_t features[] = { 0xbf, 0xfe, 0xcf, 0xfe, 0xdb, 0xff, 0x7b, 0x87 };
     stats->commands++;
     /* Keep requests separate from activity. Even an unsupported command
      * tells us the guest tried to discover or connect to a nearby device. */
@@ -414,7 +428,7 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
         break;
     }
     memset(bt->event, 0, sizeof(bt->event));
-    if (!cmd) {
+    if (!sx7_bt_supported(cmd)) {
         status = BT_UNKNOWN_COMMAND;
     } else if (cmd->length != data[2]) {
         status = BT_BAD_PARAMETER;
@@ -463,6 +477,18 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
         case 0x0c23: n = 3; memcpy(out, bt->device_class, n); break;
         case 0x0c24: memcpy(bt->device_class, p, 3); break;
         case 0x0c33: memcpy(bt->host_buffer, p, 7); break;
+        case 0x0c42: n = 1; out[0] = bt->inquiry_scan_type; break;
+        case 0x0c46: n = 1; out[0] = bt->page_scan_type; break;
+        case 0x0c43: /* Standard (0) or interlaced (1) inquiry/page scanning */
+        case 0x0c47:
+            if (*p > 1) {
+                status = BT_BAD_PARAMETER;
+            } else if (opcode == 0x0c43) {
+                bt->inquiry_scan_type = *p;
+            } else {
+                bt->page_scan_type = *p;
+            }
+            break;
         case 0x0c55: n = 1; out[0] = bt->simple_pairing; break;
         case 0x0c56:
             if (*p != 1) {
@@ -494,15 +520,7 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
             }
             break;
         case 0x1001: n = sizeof(version); memcpy(out, version, n); break;
-        case 0x1002:
-            n = 64;
-            for (unsigned i = 0; i < sizeof(sx7_bt_commands) / sizeof(*cmd); i++) {
-                const SX7BtCommand *c = &sx7_bt_commands[i];
-                if (c->octet < n) {
-                    out[c->octet] |= 1u << c->bit;
-                }
-            }
-            break;
+        case 0x1002: n = sizeof(sx7_bt_bitmap); memcpy(out, sx7_bt_bitmap, n); break;
         case 0x1003: n = sizeof(features); memcpy(out, features, n); break;
         case 0x1004: /* Extended features, controller and host pages */
             n = 10;
@@ -514,15 +532,21 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
                 out[2] = (bt->le_host << 1) | bt->simple_pairing;
             }
             break;
-        case 0x1005: /* One shared 512-byte USB packet, including ACL header. */
+        case 0x1005: /* BR/EDR ACL and synchronous packets */
             n = 7;
-            stw_le_p(out, 508);
-            stw_le_p(out + 3, 1);
+            stw_le_p(out, BT_ACL_BYTES);
+            out[2] = 64;
+            stw_le_p(out + 3, BT_ACL_COUNT);
+            stw_le_p(out + 5, 1);
             break;
         case 0x1009: n = sizeof(address); memcpy(out, address, n); break;
         case 0x2001: memcpy(bt->le_mask, p, 8); break;
-        case 0x2002: n = 3; break; /* LE shares the classic pool. */
-        case 0x2003: n = 8; break; /* No optional LE features. */
+        case 0x2002: /* Dedicated LE packet pool */
+            n = 3;
+            stw_le_p(out, BT_LE_BYTES);
+            out[2] = BT_LE_COUNT;
+            break;
+        case 0x2003: n = 8; out[0] = 0x1f; break;
         case 0x200f: n = 1; out[0] = BT_LIST_CAPACITY; break;
         case 0x2018: /* LE Rand. Only the guest receives these bytes. */
             n = 8;
@@ -533,9 +557,8 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
             break;
         case 0x201c: /* LE Read Supported States */
             n = 8;
-            out[0] = 0x77; /* undirected ads, scanning, initiating */
-            out[2] = 0xc0; /* passive/active scan concurrent with initiating */
-            out[3] = 3;    /* passive/active scan concurrent with central role */
+            memset(out, 0xff, 5);
+            out[5] = 3;
             break;
         default: status = sx7_bt_le(bt, opcode, p); break;
         }

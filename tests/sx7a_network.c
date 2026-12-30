@@ -377,10 +377,13 @@ static void bluetooth(void)
     assert(stats->requests[0] == 0x0c03 && !stats->requests[1]);
     assert(hci(&bt, 0x1001, 0, NULL, 0) == 14 && event[6] == 7 && event[10] == 15);
     assert(hci(&bt, 0x1002, 0, NULL, 0) == 70);
-    const uint8_t supported[64] = { [0] = 0x20, [5] = 0xd8, [7] = 0xf3, [8] = 15, [9] = 3,
-                                    [10] = 0x40, [14] = 0xe8, [15] = 2, [17] = 0x60, [18] = 3,
-                                    [22] = 4, [24] = 0x60, [25] = 0xf7, [26] = 0xdf, [27] = 0xa7, [28] = 8 };
-    assert(!memcmp(event + 6, supported, 64));
+    assert(sx7_bt_supported(sx7_bt_lookup(0x1002)));
+    assert(!sx7_bt_supported(sx7_bt_lookup(0x202d)));
+    assert(!sx7_bt_supported(sx7_bt_lookup(0x202e)));
+    assert(hci(&bt, 0x202d, 1, "\1", BT_UNKNOWN_COMMAND) == 6);
+    assert(hci(&bt, 0x202e, 2, "\x84\3", BT_UNKNOWN_COMMAND) == 6);
+    /* Command availability takes precedence over parameter validation. */
+    assert(hci(&bt, 0x202e, 0, NULL, BT_UNKNOWN_COMMAND) == 6);
     uint8_t name[248] = { "Virtual radio" };
     assert(hci(&bt, 0x0c13, sizeof(name), name, 0) == 6);
     assert(hci(&bt, 0x0c14, 0, NULL, 0) == 254 && !memcmp(event + 6, name, 248));
@@ -490,9 +493,22 @@ static void radio_questions(void)
     SX7Packet sent = sample(), received;
     static const uint16_t reads[] = {0x1001, 0x1002, 0x1003, 0x1005, 0x2002, 0x2003, 0x201c};
     static const unsigned sizes[] = {14, 70, 14, 13, 9, 14, 14};
+    /* Raw return parameters after the success byte. Unused tail bytes
+     * in the measured supported-command bitmap are all zero. */
+    static const uint8_t measured[7][64] = {
+        "\x07\x54\x00\x07\x0f\x00\x04\x23",
+        "\xff\xff\xff\x03\xcc\xff\xef\xff\xff\xff\xec\x1f\xf2\x0f\xe8\xfe"
+        "\x3f\xf7\x8f\xff\x1c\x00\x04\x00\x61\xf7\xff\xff\x7f\xf8\xff\xff\xff\x3f",
+        "\xbf\xfe\xcf\xfe\xdb\xff\x7b\x87",
+        "\xfd\x03\x40\x08\x00\x01\x00",
+        "\x1b\x00\x0f",
+        "\x1f\x00\x00\x00\x00\x00\x00\x00",
+        "\xff\xff\xff\xff\xff\x03\x00\x00",
+    };
     for (unsigned i = 0; i < 7; i++) {
         assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
         assert(hci(&bt, reads[i], 0, NULL, 0) == sizes[i]);
+        assert(!memcmp(event + 6, measured[i], sizes[i] - 6));
         assert(s->requests[i] == reads[i] && s->configured == 1);
         assert(!s->errors && !s->state && !s->history);
         assert(w.up && w.associated && link_state.associated && link_state.resets == 1);
@@ -524,7 +540,7 @@ static void controller_setup(void)
     memset(stats, 0, sizeof(*stats));
     sx7_bt_reset(&bt, stats);
     assert(!sx7_bt_reports_enabled(&bt));
-    assert(hci(&bt, 0x1003, 0, NULL, 0) == 14 && event[6] == 4 && event[12] == 0x18);
+    assert(hci(&bt, 0x1003, 0, NULL, 0) == 14 && event[6] == 0xbf && event[12] == 0x7b);
     assert(hci(&bt, 0x0c55, 0, NULL, 0) == 7 && !event[6]);
     hci(&bt, 0x0c56, 1, (uint8_t[]){2}, BT_BAD_PARAMETER);
     hci(&bt, 0x0c56, 1, (uint8_t[]){1}, 0);
@@ -548,6 +564,16 @@ static void controller_setup(void)
         hci(&bt, op + 1, 4, "\x12\0\x13\0", BT_BAD_PARAMETER);
         assert(hci(&bt, op, 0, NULL, 0) == 10 && !memcmp(event + 6, activity, 4));
     }
+    for (uint16_t op = 0x0c42; op <= 0x0c46; op += 4) {
+        assert(hci(&bt, op, 0, NULL, 0) == 7 && !event[6]);
+        hci(&bt, op + 1, 1, "\1", 0);
+        hci(&bt, op + 1, 1, "\2", BT_BAD_PARAMETER);
+        assert(hci(&bt, op, 0, NULL, 0) == 7 && event[6] == 1);
+    }
+    hci(&bt, 0x0c43, 1, "\0", 0);
+    assert(hci(&bt, 0x0c42, 0, NULL, 0) == 7 && !event[6]);
+    assert(hci(&bt, 0x0c46, 0, NULL, 0) == 7 && event[6] == 1);
+    assert(!stats->state);
     hci(&bt, 0x080f, 2, "\5\0", 0);
     hci(&bt, 0x080f, 2, "\0\1", BT_BAD_PARAMETER);
     assert(hci(&bt, 0x080e, 0, NULL, 0) == 8 && lduw_le_p(event + 6) == 5);
@@ -712,7 +738,7 @@ static void mobile_peer(void)
     sx7_bt_reset(&bt, s);
     uint8_t create[25] = { 16, 0, 8, 0, [13] = 12, [15] = 16, [19] = 100 };
     memcpy(create + 5, sx7_beacon_id, 7);
-    assert(hci(&bt, 0x201c, 0, NULL, 0) == 14 && !memcmp(event + 6, "\x77\0\xc0\3\0\0\0\0", 8));
+    assert(hci(&bt, 0x201c, 0, NULL, 0) == 14 && !memcmp(event + 6, "\xff\xff\xff\xff\xff\3\0\0", 8));
     hci(&bt, 0x200d, 25, create, BT_DISALLOWED);
     hci(&bt, 0x0c01, 8, (uint8_t[8]){0x10, [7] = 0x20}, 0);
     hci(&bt, 0x200b, 7, "\1\x14\0\7\0\0\0", 0);

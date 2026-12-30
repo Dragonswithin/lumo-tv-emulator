@@ -59,27 +59,24 @@ def check_radio(board):
         assert interfaces[1, alt] == (0xe0, 2, {0x83: (1, packet), 3: (1, packet)}), interfaces
     assert interfaces[2, 0] == (0xff, 2, {0x84: (2, 512), 4: (2, 512)}), interfaces
     assert len(interfaces) == 8
-    # These are the emulator's assumptions for the dual-mode 4.1 radio.
-    # The native model test also checks the complete command bitmap.
+    # Compare every return byte to the seven M60-D1 read replies.
     replies = {
-        0x1001: bytes.fromhex("07 0000 07 0f00 0000"),
-        0x1002: None,
-        0x1003: bytes.fromhex("04 00 00 00 40 00 18 80"),
-        0x1005: bytes.fromhex("fc01 00 0100 0000"),
-        0x2002: bytes(3),  # shares the one ACL buffer
-        0x2003: bytes(8),
-        0x201c: bytes.fromhex("77 00 c0 03 00 00 00 00"),
+        0x1001: bytes.fromhex("075400070f000423"),
+        0x1002: bytes.fromhex(
+            "ffffff03ccffefffffffec1ff20fe8fe3ff78fff1c00040061f7ffff7ff8ffff"
+            "ff3f000000000000000000000000000000000000000000000000000000000000"
+        ),
+        0x1003: bytes.fromhex("bffecffedbff7b87"),
+        0x1005: bytes.fromhex("fd034008000100"),
+        0x2002: bytes.fromhex("1b000f"),
+        0x2003: bytes.fromhex("1f00000000000000"),
+        0x201c: bytes.fromhex("ffffffffff030000"),
     }
     for i, (opcode, expected) in enumerate(replies.items()):
-        size = 64 if expected is None else len(expected)
+        size = len(expected)
         packet = os.pread(board.ram, size + 6, address + 640 + 80 * i)
         assert packet[:6] == struct.pack("<BBBHB", 0x0e, size + 4, 1, opcode, 0), (opcode, packet[:6])
-        if expected is None:
-            commands = packet[6:]
-            for octet, bit in ((14, 3), (14, 5), (14, 7), (25, 1), (25, 2), (28, 3)):
-                assert commands[octet] & (1 << bit), (octet, bit)
-        else:
-            assert packet[6:] == expected, opcode
+        assert packet[6:] == expected, (hex(opcode), packet[6:].hex())
     # The adapter independently records configuration, seven requests
     # and seven events. The only activity should be interrupt polling.
     stats = network.RADIO_OFFSET + network.RADIO.size
