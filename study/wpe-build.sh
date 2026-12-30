@@ -26,8 +26,51 @@ done
 cp "$study/launcher-watch.h" .
 git apply --whitespace=error -p3 "$study/launcher-watch.patch"
 view=$study/desktop-view.c
+observe=()
 case ${1:-} in
     '') ;;
+    --net-observe|--net-hops|--net-control)
+        cp "$study/net-logging.h" .
+        observe=(-DLUMO_NET_OBSERVE)
+        python3 -B - <<'PY'
+from pathlib import Path
+src = Path("launch.c")
+text = src.read_text()
+for old, new in [
+    ('"HOME=/tmp/session",', '"HOME=/tmp/session", "WEBKIT_DEBUG=Process=debug,ProcessSuspension=debug", "WEBKIT_DEBUG_OUTPUT=stderr",'),
+    ('CHECK(dup2(sink, STDERR_FILENO));',
+     'CHECK(dup2(role == UI || role == NET ? diagnostic[role].writer : sink, STDERR_FILENO));'),
+    ('return supervise_roles(pids, &stopping);',
+     'int result = supervise_roles(pids, &stopping);\n'
+     '    if (result == NET_LOST) lab_finish(&pids[NET]);\n'
+     '    return result;')]:
+    if text.count(old) != 1:
+        raise SystemExit("Unexpected lab launcher")
+    text = text.replace(old, new)
+src.write_text(text)
+PY
+        if [[ $1 != --net-observe ]]; then
+            observe+=(-DLUMO_NET_HOPS)
+            if [[ $1 == --net-control ]]; then observe+=(-DLUMO_FAST_CONTROL); fi
+            python3 -B - <<'PY'
+from pathlib import Path
+p = Path("relay.c")
+s = p.read_text()
+for old, new in (
+    ("    transfer(ch, &fd, &id, 1);", """    struct stat endpoint;
+    CHECK(fstat(fd, &endpoint));
+    transfer(ch, &fd, &id, 1);"""),
+    ("    // Remain as the WebKit child", """    extern void lab_relay(unsigned, int, int);
+    if (role == NET) lab_relay((unsigned)endpoint.st_ino, ch, watch);
+    // Remain as the WebKit child"""),
+):
+    if s.count(old) != 1:
+        raise SystemExit("Unexpected lab relay")
+    s = s.replace(old, new)
+p.write_text(s)
+PY
+        fi
+        ;;
     --net-loss-fixture) python3 -B "$study/browser-net-fixture.py" ;;
     --links-fixture)
         (cd "$TMPDIR" && python3 -B "$study/browser-links.py" --hosts "$work" "${@:2}")
@@ -41,8 +84,16 @@ cc=(clang --target=arm-linux-gnueabihf -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=ha
     -std=gnu11 -Os -fPIE -ffunction-sections -fstack-protector-strong
     -D_FORTIFY_SOURCE=2 -Wl,--gc-sections,-z,relro,-z,now,-z,noexecstack
     -s -Wall -Wextra -Werror -Wno-unused-parameter -DLUMO_DESKTOP)
-"${cc[@]}" -static launch.c filter.c -o launch -lseccomp
-"${cc[@]}" -pie relay.c -o relay
+"${cc[@]}" "${observe[@]}" -static launch.c filter.c -o launch -lseccomp
+if ((${#observe[@]})); then
+    "${cc[@]}" -static "$study/net-observe.c" -o net-observe
+    mv -fT net-observe "$out/net-observe"
+fi
+if ((${#observe[@]} > 1)); then
+    "${cc[@]}" -pie relay.c -DHOP_ROLE=1 "$study/net-hop.c" -pthread -o relay
+else
+    "${cc[@]}" -pie relay.c -o relay
+fi
 chmod 755 launch relay
 sha256sum launch relay
 mv -fT launch "$out/launch"
@@ -83,11 +134,19 @@ fi
 h=$deps/sysroot/usr/include
 p=$deps/sysroot/usr/lib/$v
 lib=$TMPDIR/web-data/lumo-extras/web/foreground/usr/lib/$v
-"${cc[@]}" -I"$work" -I"$h" -I"$h/glib-2.0" -I"$h/wpe-1.0" -I"$h/wpe-webkit-2.0" \
-    -I"$h/wpe-webkit-2.0/wpe-platform" -I"$h/libsoup-3.0" -I"$p/glib-2.0/include" \
-    -pie "$view" -o view -L"$lib" -Wl,--allow-shlib-undefined \
+headers=(-I"$work" -I"$h" -I"$h/glib-2.0" -I"$h/wpe-1.0" -I"$h/wpe-webkit-2.0" \
+    -I"$h/wpe-webkit-2.0/wpe-platform" -I"$h/libsoup-3.0" -I"$p/glib-2.0/include")
+libs=(-L"$lib" -Wl,--allow-shlib-undefined \
     -l:libWPEWebKit-2.0.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0 \
-    -l:libgio-2.0.so.0 -l:libsoup-3.0.so.0
+    -l:libgio-2.0.so.0 -l:libsoup-3.0.so.0)
+hop=()
+if ((${#observe[@]} > 1)); then
+    hop=("$study/net-hop.c" -Wl,--export-dynamic -pthread -ldl)
+    "${cc[@]}" "${headers[@]}" -pie -DHOP_ROLE=2 "${hop[@]}" -o net-worker "${libs[@]}"
+    install -m755 net-worker "$out/net-worker"
+    hop+=(-DHOP_ROLE=0 -Wl,--wrap=main)
+fi
+"${cc[@]}" "${headers[@]}" -pie "$view" "${hop[@]}" -o view "${libs[@]}"
 chmod 755 view
 sha256sum view
 mv -fT view "$out/view"

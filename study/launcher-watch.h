@@ -34,7 +34,11 @@ static int ask_slot(int role, const char **path) {
 
 enum { NET_LOST = 82, WEB_LOST = 83, MONITOR_ERROR = 86 };
 enum { NEXT = ROLES, SLOTS, OTHER = SLOTS };
-enum { SIGNALS = ROLES, OBSERVER, READY = OBSERVER + SLOTS, NFDS };
+enum { SIGNALS = ROLES, OBSERVER, READY = OBSERVER + SLOTS,
+#ifdef LUMO_NET_OBSERVE
+       UI_LOG, NET_LOG,
+#endif
+       NFDS };
 static struct pollfd fds[NFDS];
 static long long epoch;
 static int sandbox(int role, int listener, int signal_fd, pid_t parent);
@@ -70,10 +74,22 @@ static int endpoint(const char *path, int type) {
     return fd;
 }
 
+#ifdef LUMO_NET_OBSERVE
+#include "net-logging.h"
+#endif
 static void prepare_gates(void) {
     epoch = now_ms();
+#ifdef LUMO_NET_OBSERVE
+    // Join to the outer guest's verified NET ancestry. This is the
+    // supervisor, not the PID inside the worker's private namespace.
+    event(NET, "lab-launch", getpid());
+#endif
     for (int i = 0; i < NFDS; ++i)
         fds[i].fd = -1;
+#ifdef LUMO_NET_OBSERVE
+    lab_open(NET);
+    lab_open(UI);
+#endif
     for (int r = UI; r <= NET; ++r)
         watch(r, endpoint(watch_path[r], (r == UI ? SOCK_DGRAM : SOCK_SEQPACKET) | SOCK_NONBLOCK));
 }
@@ -159,6 +175,9 @@ static int request(struct pool *p, int role) {
     if (peer_uid(fd) != UI_UID)
         return MONITOR_ERROR;
     if (role == NET) {
+#ifdef LUMO_NET_OBSERVE
+        event(NET, "lab-request", p->used[NET]);
+#endif
         if (p->used[NET]) {
             event(NET, "refused", NET_LOST);
             return NET_LOST;
@@ -199,6 +218,10 @@ static int commit(struct pool *p) {
 static void observe(struct pool *p, int slot) {
     char byte;
     ssize_t len = recv(fds[OBSERVER + slot].fd, &byte, 1, MSG_TRUNC | MSG_DONTWAIT);
+#ifdef LUMO_NET_OBSERVE
+    if (slot == NET && len < 0)
+        event(NET, "lab-watch-error", errno);
+#endif
     if (len == 1 && byte == 'A' && p->used[slot] == 1) {
         p->used[slot] = 2;
         event(slot, "connected", 0);
@@ -265,6 +288,11 @@ static int deadlines(struct pool *p, long long now, int *timeout) {
 
 static int supervise_roles(pid_t pids[SLOTS], const volatile sig_atomic_t *stop_requested) {
     struct pool p = {.pid = pids, .waiting = -1};
+#ifdef LUMO_NET_OBSERVE
+    // Both sandboxes passed their startup gates. pids[NET] is the outer
+    // sandbox process. Even "connected" can precede exec of /worker.
+    event(NET, "lab-sandbox", pids[NET]);
+#endif
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
@@ -284,12 +312,28 @@ static int supervise_roles(pid_t pids[SLOTS], const volatile sig_atomic_t *stop_
         // an extra grace period to a deadline.
         if (!child && (err = deadlines(&p, now_ms(), &timeout)))
             return err;
+#ifdef LUMO_NET_HOPS
+        lab_timeout(&timeout);
+#endif
         // Drain a queued NET request before interpreting a simultaneous
         // WEB exit. A dead worker must never be mistaken for a live slot.
         int n = poll(fds, NFDS, timeout);
         if (n < 0 && errno == EINTR && !child)
             continue;
         CHECK(n);
+#ifdef LUMO_NET_OBSERVE
+        if (fds[NET_LOG].revents)
+            lab_drain(NET);
+        if (fds[UI_LOG].revents)
+            lab_drain(UI);
+        // Preserve simultaneous readiness before reap can retire a watch.
+        // These are supervisor events only, never the WebKit IPC sockets.
+        if (fds[NET].revents || fds[OBSERVER + NET].revents || child || fds[SIGNALS].revents)
+            dprintf(2, "NETPOLL launch=%lld ms=%lld request=%d watch=%d signals=%d "
+                       "commit=%d reaped=%d stage=%d\n",
+                    epoch, now_ms() - epoch, fds[NET].revents, fds[OBSERVER + NET].revents,
+                    fds[SIGNALS].revents, fds[UI].revents, child, p.used[NET]);
+#endif
         if (child) {
             int result = reap(&p, child, status);
             if (result >= 0) {

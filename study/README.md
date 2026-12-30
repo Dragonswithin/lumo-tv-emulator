@@ -123,7 +123,8 @@ and the launcher had supplied one NET. After the last empty reply, WPE
 exited WEB with 0 and the view exited with 19 seven milliseconds later.
 See `WebProcess.cpp` lines 1355–1394, `WebsiteDataStore.cpp` 1838–1869
 and `NetworkProcessProxy.cpp` 132, 249–251 and 329–357. The spontaneous
-failure had no role labels. Its original trigger remains unknown.
+failure had no role labels. A later [30-start replay](net-starts.md)
+captured WebKit's watchdog firing while NET was still alive.
 
 The supervisor now stops on the first duplicate NET request with 82.
 Its logs contain fixed role events, sequence, elapsed time and codes.
