@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Study only, inside the unprivileged desktop. Qt6Widgets, no moc.
+// The settings window and its file, the Internet question, the Start menu and
+// the warning that Home is almost full.
 #include <QApplication>
 #include <QCheckBox>
 #include <QDeadlineTimer>
