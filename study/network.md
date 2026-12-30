@@ -32,7 +32,7 @@ inherits a channel. A page gets no direct DNS, sockets, desktop files
 or Lumo services. SSH uses a separate desktop connector. Keep UDP off
 until a bounded mosh path is tested.
 
-The relay resolves names through the TV's configured resolver only.
+The proposed [name service](names.md) uses the TV's configured resolver only.
 Check literals and every answer before connecting to a pinned numeric
 address. Reject mixed answers. Repeat on each new connection, including
 redirects. Always deny the TV's addresses, loopback, link-local, multicast,
