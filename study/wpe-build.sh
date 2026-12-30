@@ -22,6 +22,15 @@ for name in launch.c filter.c relay.c ipc.h films.h; do
     git --no-replace-objects -C "$tv" show "$rev:web/runtime/$name" >"$name"
 done
 
+# Apply only to disposable desktop sources until the TV owner lands this.
+cp "$study/launcher-watch.h" .
+git apply --whitespace=error -p3 "$study/launcher-watch.patch"
+case ${1:-} in
+    '') ;;
+    --net-loss-fixture) python3 -B "$study/browser-net-fixture.py" ;;
+    *) exit 2 ;;
+esac
+
 # Match web/compile.sh with the single desktop switch for both binaries.
 cc=(clang --target=arm-linux-gnueabihf -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
     --sysroot="$root" --gcc-toolchain="$root/usr" -fuse-ld=lld

@@ -43,6 +43,7 @@ struct Tab {
     QSocketNotifier *reader = nullptr;
     QImage image;
     State state = Loading;
+    bool frameReceived = false;
     bool saving = false;
     QString result;
 
@@ -221,6 +222,7 @@ class Browser final : public QWidget {
         if (opened || tab.state == Sleeping) {
             tab.disconnect(opened ? "navigate" : "reopen");
             ++tab.generation;
+            tab.frameReceived = false;
             tab.state = Loading;
             request('O', id, index);
         } else if (tab.live())
@@ -286,6 +288,27 @@ class Browser final : public QWidget {
         showCurrent(true);
     }
 
+    void networkLost(int id) {
+        auto &tab = tabs[id];
+        // NLOS follows complete teardown, but can beat a packet on the
+        // independent view socket. Before the first frame only FILE and
+        // ADDR can precede EOF. Require EOF and never replay after a RECT,
+        // including one whose SEEN acknowledgement failed.
+        for (int i = 0; i < 3 && tab.socket.fd >= 0 && tab.state == Loading && !tab.frameReceived;
+             ++i)
+            receivePage(id);
+        if (tab.state != Loading || tab.frameReceived || tab.socket.fd >= 0) {
+            if (tab.socket.fd >= 0)
+                peerClosed(id, "net-retry-declined");
+            request('D', id);
+            return;
+        }
+        tab.disconnect("net-retry");
+        if (id == slot())
+            toolbar();
+        request('R', id);
+    }
+
     void receive() {
         ssize_t n = receiveFd(input, notice + used, sizeof notice - used, pending);
         if (n < 0 && (errno == EAGAIN || errno == EINTR))
@@ -329,7 +352,9 @@ class Browser final : public QWidget {
         } else if (socket.fd >= 0) {
             socket.drop("unexpected-rights");
             lostBroker("unexpected-rights");
-        } else if (is("DEAD"))
+        } else if (is("NLOS"))
+            networkLost(id);
+        else if (is("DEAD"))
             end(id, Failed, "supervisor-exit");
         else if (is("FULL"))
             end(id, Full, "memory");
@@ -413,6 +438,7 @@ class Browser final : public QWidget {
             if (tab.history[tab.pos] == 5)
                 post(id, Header("LOAD"));
         } else if (h.is("RECT")) {
+            tab.frameReceived = true;
             if (tab.host < 0)
                 return end(id, Failed, "missing-host");
             if (!copyRows(tab.pixels.fd, tab.image, h))
@@ -725,6 +751,7 @@ class Browser final : public QWidget {
             if (tabs[i].pos >= 0) {
                 request('C', i);
                 tabs[i].disconnect("close-window");
+                tabs[i].state = Stopped;
             }
         QWidget::closeEvent(e);
     }

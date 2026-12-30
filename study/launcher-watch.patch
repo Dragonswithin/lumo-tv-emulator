@@ -1,0 +1,81 @@
+--- a/web/runtime/launch.c
++++ b/web/runtime/launch.c
+@@ -2,4 +2,7 @@
+ // Prepare three disjoint Bubblewrap roots. Privileged code never handles page data.
+ #include "ipc.h"
++#ifdef LUMO_DESKTOP
++#include "launcher-watch.h"
++#endif
+ #include "films.h"
+ #ifdef LUMO_MEDIA_TEST
+@@ -254,4 +257,11 @@
+     if (getppid() != parent)
+         return 79;
++#ifdef LUMO_DESKTOP
++    // Only the supervisor's fixed labels may reach the caller.
++    int sink = open("/dev/null", O_RDWR | O_CLOEXEC);
++    CHECK(sink);
++    CHECK(dup2(sink, STDERR_FILENO));
++    close(sink);
++#endif
+     if (role) {
+         int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+@@ -429,4 +439,7 @@
+         return 85;
+     close(id);
++#ifdef LUMO_DESKTOP
++    prepare_gates();
++#endif
+     for (int role = NET; role >= UI; role--) {
+         if (stopping)
+@@ -460,4 +473,7 @@
+         }
+     }
++#ifdef LUMO_DESKTOP
++    return supervise_roles(pids, &stopping);
++#else
+     // A single visit owns these workers. No restart or unsandboxed launch.
+     int st;
+@@ -472,4 +488,5 @@
+             pids[role] = 0;
+     return done > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 86;
++#endif
+ }
+ int main(int argc, char **argv) {
+--- a/web/runtime/relay.c
++++ b/web/runtime/relay.c
+@@ -1,4 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "ipc.h"
++#ifdef LUMO_DESKTOP
++#define LUMO_RELAY
++#include "launcher-watch.h"
++#endif
+
+ /* One IPC pair for one preconfined WebKit process. No file, command or environment inputs. */
+@@ -22,4 +26,7 @@
+     int fd = num;
+     check_ipc(fd);
++#ifdef LUMO_DESKTOP
++    int watch = ask_slot(role);
++#endif
+     struct sockaddr_un a = where(paths[role]);
+     int ch = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+@@ -37,8 +44,17 @@
+     if (res != 1 || ok != 'Y')
+         return 37;
++#ifdef LUMO_DESKTOP
++    if (send(watch, "A", 1, MSG_NOSIGNAL) != 1)
++        return 35;
++#endif
+     // Remain as the WebKit child until the worker closes its lifetime socket.
+     // The supervisor reaps all roles on the first exit.
+     while (recv(ch, &ok, 1, 0) < 0 && errno == EINTR) {
+     }
++#ifdef LUMO_DESKTOP
++    if (send(watch, "E", 1, MSG_NOSIGNAL) != 1)
++        return 35;
++    close(watch);
++#endif
+     close(ch);
+     return 0;

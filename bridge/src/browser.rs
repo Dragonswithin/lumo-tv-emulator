@@ -296,7 +296,9 @@ impl<'a> Browser<'a> {
             .arg(name)
             .env_clear()
             .current_dir("/")
-            .stderr(Stdio::null());
+            // The launcher emits fixed role events only. It disconnects
+            // stderr before executing any of the three sandboxed programs.
+            .stderr(Stdio::inherit());
         match socket {
             Some(s) => command
                 .stdin(Stdio::from(s.try_clone()?))

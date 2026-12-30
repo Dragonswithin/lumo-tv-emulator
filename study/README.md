@@ -18,7 +18,9 @@ can lose unsaved work.
 ## Offline browser
 
 The guest uses WPE WebKit 2.54.6 and the desktop variant of the TV launcher
-at `cbc13e6`. The Qt window and the CPU renderer use two separate processes.
+at `cbc13e6` with a [desktop-only patch](launcher-watch.patch) and its
+[supervisor](launcher-watch.h) applied in scratch. The Qt window and the
+CPU renderer use two separate processes.
 The normal web app broker stays unchanged. Rebuild with the TV project's
 updated verified ARM package, headers, launcher and relay together. Update
 the pinned revision and receipt hashes after review, then rerun the role,
@@ -103,7 +105,40 @@ them at 1 and 9 ms respectively. No stop was pending. The network worker
 was still outstanding at 500 ms. The launcher returned the first status,
 masking the view failure. The [proposed launcher change](launcher-return.patch)
 waits up to 500 ms for the view when a helper exits first. It changes
-diagnostics only. The initial refusal still needs a role and a cause.
+diagnostics only. The desktop uses the role monitor instead.
+
+### Network worker loss
+
+The [pinned source](https://deb.debian.org/debian/pool/main/w/wpewebkit/wpewebkit_2.54.6.orig.tar.xz)
+delays starting WEB until the first load and keeps that process until a
+provisional load commits. Automatic prewarming starts off. The view sets
+cookie persistence and tracking policy, creates its view and loads the
+fixture. NET initialization is asynchronous. Its six-second responsiveness
+check starts only after NET acknowledges initialization. Holding either
+worker for 2.2 s at startup under load still produced both paints.
+
+Closing the initial NET IPC in a private control reproduced 59 refusals,
+all NET. WEB asked the view 30 times. The view tried twice per request
+and the launcher had supplied one NET. After the last empty reply, WPE
+exited WEB with 0 and the view exited with 19 seven milliseconds later.
+See `WebProcess.cpp` lines 1355–1394, `WebsiteDataStore.cpp` 1838–1869
+and `NetworkProcessProxy.cpp` 132, 249–251 and 329–357. The spontaneous
+failure had no role labels. Its original trigger remains unknown.
+
+The supervisor now stops on the first duplicate NET request with 82.
+Its logs contain fixed role events, sequence, elapsed time and codes.
+EOF records concern the relay and worker lifetime sockets. The launcher
+cannot see the contents of WebKit IPC. The broker reaps the old group
+before offering a single retry. Qt declines if it received any frame.
+Only the saved fixture GET is eligible. There is no POST data path.
+
+For this check only, use `wpe-build.sh --net-loss-fixture` before staging
+a disposable guest. After initialization run
+`bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-net-loss.sh"`.
+The regular build contains no trigger. Before paint the guest reopened
+once with no failed paint. A second loss stopped it. After paint the old
+launcher returned an unexplained 0. Manual Reload worked both before and
+after the change. The new monitor reported NET loss and no auto-retry.
 
 ### Regression controls
 

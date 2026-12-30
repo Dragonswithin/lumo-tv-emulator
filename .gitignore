@@ -106,6 +106,8 @@
 !/study/labwc.png
 !/study/*.cpp
 !/study/launcher-return.patch
+!/study/launcher-watch.patch
+!/study/launcher-watch.h
 !/study/browser-wire.h
 !/study/desktop.lock
 !/study/icons.txt

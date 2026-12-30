@@ -64,10 +64,37 @@ key() {
     read -r -t 5 -u "${KEYBOARD[0]}" result
     [[ $result == ok ]]
 }
+if [[ $1 == net-twice ]]; then
+    check '0 1 failed'
+    [[ $(grep -c '^request=R ' "$HOME/browser-log") == 1 ]]
+    echo 'The second network loss stopped the tab'
+    key ctrl+w
+    wait "$ui"
+    exit 0
+fi
 check '0 1 ready'
 # Give the browser, not a newly mapped panel or desktop icon, keyboard focus.
 wayprobe click 430 380
 sleep .25
+if [[ $1 == net-before || $1 == net-after ]]; then
+    if [[ $1 == net-before ]]; then
+        [[ $(grep -c '^request=R ' "$HOME/browser-log") == 1 ]]
+        ! grep -q '^paint=0 1 failed' "$HOME/browser-log" || exit 1
+        echo 'One silent restart before paint'
+    else
+        # Only the disposable fault fixture consumes this empty marker.
+        (set -C; : >"$HOME/Downloads/after-paint")
+        check '0 1 failed'
+        [[ ! -e $HOME/Downloads/after-paint ]]
+        ! grep -q '^request=R ' "$HOME/browser-log" || exit 1
+        key ctrl+r
+        check '0 2 ready'
+        echo 'Stopped after paint and recovered on manual Reload'
+    fi
+    key ctrl+w
+    wait "$ui"
+    exit 0
+fi
 if [[ $1 == loss ]]; then
     # This test closes the broker stream once the first tab has painted.
     key ctrl+t
@@ -254,9 +281,12 @@ wait "$ui"
 "#;
 
 const PAGES: [&str; 6] = ["plain", "medium", "heavy", "pressure", "desk", "secure"];
+const NET_LOST: i32 = 82;
+const WEB_LOST: i32 = 83;
 
 enum Notice {
     Dead,
+    NetLost,
     Full,
     Sleep,
     Live(OwnedFd),
@@ -265,6 +295,7 @@ enum Notice {
 fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Result<()> {
     let (tag, socket) = match event {
         Notice::Dead => (b"DEAD", None),
+        Notice::NetLost => (b"NLOS", None),
         Notice::Full => (b"FULL", None),
         Notice::Sleep => (b"SLEP", None),
         Notice::Live(fd) => (b"LIVE", Some(fd)),
@@ -319,21 +350,94 @@ fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Resu
     Ok(())
 }
 
+// Only a new, validated fixture GET earns a retry. Qt can accept or
+// decline the offer but cannot change its destination or supply a body.
+#[derive(Default)]
+enum Retry {
+    #[default]
+    None,
+    Fresh(&'static str),
+    Offered(&'static str),
+}
+
 #[derive(Default)]
 struct Tab<'a> {
     live: Option<Browser<'a>>,
     server: Option<tls::Server>,
     open: bool,
     generation: u8,
+    retry: Retry,
 }
 
-impl Tab<'_> {
-    fn stop(&mut self) -> Result<()> {
+impl<'a> Tab<'a> {
+    fn stop(&mut self) -> Result<bool> {
+        self.retry = Retry::None;
         self.server.take();
         if let Some(mut child) = self.live.take() {
             child.stop_now()?;
+            return Ok(child.pressure_stopped());
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn ended(&mut self, code: Option<i32>, pressure: bool) -> Result<Notice> {
+        let retry = std::mem::take(&mut self.retry);
+        // Join the monitor and release the slot before even offering a
+        // restart. A late memory event takes precedence over the exit code.
+        let final_pressure = self.stop()?;
+        if pressure || final_pressure {
+            return Ok(Notice::Full);
+        }
+        if let (Some(NET_LOST), Retry::Fresh(name)) = (code, retry) {
+            self.retry = Retry::Offered(name);
+            return Ok(Notice::NetLost);
+        }
+        Ok(Notice::Dead)
+    }
+
+    fn take_offer(&mut self, generation: u8) -> Option<&'static str> {
+        if self.open
+            && self.generation == generation
+            && self.live.is_none()
+            && let Retry::Offered(name) = self.retry
+        {
+            self.retry = Retry::None;
+            return Some(name);
+        }
+        None
+    }
+
+    fn launch(&mut self, owner: &'a Session, root: &Path, run: Run, name: &str) -> Result<Notice> {
+        // Lower only this guest control's hard limit below the 96 MiB
+        // sampled threshold. The sampler cannot produce a false pass.
+        let child = if run == Run::Burst && name == "pressure" && self.generation == 2 {
+            Browser::connect_capped(owner, root, name, 80)
+        } else {
+            Browser::connect(owner, root, name)
+        };
+        let (child, socket) = match child {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.retry = Retry::None;
+                eprintln!("tab open failed {e}");
+                return Ok(Notice::Dead);
+            }
+        };
+        let pid = child.pid();
+        self.live = Some(child);
+        if name == "secure" {
+            match tls::launch(pid) {
+                Ok(server) => {
+                    self.server = Some(server);
+                    println!("TLS server ready in tab namespace");
+                }
+                Err(e) => {
+                    eprintln!("TLS server failed {e}");
+                    return self.ended(None, false);
+                }
+            }
+        }
+        Ok(Notice::Live(socket))
     }
 }
 
@@ -345,6 +449,7 @@ enum Run {
     Burst,
     Gestures,
     Edit(&'static str),
+    NetLoss(&'static str),
     Https,
     Start,
     Loss,
@@ -489,10 +594,14 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             ui.read_exact(&mut request)?;
             let [op, raw, generation, arg] = request;
             let id = usize::from(raw);
-            if id >= tabs.len() || !b"OACS".contains(&op) {
+            if id >= tabs.len() || !b"OACSRD".contains(&op) {
                 return Err(ErrorKind::InvalidData.into());
             }
-            if op != b'O' && (!tabs[id].open || generation != tabs[id].generation) {
+            if op == b'O' {
+                if generation != tabs[id].generation.wrapping_add(1) {
+                    continue;
+                }
+            } else if !tabs[id].open || generation != tabs[id].generation {
                 continue;
             }
             println!(
@@ -529,29 +638,24 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                     let tab = &mut tabs[id];
                     tab.open = true;
                     tab.generation = generation;
-                    // Lower only this guest control's hard limit below the 96 MiB
-                    // sampled threshold. The sampler cannot produce a false pass.
-                    let child = if run == Run::Burst && *name == "pressure" && generation == 2 {
-                        Browser::connect_capped(owner, root, name, 80)
-                    } else {
-                        Browser::connect(owner, root, name)
+                    tab.retry = Retry::Fresh(name);
+                    notify(ui, id, generation, tab.launch(owner, root, run, name)?)?;
+                }
+                b'R' | b'D' => {
+                    let Some(name) = tabs[id].take_offer(generation) else {
+                        continue;
                     };
-                    match child {
-                        Ok((child, socket)) => {
-                            if *name == "secure" {
-                                tab.server = Some(
-                                    tls::launch(child.pid())
-                                        .map_err(|e| Error::other(format!("TLS server: {e}")))?,
-                                );
-                                println!("TLS server ready in tab namespace");
-                            }
-                            tab.live = Some(child);
-                            notify(ui, id, generation, Notice::Live(socket))?;
-                        }
-                        Err(e) => {
-                            eprintln!("tab open failed {e}");
-                            notify(ui, id, generation, Notice::Dead)?;
-                        }
+                    // A new tab can claim the slot while Qt decides. Never
+                    // evict it or change the current selection for a retry.
+                    if op == b'D'
+                        || arg != 0
+                        || tabs.iter().filter(|t| t.live.is_some()).count() >= 2
+                    {
+                        notify(ui, id, generation, Notice::Dead)?;
+                    } else {
+                        println!("retry tab={id} generation={generation} reason=net-before-frame");
+                        let notice = tabs[id].launch(owner, root, run, name)?;
+                        notify(ui, id, generation, notice)?;
                     }
                 }
                 b'A' => {
@@ -599,24 +703,31 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                 && let Some(status) = child.poll()?
             {
                 let pressure = child.pressure_stopped();
-                if run == Run::Burst && id == 1 && tab.generation == 2 {
+                let check_burst = run == Run::Burst && id == 1 && tab.generation == 2;
+                if check_burst {
                     burst.sample(child)?;
-                    if !burst.observed || !pressure {
-                        return Err(Error::other("missing kernel memory stop"));
-                    }
                 }
                 println!("tab={id} ended {status}");
                 if pressure {
                     println!("tab={id} pressure usage={:?}", child.usage());
                 }
-                full |= id == 1 && pressure;
-                tab.stop()?;
-                notify(
-                    ui,
-                    id,
-                    tab.generation,
-                    if pressure { Notice::Full } else { Notice::Dead },
-                )?;
+                let notice = tab.ended(status.code(), pressure)?;
+                if matches!(notice, Notice::Full) {
+                    full |= id == 1;
+                } else {
+                    match status.code() {
+                        Some(NET_LOST) => println!("tab={id} reason=net-lost"),
+                        Some(WEB_LOST) => println!("tab={id} reason=web-lost"),
+                        _ => (),
+                    }
+                }
+                if check_burst
+                    && !matches!(notice, Notice::NetLost)
+                    && (!burst.observed || !matches!(notice, Notice::Full))
+                {
+                    return Err(Error::other("missing kernel memory stop"));
+                }
+                notify(ui, id, tab.generation, notice)?;
             }
         }
     }
@@ -644,6 +755,9 @@ fn main() -> Result<()> {
         Some("--edit-limit") => Run::Edit("edit-limit"),
         Some("--edit-click") => Run::Edit("edit-click"),
         Some("--edit-keys") => Run::Edit("edit-keys"),
+        Some("--net-before") => Run::NetLoss("net-before"),
+        Some("--net-after") => Run::NetLoss("net-after"),
+        Some("--net-twice") => Run::NetLoss("net-twice"),
         Some("--https") => Run::Https,
         Some("--start") => Run::Start,
         Some("--loss") => Run::Loss,
@@ -662,6 +776,7 @@ fn main() -> Result<()> {
         Run::Burst => "burst",
         Run::Gestures => "gestures",
         Run::Edit(case) => case,
+        Run::NetLoss(case) => case,
         Run::Https => "https",
         Run::Start => "start",
         Run::Loss => "loss",
@@ -695,4 +810,47 @@ fn main() -> Result<()> {
         std::thread::sleep(remaining.min(Duration::from_millis(25)));
     }
     Err(ErrorKind::TimedOut.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh() -> Tab<'static> {
+        Tab {
+            open: true,
+            generation: 7,
+            retry: Retry::Fresh("medium"),
+            ..Tab::default()
+        }
+    }
+
+    #[test]
+    fn retry_requires_an_offer_and_keeps_the_original_get() -> Result<()> {
+        let mut tab = fresh();
+        assert_eq!(tab.take_offer(7), None);
+        assert!(matches!(tab.ended(Some(NET_LOST), false)?, Notice::NetLost));
+        assert_eq!(tab.take_offer(6), None);
+        assert_eq!(tab.take_offer(7), Some("medium"));
+        assert_eq!(tab.take_offer(7), None);
+        assert!(matches!(tab.ended(Some(NET_LOST), false)?, Notice::Dead));
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_stop_and_other_exits_never_retry() -> Result<()> {
+        let mut tab = fresh();
+        assert!(matches!(tab.ended(Some(NET_LOST), true)?, Notice::Full));
+        assert_eq!(tab.take_offer(7), None);
+        for code in [Some(WEB_LOST), Some(0), Some(19), None] {
+            let mut tab = fresh();
+            assert!(matches!(tab.ended(code, false)?, Notice::Dead));
+            assert_eq!(tab.take_offer(7), None);
+        }
+        let mut tab = fresh();
+        assert!(matches!(tab.ended(Some(NET_LOST), false)?, Notice::NetLost));
+        tab.stop()?;
+        assert_eq!(tab.take_offer(7), None);
+        Ok(())
+    }
 }
