@@ -32,6 +32,22 @@ reference card at shutdown. It also needs the emulator build, Python with
 NumPy and PySide6, and FFmpeg with libx264, AAC and display matrix support.
 The rig and card stay outside this repository.
 
+## Estimate picture reads
+
+Start the same check with `LUMO_READBACK=1` to include the
+[per-picture ARM read estimate](HARDWARE.md#reading-a-decoded-picture).
+
+```sh
+~/AIControl/scripts/project_step.py env LUMO_READBACK=1 nice -n 15 tools/check-sideways.sh "$OUT" upright
+```
+
+Remove `upright` for the complete set. Each trial lists the number decoded,
+how many had uncached CPU reads, and every estimate over 33.3 ms. If no
+picture missed, it prints the most expensive one observed. A video that
+uses direct scanout can legitimately have zero CPU reads. In that case
+the run gives no evidence for software rotation speed. The panel verdict
+still refers to orientation, color and delivery. Timing is reported separately.
+
 ## What the panel check sees
 
 The [generator](../tools/sideways_clips.py) makes four-second clips with

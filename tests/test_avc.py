@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import unittest
 
-from sim import decoder, sx7a_ledger
+from sim import decoder, readback, sx7a_ledger
 from tests.test_decoder import (ANY, DECODE, END, PARSE, PITCH, RELEASE, SHOW, START, STARTED, STOP, STOPPED,
                                 Firmware, encode)
 
@@ -28,7 +28,7 @@ class Avc(unittest.TestCase):
         self.assertEqual(len(pixels), count * size)
         for pitch in (PITCH, 1920):
             with self.subTest(pitch=pitch), ExitStack() as stack:
-                self.check_frames(Firmware(stack), clip, pixels, width, height, count, pitch)
+                self.check_frames(Firmware(stack, profile_reads=True), clip, pixels, width, height, count, pitch)
 
     def check_frames(self, fw, clip, pixels, width, height, count, pitch):
         rows = (height + 15) & ~15
@@ -51,6 +51,12 @@ class Avc(unittest.TestCase):
             fw.picture()
             frame = fw.expect(SHOW)
             self.assertEqual(read(frame), pixels[i * size:(i + 1) * size])
+            record = readback.FRAME.unpack_from(fw.video, readback.PAGE + (i + 1) * readback.FRAME.size)
+            self.assertEqual(record[:8], (i + 1, i + 1, 0, frame[1] - 0x30000000,
+                                          pitch * rows * 3 // 2, frame[0], pitch, rows))
+            if i:
+                live = readback.FRAME.unpack_from(fw.video, readback.PAGE + readback.FRAME.size)[1]
+                self.assertEqual(live, int(i < 5))
             if i == 0:
                 held = frame
                 continue

@@ -60,6 +60,11 @@ def session(paths):
 
     def record(self, data):
         render(self, data)
+        if data.get("readback") and (CTL / "sample-reads").exists():
+            (CTL / "sample-reads").unlink()
+            pending = CTL / "picture-reads.tmp"
+            pending.write_text(json.dumps(data["readback"]))
+            pending.replace(CTL / "picture-reads")
         panel = self.panel
         if panel.pictures == getattr(self, "_last_chart", None):
             return
@@ -121,7 +126,17 @@ def run(paths):
         select("right", "row.1")  # Videos
         select("ok", "row.0")
 
+    def snapshot():
+        path = CTL / "picture-reads"
+        path.unlink(missing_ok=True)
+        (CTL / "sample-reads").touch()
+        wait(path.exists, "readback sample")
+        return json.loads(path.read_text())
+
     def trial(clip):
+        profile = os.environ.get("LUMO_READBACK") == "1"
+        if profile:
+            before = snapshot()
         start = time.monotonic_ns()
         seek = None
         key("ok")
@@ -157,6 +172,21 @@ def run(paths):
                 result.seek()
                 seek = None
             result.accept(seen, stamp)
+        if profile:
+            from sim import readback
+            after = snapshot()
+            pictures = [p for p in after["pictures"] if p["number"] > before["decoded"]]
+            decoded = after["decoded"] - before["decoded"]
+            missed = [p for p in pictures if p["result"] == "MISSED"]
+            uncertain = sum(p["result"] == "uncertain" for p in pictures)
+            print(f"{clip.name}  {decoded} decoded, {len(pictures)} with uncached reads, "
+                  f"{len(missed)} over {readback.LIMIT} ms, {uncertain} uncertain")
+            if pictures:
+                worst = max(pictures, key=lambda p: p["high_ms"])
+                for p in missed or [worst]:
+                    print("  " + readback.describe(dict(after, pictures=[p]))[1])
+            if decoded > 1023 or after["dropped"] != before["dropped"]:
+                raise RuntimeError("Incomplete readback history")
         return result, refused
 
     open_usb()

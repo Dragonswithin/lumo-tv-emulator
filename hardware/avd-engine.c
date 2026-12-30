@@ -62,6 +62,7 @@
 #include "lumo-avd.h"
 #include "lumo-clock.h"
 #include "lumo-frame-stats.h"
+#include "lumo-readback.h"
 #include <errno.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -134,6 +135,7 @@ static uint32_t *transport;
 static uint32_t block;
 static uint32_t *picture;
 static struct stream streams[AVD_STREAMS];
+static Readback *readback;
 static struct avd_timing timing = {
     .blocks_s = AVD_BLOCKS_S, .bus_mb_s = AVD_BUS_MB_S, .shared_mb_s = AVD_SHARED_MB_S,
 };
@@ -541,6 +543,9 @@ static void show_frame(struct stream *s, const AVFrame *f)
         if (luma) {
             enum avd_samples form = h264(s) ? AVD_ROWS : AVD_TILES;
             codec_store(f, luma, luma + l->chroma, form, l->pitch, l->rows);
+            if (h264(s)) {
+                readback_show(readback, s - streams, store, guest_physical(at), l->pitch, l->rows);
+            }
             picture_keep(&(struct picture_source){
                 luma, luma + l->chroma, form, l->pitch, l->rows, f->width, f->height,
             });
@@ -792,6 +797,7 @@ static void cancel(struct stream *s)
 /* A new stream has no memory yet, and no frame of the old one is in use. */
 static void forget(struct stream *s)
 {
+    readback_release(readback, s - streams, UINT32_MAX, 0);
     cancel(s);
     s->stores = (struct stores){0};
     s->sequence = (struct sequence){0};
@@ -878,6 +884,7 @@ static void command(unsigned id, unsigned op, unsigned count, const uint32_t *wo
         break;
     case CMD_RELEASE_STORE:
         stores_release(&s->stores, words[0], words[1]);
+        readback_release(readback, id, words[0], guest_physical(words[1]));
         break;
     default:
         trace("avd: unknown command %u\n", op);
@@ -1031,6 +1038,7 @@ int main(int argc, char **argv)
         return 2;
     }
     page = (uint32_t *)(video + AVD_PAGE);
+    readback = readback_attach(video);
     pman_attach(registers, video, decoder_ms);
     ledger_attach(video, decoder_ms);
     for (unsigned i = 0; i < AVD_STREAMS; i++) {

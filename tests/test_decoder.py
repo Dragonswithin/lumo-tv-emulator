@@ -22,7 +22,7 @@ import subprocess
 import time
 import unittest
 
-from sim import decoder, isolated, media, process, profile, sx7a_ledger
+from sim import decoder, isolated, media, process, profile, readback, sx7a_ledger
 
 PAGE = 0x8000  # hardware/lumo-avd.h
 READY, EPOCH, BASE, COMMANDS, EVENTS = range(5)
@@ -131,10 +131,12 @@ def store_words(memory, at, *words):
 
 
 class Firmware:
-    def __init__(self, stack):
+    def __init__(self, stack, *, profile_reads=False):
         ram = stack.enter_context(media.trial_disk("sx7ram", process.RAM_MIB * profile.MIB))
         video = stack.enter_context(media.trial_disk("sx7video", profile.MIB))
         self.video_fd = video
+        if profile_reads:
+            readback.prepare(video)
         self.ram = mmap.mmap(ram, 0)
         self.video = mmap.mmap(video, 0)
         picture = stack.enter_context(media.trial_disk(decoder.Picture.NAME, decoder.Picture.MIB * profile.MIB))

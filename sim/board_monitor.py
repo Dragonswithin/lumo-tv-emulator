@@ -10,7 +10,7 @@ polls a guest driver or keeps guest memory.
 from typing import NamedTuple
 
 from . import backlight, optical, pcm, picture_color, sound_path, sx7a_cables as cables, sx7a_format, sx7a_hdcp, sx7a_signals as signals
-from . import core_speed, sx7a_latches, sx7a_ledger, sx7a_pman
+from . import core_speed, readback, sx7a_latches, sx7a_ledger, sx7a_pman
 from .amp import LOWEST_GAIN, MASTER_MUTE, gain
 from .sx7_controller import CLOCK_HZ
 from .sx7a_cec import lines as cec_lines
@@ -792,6 +792,8 @@ def describe(topic, data, usb, *, stopped_divisor=None):
         return optical.lines(data.get("optical"), data["sockets"]["cables"]["devices"][cables.OPTICAL])
     if topic == "memory":
         lines = sx7a_pman.describe(data.get("guard"), data.get("uncached")) + [""] + sx7a_ledger.describe(data.get("ledger"))
+        if data.get("readback"):
+            lines += [""] + readback.describe(data["readback"])
         if warnings := data.get("warnings"):
             lines += ["", "Warnings of the engines"]
             lines += [f"{count:,} × {name} · {text}" for (name, text), count in warnings.items()]

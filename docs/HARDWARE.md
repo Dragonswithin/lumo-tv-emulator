@@ -1331,6 +1331,43 @@ mapping. That it holds for all RAM is an assumption. Stores wider than eight
 bytes cost as much as several of eight. On the TV, 32-byte Neon stores were a
 third faster.
 
+### Reading a decoded picture
+
+Set `LUMO_READBACK=1` before guest start and look under **Hardware →
+Board → Memory** or run the [sideways check](SIDEWAYS.md#estimate-picture-reads).
+The [decoder](../hardware/avd-engine.c) publishes the physical range of
+each H.264 picture from frame ready to store release. It includes both
+planes and their row padding and excludes the firmware record. The
+[ARM patch](../hardware/sx7-readback.patch) identifies the load instruction
+even when the translator splits it into many memory accesses. The
+[counters](../hardware/lumo-readback.h) add the actual uncached bytes by
+core. The ordinary engine emits no extra load tags and keeps its usual
+memory timing. Profiling adds no second wait.
+
+The December M60-D1 measurements used decimal MB/s. The [estimate](../sim/readback.py)
+uses 20.7 for individual words, 145 for eight-word LDM or a 32-byte
+vector load and 141 for a 64-byte vector load. Consecutive 32-byte loads
+count separately. Other individual loads use the word price. Other block
+lengths use a range from 20.7 to 145. Each core's times add. The
+estimate assumes full overlap between cores and takes at least the time
+to read all the bytes at 285 MB/s on two cores or 401–420 on three.
+Four cores get the same ceiling as three by assumption.
+
+For 3,133,440 bytes at 1920 × 1088, a single core takes an estimated
+151.37 ms one word at a time or 21.61 ms in 32-byte bursts. **MISSED**
+means even the fast estimate exceeds 33.3 ms. **Uncertain** means the
+range crosses that limit. The last 1,023 records retain held frames.
+Live records can still grow. Repeated reads of the same paused picture
+accumulate until store release, including separate acquisitions. Counts
+exclude cached mappings, other processors, rotation arithmetic, output
+stores, scheduling and contention with other bus users. The estimate
+cannot establish the time from GetFrame to ReleaseFrame or the final
+display rate. A migrating thread can look like several concurrent readers.
+
+```sh
+~/AIControl/scripts/project_step.py env LUMO_CHECK_READBACK=1 python3 -B -m unittest tests.test_readback_arm
+```
+
 ### ARM engine
 
 QEMU translates the guest's ARM code for the host and keeps the TLB in
@@ -2744,6 +2781,18 @@ This hides the video and layer 1, plus the primary on the direct path. The
 converter receives layer 2 independently, so a menu there remains visible.
 The status line gives the requested and needed lane counts. Switching the
 screen off or holding the converter in reset still hides every layer.
+
+A stopped main raster also removes the source behind the menu, even if
+the HDMI receiver remains locked. The [converter check](../tests/sx7a_frcx.c)
+advances one virtual hour for each of 1080p60, 1080p120 and 2160p60.
+The [panel check](../tests/desktop_check.py) verifies a translucent menu
+over black, standby, restart on the menu and the return of moving HDMI.
+The audio route is independent. In the [PCM check](../tests/sx7a_audio.c)
+an abrupt switch produces a 3,981-count step. A synthetic guest ramps
+gain in 0.25 dB steps every 0.5 ms to −48 dB before switching and restores
+it after reconnect. The largest step is then 325 counts including the tone
+itself, and the muted interval has 48,000 silent stereo frames. This checks
+digital samples. Guest policy and physical amplifier transients remain open.
 
 On an M60-D1 the converter found no signal for 1080p60 with eight lanes
 selected instead of two. Other mismatches are assumed to act alike. With

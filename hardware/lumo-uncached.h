@@ -38,6 +38,7 @@
 
 #include "lumo-core-speed.h"
 #include "lumo-memory-types.h"
+#include "lumo-readback.h"
 
 /* Nanoseconds for each beat of up to 8 bytes. */
 #define UNCACHED_ORDERED_STORE  140u
@@ -136,12 +137,26 @@ static void uncached_access(CPUState *cpu, uint64_t physical, unsigned type, boo
     }
 }
 
+static Readback *uncached_pictures;
+
+static void uncached_profile(CPUState *cpu, uint64_t physical, unsigned type, bool store,
+                             vaddr address, unsigned size, bool io, uintptr_t place)
+{
+    static __thread ReadbackLookup cache;
+    if (!store && type >= MEMORY_BUFFERED && type <= MEMORY_ORDERED) {
+        readback_load(uncached_pictures, &cache, cpu->cpu_index, cpu->neg.readback_load, physical, size);
+    }
+    uncached_access(cpu, physical, type, store, address, size, io, place);
+}
+
 /* video is the start of the sx7video page. */
 static void uncached_init(uint8_t *video)
 {
     uncached_page = (uint64_t *)(video + UNCACHED_PAGE);
     uncached_divisor = sx7a_clock_divisor();
-    tlb_uncached_access = uncached_access;
+    uncached_pictures = readback_attach(video);
+    cpu_profiles_readback = uncached_pictures != NULL;
+    tlb_uncached_access = cpu_profiles_readback ? uncached_profile : uncached_access;
 }
 #endif
 

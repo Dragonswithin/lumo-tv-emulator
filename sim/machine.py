@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from . import (backlight, board_counters, board_monitor, core_speed, decoder, firmware, light, media, network, optical,
-               picture_color, process, profile, qmp)
+               picture_color, process, profile, qmp, readback)
 from . import sound_path, sx7_controller as controller, usb
 from . import sx7a_latches, sx7a_ledger, sx7a_mixer, sx7a_pman, sx7a_timing as timing, sx7a_window
 from .board import Board
@@ -130,6 +130,7 @@ class Machine(Board):
         if radio is not None and network_mode != "offline":
             raise ValueError("The virtual Bluetooth radio requires an offline guest.")
         self.radio = radio
+        self.profile_readback = os.environ.get("LUMO_READBACK") == "1"
         self.model = profile.require_sx7a(model)
         self.clock_divisor = clock_divisor
         self.programs = engines(Path(programs))
@@ -209,6 +210,8 @@ class Machine(Board):
 
     def start_arm(self, *, cold_link=None):
         self.card_io = None
+        if self.profile_readback:
+            readback.prepare(self.video)
         link = self.link if cold_link is None else cold_link
         args = [
             *process.common(), *process.shared("sx7io", self.bus, process.BUS_MIB),
@@ -404,6 +407,8 @@ class Machine(Board):
         data["timing"] = timing.read(self.video, self.bus)
         data["guard"] = sx7a_pman.read(self.video)
         data["uncached"] = sx7a_pman.uncached(self.video)
+        if self.profile_readback:
+            data["readback"] = readback.read(self.video)
         data["cores"] = core_speed.read(self.video)
         data["ledger"] = sx7a_ledger.read(self.video)
         data["warnings"] = dict(self.warnings.counts)
