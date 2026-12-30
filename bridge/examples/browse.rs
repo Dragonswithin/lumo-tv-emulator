@@ -264,6 +264,8 @@ key ctrl+t
 check '1 1 loading'
 if [[ $1 == start ]]; then
     check '1 1 ready'
+    sleep .25
+    wayprobe shot "$HOME/browser.ppm"
     key ctrl+w
     check '0 1 ready'
     key ctrl+w
@@ -526,6 +528,8 @@ enum Run {
     NetLoss(&'static str),
     Https,
     Start,
+    /// `Start`, with the desktop paused twice while the first frame is due.
+    Pauses,
     Loss,
 }
 
@@ -690,6 +694,11 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut reached_max = false;
     let mut shortage_started = false;
     let mut frame_watch: Option<(u8, Instant)> = None;
+    // Freeze, resume, freeze, resume: each delay follows the previous step
+    // and the first one follows the first frame request. Both pauses last
+    // longer than the two seconds a frame may take on screen.
+    const PAUSE_MS: [u64; 4] = [15, 2200, 220, 2200];
+    let mut pause: Option<(usize, Instant)> = None;
     loop {
         if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
             return Err(ErrorKind::TimedOut.into());
@@ -718,6 +727,9 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             if op == b'W' && raw == u8::MAX && arg <= 1 {
                 if arg == 1 {
                     frame_watch = Some((generation, Instant::now()));
+                    if run == Run::Pauses && pause.is_none() {
+                        pause = Some((0, Instant::now()));
+                    }
                 } else if frame_watch.is_some_and(|(g, _)| g == generation) {
                     frame_watch = None;
                 }
@@ -855,6 +867,18 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
         queued = 0;
+        if let Some((step, since)) = pause
+            && step < PAUSE_MS.len()
+            && since.elapsed() >= Duration::from_millis(PAUSE_MS[step])
+        {
+            if step % 2 == 0 {
+                owner.freeze()?;
+            } else {
+                owner.resume()?;
+            }
+            eprintln!("pause step={} visible={}", step + 1, owner.visible());
+            pause = Some((step + 1, Instant::now()));
+        }
         if let Some((serial, armed)) = frame_watch
             && frame_expired(armed, owner.visible_since(), Instant::now())
         {
@@ -972,6 +996,7 @@ fn main() -> Result<()> {
         Some("--net-twice") => Run::NetLoss("net-twice"),
         Some("--https") => Run::Https,
         Some("--start") => Run::Start,
+        Some("--pauses") => Run::Pauses,
         Some("--loss") => Run::Loss,
         _ => return Err(ErrorKind::InvalidInput.into()),
     };
@@ -993,7 +1018,7 @@ fn main() -> Result<()> {
         Run::Edit(case) => case,
         Run::NetLoss(case) => case,
         Run::Https => "https",
-        Run::Start => "start",
+        Run::Start | Run::Pauses => "start",
         Run::Loss => "loss",
     };
     let mut owner = Session::spawn(

@@ -55,7 +55,8 @@ def place(kind, name, version, path):
         return Path('alpine') / Path(path).name, ALPINE + path
     if kind == 'alpine':
         return Path('alpine') / path, ALPINE + path
-    if kind in ('deb', 'view'):
+    # 'guest' rows serve only image-guest.sh and never enter the image.
+    if kind in ('deb', 'view', 'guest'):
         return Path(kind) / Path(path).name, DEBIAN + path
     raise SystemExit('Unknown kind ' + kind)
 
@@ -111,7 +112,7 @@ def link(tmp):
     fetch()
     for local, *_ in rows():
         folder = {'alpine': tmp / 'alpine', 'deb': tmp / 'deb',
-                  'view': tmp / 'view-deps/downloads'}[local.parts[0]]
+                  'view': tmp / 'view-deps/downloads', 'guest': tmp / 'deb'}[local.parts[0]]
         target = folder.joinpath(*local.parts[1:])
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():

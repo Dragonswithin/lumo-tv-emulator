@@ -52,6 +52,7 @@ deb	libtirpc3	1.3.3+ds-1	72944	3e4c2942b3a24656c6e57fba8d72b18b234086f71f04928f5
 deb	libubsan1	12.2.0-14+deb12u1	855236	cfe47448c41a66633b09a6564141c8cf6ac626cb20044c1c271596716416e3ad	pool/main/g/gcc-12/libubsan1_12.2.0-14+deb12u1_armhf.deb
 deb	linux-libc-dev	6.1.176-1	2265432	5641c2f8c252bacc210abb9456deb4344357ccf32ca5821cb8ffe3a9a193a1fb	pool/main/l/linux/linux-libc-dev_6.1.176-1_armhf.deb
 deb	rpcsvc-proto	1.4.3-1	58744	201134489aad37bc15cc28474f9965ae3cc5838e4f6aca771621f5dc8b4f4f29	pool/main/r/rpcsvc-proto/rpcsvc-proto_1.4.3-1_armhf.deb
+guest	busybox-static	1:1.35.0-4+deb12u1+b1	815288	2f68dbeaebeda49f3cde34ac421d5add85fb1c837ff7c4a4971945340d9d66ff	pool/main/b/busybox/busybox-static_1.35.0-4+deb12u1+b1_armhf.deb
 key	ncopa	-	3092	75a9a7e0cc35bfa946ce40c26133b3ed29a204fbd98a3b33331b659d927b3027	ncopa.asc
 view	libgio-2.0-dev	2.90.3-1	1600856	fcbd2bf7b9dca59f99786fa2ffeaa0b7ab98fec90312b59573cdd4672e96de07	pool/main/g/glib2.0/libgio-2.0-dev_2.90.3-1_armhf.deb
 view	libsoup-3.0-dev	3.8.2-2	116172	43f84ae4d4bd6acc16b284b72cb36d1bd8112243d3da9ed2e299addba56f1da6	pool/main/libs/libsoup/libsoup-3.0-dev_3.8.2-2_armhf.deb

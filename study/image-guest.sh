@@ -1,0 +1,94 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# One headless guest start of the desktop image, then the browser checks.
+#
+# Under project_step.py: image-guest.sh IMAGE (a desktop.squashfs from
+# prepare.sh desktop). Rebuilds the same inputs in scratch for the tools the
+# test programs compile against and stops unless that build equals IMAGE.
+# Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
+# pages, then runs "browse --start" (desktop paints, two local tabs) and
+# "browse --pauses" (desktop frozen twice while the first frame is due).
+# The guest comes from study/guest.sh and the private rig it names; this
+# script reads nothing of the rig's cards. Logs and the screen shot go to
+# $LUMO_GUEST_OUT when set. No network in the guest, no sound, no window.
+set -euo pipefail
+umask 022
+[[ $# == 1 ]] || { echo "usage: image-guest.sh IMAGE" >&2; exit 2; }
+image=$(realpath -e -- "$1")
+S=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+E=${S%/study}
+export S E
+cd "${TMPDIR:?}"
+[[ $PWD == /var/tmp/project-step.* && -O . ]]
+rig=${LUMO_GUEST_SLOTS:-$HOME/.local/share/lumo-tv/handover-2026-12-28/scratch}
+store=${LUMO_DESKTOP_INPUTS:-$HOME/.local/share/lumo-tv/desktop-inputs}
+command -v unsquashfs >/dev/null
+
+bash "$S/desktop-image.sh" "$TMPDIR/again" >log.image
+cmp "$image" again/desktop.squashfs || { echo "IMAGE differs from a build of this checkout" >&2; exit 1; }
+echo "image $(sha256sum "$image" | cut -d' ' -f1)"
+
+# The image is the desktop; its web engine moves to where the owner binds it.
+rm -rf desktop-extra/root
+unsquashfs -q -n -no-xattrs -d desktop-extra/root "$image" >log.unpack
+b=bench-add/browser-root
+mkdir -p $b/desktop/{profile,cookies,Downloads} $b/lumo-extras
+chmod 755 $b $b/desktop $b/lumo-extras
+chmod 700 $b/desktop/{profile,cookies,Downloads}
+mv desktop-extra/root/usr/lib/lumo-web $b/lumo-extras/web
+python3 -B "$S/browser.py" "$TMPDIR/web-data" >log.pages
+cp -a web-data/lumo-extras/web-apps $b/lumo-extras/
+install -m644 "$S/gestures.html" $b/lumo-extras/web-apps/desk/assets/index.html
+
+# Test programs only: compositor cage, input probe, meter, owner driver.
+clang --target=arm-linux-gnueabihf -mcpu=cortex-a9 -fuse-ld=lld --gcc-toolchain="$PWD/sysroot/usr" \
+    --sysroot="$PWD/sysroot" -Wl,--threads=4 -Wall -O2 -DDESKTOP -static -o cage "$S/cage.c"
+mkdir -p aroot/usr/local/bin bench-add/desktop/usr/local/bin desktopfs
+./cross -O2 -Wall -o aroot/usr/local/bin/meter "$S/meter.c"
+./cross -O2 -Wall -o aroot/usr/local/bin/wayprobe "$S/wayprobe.c" \
+    -L"$PWD/desktop-extra/root/usr/lib" -lwayland-client -lxkbcommon
+cp aroot/usr/local/bin/wayprobe bench-add/desktop/usr/local/bin/
+bsdtar -xOf deb/busybox-static_*.deb 'data.tar.*' | bsdtar -C desktopfs --no-same-owner -xf -
+cp "$store"/samples/Sample.{png,jpg} .
+(cd "$store/samples" && sha256sum --quiet -c SHA256SUMS)
+CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target bash "$S/bridgebuild.sh" --locked --example browse >log.driver 2>&1
+install -m755 target/armv7-alpine-linux-musleabihf/release/examples/browse bench-add/browse
+patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
+    --set-rpath /data/desktop/lib:/data/desktop/usr/lib bench-add/browse
+
+guest=
+finish() {
+    touch stop
+    [[ -z $guest ]] || wait "$guest" || :
+    [[ ! -d one ]] || chmod -R u+w one
+}
+trap finish EXIT
+EXTRA=1 bash "$rig/guest.sh" browser 1 bash "$S/guest.sh" >log.guest 2>&1 &
+guest=$!
+for ((i = 0; i < 4800; i++)); do
+    [[ ! -f ready ]] || break
+    kill -0 "$guest" 2>/dev/null || { tail -20 log.guest >&2; exit 1; }
+    sleep .5
+done
+[[ -f ready ]]
+echo "guest ready after $((i / 2)) s"
+bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
+failed=0
+for mode in start pauses; do
+    rc=0
+    bash "$S/ask.sh" "/data/browse /data/browser-root /data/desktop --$mode" </dev/null >"log.$mode" 2>&1 || rc=$?
+    bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser-check' </dev/null >>"log.$mode" 2>&1 || :
+    bash "$S/ask.sh" '/data/busybox grep -E "^(window-|QWayland|paint=)" /data/desktop/home/Home/browser-log' \
+        </dev/null >>"log.$mode" 2>&1 || :
+    echo "--$mode exit=$rc"
+    grep -E '^(pause step|window-|QWayland|both tabs)' "log.$mode" || :
+    echo "paint lines: $(grep -c '^paint=' "log.$mode" || :)"
+    [[ $rc == 0 ]] || { failed=1; tail -15 "log.$mode"; }
+done
+bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser.ppm' </dev/null >browser.ppm || :
+if [[ -n ${LUMO_GUEST_OUT:-} ]]; then
+    mkdir -p "$LUMO_GUEST_OUT"
+    cp log.start log.pauses "$LUMO_GUEST_OUT/"
+    [[ ! -s browser.ppm ]] || magick browser.ppm "$LUMO_GUEST_OUT/browser.png"
+fi
+exit $failed
