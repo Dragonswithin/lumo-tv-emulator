@@ -158,13 +158,17 @@ class Browser final : public QWidget {
     }
 
     void request(quint8 op, int id, quint8 arg = 0) {
+        queue(op, quint8(id), tabs[id].generation, arg);
+    }
+
+    void queue(quint8 op, quint8 id, quint8 generation, quint8 arg) {
         if (disconnected)
             return;
         if (testing)
-            std::fprintf(stderr, "request=%c slot=%d generation=%u\n", op, id, tabs[id].generation);
+            std::fprintf(stderr, "request=%c slot=%d generation=%u\n", op, id, generation);
         if (requests.size() >= 128)
             return lostBroker("broker-queue");
-        const quint8 message[] = {op, quint8(id), tabs[id].generation, arg};
+        const quint8 message[] = {op, id, generation, arg};
         requests.append(reinterpret_cast<const char *>(message), 4);
         flush();
     }
@@ -334,6 +338,11 @@ class Browser final : public QWidget {
         Descriptor socket;
         socket.reset(pending.take());
         int id = notice[0];
+        if (id == 255 && socket.fd < 0 && !std::memcmp(notice + 2, "FRAM", 4)) {
+            if (firstFrame.waiting(notice[1]))
+                bufferFailed("timeout");
+            return;
+        }
         if (id >= 3) {
             socket.drop("bad-slot");
             return lostBroker("bad-slot");
@@ -995,7 +1004,9 @@ class Browser final : public QWidget {
         bind("Ctrl+-", [zoom] { zoom(-10); });
         bind("Ctrl+0", [zoom] { zoom(0); });
         winId();
-        firstFrame.watch(windowHandle(), [this] { bufferFailed("timeout"); });
+        firstFrame.watch(windowHandle(), [this](quint8 serial, bool armed) {
+            queue('W', 255, serial, armed);
+        });
         openTab();
     }
 };

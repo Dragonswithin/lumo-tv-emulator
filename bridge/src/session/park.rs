@@ -64,6 +64,18 @@ impl Session {
     pub fn visible(&self) -> bool {
         !self.hidden.load(Ordering::Acquire)
     }
+    /// Start of the current uninterrupted interval on screen. The freezer
+    /// suspends tasks but does not stop the monotonic clock. Thawing for
+    /// a close request alone must never start a visible deadline.
+    pub fn visible_since(&self) -> Option<Instant> {
+        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        self.visible().then_some(*shown)
+    }
+    fn reveal(&self) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        *shown = Instant::now();
+        self.hidden.store(false, Ordering::Release);
+    }
     pub fn card(&self) -> &'static str {
         if self.visible() { "Ready" } else { "Open" }
     }
@@ -71,7 +83,7 @@ impl Session {
         self.hidden.store(true, Ordering::Release);
         let result = self.freeze_group();
         if result.is_err() && self.thaw().is_ok() {
-            self.hidden.store(false, Ordering::Release);
+            self.reveal();
         }
         result
     }
@@ -94,7 +106,7 @@ impl Session {
     pub fn resume(&self) -> Result<()> {
         self.thaw()?;
         self.reserve(0)?;
-        self.hidden.store(false, Ordering::Release);
+        self.reveal();
         Ok(())
     }
     /// Base detaches its layer, PCM and physical grabs on the remote event.

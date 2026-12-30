@@ -27,7 +27,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::time::Instant;
 
 pub const USER: u32 = 7349;
 const MODE: &str = "--lumo-desktop-supervisor";
@@ -42,6 +43,7 @@ pub struct Session {
     pub(crate) budget: File,
     pub(crate) freezer: File,
     pub(crate) hidden: Arc<AtomicBool>,
+    shown: Mutex<Instant>,
     ticket: std::sync::atomic::AtomicU32,
 }
 
@@ -121,6 +123,7 @@ impl Session {
             budget,
             freezer,
             hidden: Arc::new(AtomicBool::new(false)),
+            shown: Mutex::new(Instant::now()),
             ticket: Default::default(),
             monitor,
             stop,

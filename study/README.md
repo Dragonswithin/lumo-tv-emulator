@@ -417,3 +417,9 @@ once. The second displayed “The browser could not draw its window.”
 Only selecting Retry allowed another attempt, which reached both Ready
 markers. These checks cover a failure that returns to Qt's event loop.
 They cannot recover a crash inside Qt.
+
+The unfrozen owner now times each window generation from the later of
+configure and the last return to the desktop. A hidden thaw cannot time
+out. The focused test passed with `cargo test --offline --locked --example
+browse first_frame_needs_two_continuous_seconds_on_screen` in `bridge`.
+**two-pause guest check not yet run**.

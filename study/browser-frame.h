@@ -2,9 +2,9 @@
 #pragma once
 #include <QEvent>
 #include <QGuiApplication>
-#include <QTimer>
 #include <QWindow>
 #include <cstdio>
+#include <functional>
 #include <qpa/qplatformnativeinterface.h>
 #include <wayland-client.h>
 
@@ -13,8 +13,9 @@
 // before Qt commits its buffer. Do not commit, attach or dispatch for Qt.
 class FirstFrame final : public QObject {
     wl_callback *callback = nullptr;
-    bool delivered = false;
-    QTimer deadline;
+    bool delivered = false, armed = false;
+    quint8 serial = 0;
+    std::function<void(quint8, bool)> report;
 
     static void done(void *data, wl_callback *, uint32_t) {
         auto &self = *static_cast<FirstFrame *>(data);
@@ -25,7 +26,7 @@ class FirstFrame final : public QObject {
     }
 
     bool eventFilter(QObject *object, QEvent *event) override {
-        if (event->type() != QEvent::Expose || delivered || deadline.isActive())
+        if (event->type() != QEvent::Expose || delivered || armed)
             return false;
         auto *window = static_cast<QWindow *>(object);
         if (!window->isExposed() || window->size().isEmpty())
@@ -33,7 +34,8 @@ class FirstFrame final : public QObject {
         auto *platform = QGuiApplication::platformNativeInterface();
         auto *surface = platform ? static_cast<wl_surface *>(
             platform->nativeResourceForWindow("surface", window)) : nullptr;
-        deadline.start();
+        armed = true;
+        report(++serial, true);
         static const wl_callback_listener listener{done};
         if (surface) {
             callback = wl_surface_frame(surface);
@@ -44,20 +46,26 @@ class FirstFrame final : public QObject {
     }
 
   public:
-    template<class F> void watch(QWindow *window, F timeout) {
-        deadline.setSingleShot(true);
-        deadline.setTimerType(Qt::PreciseTimer);
-        deadline.setInterval(2000);
-        connect(&deadline, &QTimer::timeout, this, timeout);
+    // The session owner is outside the freezer and knows when Home hides
+    // us. Ignore a timeout that crosses a callback or a later remap.
+    template<class F> void watch(QWindow *window, F notify) {
+        report = notify;
         window->installEventFilter(this);
     }
 
+    bool waiting(quint8 id) const { return armed && id == serial; }
+
     void cancel() {
-        deadline.stop();
+        if (armed)
+            report(serial, false);
+        armed = false;
         if (callback)
             wl_callback_destroy(callback);
         callback = nullptr;
         delivered = false;
     }
-    ~FirstFrame() override { cancel(); }
+    ~FirstFrame() override {
+        if (callback)
+            wl_callback_destroy(callback);
+    }
 };

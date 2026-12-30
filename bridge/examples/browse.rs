@@ -330,6 +330,7 @@ fn clock_set(time: std::time::SystemTime) -> bool {
 }
 
 enum Notice {
+    FrameTimeout,
     Dead,
     Clock,
     Certificate,
@@ -342,6 +343,7 @@ enum Notice {
 
 fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Result<()> {
     let (tag, socket) = match event {
+        Notice::FrameTimeout => (b"FRAM", None),
         Notice::Dead => (b"DEAD", None),
         Notice::Clock => (b"TIME", None),
         Notice::Certificate => (b"CERT", None),
@@ -668,6 +670,10 @@ fn balance(ui: &UnixStream, tabs: &mut [Tab<'_>], active: usize) -> Result<()> {
     Ok(())
 }
 
+fn frame_expired(armed: Instant, visible_since: Option<Instant>, now: Instant) -> bool {
+    visible_since.is_some_and(|t| now.duration_since(t.max(armed)) >= Duration::from_secs(2))
+}
+
 fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut ui = owner.channel();
     // A fixed-size command or acknowledgement must complete promptly,
@@ -683,6 +689,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut burst = Burst::default();
     let mut reached_max = false;
     let mut shortage_started = false;
+    let mut frame_watch: Option<(u8, Instant)> = None;
     loop {
         if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
             return Err(ErrorKind::TimedOut.into());
@@ -706,6 +713,16 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             let mut request = [0; 4];
             ui.read_exact(&mut request)?;
             let [op, raw, generation, arg] = request;
+            // Slot 255 has no page. The Qt window can arm one deadline,
+            // or disarm only the generation it started. No descriptor.
+            if op == b'W' && raw == u8::MAX && arg <= 1 {
+                if arg == 1 {
+                    frame_watch = Some((generation, Instant::now()));
+                } else if frame_watch.is_some_and(|(g, _)| g == generation) {
+                    frame_watch = None;
+                }
+                continue;
+            }
             let id = usize::from(raw);
             if id >= tabs.len() || !b"OACSRD".contains(&op) {
                 return Err(ErrorKind::InvalidData.into());
@@ -838,6 +855,12 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
         queued = 0;
+        if let Some((serial, armed)) = frame_watch
+            && frame_expired(armed, owner.visible_since(), Instant::now())
+        {
+            frame_watch = None;
+            notify(ui, u8::MAX.into(), serial, Notice::FrameTimeout)?;
+        }
         if matches!(run, Run::Cache | Run::Shortage) {
             let snapshot = session::memory_sample().ok_or(ErrorKind::InvalidData)?;
             eprintln!(
@@ -1018,6 +1041,19 @@ mod tests {
         ));
     }
     use super::*;
+
+    #[test]
+    fn first_frame_needs_two_continuous_seconds_on_screen() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!frame_expired(at(500), Some(start), at(2499)));
+        assert!(frame_expired(at(500), Some(start), at(2500)));
+        assert!(!frame_expired(start, None, at(3100)));
+        assert!(!frame_expired(start, Some(at(3200)), at(3650)));
+        assert!(!frame_expired(start, None, at(6100)));
+        assert!(!frame_expired(start, Some(at(6200)), at(8199)));
+        assert!(frame_expired(start, Some(at(6200)), at(8200)));
+    }
 
     fn fresh() -> Tab<'static> {
         Tab {
