@@ -2,6 +2,7 @@
 // Study only, inside the unprivileged desktop. Qt6Widgets, no moc.
 #include <QApplication>
 #include <QCheckBox>
+#include <QDeadlineTimer>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -9,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QIcon>
 #include <QLabel>
 #include <QListWidget>
@@ -17,11 +19,18 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScreen>
+#include <QSocketNotifier>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include <QTimer>
+#include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 struct Preferences {
@@ -64,7 +73,119 @@ static bool save(const QString &path, Preferences p) {
         && file.write(data) == data.size() && file.commit();
 }
 
-static int settings(const QString &path, Preferences p) {
+// The parent passes one end of a dedicated, unnamed AF_UNIX SOCK_SEQPACKET
+// pair before exec. Two bytes per packet, no rights or strings. The parent
+// chooses the permitted operations per endpoint and owns all state.
+//   --internet browser FD / --internet ssh FD    Q 0, then A 0 or N 0
+//   --settings FD                                Q 0, then S mask on change
+// Q reads, A allows Internet only, N declines. The only valid reply is
+// S mask with bit 0 Internet, bit 1 Browser home, bit 2 Desktop home.
+// Home bits require Internet. All unused bits and arguments are zero.
+class Permissions {
+    int fd = -1;
+
+    bool anonymous(bool peer) const {
+        sockaddr_un address{};
+        socklen_t len = sizeof address;
+        auto *addr = reinterpret_cast<sockaddr *>(&address);
+        int rc = peer ? getpeername(fd, addr, &len) : getsockname(fd, addr, &len);
+        return !rc && len == offsetof(sockaddr_un, sun_path) && address.sun_family == AF_UNIX;
+    }
+
+public:
+    static constexpr quint8 Internet = 1, Browser = 2, Desktop = 4;
+    quint8 state = 0;
+
+    explicit Permissions(const char *number) {
+        if (!number)
+            return;
+        bool ok = false;
+        int candidate = QByteArray(number).toInt(&ok);
+        if (!ok || candidate < 3 || QByteArray::number(candidate) != number)
+            return;
+        fd = candidate;
+        int type = 0;
+        socklen_t len = sizeof type;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0 || type != SOCK_SEQPACKET ||
+            !anonymous(false) || !anonymous(true)) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    Permissions(const Permissions &) = delete;
+    Permissions &operator=(const Permissions &) = delete;
+    ~Permissions() {
+        if (fd >= 0)
+            close(fd);
+    }
+    int socket() const { return fd; }
+
+    bool exchange(char op, quint8 value = 0) {
+        // Bound the single outstanding exchange. Never resend a change
+        // after a missing acknowledgement.
+        const quint8 request[]{quint8(op), value};
+        if (fd < 0 || send(fd, request, 2, MSG_DONTWAIT | MSG_NOSIGNAL) != 2)
+            return false;
+        QDeadlineTimer until(1000, Qt::PreciseTimer);
+        while (!until.hasExpired()) {
+            pollfd p{fd, POLLIN, 0};
+            int n = poll(&p, 1, int(until.remainingTime()));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0 || !(p.revents & POLLIN) || (op == 'Q' && p.revents != POLLIN))
+                return false;
+            quint8 reply[2]{};
+            iovec iov{reply, sizeof reply};
+            msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            // No control buffer. Linux discards rights and sets MSG_CTRUNC.
+            if (recvmsg(fd, &msg, MSG_DONTWAIT) != 2 || msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+                return false;
+            const quint8 mask = reply[1];
+            if (reply[0] != 'S' || mask > 7 || (mask && !(mask & Internet)))
+                return false;
+            if (op != 'Q' && mask != (op == 'A' ? Internet : value))
+                return false;
+            state = mask;
+            return true;
+        }
+        return false;
+    }
+};
+
+// Return 0 only on confirmed permission, 1 for Not Now and 2 if unavailable.
+static int firstUse(Permissions &channel, bool ssh) {
+    if (!channel.exchange('Q'))
+        return 2;
+    if (channel.state & Permissions::Internet)
+        return 0;
+    QMessageBox ask(QMessageBox::Question, ssh ? "SSH" : "Browser",
+                    "Let the desktop use the Internet?", QMessageBox::NoButton);
+    ask.setInformativeText("Browser and SSH share this setting. Home addresses stay off. "
+                           "You can change this in Desktop settings.");
+    auto *allow = ask.addButton("Allow", QMessageBox::AcceptRole);
+    auto *deny = ask.addButton("Not Now", QMessageBox::RejectRole);
+    ask.setDefaultButton(deny);
+    ask.setEscapeButton(deny);
+    deny->setFocus();
+    bool lost = false;
+    QSocketNotifier watch(channel.socket(), QSocketNotifier::Read);
+    QObject::connect(&watch, &QSocketNotifier::activated, &ask, [&] {
+        lost = true;
+        watch.setEnabled(false);
+        ask.reject();
+    });
+    ask.exec();
+    watch.setEnabled(false);
+    bool accepted = ask.clickedButton() == allow;
+    if (lost || !channel.exchange(accepted ? 'A' : 'N'))
+        return 2;
+    return accepted ? 0 : 1;
+}
+
+static int settings(const QString &path, Preferences p, Permissions &channel) {
     QDialog dialog;
     dialog.setWindowTitle("Desktop settings");
     auto *box = new QVBoxLayout(&dialog);
@@ -86,16 +207,68 @@ static int settings(const QString &path, Preferences p) {
     wheel->setValue(p.lines);
     form->addRow("&Lines per wheel step", wheel);
     box->addLayout(form);
-    box->addWidget(new QLabel("Changes apply next time you open the desktop."));
+    box->addWidget(new QLabel("Display and mouse changes apply next time you open the desktop."));
+
+    auto *group = new QGroupBox("Internet");
+    auto *access = new QFormLayout(group);
+    auto *internet = new QCheckBox("Let the desktop use the Internet");
+    auto *browser = new QCheckBox("Allow home addresses");
+    auto *desktop = new QCheckBox("Allow home addresses");
+    browser->setAccessibleName("Browser — Allow home addresses");
+    desktop->setAccessibleName("Desktop — Allow home addresses");
+    auto *status = new QLabel("Internet changes apply when you save.");
+    access->addRow(internet);
+    access->addRow("Browser", browser);
+    access->addRow("Desktop", desktop);
+    access->addRow(status);
+    box->addWidget(group);
+    auto setHomeEnabled = [=](bool on) {
+        for (auto *home : {browser, desktop}) {
+            home->setEnabled(on);
+            if (!on)
+                home->setChecked(false);
+        }
+    };
+    QObject::connect(internet, &QCheckBox::toggled, &dialog, setHomeEnabled);
+    setHomeEnabled(false);
+    QSocketNotifier *watch = nullptr;
+    auto unavailable = [&] {
+        if (watch)
+            watch->setEnabled(false);
+        internet->setChecked(false);
+        internet->setEnabled(false);
+        status->setText("Internet settings are unavailable.");
+    };
+    if (channel.exchange('Q')) {
+        internet->setChecked(channel.state & Permissions::Internet);
+        browser->setChecked(channel.state & Permissions::Browser);
+        desktop->setChecked(channel.state & Permissions::Desktop);
+        // No unsolicited messages. Readability between replies means the
+        // parent closed the socket or the exchange is out of sync.
+        watch = new QSocketNotifier(channel.socket(), QSocketNotifier::Read, &dialog);
+        QObject::connect(watch, &QSocketNotifier::activated, &dialog, unavailable);
+    } else {
+        unavailable();
+    }
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     box->addWidget(buttons);
     buttons->button(QDialogButtonBox::Save)->setDefault(true);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (save(path, {sharp->isChecked() ? 1920 : 1280, click->value(), wheel->value()}))
-            dialog.accept();
-        else
+        Preferences next{sharp->isChecked() ? 1920 : 1280, click->value(), wheel->value()};
+        if ((next.line() != p.line() || !internet->isEnabled()) && !save(path, next)) {
             QMessageBox::warning(&dialog, "Desktop settings", "Could not save these settings.");
+            return;
+        }
+        quint8 mask = (internet->isChecked() ? Permissions::Internet : 0)
+                    | (browser->isChecked() ? Permissions::Browser : 0)
+                    | (desktop->isChecked() ? Permissions::Desktop : 0);
+        if (internet->isEnabled() && mask != channel.state && !channel.exchange('S', mask)) {
+            unavailable();
+            QMessageBox::warning(&dialog, "Desktop settings", "Could not confirm the Internet settings.");
+            return;
+        }
+        dialog.accept();
     });
     sharp->setFocus();
     dialog.exec();
@@ -174,13 +347,30 @@ int main(int argc, char **argv) {
     if (!getuid() || !qEnvironmentVariable("HOME").startsWith('/'))
         return 2;
     const QString path = QDir::home().filePath(".config/lumo-desktop.conf");
-    const auto preferences = load(path);
     // The launcher needs the saved size before the Wayland display exists.
     if (argc == 2 && !std::strcmp(argv[1], "--read")) {
-        std::fputs(preferences.line().constData(), stdout);
+        std::fputs(load(path).line().constData(), stdout);
         return 0;
     }
+    bool internet = argc == 4 && !std::strcmp(argv[1], "--internet");
+    bool ssh = internet && !std::strcmp(argv[2], "ssh");
+    if (internet && !ssh && std::strcmp(argv[2], "browser"))
+        return 2;
+    bool manage = argc == 3 && !std::strcmp(argv[1], "--settings");
+    Permissions channel(internet ? argv[3] : manage ? argv[2] : nullptr);
+    if (internet && channel.socket() < 0)
+        return 2;
     QApplication app(argc, argv);
+    if (internet)
+        return firstUse(channel, ssh);
+    if (manage)
+        return settings(path, load(path), channel);
+    if (argc == 2 && !std::strcmp(argv[1], "--ssh-home-denied")) {
+        QMessageBox::information(nullptr, "SSH", "SSH cannot reach a home address.\n"
+                                 "Open Desktop settings → Internet → Desktop and turn on "
+                                 "Allow home addresses.");
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--menu"))
         return startMenu();
     if (argc == 2 && !std::strcmp(argv[1], "--check")) {
@@ -192,5 +382,5 @@ int main(int argc, char **argv) {
     }
     if (argc != 1)
         return 2;
-    return settings(path, preferences);
+    return settings(path, load(path), channel);
 }
