@@ -220,3 +220,27 @@ A later [offline startup investigation](net-starts.md) reproduced
 the same watchdog interval and found a GIO type registration deadlock.
 There were no stacks for these two earlier events. No public site, live
 resolver or physical network was involved. Internet stays out of Start.
+
+## Five fixed HTTPS visits, 2026-12-30
+
+Each row uses a new ARM guest and profile, one HTTPS navigation and the
+128 MiB tab cap at `d05a08e`. The private harness used a pinned CA bundle,
+a set clock, public addresses only, the blocker on and autoplay off.
+The lab run leaves Start unchanged. The letters follow the approved order.
+
+| Visit | Launch to navigation ms | First frame ms | Load end ms | Tab peak MiB | Minimum free MiB | Names | TCP | Blocked | DNS retries | Wheel events | First change ms | First shift ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 1863 | 1095 | 963 | 48.9 | 828.8 | 1 | 1 | 0 | 0 | 5 | 74 | 74 |
+| B | 1842 | 3241 | 3540 | 69.5 | 815.2 | 1 | 1 | 0 | 0 | 5 | 1110 | 1728 |
+| C | 2003 | 6801 | — | 122.1 | 769.9 | 5 | 6 | 0 | 0 | 0 | — | — |
+| D | 1991 | 11774 | 759 | 78.9 | 809.3 | 1 | 2 | 4 | 0 | 5 | 251 | 451 |
+| E | 2020 | 35174 | 40458 | 99.2 | 782.0 | 5 | 5 | 4 | 0 | 5 | — | — |
+
+Times use the guest monotonic clock. First Qt frame and WebKit load end
+both start at navigation. Load end can precede display. Peaks include
+file pages. Free is sampled guest `MemFree`. Counts cover distinct
+resolved names, successful TCP connections, refused relay requests and
+UDP resends. The relay cannot count individual URLs inside TLS.
+Change measures the first altered rows after input. Shift requires
+matching moved rows. C stopped for memory before scrolling. E delivered
+no new frame during the wheel sequence and two seconds of observation.
