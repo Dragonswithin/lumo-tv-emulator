@@ -207,13 +207,15 @@ class Scanout(ScanoutMemory):
         def output():
             return planes.converter_output(self.video)
 
-        self.assertEqual(output(), (False, None))
+        self.assertEqual(output(), (False, None, False))
         for index, color in enumerate((None, "#000000", "#ffffff", "#ff0000",
                                        "#00ff00", "#0000ff", None), start=1):
             os.pwrite(self.video, struct.pack("<I", index | 0x123400), 12288 + 28)
-            self.assertEqual(output(), (False, color))
+            self.assertEqual(output(), (False, color, False))
             os.pwrite(self.video, struct.pack("<I", 1), 13088)
-            self.assertEqual(output(), (True, color))
+            self.assertEqual(output(), (True, color, False))
+            os.pwrite(self.video, struct.pack("<I", planes.MAIN_LOST), planes.FRCX_SCREEN)
+            self.assertEqual(output(), (False, "#000000", True))
             os.pwrite(self.video, bytes(4), 13088)
         with patch.object(os, "pread", return_value=b""):
             with self.assertRaises(ValueError):

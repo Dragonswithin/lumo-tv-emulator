@@ -28,6 +28,7 @@ STARTUP_OFFSET = SX7A_LOGO_AREA + 16
 FRCX_COUNT = 12288
 FRCX_COVER = FRCX_COUNT + 28
 FRCX_SCREEN = FRCX_COUNT + 32 + 64 * 12
+SCREEN_OFF, MAIN_LOST = 1, 2  # hardware/lumo-frcx.h
 FRCX_PALETTE = (None, None, "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff")
 FRCX_COLORS = dict(zip(FRCX_PALETTE[2:], ("black", "white", "red", "green", "blue"), strict=True))
 # Keep these in enum order from SX7Stage in lumo-draw.h.
@@ -103,14 +104,18 @@ def layer_status(primary: bytes | None, overlay: bytes | None, *, direct=False) 
     return "No graphics selected"
 
 
-def converter_output(video: int) -> tuple[bool, str | None]:
+def converter_output(video: int) -> tuple[bool, str | None, bool]:
+    """Panel off, video fill and loss of the main chip's signal, sampled together."""
     cover = os.pread(video, 4, FRCX_COVER)
     screen = os.pread(video, 4, FRCX_SCREEN)
     if len(cover) != 4 or len(screen) != 4:
         raise ValueError("Incomplete converter output")
     index = cover[0]  # Remaining bytes count requests, including repeated colors.
     color = FRCX_PALETTE[index] if index < len(FRCX_PALETTE) else None
-    return int.from_bytes(screen, "little") == 1, color
+    state = int.from_bytes(screen, "little")
+    if state == MAIN_LOST:
+        return False, "#000000", True
+    return state == SCREEN_OFF, color, False
 
 
 def switches(video: int) -> tuple[int, int]:

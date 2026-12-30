@@ -30,6 +30,7 @@ def overlay_visibility():
         # The main chip's picture is shown, not HDMI 5, which has no overlay.
         os.pwrite(board.video, struct.pack("<I", 5), sx7a_cables.FRC)
         board.cover = None
+        board.main_lost = False
         panel = Panel()
         panel.resize(640, 360)
         panel.pattern = QImage(640, 360, QImage.Format_RGB32)
@@ -90,6 +91,25 @@ def overlay_visibility():
             os.pwrite(board.ram, bytes((0, 0, 0, alpha)) * (display.SIZE // 4), board.overlay)
             gates(1, 1, expected, primary=1)
         gates(0, 0, "#00ff00", primary=1)
+        # No HDMI signal. An eight-lane request for the two-lane menu
+        # loses the picture and the overlay, but leaves the primary (layer
+        # 2) visible. Test a translucent menu over blue video and graphics.
+        def converter(state):
+            os.pwrite(board.video, struct.pack("<I", state), planes.FRCX_SCREEN)
+            off, board.cover, board.main_lost = planes.converter_output(board.video)
+            panel.blank(off)
+
+        os.pwrite(board.ram, bytes((255, 0, 0, 255)) * (display.SIZE // 4), board.overlay)
+        os.pwrite(board.ram, bytes((0, 0, 255, 128)) * (display.SIZE // 4), board.primary)
+        gates(1, 1, "#80007f", primary=1)
+        converter(planes.MAIN_LOST)
+        gates(1, 1, "#800000", primary=1)
+        assert view.overlay_hidden and not panel.image.isNull()
+        converter(planes.SCREEN_OFF)
+        gates(1, 1, "#000000", primary=1)
+        converter(0)
+        gates(1, 1, "#80007f", primary=1)
+        os.pwrite(board.ram, bytes(display.SIZE), board.primary)
         # While the converter shows HDMI 5, only the primary arrives there.
         os.pwrite(board.video, struct.pack("<I", 6), sx7a_cables.FRC)
         os.pwrite(board.ram, bytes((0, 0, 0, 255)) * (display.SIZE // 4), board.overlay)

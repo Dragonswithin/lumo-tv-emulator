@@ -389,7 +389,7 @@ class Machine(Board):
         self.power = events
 
     def observe(self):
-        self.screen_off, self.cover = converter_output(self.video)
+        self.screen_off, self.cover, self.main_lost = converter_output(self.video)
         data = super().observe()
         data["standby"] = self.standby
         data["graphics"] = graphics_activity(self.video)

@@ -603,8 +603,10 @@ class Window(QMainWindow):
             self.last = None
             self.layers = "Waiting for scanout"
         if board.screen_off and not board.standby:
+            status = "Screen off"
+        elif board.main_lost and not board.standby:
             line = data.get("converter_line")
-            status = f"No picture  ·  {line.fault}" if line and line.wrong else "Screen off"
+            status = f"No main signal  ·  {line.fault}" if line and line.wrong else "No main signal"
         self.panel.blank(board.screen_off or board.standby)
         self.backlight = data.get("backlight")
         self.show_backlight()
@@ -634,9 +636,12 @@ class Window(QMainWindow):
         # The panel converter can leave out all graphics, whatever the guest's mixer does.
         osd = board_counters.converter_osd(self.board.video)
         dropped = osd is not None and osd.plane is False
-        # HDMI 5 goes to the converter by itself. The main chip's picture, which
-        # holds the overlay and on the direct path the primary too, stays unseen.
-        bypassed = sx7a_cables.converter_input(self.board.video)
+        # HDMI 5 bypasses the main chip. Losing the main link has the
+        # same effect on graphics. Layer 2 still arrives at the converter.
+        bypassed = self.board.main_lost or sx7a_cables.converter_input(self.board.video)
+        if self.board.main_lost and layers is None:
+            # A pending page must not leave an old overlay over the black fill.
+            layers, direct = self.last, self.panel.direct
         hidden = hidden or bypassed
         dropped = dropped or bypassed and direct
         if layers is not None and (self.panel.slate or layers != self.last or hidden != self.overlay_hidden

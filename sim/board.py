@@ -25,6 +25,7 @@ class Board:
     port = 0
     last_key = ""
     screen_off = False
+    main_lost = False
     cover = None
     elapsed_ns = 0
 

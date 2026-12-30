@@ -1059,16 +1059,16 @@ static void main_timing(void)
         assert(!ask(FRCX_LANES, message, 3, reply));
         if (i) {
             assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == FRCX_NO_SIGNAL);
-            assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+            assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
             assert((sx7_get(board.video, FRCX_LINE, 4) & 255) == (FRCX_UNMEASURED | message[0]));
             /* Neither the same number again nor a measurement of another one helps. */
             assert(!ask(FRCX_LANES, message, 3, reply));
             assert(!ask(FRCX_MEASURE_LANES, (uint8_t[]){5, message[0] ^ 6, 0}, 3, reply));
-            assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+            assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
             assert(!ask(FRCX_MEASURE_LANES, (uint8_t[]){5, message[0] | (i & 1) << 7, 0}, 3, reply));
         }
         assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == (right ? cases[i / 3].answer[0] : FRCX_NO_SIGNAL));
-        assert(sx7_get(board.video, FRCX_SCREEN, 4) == !right);
+        assert(sx7_get(board.video, FRCX_SCREEN, 4) == (right ? 0 : FRCX_MAIN_LOST));
         assert((sx7_get(board.video, FRCX_LINE, 4) & 0xffff) == (uint32_t)(needed[i / 3] << 8 | message[0]));
     }
     /* A new raster can need other lanes without any command. */
@@ -1076,7 +1076,15 @@ static void main_timing(void)
     panel_total = (cases[0].lines - 1) << 16 | (cases[0].columns - 1);
     panel_select = cases[0].selector << 3;
     i2c_tick(&board, now);
-    assert(sx7_get(board.video, FRCX_SCREEN, 4) == 1);
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
+    /* Without HDMI at startup, the menu still reaches the converter on
+     * layer 2 while it expects eight lanes for a two-lane raster. */
+    assert((sx7_get(board.video, FRCX_LINE, 4) & 0xffff) == (2 << 8 | 8));
+    assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == FRCX_NO_SIGNAL);
+    assert(!ask(FRCX_DISPLAY, (uint8_t[]){0}, 1, reply));
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_SCREEN_OFF);
+    assert(!ask(FRCX_DISPLAY, (uint8_t[]){1}, 1, reply));
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
     /* HDMI 5 does not use these lines. */
     assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){6, 0, 0, 0, 0}, 5, reply));
     assert(!sx7_get(board.video, FRCX_SCREEN, 4));

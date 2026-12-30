@@ -81,6 +81,10 @@
 #define FRCX_SLOTS 64u
 #define FRCX_RECORD 12u
 #define FRCX_SCREEN (FRCX_COUNT + 32u + FRCX_SLOTS * FRCX_RECORD)
+/* Screen state for the renderer. A lost main signal hides the video
+ * and its graphics, while layer 2 reaches the converter independently. */
+#define FRCX_SCREEN_OFF 1u
+#define FRCX_MAIN_LOST 2u
 #define FRCX_ACTIVITY (FRCX_SCREEN + 4u)
 #define FRCX_ACTIVITY_V1 0x31435246u
 #define FRCX_OSD (FRCX_ACTIVITY + 28u)
@@ -627,7 +631,8 @@ static void frcx_report(const SX7Frcx *f, uint8_t *page)
     for (unsigned i = 0; i < sizeof(totals) / sizeof(totals[0]); i++) {
         sx7_put(page, FRCX_COUNT + 4 * i, 4, totals[i]);
     }
-    sx7_put(page, FRCX_SCREEN, 4, f->screen_off || f->panel_off || f->held || frcx_unlocked(f));
+    bool off = f->screen_off || f->panel_off || f->held;
+    sx7_put(page, FRCX_SCREEN, 4, off ? FRCX_SCREEN_OFF : frcx_unlocked(f) ? FRCX_MAIN_LOST : 0);
     sx7_put(page, FRCX_LINE, 4, frcx_line(f));
     sx7_put(page, FRCX_FACTOR, 4, f->osd_factor);
     sx7_put(page, FRCX_PANEL, 4, f->panel_off | f->held << 1 | f->lamps << 8 | (uint32_t)f->releases << 16);

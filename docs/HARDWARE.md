@@ -2676,10 +2676,18 @@ the answer stay 0, while a TV had other values in some of them.
 
 The main chip's picture reaches the converter over 2, 4 or 8 lanes, by its size
 and rate. The software names their number to the converter as well. If the two
-differ, the converter reports no signal, the window stays black and the status
-line says how many lanes the software uses and how many it needs. On an M60-D1
-a picture on eight lanes stayed black while the converter had been told two.
-The other wrong numbers are assumed to act alike.
+differ, the converter reports no signal and loses the main chip's picture.
+This hides the video and layer 1, plus the primary on the direct path. The
+converter receives layer 2 independently, so a menu there remains visible.
+The status line gives the requested and needed lane counts. Switching the
+screen off or holding the converter in reset still hides every layer.
+
+On an M60-D1 the converter found no signal for 1080p60 with eight lanes
+selected instead of two. Other mismatches are assumed to act alike. With
+HDMI 1 disconnected, the TV still showed Lumo's no-signal message on
+December 26. The emulator reproduced this combination with eight lanes
+selected and two needed. The virtual phone paired from the first capture
+of the guest panel without a signal on any input.
 
 After a change of the number (`0x050d`) the converter also has to measure the
 lanes (`0x053a`). On an M60-D1 it did not report the picture before that in
