@@ -401,3 +401,84 @@ the directory time one second invalidated the cache and brought back
 six TTF opens. Restoring it returned to zero. Rendering glyphs can
 still open a face. These checks use the guest libraries and user, with
 no persistent writable share between WEB processes.
+
+### Browser baseline with the complete font set
+
+Times are guest milliseconds. The first frame ends at Qt paint and
+wheel latency ends at the first verified vertical shift. Each arrow
+compares the previous run with one fresh run using [fonts.conf](fonts.conf),
+the extra face and the packaged index. Peak includes file charges.
+The 128 MiB group limit and 96 MiB RSS stop stayed in force.
+
+| Page | First frame | Peak MiB | First wheel shift | Second wheel shift |
+| --- | ---: | ---: | ---: | ---: |
+| MDN | 11745 → 2130 | 71.0 → 70.7 | 2329 → 2125 | 1500 → 1106 |
+| Debian | 2623 → 1242 | 61.2 → 63.2 | 1161 → 1313 | 833 → 874 |
+| Wikipedia | 6493 → 6720 | 118.6 → 120.6 | memory stop both times | — |
+| Guardian | 35174 → 3815 | 99.2 → 103.4 | no shift → 2995 | — |
+
+The local MDN and Debian runs held the captured responses and browser
+settings fixed. Each wheel burst started at the top, five and twenty
+seconds after the later of load end and first paint. The MDN capture
+again had 44 successful requests through first frame and 24 missing
+requests later. Debian served all 24. Its two shifts took 679 and
+794 ms from document scroll notification to WPE buffer, then 32 and
+36 ms to Qt. Each covered the whole 1260×533 surface. A fresh guest
+process also verified the installed font index and matched all 14
+patterns without opening any font file at initialization.
+
+Wikipedia and the Guardian each used one approved live visit through
+the guarded relay in a fresh guest. No saved responses were available
+for either. Their contents and delivery can vary. The older Guardian
+result also predates the 1:1 surface and pressure configuration.
+The difference cannot be attributed to the font change alone.
+
+| Live visit | Load end ms | Minimum free MiB | Names | TCP | Refused | DNS repeats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia | 27730 | 753.2 | 5 | 7 | 0 | 0 |
+| Guardian | 6947 | 779.6 | 5 | 5 | 4 | 0 |
+
+Wikipedia finished loading and then reached 96.35 MiB RSS during the
+wheel test. The memory message with Reload appeared before any shift.
+The Guardian produced a readable frame and eventually scrolled, with
+a large empty area above the content. The first changed rows at 1445 ms
+did not yet establish a shift. All four refusals came from the blocker.
+There was no boundary violation. Internet remains outside Start.
+
+### Sampling the Debian repaint
+
+The comparison above uses unsampled timings. A separate offline run
+sampled the WEB leader about every 3.8 ms with jitter during the two
+wheel bursts. Both started at offset zero. Keep only the time between
+the first positive document scroll notification and the WPE buffer
+whose rows first match the shift. There were 245 and 262 samples,
+respectively. Profiling extended the spans to 1011 and 1075 ms,
+including 141 ms of direct sampling cost across both intervals.
+
+A PC in the portable raster pipeline counts toward its stage. For a
+math call or call stub, the link register identifies the calling stage.
+This accounts for 223/245 and 230/262 samples. Each PC counts once.
+
+| Skia raster stage | Samples | Share of 507 |
+| --- | ---: | ---: |
+| `store_8888` | 151 | 29.8% |
+| `clamp_01` | 135 | 26.6% |
+| `bilerp_clamp_8888` | 72 | 14.2% |
+| `swap_rb` and `swap_rb_dst` | 46 | 9.1% |
+| Other portable stages | 49 | 9.7% |
+| Outside the portable pipeline | 54 | 10.7% |
+
+Within those counts, 210 samples (41.4%) were in floating-point min
+or max, including their call stubs. Only three were in the gradient
+stage and ten in FreeType. The 77 ms calibration draws eight synthetic
+frames. It does much less work per pixel than this full-page repaint.
+
+The pinned armhf library has scalar `portable::` implementations for
+these stages. Its bundled `src/opts/SkRasterPipeline_opts.h` uses
+`fminf` and `fmaxf` in the scalar path. With `SK_ARM_HAS_NEON`
+the corresponding operations use four lanes with `vminq_f32` and
+`vmaxq_f32`. There is no matching NEON raster stage in this binary.
+First compare a small build of the same Skia stages, scalar and NEON,
+checking output pixels as well as CPU cost. This would need a new
+engine build to benefit WebKit. The guest cannot predict the TV
+speedup. No engine binary or scroll behavior was changed here.
