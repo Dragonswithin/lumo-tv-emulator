@@ -174,6 +174,8 @@ class Value(Node):
         if not self.subscribed:
             return False
         self.PropertiesChanged(CHAR, {'Value': binary(value)}, [])
+        if self.app.kind != 'steady':
+            self.app.last_send_ns[0] = time.monotonic_ns()
         return True
 
 
@@ -199,6 +201,8 @@ class Application(dbus.service.Object):
         self.rate_sent = self.rate_seen = self.seen = 0
         self.last_send_ns = {}
         self.max_gap_ns = {60: 0, 125: 0}
+        self.connected_notice = None
+        self.disconnect_seen = False
         self.manager = dbus.Interface(bus.get_object(self.owner, '/', introspect=False), MANAGER)
         self.instance = bus.get_object(BLUEZ, before.adapter, introspect=False)
         self.gatt = dbus.Interface(self.instance, SERVER)
@@ -290,14 +294,42 @@ class Application(dbus.service.Object):
                 raise Denied()
             self.guard.send(str(path).encode('ascii'))
             self.claimed = True
+            self.bus.add_signal_receiver(self.disconnected, signal_name='Disconnected',
+                dbus_interface=DEVICE, bus_name=self.owner, path=path,
+                path_keyword='path', sender_keyword='sender')
             self.next_report = time.monotonic() + 1
             log('one encrypted, bonded test peer confirmed')
 
     def claim(self, path):
         if self.peer is None:
             self.peer = path
-            self.connected_at = time.monotonic()
+            self.connected_at = (self.connected_notice[1] if self.connected_notice and
+                                 self.connected_notice[0] == path else time.monotonic())
             GLib.idle_add(self.withdraw)
+
+    def disconnected(self, reason, message, path, sender):
+        if (self.dry or not self.claimed or self.disconnect_seen or sender != self.owner or
+                not self.peer or path != self.peer or path in self.before.devices):
+            return
+        self.disconnect_seen = True
+        now = time.monotonic_ns()
+        connected = (now / 1e9 - self.connected_at) * 1000
+        last = (f'{(now-max(self.last_send_ns.values()))/1e6:.1f}'
+                if self.last_send_ns else 'none')
+        if not re.fullmatch(r'org\.bluez\.Reason\.[A-Za-z]+', reason):
+            reason = 'unrecognized'
+        plain = ' '.join(str(message).split())
+        plain = re.sub(r'(?i)(?:[a-f0-9]{2}[:._-]?){5}[a-f0-9]{2}', '[peer]', plain)
+        log(f'disconnected reason={reason} message="{plain[:160]}" '
+            f'connected_ms={connected:.1f} last_send_ms={last}')
+        if self.reason:
+            self.loop.quit()
+
+    def disconnect_timeout(self):
+        if not self.disconnect_seen:
+            log('disconnected reason=no-signal')
+        self.loop.quit()
+        return False
 
     def withdraw(self):
         if self.on_air:
@@ -350,7 +382,13 @@ class Application(dbus.service.Object):
         log(f'end reason={reason} sent={self.sent}')
         if failed:
             self.failed = True
-        self.loop.quit()
+        # Connected=false or StopNotify can precede Device1.Disconnected.
+        # All sending is already stopped. Drain only the late reason signal.
+        if (self.claimed and not self.disconnect_seen and
+                reason in ('link-gone', 'unsubscribed', 'bond-lost')):
+            GLib.timeout_add(200, self.disconnect_timeout)
+        else:
+            self.loop.quit()
         return False
 
     def rejected(self, error):
@@ -386,7 +424,14 @@ class Application(dbus.service.Object):
         if changes.get('Connected') and (path in self.before.devices or
                                          (self.peer and path != self.peer)):
             self.stop(True, 'foreign')
-        elif path == self.peer and self.peer is not None:
+            return
+        if changes.get('Connected'):
+            self.connected_notice = (path, time.monotonic())
+            if self.disconnect_seen and path == self.peer:
+                self.connected_at = self.connected_notice[1]
+                self.disconnect_seen = False
+                self.last_send_ns.clear()
+        if path == self.peer and self.peer is not None:
             if self.claimed and any(k in changes and not changes[k] for k in ('Paired', 'Bonded')):
                 self.stop(True, 'bond-lost')
             elif self.sleep and self.claimed and 'Connected' in changes:

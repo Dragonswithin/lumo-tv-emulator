@@ -194,6 +194,37 @@ class PeripheralTests(unittest.TestCase):
             self.assertIn('bluez_fence_hz', str(log.call_args_list))
             self.assertFalse(self.bus.get_object.return_value.GetManagedObjects.called)
 
+    def test_disconnect_reason_for_claimed_peer_only(self):
+        app = self.timed()
+        app.connected_at = 10
+        app.last_send_ns = {60: 37_520_000_000}
+        app.loop = MagicMock()
+        lines = []
+        reason = 'org.bluez.Reason.Remote'
+        message = 'Connection terminated by remote user'
+        with patch.object(lab, 'log', lines.append), \
+                patch.object(lab.time, 'monotonic', return_value=37.6), \
+                patch.object(lab.time, 'monotonic_ns', return_value=37_600_000_000), \
+                patch.object(lab.GLib, 'timeout_add') as timer:
+            app.disconnected(reason, message, '/other', app.owner)
+            app.disconnected(reason, message, app.peer, ':1.99')
+            app.claimed = False
+            app.disconnected(reason, message, app.peer, app.owner)
+            app.claimed = True
+            self.assertEqual(lines, [])
+            app.changed(lab.DEVICE, {'Connected': False}, [], app.peer)
+            timer.assert_called_once_with(200, app.disconnect_timeout)
+            app.loop.quit.assert_not_called()
+            app.disconnected(reason, message + ' 12:34:56:78:90:AB', app.peer, app.owner)
+            app.disconnected(reason, message, app.peer, app.owner)
+            app.loop.quit.assert_called_once()
+        self.assertEqual([s for s in lines if s.startswith('disconnected ')], [
+            'disconnected reason=org.bluez.Reason.Remote '
+            'message="Connection terminated by remote user [peer]" '
+            'connected_ms=27600.0 last_send_ms=80.0'])
+        self.assertNotIn(app.peer, ''.join(lines))
+        self.assertNotIn('12:34', ''.join(lines))
+
     def test_single_reason_at_interrupted_block(self):
         for reason in ('suspended', 'unsubscribed', 'link-gone', 'foreign',
                        'state-stale', 'dbus-slow', 'bond-lost'):
