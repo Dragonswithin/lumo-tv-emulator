@@ -6,7 +6,7 @@ use lumo_desktop::network::{Client, Consent, Dialog, Grant, Relay, Resolver};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::process::{self, Command, Stdio};
 use std::sync::Arc;
@@ -21,6 +21,15 @@ impl Resolver for Names {
         require(grant.valid() && Instant::now() < until)?;
         match name {
             "trail.test" | "lake.test" => Ok(vec![netlab::PUBLIC]),
+            "r0.test" | "r1.test" | "r2.test" | "r3.test" | "r4.test" | "r5.test" | "r6.test"
+            | "r7.test" => {
+                std::thread::sleep(Duration::from_millis(140));
+                Ok(vec![netlab::PUBLIC])
+            }
+            "r8.test" | "r9.test" => {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                Err(ErrorKind::TimedOut.into())
+            }
             _ => {
                 eprintln!("private relay unexpected name");
                 Err(ErrorKind::PermissionDenied.into())
@@ -30,6 +39,10 @@ impl Resolver for Names {
 }
 
 pub(super) fn start(net: &File) -> Result<Server> {
+    // Synthetic approval is confined to this offline test.
+    let mut guard = Consent::default();
+    guard.dialog(Dialog::FirstUse, b"A\0")?;
+    let control = guard.channel(Client::Browser)?;
     let mut cmd = Command::new("/proc/self/exe");
     let parent = process::id() as libc::pid_t;
     let fd = net.as_raw_fd();
@@ -37,7 +50,7 @@ pub(super) fn start(net: &File) -> Result<Server> {
     ready.set_read_timeout(Some(Duration::from_secs(8)))?;
     cmd.arg("--local-relay-fixture")
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(OwnedFd::from(control)))
         .stdout(Stdio::from(OwnedFd::from(send)));
     // SAFETY: caller validated and pins the child namespace across spawn.
     unsafe {
@@ -50,7 +63,7 @@ pub(super) fn start(net: &File) -> Result<Server> {
             check_loopback()
         });
     }
-    let child = Server(cmd.spawn()?);
+    let child = Server(cmd.spawn()?, Some(guard));
     drop(cmd);
     let mut ok = [0];
     ready.read_exact(&mut ok)?;
@@ -83,7 +96,7 @@ fn server() -> Result<Server> {
     unsafe {
         cmd.pre_exec(move || enter(fd, parent));
     }
-    let mut server = Server(cmd.spawn()?);
+    let mut server = Server(cmd.spawn()?, None);
     let end = Instant::now() + Duration::from_secs(4);
     loop {
         require(server.0.try_wait()?.is_none() && Instant::now() < end)?;
@@ -116,24 +129,32 @@ pub fn run() -> Result<()> {
     )?;
     require(fs::read_to_string("/proc/net/route")?.lines().count() <= 1)?;
     check_loopback()?;
+    let control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let grant = Grant::receive(Client::Browser, control)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 1080))?;
+    listener.set_nonblocking(true)?;
     netlab::setup()?;
     let _site = server()?;
-    let mut user = Consent::default();
-    user.dialog(Dialog::FirstUse, b"A\0")?;
-    let grant = user.grant(Client::Browser)?;
     netlab::drop_identity(grant.uid())?;
     // SAFETY: the credential change cleared the original death signal.
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) })?;
     require(unsafe { libc::getppid() } == parent)?;
-    let service = Relay::start(netlab::routes()?, grant, Arc::new(Names))?;
+    let service = Relay::start(netlab::routes()?, grant.clone(), Arc::new(Names))?;
     std::io::stdout().write_all(b"R")?;
     std::io::stdout().flush()?;
     eprintln!("isolated relay ready");
-    for stream in listener.incoming() {
-        if let Err(e) = service.browser(stream?) {
+    while grant.wait(listener.as_fd())? {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = service.browser(stream) {
             eprintln!("private relay refused {:?}", e.kind());
         }
     }
+    eprintln!("private relay permission closed");
     Ok(())
 }

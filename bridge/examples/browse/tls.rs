@@ -18,12 +18,29 @@ const TICK: Duration = Duration::from_millis(20);
 #[path = "adapter.rs"]
 pub(super) mod adapter;
 
-pub(super) struct Server(Child);
+pub(super) struct Server(Child, Option<lumo_desktop::network::Consent>);
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut guard) = self.1.take() {
+            guard.invalidate();
+            let end = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < end {
+                if let Ok(Some(_)) = self.0.try_wait() {
+                    return;
+                }
+                std::thread::sleep(TICK);
+            }
+            eprintln!("private relay cleanup timeout");
+        }
+        // The private HTTPS site runs under a different UID after the
+        // relay drops privileges. Its PDEATHSIG fires only when the relay
+        // exits. Waiting here after EPERM would deadlock that exit.
+        if self.0.kill().is_ok() {
+            let _ = self.0.wait();
+        } else {
+            let _ = self.0.try_wait();
+        }
     }
 }
 
@@ -205,7 +222,7 @@ pub(super) fn launch(pid: u32) -> Result<Server> {
                 cmd.pre_exec(move || enter(fd, parent as libc::pid_t));
             }
             match cmd.spawn() {
-                Ok(child) => break Server(child),
+                Ok(child) => break Server(child, None),
                 Err(e) if e.raw_os_error() == Some(libc::ENETDOWN) => (),
                 Err(e) => return Err(e),
             }
