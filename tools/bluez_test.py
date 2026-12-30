@@ -197,6 +197,8 @@ class Application(dbus.service.Object):
         self.check_at = self.reason = self.latest = None
         self.rate_time = None
         self.rate_sent = self.rate_seen = self.seen = 0
+        self.last_send_ns = {}
+        self.max_gap_ns = {60: 0, 125: 0}
         self.manager = dbus.Interface(bus.get_object(self.owner, '/', introspect=False), MANAGER)
         self.instance = bus.get_object(BLUEZ, before.adapter, introspect=False)
         self.gatt = dbus.Interface(self.instance, SERVER)
@@ -342,6 +344,8 @@ class Application(dbus.service.Object):
                 reason = ('link-gone' if not self.peer else 'unsubscribed' if not
                           self.reports[1].subscribed else 'deadline')
             self.rate(time.monotonic(), final=True)
+            log(f'steady max_gap_60hz_ms={self.max_gap_ns[60]/1e6:.3f} '
+                f'max_gap_125hz_ms={self.max_gap_ns[125]/1e6:.3f}')
         self.reason = reason
         log(f'end reason={reason} sent={self.sent}')
         if failed:
@@ -512,9 +516,14 @@ class Application(dbus.service.Object):
         try:
             if not self.reports[1].send(steady_report(self.sent)):
                 return self.stop(True, 'unsubscribed')
+            sent_ns = time.monotonic_ns()
         except Exception as e:
             log(error_text(e))
             return self.stop(True, 'dbus-error')
+        # Never span the change of pace, even if the two phases start far apart.
+        if rate in self.last_send_ns:
+            self.max_gap_ns[rate] = max(self.max_gap_ns[rate], sent_ns - self.last_send_ns[rate])
+        self.last_send_ns[rate] = sent_ns
         # No bursts after a scheduling delay. One dispatch emits one value.
         self.sent += 1
         self.next_report = now + .5 / rate

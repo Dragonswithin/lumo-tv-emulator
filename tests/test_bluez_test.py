@@ -135,6 +135,27 @@ class PeripheralTests(unittest.TestCase):
             now.return_value = 61
             self.assertFalse(app.steady())
 
+    def test_steady_max_gap_after_send(self):
+        app = self.timed()
+        app.sent, app.valid_until = 1798, 100
+        lines = []
+        # Skip a second at the rate change. The last send finishes 80 ms
+        # after its predecessor even though it started just 8 ms later.
+        with patch.object(lab.time, 'monotonic') as now, \
+                patch.object(lab.time, 'monotonic_ns') as stamp, \
+                patch.object(lab, 'log', lines.append):
+            def send(_):
+                stamp.return_value = round(now.return_value * 1e9)
+                if app.sent == 1802:
+                    stamp.return_value += 72_000_000
+                return True
+            app.reports[1].send = send
+            for now.return_value in (39.966667, 39.983334, 41, 41.008, 41.016):
+                self.assertTrue(app.steady())
+            app.stop(False, 'signal')
+        self.assertEqual(stamp.call_count, 5)
+        self.assertIn('steady max_gap_60hz_ms=16.667 max_gap_125hz_ms=80.000', lines)
+
     def timed(self):
         app = self.app('steady')
         app.manager = MagicMock()
