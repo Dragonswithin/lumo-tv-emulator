@@ -150,32 +150,6 @@ pub(super) fn prepare(root: &Path, limit: u32) -> Result<(Group, File)> {
     Ok(group)
 }
 
-/// The optional test sshd and its client live together in the already
-/// unshared network namespace. No interface or route leads out of it.
-pub(super) fn test_loopback() -> Result<()> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: zeroed ifreq contains only integer fields/opaque union;
-    // the kernel reads a fixed NUL-terminated name and sets ifr_flags.
-    unsafe {
-        let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        check(sock)?;
-        let owned = OwnedFd::from_raw_fd(sock);
-        let mut nic: libc::ifreq = std::mem::zeroed();
-        nic.ifr_name[..2].copy_from_slice(&[b'l' as _, b'o' as _]);
-        check(libc::ioctl(
-            owned.as_raw_fd(),
-            libc::SIOCGIFFLAGS as _,
-            &mut nic,
-        ))?;
-        nic.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
-        check(libc::ioctl(
-            owned.as_raw_fd(),
-            libc::SIOCSIFFLAGS as _,
-            &nic,
-        ))
-    }
-}
-
 // No allocation or locks between fork and exec.
 pub(super) fn enter(
     tasks: RawFd,

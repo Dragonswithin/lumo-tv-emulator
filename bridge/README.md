@@ -95,6 +95,17 @@ and IPv6 socket families are allowed. No netlink exception is required.
 The normal desktop has a new network namespace with no configured links.
 Only the private test fixture brings up its isolated loopback.
 
+The ARM `transport` example runs a disposable root sshd outside the filtered
+desktop. Only this fixture joins the new, route-free network namespace and
+brings up loopback. It checks the namespace inode and interface list first.
+The guest kernel ignores devpts `newinstance`, so the two mounts share
+terminal numbers. Server shells run as 7350 and desktop clients as 7349.
+Only fresh public keys cross a directory pinned at both ends. The roots,
+private keys and known-hosts file are disposable. No host SSH configuration
+or agent is used. In QTerminal the guest tests verified key login, typing
+and a resize, reattaching to the same tmux pane after dropping SSH, and
+mosh resuming the same program after a three-second desktop freeze.
+
 ## Focused checks
 
 Build in private project_step scratch with Cargo offline. To cross-link for

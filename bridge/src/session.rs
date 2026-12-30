@@ -365,9 +365,6 @@ fn launch() -> Result<(Group, Child)> {
         return Err(Error::last_os_error());
     }
     let (group, tasks) = prepare(root, limit)?;
-    if program == "/usr/local/bin/term-check.sh" {
-        mounts::test_loopback()?;
-    }
     let (watch, writer) = io::pipe()?;
     let mut cmd = Command::new(program);
     cmd.args(args)

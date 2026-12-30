@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -14,6 +15,45 @@
 static int status_fd;
 static struct winsize initial;
 static const char sample[] = "LumoCafé";
+
+/* On 3.10 use a pinned directory and single-component names. No shell reads
+ * the shared files. Accept exactly a generated Ed25519 public line without
+ * comments or options, published once by the other side of this visit. */
+static int exchange(int publish) {
+    int server = geteuid() == 0;
+    if ((!server && geteuid() != 7349) || isatty(publish ? 0 : 1)) return 2;
+    int dir = open(server ? "/exchange" : "/home/Home/.lab-public",
+                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    struct stat st;
+    if (dir < 0 || fstat(dir, &st) || st.st_uid != 7349 ||
+        (st.st_mode & 07777) != 0700) return 2;
+    const char *name = (server == publish) ? "host.pub" : "client.pub";
+    int fd = 0;
+    if (!publish) {
+        for (int i = 0; i < 300; i++) {
+            fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+            if (fd >= 0) {
+                if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+                    st.st_uid != (server ? 7349 : 0)) return 2;
+                if ((st.st_mode & 07777) == 0444) break;
+                close(fd);
+                fd = -1;
+            } else if (errno != ENOENT && errno != EACCES) return 2;
+            usleep(100000);
+        }
+        if (fd < 0) return 2;
+    }
+    char line[82];
+    FILE *input = fdopen(fd, "r");
+    if (!input || fread(line, 1, sizeof line, input) != 81 || !feof(input) ||
+        memcmp(line, "ssh-ed25519 ", 12) || line[80] != '\n') return 2;
+    for (int i = 12; i < 80; ++i)
+        if (!((line[i] >= 'a' && line[i] <= 'z') || (line[i] >= 'A' && line[i] <= 'Z') ||
+              (line[i] >= '0' && line[i] <= '9') || line[i] == '+' || line[i] == '/')) return 2;
+    if (!publish) return write(1, line, 81) != 81;
+    fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    return fd < 0 || write(fd, line, 81) != 81 || fchmod(fd, 0444) || close(fd);
+}
 
 static int next(int ms) {
     struct pollfd p = {STDIN_FILENO, POLLIN, 0};
@@ -124,7 +164,10 @@ static void preview(void) {
           "\033[48;2;44;75;123m  360 m ascent  \033[0m", stdout);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--publish")) return exchange(1);
+    if (argc == 2 && !strcmp(argv[1], "--receive")) return exchange(0);
+    if (argc != 1) return 2;
     struct termios saved, raw;
     if (!geteuid() || !isatty(1) || tcgetattr(0, &saved)) return 2;
     status_fd = open("/run/user/echo.status", O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY, 0600);
@@ -137,7 +180,7 @@ int main(void) {
     fflush(stdout);
     measure_size(1);
     record("ready");
-    int rc = 1;
+    int rc = 1, keyed = 0;
     for (;;) {
         int c = next(30000);
         if (c < 0 || c == 'q') { rc = c != 'q'; break; }
@@ -145,7 +188,8 @@ int main(void) {
         case 3: record("copy-shortcut-forwarded"); break;
         case 22: record("paste-shortcut-forwarded"); break;
         case 'L': unbracketed(); break;
-        case 'k': record("keyboard"); break;
+        case 'k': keyed = 1; record("keyboard"); break;
+        case 'j': if (keyed == 1) { keyed = 2; record("continued"); } break;
         case 'J': record("shift"); break;
         case 24: record("ctrl"); break;
         case 13: record("return"); break;
