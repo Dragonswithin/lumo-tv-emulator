@@ -244,3 +244,29 @@ UDP resends. The relay cannot count individual URLs inside TLS.
 Change measures the first altered rows after input. Shift requires
 matching moved rows. C stopped for memory before scrolling. E delivered
 no new frame during the wheel sequence and two seconds of observation.
+
+### Pressure settings on the 1:1 surface
+
+The pinned WebKit context copies the settings at construction. The network
+session setter also copies its configuration before the first session.
+Each worker measures resident memory independently. At a 128 MiB tab cap
+the view supplies 112 MiB, 42 MiB conservative and 56 MiB strict, a
+one-second interval and a zero explicit kill threshold. The outer group
+and the 96 MiB RSS stop still cover the combined processes. The guest
+checked all five settings and the identity of the web view's context.
+The run does not establish how much memory WebKit released.
+
+Visit C repeated once with this configuration. First picture took
+6493 ms, then the guard stopped the tab before scrolling. The memory
+message and Reload were visible. Minimum guest free memory was 764.5 MiB.
+The highest sample equalled the kernel high water mark of 118.58 MiB.
+At that sample the memory controller counted 96.34 MiB RSS and 22.16 MiB
+cache, including 11.89 MiB on active and inactive file lists. The balance
+of cache includes shared memory. The counters are read separately.
+
+The last collection reported a 5675 KiB heap, 7978 ms before the peak.
+It overlaps the process charges. This build exposes no peak breakdown by
+script, decoded images and internal rendering buffers. Each 1260×533
+ARGB output surface is 2.56 MiB. Neither that calculation nor the network
+sizes measure the decoded image cache. The repeat also changed the page
+geometry, so the 3.5 MiB difference cannot be assigned to cache relief.

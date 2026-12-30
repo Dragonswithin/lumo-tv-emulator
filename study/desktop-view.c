@@ -534,6 +534,20 @@ static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
 }
 #endif
 
+// WPE 2.54 takes a copy at context creation and a separate one for NET.
+// Each process measures its own RSS. Leave 16 MiB for file pages, and
+// trigger cache relief well before the guard's 96 MiB aggregate RSS stop.
+static WebKitWebContext *tab_context(unsigned tab_mib) {
+    g_autoptr(WebKitMemoryPressureSettings) settings = webkit_memory_pressure_settings_new();
+    webkit_memory_pressure_settings_set_memory_limit(settings, tab_mib - 16);
+    webkit_memory_pressure_settings_set_conservative_threshold(settings, 0.375);
+    webkit_memory_pressure_settings_set_strict_threshold(settings, 0.5);
+    webkit_memory_pressure_settings_set_kill_threshold(settings, 0);
+    webkit_memory_pressure_settings_set_poll_interval(settings, 1.0);
+    webkit_network_session_set_memory_pressure_settings(settings);
+    return g_object_new(WEBKIT_TYPE_WEB_CONTEXT, "memory-pressure-settings", settings, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || getuid() != 26189 || getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))
         return 1;
@@ -548,7 +562,7 @@ int main(int argc, char **argv) {
         g_snprintf(location, sizeof location, "desk://%s/index.html", host);
     g_snprintf(profile, sizeof profile, "/profile/%s.zoom", host);
     WPEDisplay *display = wpe_display_headless_new();
-    WebKitWebContext *context = webkit_web_context_get_default();
+    g_autoptr(WebKitWebContext) context = tab_context(128);
     webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
     if (!waiting)
         webkit_web_context_register_uri_scheme(context, "desk", asset, NULL, NULL);
@@ -568,12 +582,15 @@ int main(int argc, char **argv) {
     WebKitWebsitePolicies *policy_set =
         webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
     web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
+                       "web-context", context,
 #ifdef LUMO_RELAY_FIXTURE
                        "settings", guarded_settings, "user-content-manager", guarded_content,
 #endif
                        "website-policies", policy_set, NULL);
+    if (!web || webkit_web_view_get_context(web) != context)
+        return 29;
 #ifdef LUMO_RELAY_FIXTURE
-    if (!web || webkit_web_view_get_network_session(web) != net ||
+    if (webkit_web_view_get_network_session(web) != net ||
         webkit_web_view_get_settings(web) != guarded_settings ||
         webkit_web_view_get_user_content_manager(web) != guarded_content)
         return 28;
