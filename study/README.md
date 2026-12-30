@@ -423,3 +423,51 @@ configure and the last return to the desktop. A hidden thaw cannot time
 out. The focused test passed with `cargo test --offline --locked --example
 browse first_frame_needs_two_continuous_seconds_on_screen` in `bridge`.
 **two-pause guest check not yet run**.
+
+### Offline comparison handoff
+
+One ARM guest per row. Times are wall / WEB main CPU in ms. Peak is the
+whole tab in MiB. LowFree is the minimum in KiB. Both pressure hints
+used the same growing outer limit.
+
+| Saved page | Relief MiB | First paint | Load end wall | First wheel | Peak | LowFree |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia | 42/56 | 5473 / 4870 | 25653 | 507 / 490 | 111.8 | 136140 |
+| Wikipedia | 96/160 | 4480 / 4180 | 15153 | 535 / 480 | 109.7 | 136180 |
+| Guardian | 42/56 | 4808 / 4320 | 33951 | 6307 / 5940* | 95.4 | 136004 |
+| Guardian | 96/160 | 3793 / 3470 | 26654 | 3667 / 3480 | 99.3 | 136008 |
+
+Wikipedia served 37/37 in both runs. Guardian is partial with 42 hits
+and 85 / 97 misses. *The first subsequent frame after a scroll notification
+fell outside row matching. The other three shifts were verified. No
+threshold choice yet. Keep LowFree diagnostic pending measurements of
+Normal-zone pressure on the TV. A 64 MiB floor would reject the successful
+clean-cache case even though total MemFree reached only 44 MiB.
+
+Private inputs in `/var/tmp/lumo-e6-replay.HXr9UXOp` (65 MiB on disk,
+mode 0700) are Debian `capb2`, Wikipedia `capc4`, MDN `capd3`, Guardian
+`cape3` and the four WPE 2.54.6 platform files in `neon-libs`. No new
+public visits. To restore the inputs and verify the build in a fresh
+project step from this checkout, run
+
+```sh
+/home/ken/AIControl/scripts/project_step.py bash -ec '
+  src=/var/tmp/lumo-e6-replay.HXr9UXOp
+  lock="$PWD/../lumo-tv/web/gpu/tests/wpe-build/platform.sha256"
+  mkdir -m700 "$TMPDIR/trace"
+  cp -a "$src"/. "$TMPDIR/trace/"
+  (cd "$TMPDIR/trace/neon-libs" && sha256sum -c "$lock")
+  cd "$TMPDIR"
+  exec bash'
+```
+
+The temporary HTTPS replay and sampling harness was removed with the
+build tree. Recreate it before using its batch command below. Compare
+the four pages and profile Debian, MDN and Guardian. Set `v=b` for 42/56
+or `v=c` for 96/160 after the threshold decision. Keep the same five
+wheel ticks at 6 Hz, five and twenty seconds after load and first paint.
+
+```sh
+bash trace/run-groups.sh bn,b2,"$v",neon cn,c4,"$v",neon dn,d3,"$v",neon en,e3,"$v",neon \
+  bnp,b2,"$v",neon,profile dnp,d3,"$v",neon,profile enp,e3,"$v",neon,profile
+```

@@ -478,7 +478,30 @@ these stages. Its bundled `src/opts/SkRasterPipeline_opts.h` uses
 `fminf` and `fmaxf` in the scalar path. With `SK_ARM_HAS_NEON`
 the corresponding operations use four lanes with `vminq_f32` and
 `vmaxq_f32`. There is no matching NEON raster stage in this binary.
-First compare a small build of the same Skia stages, scalar and NEON,
-checking output pixels as well as CPU cost. This would need a new
-engine build to benefit WebKit. The guest cannot predict the TV
-speedup. No engine binary or scroll behavior was changed here.
+The existing Cortex-A9 platform build allows a comparison without
+building Skia separately. The [paired calibration](README.md) produces
+identical bytes on both paths. Its guest ratio does not predict how
+fast a real Cortex-A9 will repaint a page.
+
+### Captures for the memory and ARM comparisons
+
+One more authorized visit to each site used the adaptive guard and
+the document-browser cache to collect responses. All comparisons
+below replay those responses over local HTTPS in fresh guests with
+the document-viewer cache. The two live visits had different content
+and cache settings from the earlier results.
+
+| Live capture | First frame ms | Load end ms | Peak MiB | Lowest free MiB | First shift ms | Names / TCP / blocked / DNS repeats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia | 4,417 | 19,305 | 156.4 | 727.1 | 3,581 | 5 / 7 / 0 / 0 |
+| Guardian | 6,175 | 9,236 | 123.4 | 760.6 | 3,023 | 5 / 5 / 4 / 0 |
+
+Wikipedia grew to 176 MiB. The capture retained 37 responses. Only
+28 of 75 requested resources were available for the Guardian replay,
+including four scripts. Treat it as a partial page. An offline result
+cannot establish the cost of missing scripts or the live site's layout.
+
+There is no plan to add a script switch to the menu. The earlier MDN
+control took 11.71 s both ways. No matched Guardian run established
+a benefit from disabling scripts. The 35.17 s and 3.82 s first frames
+above were both with scripts on.
