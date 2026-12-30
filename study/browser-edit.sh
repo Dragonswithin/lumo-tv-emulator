@@ -41,5 +41,16 @@ case "$1" in
         grep -Fxq 'Selection too long to copy' "$HOME/browser-log"
         echo '65537 bytes refused without deleting the selection'
         ;;
+    click)
+        key 5
+        marker 6a31b9 100
+        wayprobe click 640 398
+        sleep .8
+        marker 6a31b9 100
+        echo 'One click left the word unselected'
+        wayprobe double-click 640 398
+        marker 1864b3 100
+        echo 'Double click selected the complete word'
+        ;;
     *) exit 2 ;;
 esac

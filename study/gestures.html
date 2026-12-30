@@ -28,6 +28,20 @@ async function blocked() {
     return false;
 }
 addEventListener("keydown", event => {
+    if (event.key === "5") {
+        event.preventDefault();
+        field.blur();
+        const word = document.createElement("div");
+        word.style.cssText = "position:fixed;left:0;right:0;top:50%;transform:translateY(-50%);" +
+            "text-align:center;font:bold 90px/1.6 sans-serif;background:#172938";
+        word.textContent = "Weekend";
+        document.body.append(word);
+        mark.style.background = "#6a31b9";
+        document.addEventListener("selectionchange", () => {
+            if (getSelection().toString() === word.textContent) mark.style.background = "#1864b3";
+        });
+        return;
+    }
     if (event.key === "3" || event.key === "4") {
         event.preventDefault();
         expected = "é".repeat(32768) + (event.key === "4" ? "!" : "");

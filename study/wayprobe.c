@@ -589,7 +589,13 @@ int main(int argc,char **argv) {
         request();
         while (inflight) if (wl_display_dispatch(d)<0) err(2,"Menu frame");
         picture(argv[5]);
-    } else if (!strcmp(op,"click")) {
+    } else if (!strcmp(op,"click") || !strcmp(op,"double-click")) {
+        if (!strcmp(op,"double-click")) {
+            button(1);
+            button(0);
+            sync_display();
+            usleep(80000);
+        }
         button(1);
         button(0);
     } else if ((!strcmp(op,"drag") || !strcmp(op,"scroll")) && argc>=5) {

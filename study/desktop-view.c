@@ -30,6 +30,7 @@ static WebKitWebView *web;
 static WPEView *view;
 static char location[64], profile[80];
 static gboolean committed, painted, pressed, waiting;
+static guint press_count;
 static Image *shared, *latest;
 static uint32_t flight, serial;
 static int left = WIDTH, top = HEIGHT, right, bottom;
@@ -333,10 +334,13 @@ static void input(const Header *h, const char *text) {
     } else if (h->x < WIDTH && h->y < HEIGHT) {
         WPEModifiers m = pressed ? WPE_MODIFIER_POINTER_BUTTON1 : 0;
         if (down || !memcmp(h->tag, "UP  ", 4)) {
+            if (down)
+                press_count =
+                    wpe_view_compute_press_count(view, h->x, h->y, WPE_BUTTON_PRIMARY, now);
             pressed = down;
             e = wpe_event_pointer_button_new(down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP,
                                              view, WPE_INPUT_SOURCE_MOUSE, now, m,
-                                             WPE_BUTTON_PRIMARY, h->x, h->y, 1);
+                                             WPE_BUTTON_PRIMARY, h->x, h->y, press_count);
         } else if (!memcmp(h->tag, "MOVE", 4)) {
             e = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, view, WPE_INPUT_SOURCE_MOUSE,
                                            now, m, h->x, h->y, 0, 0);
