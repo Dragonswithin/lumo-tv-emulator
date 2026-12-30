@@ -130,7 +130,14 @@ impl Desk<'_> {
         self.wait(Duration::from_millis(150))
     }
     fn shot(&mut self, path: &Path) -> Result<()> {
-        let update = self.frames.retained()?;
+        // A frame stays readable only until the next poll. Nudge the cursor
+        // to get one, and read the whole image while holding it.
+        self.send(Input::Motion { dx: 2, dy: 0 })?;
+        self.keys.input(Input::Motion { dx: -2, dy: 0 })?;
+        let update = self
+            .frames
+            .poll(Duration::from_secs(3))?
+            .ok_or(ErrorKind::TimedOut)?;
         let mut out = BufWriter::new(fs::File::create(path)?);
         writeln!(out, "P6\n{WIDTH} {HEIGHT}\n255")?;
         let mut row = [0u32; WIDTH as usize];
