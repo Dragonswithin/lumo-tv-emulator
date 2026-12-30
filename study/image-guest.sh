@@ -5,13 +5,13 @@
 # Under project_step.py: image-guest.sh IMAGE [CHECK...] (a desktop.squashfs
 # from prepare.sh desktop; CHECK is start, pauses, measure or apps, default the
 # first three). "apps" runs study/desk.steps, or the file in $LUMO_DESK_STEPS:
-# one desktop session per "session NAME" line; "session NAME full" leaves about
-# 4 MiB free for that session, so that Home is full. Rebuilds the same inputs in scratch for the tools the
+# one desktop session per "session NAME" line; "session NAME full" removes the
+# file "gross" that its steps fill Home with. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
 # pages, then runs "browse --start" (desktop paints, two local tabs),
 # "browse --pauses" (desktop frozen twice while the first frame is due) and
-# image-measure.sh (mounted image, start time, memory).
+# image-measure.sh (start time and memory).
 # The guest comes from study/guest.sh and the private rig it names; this
 # script reads nothing of the rig's cards. Logs and the screen shot go to
 # $LUMO_GUEST_OUT when set. No network in the guest, no sound, no window.
@@ -88,12 +88,10 @@ apps() {
         awk -v n="$name" '$1=="session" {on=$2==n; next} on' "$steps" >steps
         echo "session $name"
         local run='/data/desk /data/desktop /data/steps /data/shots'
-        # 628 MiB are in use by the image and tools; a fixed size keeps the fill short.
-        [[ $full != full ]] || run="b=/data/busybox
-            \$b mount -t tmpfs -o remount,size=720m tmpfs /data || echo 'Home not limited'
-            $run
-            \$b df -k /data | \$b tail -1
-            \$b rm -f /data/desktop/home/Home/gross"
+        # The steps of a "full" session fill /data, Home's disk; give it back afterwards.
+        [[ $full != full ]] || run="$run
+            /data/busybox df -k /data | /data/busybox tail -1
+            /data/busybox rm -f /data/desktop/home/Home/gross"
         { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
         # Out at once, so that a run cut short keeps what it saw.

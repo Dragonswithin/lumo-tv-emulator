@@ -52,7 +52,12 @@ can lose unsaved work.
 `desktop.squashfs`, its receipt and a checksum list from locked inputs
 ([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
-program and no TV startup. Those have to provide this:
+program and no TV startup. It includes `e2fsck` to repair the Home image.
+It is 193 MiB packed and 608 MB unpacked. 146 MB of that (48 MB packed) is
+LLVM, which Mesa's libraries load into every program even though the desktop
+draws without the GPU. Leaving it out needs a Mesa build without LLVM.
+
+Those two parts have to provide this:
 
 * Unpack the image as the desktop root (`/data/desktop`). The session mounts
   its own `/dev`, `/proc`, `/tmp` and `/run` and makes `/home/Home` writable.
@@ -73,6 +78,11 @@ headless guest: it must equal a build of the checkout, and the guest runs
 `browse --start` and `browse --pauses` on local pages. It needs the private
 guest rig. The engine libraries are those pinned at the TV revision that the
 page view is built from.
+
+`image-guest.sh IMAGE apps` opens every Start menu program and does a small
+file task with keys and pointer, from the list in [desk.steps](desk.steps).
+It saves screen shots to `$LUMO_GUEST_OUT`. It reports what happened and
+does not decide pass or fail: look at the shots.
 
 ## Offline browser
 

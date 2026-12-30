@@ -127,7 +127,8 @@ type notiz
 key enter
 settle
 shot manage-renamed
-# The file manager drops the selection when a file is renamed.
+# The file manager drops the selection when a file is renamed. This is
+# notiz.txt after a whole run; without the "task" session it is elsewhere.
 click 798 220
 settle
 key ctrl+c
