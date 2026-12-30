@@ -53,7 +53,7 @@ can lose unsaved work.
 ([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
 program and no TV startup. It includes `e2fsck` to repair the Home image.
-It is 157 MiB packed (gzip) and 404 MB unpacked, and opened in 3.9 s in a
+It is 157 MiB packed (gzip) and 404 MB unpacked, and opened in 3.1 to 3.7 s in a
 guest: first picture, from the mounted image with an empty file cache (the
 guest's /data is in RAM, so flash reading is not in it). Two choices made that:
 
@@ -65,7 +65,8 @@ guest's /data is in RAM, so flash reading is not in it). Two choices made that:
   behind it cost 2.8 s of the 7.5. `mesa_lock.py` writes the lock again when
   Alpine's Mesa changes.
 
-Terminal sessions use ssh and tmux. A save onto a full Home currently leaves
+Terminal sessions use ssh and tmux. There is no trash: the file manager asks,
+says that deleting cannot be undone, and deletes. A save onto a full Home currently leaves
 CorePad's file empty without a message; this must be fixed before TV use.
 
 Those two parts have to provide this:
@@ -79,8 +80,8 @@ Those two parts have to provide this:
   in its own memory and freezer groups, and watch `/run/user/lumo-ready`.
 * Show the headless Wayland output, pass input and serve `bridge-guest --return`.
 * Answer `bridge-guest --browser`, which the Start menu's Browser entry runs.
-  The helper in this tree refuses it, so the entry does nothing until the
-  image takes the helper from a lumo-tv revision that answers.
+  The helper in the image is lumo-tv's, built by [helper.sh](helper.sh) at the
+  revision in desktop-image.sh.
 * Place `/usr/lib/lumo-web` at `/data/lumo-extras/web` under `/data/browser-root`,
   on that folder's own filesystem (a bind mount there is not followed yet),
   and run its `launch` as `bridge/src/browser.rs` does, with users 26189 to
@@ -90,8 +91,8 @@ Those two parts have to provide this:
 `study/image-guest.sh IMAGE` under `project_step.py` checks an image in one
 headless guest: it must equal a build of the checkout, and the guest runs
 `browse --start` and `browse --pauses` on local pages. It needs the private
-guest rig. The engine libraries are those pinned at the TV revision that the
-page view is built from.
+guest rig. The engine libraries are those of [engine.sha256](engine.sha256),
+the TV project's one WebKit build for its Web Engine and this desktop.
 
 `image-guest.sh IMAGE apps` opens every Start menu program and does a small
 file task with keys and pointer, from the list in [desk.steps](desk.steps).

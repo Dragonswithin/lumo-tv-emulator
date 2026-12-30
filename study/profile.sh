@@ -12,14 +12,15 @@ unset DISPLAY LD_PRELOAD
 export USER=Home LOGNAME=Home HOME=/home/Home XDG_CONFIG_HOME=/home/Home/.config XDG_CACHE_HOME=/home/Home/.cache
 cd "$HOME" || exit 1
 
-# Query before starting Wayland. Diagnostic visits can pin the resolution
-# without changing the saved next-start setting.
+# What Desktop settings saved, read here: asking the program would load Qt
+# before the desktop starts. Anything but its one exact line gives the defaults.
+# Diagnostic visits can pin the resolution without changing the saved setting.
 prefs='1280 400 3'
-if [[ -x /usr/local/bin/desktop-settings ]]; then
-    prefs=$(/usr/local/bin/desktop-settings --read) || exit 2
-fi
+pref_file=.config/lumo-desktop.conf
 pref_format='^(1280|1920) ([2-7][0-9]{2}|800) ([1-9]|1[0-2])$'
-[[ $prefs =~ $pref_format ]] || exit 2
+if [[ -f $pref_file && ! -L $pref_file ]]; then
+    read -r -n 32 line <"$pref_file" && [[ $line =~ $pref_format ]] && prefs=$line
+fi
 read -r desktop_width double_ms wheel_lines <<<"$prefs"
 if [[ $1 != auto ]]; then desktop_width=$1; fi
 
@@ -95,6 +96,11 @@ tooltip_text_color=#f4f8ff
 EOF
 # A literal en space after the time gives the same inset as Start (~10 px
 # at 14 pt). Keep it inside Qt date-format quotes so it survives trimming.
+# Open and save dialogs of the programs: the same places as in Files.
+cat >.config/lxqt/filedialog.conf <<'EOF'
+[Places]
+HiddenPlaces=menu://applications/, network:///, computer:///
+EOF
 cat >.config/lxqt/panel.conf <<'EOF'
 [General]
 preferred_backend=LXQt:wlroots, labwc:wlroots
@@ -135,6 +141,7 @@ Terminal=qterminal
 [Behavior]
 SingleClick=false
 ConfirmDelete=true
+UseTrash=false
 [Desktop]
 DesktopShortcuts=Home
 WallpaperMode=stretch

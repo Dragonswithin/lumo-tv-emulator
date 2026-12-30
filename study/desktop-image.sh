@@ -24,18 +24,18 @@ export E S LUMO_TV=${LUMO_TV:-$E/../lumo-tv}
 store=${LUMO_DESKTOP_INPUTS:-$HOME/.local/share/lumo-tv/desktop-inputs}
 export LUMO_DESKTOP_INPUTS=$store
 for tool in clang lld patchelf bsdtar gpg curl cargo git python3 mksquashfs \
-    update-mime-database gtk-update-icon-cache wayland-scanner; do
+    update-mime-database gtk-update-icon-cache wayland-scanner lrelease6; do
     command -v "$tool" >/dev/null || { echo "Missing host tool: $tool" >&2; exit 1; }
 done
 [[ -e $LUMO_TV/.git ]] || { echo "No TV project at $LUMO_TV" >&2; exit 1; }
-# The engine's pins come from the same TV revision as the page view, so a later
-# change there does not move this image. Raise both together.
-rev=$(sed -n 's/^rev=//p' "$S/wpe-build.sh")
-git -C "$LUMO_TV" show "$rev:web/gpu/tests/wpe-build/platform.sha256" >neon.sha256
-(cd "$store/neon" && sha256sum --quiet -c "$TMPDIR/neon.sha256") || {
-    echo "Put the NEON engine libraries of the TV project at $rev into $store/neon" >&2
+# The engine libraries are the TV project's one build of WebKit for its Web
+# Engine and this desktop (web/gpu/tests/wpe-build there, commit abcf5fa).
+(cd "$store/neon" && sha256sum --quiet -c "$S/engine.sha256") || {
+    echo "Put the engine libraries of study/engine.sha256 into $store/neon" >&2
     exit 1
 }
+# The helper in the desktop is lumo-tv's bridge-guest, at this revision.
+helper_rev=f04b719f79921d898267208b5285113f86f64fed
 mkdir -p "$out"
 [[ ! -e $out/desktop.squashfs ]] || { echo "$out already has an image" >&2; exit 1; }
 step() { echo "[$((SECONDS - started)) s] $*"; }
@@ -118,12 +118,7 @@ toolbar() {
 }
 view() { bash "$S/wpe-build.sh"; }
 mesa() { bash "$S/mesa.sh"; }
-helper() {
-    # The one bridge program that lives in the desktop: "Return to TV".
-    CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target \
-        RUSTFLAGS_EXTRA="--remap-path-prefix=$E=/src --remap-path-prefix=$store/cargo=/cargo --remap-path-prefix=$TMPDIR=/build" \
-        bash "$S/bridgebuild.sh" --locked --example guest
-}
+helper() { bash "$S/helper.sh" "$helper_rev"; }
 
 # The -dev link files point at runtime libraries that only the desktop has.
 for name in asys/usr/lib/*.so; do
@@ -153,7 +148,10 @@ for name in mesa-root/usr/lib/{*.so.*,libgallium-*.so,gbm/dri_gbm.so}; do
 done
 rm "$root"/usr/lib/libLLVM* "$root"/usr/lib/libSPIRV-Tools* "$root"/usr/bin/spirv-*
 install -m755 browser-ui desktop-settings "$root/usr/local/bin/"
-install -m755 target/armv7-alpine-linux-musleabihf/release/examples/guest "$root/usr/local/bin/bridge-guest"
+install -m755 helper-out/bridge-guest "$root/usr/local/bin/bridge-guest"
+# The one sentence that has to say more: deleting is for good, there is no trash.
+mkdir -p "$root/usr/share/libfm-qt6/translations"
+lrelease6 -silent "$S/delete.ts" -qm "$root/usr/share/libfm-qt6/translations/libfm-qt_C.qm"
 web=$root/usr/lib/lumo-web
 cp -a web-data/lumo-extras/web "$web"
 glibc=foreground/usr/lib/arm-linux-gnueabihf
@@ -188,6 +186,7 @@ mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-
     echo "files $(wc -l <"$out/desktop.files")"
     echo "build_seconds $((SECONDS - started))"
     echo "repository $(git -C "$E" rev-parse HEAD)$(git -C "$E" diff --quiet HEAD || echo +changes)"
+    echo "tv_helper_revision $helper_rev"
     echo "tv_view_revision $(sed -n 's/^rev=//p' "$S/wpe-build.sh")"
     echo "mesa_lock_sha256 $(sha256sum "$S/mesa.lock" | cut -d' ' -f1)"
     echo "desktop_lock_sha256 $(sha256sum "$S/desktop.lock" | cut -d' ' -f1)"
