@@ -2257,6 +2257,31 @@ the firmware uses as its audio clock. The
 [optical checks](../tests/sx7a_spdif.c) send made-up PCM and bursts to the
 socket through both transmitters.
 
+#### H.264 size limits
+
+For AVC and MVC the M60-D1 allows up to 120 columns and 68 rows of
+16 × 16 blocks. The [size check](../hardware/avd-frames.h) uses the coded
+size before cropping, even when the stream changes size. The core program
+allows 160 columns on version 7 alone. Its slice reader also limits a
+picture to 8192 blocks. The model selects the ordinary 120-column limit
+because the TV stalled on a stream 139 columns wide.
+
+| Movie | TV observation | Guest with 90 generated pictures at 15 fps |
+| --- | --- | --- |
+| 1920 × 1080 | 90 decoded | 90 decoded and shown |
+| 1080 × 1088 | 90 decoded | 90 decoded and shown |
+| 1080 × 1104 | No event, no picture | 45 sent, none decoded or shown |
+| 2224 × 1088 | 46 sent, one decoded, none shown | 46 sent, one decoded, none shown |
+
+The model counts one lost decode when the first sequence exceeds only
+the width limit. That generalization comes from the last case. Other
+refusals stall before a picture event. Either way, the decoder returns
+no frame and stops consuming input until a flush or restart. How much
+input queues up depends on the sender. The Memory monitor records the
+coded size of the first refusal. The [tests](../tests/test_avc.py) also
+cover a midstream change to 1104 lines cropped to 1088 and the flush
+that allows decoding to resume.
+
 #### Reading an H.264 picture back
 
 The AV firmware in the guest handles all three calls. The decoder writes

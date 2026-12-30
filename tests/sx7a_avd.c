@@ -465,8 +465,19 @@ static void check_stores(void)
     assert(t.old == STORES_OLD);
 }
 
+static void check_avc_size(void)
+{
+    assert(avd_avc_size(1920, 1088, 0) == AVC_FITS);
+    assert(avd_avc_size(1921, 720, 8) == AVC_TOO_WIDE);
+    assert(avd_avc_size(1080, 1089, 7) == AVC_REFUSED);
+    assert(avd_avc_size(2560, 816, 7) == AVC_FITS);
+    assert(avd_avc_size(2561, 816, 7) == AVC_TOO_WIDE);
+    assert(avd_avc_size(2560, 817, 7) == AVC_REFUSED);
+}
+
 int main(void)
 {
+    check_avc_size();
     check_boot();
     check_events();
     check_clock();

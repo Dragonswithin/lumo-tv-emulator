@@ -47,6 +47,24 @@ struct avd_layout {
     uint32_t chroma, bytes; /* offset of CbCr, whole store with the record */
 };
 
+/* The AVC and MVC sequence setup counts 16 x 16 blocks before cropping.
+ * Revision 7 alone accepts 160 columns. The slice reader has a separate
+ * limit of 8192 blocks. The M60-D1 showed the ordinary 120-column limit. */
+enum avd_limit { AVC_FITS, AVC_TOO_WIDE, AVC_REFUSED };
+
+static inline enum avd_limit avd_avc_size(unsigned width, unsigned height, unsigned version)
+{
+    unsigned columns = width / 16 + (width % 16 != 0);
+    unsigned rows = height / 16 + (height % 16 != 0);
+    if (rows > 68) {
+        return AVC_REFUSED;
+    }
+    if (columns > (version == 7 ? 160u : 120u)) {
+        return AVC_TOO_WIDE;
+    }
+    return columns * rows > 8192 ? AVC_REFUSED : AVC_FITS;
+}
+
 static inline bool avd_layout(struct avd_layout *l, uint32_t pitch, uint32_t height, unsigned align)
 {
     if (!pitch || (pitch & 15) || pitch > AVD_PITCH || !height || height > 4096) {

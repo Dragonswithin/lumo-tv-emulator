@@ -109,6 +109,7 @@ struct stream {
     struct codec codec;
     struct pes pes;
     bool open, held, announced, low, ended;
+    bool stalled;               /* no more pictures until the stream is flushed or restarted */
     enum want want;
     enum command filter;        /* the parse command that finds the same pictures */
     struct coded_picture next;  /* valid while held */
@@ -354,6 +355,28 @@ static bool look_ahead(struct stream *s)
             s->fetch = in.write; /* skips the start of a cut packet header */
         }
     }
+    if (h264(s)) {
+        /* Check every access unit, including a change to another SPS.
+         * A parser can know the size even when the host decoder refused
+         * the packet. Version zero denotes the ordinary, unnumbered core. */
+        const AVCodecParserContext *p = s->codec.parser;
+        const AVCodecContext *a = s->codec.context;
+        unsigned width = p->coded_width > 0 ? p->coded_width : a->coded_width;
+        unsigned height = p->coded_height > 0 ? p->coded_height : a->coded_height;
+        enum avd_limit limit = avd_avc_size(width, height, 0);
+        if (limit != AVC_FITS) {
+            ledger_refused(PMAN_DECODER, REFUSED_AVC_SIZE, width << 16 | (height & 0xffff));
+            s->stalled = true;
+            /* At 1080 x 1104 the TV gave no event at all. At 2224 x 1088
+             * it counted one decode but showed nothing. Model that count
+             * as a lost first picture on a width-only refusal. */
+            if (limit != AVC_TOO_WIDE || !s->next.sequence || s->columns) {
+                s->held = false;
+                return false;
+            }
+            s->next.lost = true;
+        }
+    }
     s->announced = false;
     s->stamp = PES_UNDATED;
     s->ring_bytes = s->pes.on ? pes_pass(&s->pes, s->next.bytes, &s->stamp) : s->next.bytes;
@@ -588,13 +611,16 @@ static bool complete(void)
 
 static bool advance(struct stream *s)
 {
-    if (s->want == NOTHING || s->want == DECODING) {
+    if (s->want == NOTHING || s->want == DECODING || (s->stalled && !s->held)) {
         return false;
     }
     /* Host parsing and reconstruction can overlap the modeled work.
      * Waiting for more bytes, an attach or a free store cannot. */
     uint64_t start = decoder_now();
     if (!look_ahead(s)) {
+        if (s->stalled) {
+            return false;
+        }
         if (s->want == PICTURE && s->ended) {
             show(s);
             s->read = s->fetch;
@@ -672,7 +698,7 @@ static void cancel(struct stream *s)
 {
     withdraw(s);
     s->want = NOTHING;
-    s->held = s->low = s->ended = false;
+    s->held = s->low = s->ended = s->stalled = false;
     s->have = s->used = 0;
     s->avc_tail = UINT32_MAX;
     s->end_nal = false;

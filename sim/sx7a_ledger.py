@@ -29,6 +29,7 @@ DEVICE = 31
 SHOWN = 24
 
 # REFUSED_... of lumo-ledger.h: what was left out, and what the number is.
+REFUSED_AVC_SIZE = 13
 REASONS = {1: ("stream format without a decoder", "configuration"), 2: ("pictures in an unsupported sample format", "format"),
            3: ("HEVC input straight from the demultiplexer", "task"), 4: ("unknown or damaged decoder commands", "word"),
            5: ("events lost in a full message ring", "event"), 6: ("no room for frame stores", "bytes"),
@@ -37,7 +38,8 @@ REASONS = {1: ("stream format without a decoder", "configuration"), 2: ("picture
            9: ("10-bit pictures that the TV's panel shows scrambled at this rate", "bytes per row"),
            10: ("stops of a media processor, which goes on here", "run bits"),
            11: ("VP9 frames after one with saved context 3, which the TV may not finish", "tiles at"),
-           12: ("VP9 frames with a reference that the TV's driver never set", "tiles at")}
+           12: ("VP9 frames with a reference that the TV's driver never set", "tiles at"),
+           REFUSED_AVC_SIZE: ("H.264 streams beyond the core's size limit", "coded size")}
 
 
 class Event(NamedTuple):
@@ -130,7 +132,8 @@ def describe(ledger):
         lines += ["", "Work that a decoder or the 2D engine refused"]
     for row in ledger.refused:
         what, detail = REASONS.get(row.place, (f"work of kind {row.place}", "word"))
-        lines += [f"{row.reads:,} × {what}", f"  First       {detail} 0x{row.first:x} at {row.first_ms / 1000:,.3f} s"]
+        value = f"{row.first >> 16} × {row.first & 0xffff}" if row.place == REFUSED_AVC_SIZE else f"0x{row.first:x}"
+        lines += [f"{row.reads:,} × {what}", f"  First       {detail} {value} at {row.first_ms / 1000:,.3f} s"]
     if ledger.lost:
         lines.append(f"{ledger.lost:,} more events without a line")
     return lines
