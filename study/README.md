@@ -140,6 +140,90 @@ once with no failed paint. A second loss stopped it. After paint the old
 launcher returned an unexplained 0. Manual Reload worked both before and
 after the change. The new monitor reported NET loss and no auto-retry.
 
+### Changing sites
+
+The launcher grants a second WEB in the same tab for a provisional
+navigation or a prewarmed spare. It calls the same sandbox setup, waits
+for readiness and passes only that worker's rendezvous to the relay.
+NET and the view keep a single slot each. The view sends a one-byte
+same-page or replacement notice on commit. The launcher owns all PIDs.
+It kills a former worker that lingers two seconds after replacement.
+A third request can wait two seconds for a slot, then fails with 83.
+It takes a successful reap to free a slot.
+
+In WPE 2.54.6, `WebPageProxy.cpp` initializes the page ID at construction
+and replaces it when a provisional page takes over. This check assumes
+one view and one candidate. Recheck this invariant with each engine update.
+`WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER` excludes the process cache in
+`WebProcessCache.cpp`. WPE's page cache is also disabled. Process swapping
+and automatic prewarming remain enabled.
+
+Run the link replay in the initialized private guest with the HTTPS
+dependencies above. It gives the network worker two names on its own
+loopback and allows only the specified fixture navigation sequence.
+The normal browser still accepts only its original fixture URLs.
+
+```sh
+bash "$S/build-links.sh"
+bash "$S/ask.sh" '/data/browse /data/browser-root /data/desktop --https &&
+    /data/busybox cat /data/desktop/home/Home/browser-check' </dev/null >links.log 2>&1
+python3 -B "$S/link-results.py" <links.log
+```
+
+The original launcher refused a second WEB on the first cross-site
+click. For this negative control, stage with `build-links.sh --one`
+instead. Expect one refusal with 83 and no second site paint.
+The two-slot replay painted ten alternating links, an HTTP 302 across
+sites, a link clicked before the new document finished, and Reload.
+The first page used the heavy 72-image fixture. Measurements include
+the view, both WEB workers, network and file cache in one group.
+
+| Replay | Former WEB exit after commit | Waits through grant | First pair overlap | Peak tab charge during overlap |
+| --- | --- | --- | --- | --- |
+| Initial trial | 19–894 ms | 909, 316, 335 ms | 1,467 ms | 80,064,512 bytes |
+| 3739dbc | 21–1,796 ms | 1,805, 121, 137 ms | 2,328 ms | 79,962,112 bytes |
+
+Overlap begins when the launcher starts the new worker. The two-second
+retirement timer starts later, at commit. The 128 MiB limit stayed
+unchanged. In a newly booted guest the first single-page start before
+the isolation test reached 127.4 MiB charged with only 26.8 MiB sampled
+RSS. File cache charges depend on the state of the guest. The warm
+handoffs do not establish a cold-start reserve for arbitrary sites.
+
+### Worker isolation
+
+Stage with `bash "$S/build-links.sh" --isolate` and run
+`bash "$S/ask.sh" '/data/busybox sh -s' <"$S/isolation-visit.sh"`.
+This holds an active page and the prewarmed worker in the same tab.
+Both ran as 26190 under the same memory group with zero capabilities
+and seccomp filtering. Their PID, mount, IPC and network namespaces
+were distinct. Each private proc showed only its reaper and itself.
+This leaves no sibling PID for signals or a sibling entry for
+`/proc/PID/mem`. The pinned allowlist omits `ptrace`,
+`process_vm_readv` and `process_vm_writev`. The launcher checks filter
+mode before handing out either slot.
+
+The [guest check](worker-isolation.sh) compares namespace IDs across
+the outer and inner proc mounts. On this kernel the mounts have distinct
+device numbers even for the same namespace. The only writable filesystems
+were private tmpfs mounts. System libraries and binaries are read-only.
+The snapshot found no shared writable regular file via open descriptors
+or file mappings. Two helper processes inheriting the same unlinked
+writable file made the checker reject the pair. It also rejected
+substituting matching PID namespace IDs and extra visible processes.
+The inspected spare took over on the next link. These checks cover
+kernel isolation and metadata at the barrier, not every instant of a visit.
+
+For deterministic timer checks, extract `ipc.h` from
+`cbc13e6:web/runtime/ipc.h` in the TV checkout into private scratch.
+With the host libseccomp headers available, run in scratch
+
+```sh
+clang -std=gnu11 -DLUMO_DESKTOP -Wall -Wextra -Werror -Wno-unused-parameter \
+    -Wno-unused-function -I. "$S/launcher-watch-test.c" -o check-watch
+./check-watch
+```
+
 ### Regression controls
 
 | Replay | Before | After |

@@ -25,9 +25,13 @@ done
 # Apply only to disposable desktop sources until the TV owner lands this.
 cp "$study/launcher-watch.h" .
 git apply --whitespace=error -p3 "$study/launcher-watch.patch"
+view=$study/desktop-view.c
 case ${1:-} in
     '') ;;
     --net-loss-fixture) python3 -B "$study/browser-net-fixture.py" ;;
+    --links-fixture)
+        (cd "$TMPDIR" && python3 -B "$study/browser-links.py" --hosts "$work" "${@:2}")
+        view=$TMPDIR/links/study/desktop-view.c ;;
     *) exit 2 ;;
 esac
 
@@ -78,7 +82,7 @@ p=$deps/sysroot/usr/lib/$v
 lib=$TMPDIR/web-data/lumo-extras/web/foreground/usr/lib/$v
 "${cc[@]}" -I"$work" -I"$h" -I"$h/glib-2.0" -I"$h/wpe-1.0" -I"$h/wpe-webkit-2.0" \
     -I"$h/wpe-webkit-2.0/wpe-platform" -I"$h/libsoup-3.0" -I"$p/glib-2.0/include" \
-    -pie "$study/desktop-view.c" -o view -L"$lib" -Wl,--allow-shlib-undefined \
+    -pie "$view" -o view -L"$lib" -Wl,--allow-shlib-undefined \
     -l:libWPEWebKit-2.0.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0 \
     -l:libgio-2.0.so.0 -l:libsoup-3.0.so.0
 chmod 755 view
