@@ -225,12 +225,33 @@ static void copy_ready(GObject *object, GAsyncResult *result, gpointer data) {
 
 // The only clipboard source is a text selection in an isolated world.
 // No JS message handler or system pasteboard is exposed to page scripts.
+// The acknowledgement is single-use. Never delete a different selection if
+// the user moves the caret or a script changes the form while Qt copies.
+static const char world[] = "Desktop selection";
 static const char selection[] =
-    "(()=>{const e=document.activeElement;"
+    "globalThis.readSelection=ticket=>{globalThis.finishCut=null;const e=document.activeElement;"
     "if(e instanceof HTMLInputElement && e.type==='password')return '';"
-    "if(e && typeof e.selectionStart==='number')"
-    "return e.value.slice(e.selectionStart,e.selectionEnd).slice(0,4096);"
-    "return String(getSelection()).slice(0,4096)})()";
+    "let text,unchanged;"
+    "if(e && typeof e.selectionStart==='number'){"
+    "const a=e.selectionStart,b=e.selectionEnd;"
+    "text=e.value.slice(a,Math.min(b,a+4097));"
+    "unchanged=()=>e.selectionStart===a&&e.selectionEnd===b&&e.value.slice(a,b)===text;"
+    "}else{const s=getSelection();if(!s.rangeCount)return '';"
+    "const {anchorNode:a,focusNode:b,anchorOffset:i,focusOffset:j}=s;"
+    "text=String(s).slice(0,4097);"
+    "unchanged=()=>e.isContentEditable&&s.anchorNode===a&&s.focusNode===b&&"
+    "s.anchorOffset===i&&s.focusOffset===j&&String(s)===text;}"
+    "if(ticket&&text)globalThis.finishCut=id=>{globalThis.finishCut=null;"
+    "if(id===ticket&&e===document.activeElement&&unchanged())document.execCommand('delete')};"
+    "return text.includes('\\0')?'':text};";
+
+static void selection_command(const Header *h, gboolean remove) {
+    char *script = g_strdup_printf(remove ? "globalThis.finishCut?.(%u)" : "readSelection(%u)",
+                                   remove || h->arg ? h->seq : 0);
+    webkit_web_view_evaluate_javascript(web, script, -1, world, NULL, NULL,
+                                        remove ? NULL : copy_ready, GUINT_TO_POINTER(h->seq));
+    g_free(script);
+}
 
 static void save_resource(GObject *object, GAsyncResult *result, gpointer unused) {
     char dest[] = "/Downloads/Page-XXXXXX.html";
@@ -354,8 +375,9 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
     } else if (!committed)
         return TRUE;
     else if (!memcmp(h->tag, "COPY", 4)) {
-        webkit_web_view_evaluate_javascript(web, selection, -1, "Desktop selection", NULL, NULL,
-                                            copy_ready, GUINT_TO_POINTER(h->seq));
+        selection_command(h, FALSE);
+    } else if (!memcmp(h->tag, "DELE", 4)) {
+        selection_command(h, TRUE);
     } else if (!memcmp(h->tag, "PSTE", 4) && h->length) {
         webkit_web_view_execute_editing_command_with_argument(web, "InsertText", msg.text);
     } else if (!memcmp(h->tag, "ZOOM", 4) && h->arg >= 50 && h->arg <= 200) {
@@ -406,6 +428,12 @@ int main(int argc, char **argv) {
         webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
     web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
                        "website-policies", policy_set, NULL);
+    // Keep the named world alive across the read and its acknowledgement.
+    WebKitUserScript *edit = webkit_user_script_new_for_world(
+        selection, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, world, NULL, NULL);
+    webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(web), edit);
+    webkit_user_script_unref(edit);
     WebKitSettings *s = webkit_web_view_get_settings(web);
     webkit_settings_set_javascript_can_access_clipboard(s, FALSE);
     webkit_settings_set_enable_webrtc(s, FALSE);

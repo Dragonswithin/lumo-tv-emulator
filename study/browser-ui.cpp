@@ -204,6 +204,7 @@ class Browser final : public QWidget {
         quint64 document = 0;
         quint32 seq = 0;
         QDeadlineTimer deadline;
+        bool cut = false;
     } copy;
     QSet<int> pressed;
     int inputTab = -1;
@@ -578,9 +579,25 @@ class Browser final : public QWidget {
                 return;
             copy.tab = -1;
             QByteArray text(packet.data, h.len);
+            if (testing)
+                std::fprintf(stderr, "selection=%s\n", text.isEmpty() ? "empty" : "text");
             if (copy.document == tab.document && !copy.deadline.hasExpired() && focused(id) &&
-                !text.isEmpty() && !text.contains('\0') && text.isValidUtf8())
-                QApplication::clipboard()->setText(QString::fromUtf8(text));
+                !text.isEmpty() && !text.contains('\0') && text.isValidUtf8()) {
+                auto *board = QApplication::clipboard();
+                const auto value = QString::fromUtf8(text);
+                board->setText(value);
+                bool taken = board->ownsClipboard() && board->text() == value;
+                if (testing)
+                    std::fprintf(stderr, "clipboard=%s\n", taken ? "taken" : "unconfirmed");
+                if (copy.cut && taken && copy.seq == h.seq && copy.document == tab.document &&
+                    focused(id) && !copy.deadline.hasExpired()) {
+                    Header remove("DELE");
+                    remove.seq = h.seq;
+                    if (testing)
+                        std::fprintf(stderr, "cut=acknowledged\n");
+                    post(id, remove);
+                }
+            }
         } else if (h.is("DONE") || h.is("FAIL")) {
             if (!tab.saving)
                 return;
@@ -603,7 +620,7 @@ class Browser final : public QWidget {
             toolbar();
     }
 
-    void clipboard(bool paste) {
+    void clipboard(bool paste, bool cut = false) {
         int id = slot();
         if (!focused(id))
             return;
@@ -611,9 +628,10 @@ class Browser final : public QWidget {
         copy.tab = -1;
         if (!paste) {
             Header h("COPY");
+            h.arg = cut;
             h.seq = ++sequence;
             if (post(id, h))
-                copy = {id, document, h.seq, QDeadlineTimer(2000, Qt::PreciseTimer)};
+                copy = {id, document, h.seq, QDeadlineTimer(2000, Qt::PreciseTimer), cut};
         } else {
             // Reading another client's clipboard can spin a nested event loop.
             const auto source = QApplication::clipboard()->text();
@@ -657,9 +675,9 @@ class Browser final : public QWidget {
             return;
         int k = e->key();
         auto mods = e->modifiers();
-        if ((mods & Qt::ControlModifier) && (k == Qt::Key_C || k == Qt::Key_V)) {
+        if ((mods & Qt::ControlModifier) && (k == Qt::Key_C || k == Qt::Key_V || k == Qt::Key_X)) {
             if (down && !e->isAutoRepeat() && mods == Qt::ControlModifier)
-                clipboard(k == Qt::Key_V);
+                clipboard(k == Qt::Key_V, k == Qt::Key_X);
             return;
         }
         // A Return that opened a page, or a shortcut handled by the toolbar,
@@ -876,12 +894,13 @@ class Browser final : public QWidget {
                 return;
             auto document = tabs[id].document;
             QMenu popup(this);
+            QAction *cutText = popup.addAction("Cut");
             QAction *copyText = popup.addAction("Copy");
             QAction *pasteText = popup.addAction("Paste");
             auto *action = popup.exec(page->mapToGlobal(point));
             if (focused(id) && document == tabs[id].document &&
-                (action == copyText || action == pasteText))
-                clipboard(action == pasteText);
+                (action == copyText || action == pasteText || action == cutText))
+                clipboard(action == pasteText, action == cutText);
         });
         connect(strip, &QTabBar::currentChanged, this, [this] { showCurrent(false); });
         connect(strip, &QTabBar::tabCloseRequested, this, &Browser::closeTab);

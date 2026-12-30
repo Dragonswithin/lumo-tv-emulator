@@ -40,8 +40,9 @@ addEventListener("keydown", event => {
 });
 field.addEventListener("input", async () => {
     if (bad) return;
-    if (!field.value && !empty) {
+    if (!field.value && (!empty || pasted)) {
         empty = true;
+        pasted = false;
         if (await blocked() && !bad) mark.style.background = "#e1aa37";
     } else if (empty && field.value === "Lumo sample") {
         pasted = true;
