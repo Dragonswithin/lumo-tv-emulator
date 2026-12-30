@@ -72,6 +72,15 @@ from Power to listening. A D-Bus callback can lag the radio event.
 
 ## Measuring motion
 
+For a constant rate use `python3 -B tools/bluez_test.py steady60 --seconds 120`.
+Expect 3,600 reports in 60 seconds with the same 50-right, 50-left motion.
+Each second gives UTC milliseconds since the Unix epoch, the running
+total, the longest gap so far and that second's longest gap. Both gaps
+use the monotonic time just after a successful send. `interval` is the
+raw Device1 ConnectionInterval value if available. [BlueZ 5.88](https://raw.githubusercontent.com/bluez/bluez/5.88/doc/org.bluez.Device.rst)
+does not list this property, so expect `unknown`. The 30 ms advertising
+interval does not measure the connected link.
+
 Run `python3 -B tools/bluez_test.py steady --seconds 120`. Start the pointer near
 the centre. Allow 60 seconds after subscription. Every block has 50 one-pixel
 steps right followed by 50 left. Look for a 50-pixel excursion and return.
@@ -109,6 +118,7 @@ are predictions for a live visit. Only the registration test ran here.
 | mouse | One mouse, keyboard collection idle. Six ID 1 reports. Move +12, −7, wheel −1, one left click. No letters. |
 | plain-mouse | Same six reports. One three-button mouse without the second collection. |
 | steady | 55 complete blocks, 5,500 input values, no clicks, zero net steps. |
+| steady60 | 36 complete blocks, 3,600 input values at 60 Hz over 60 s, no clicks, zero net steps. |
 | reordered | Keyboard ID 2 before pointer ID 1 in both the map and references. Same six pointer reports. |
 | controller | Two reports. Sticks (12345, 54321) and (0, 65535), triggers 127 and 1023, hat 7, buttons 1, 11, 14 and Share, then neutral. |
 | alternate | Same two semantic states with the alternate Series controller field order. |

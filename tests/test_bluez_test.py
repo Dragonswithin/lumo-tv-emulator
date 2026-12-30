@@ -156,8 +156,38 @@ class PeripheralTests(unittest.TestCase):
         self.assertEqual(stamp.call_count, 5)
         self.assertIn('steady max_gap_60hz_ms=16.667 max_gap_125hz_ms=80.000', lines)
 
-    def timed(self):
-        app = self.app('steady')
+    def test_steady60_one_utc_line_per_second(self):
+        app = self.timed('steady60')
+        app.valid_until = 100
+        app.latest = MagicMock(devices={app.peer: {}})
+        self.assertEqual(app.layout, self.app('steady').layout)
+        reports, lines = [], []
+        def send(value):
+            reports.append(value)
+            return True
+        app.reports[1].send = send
+        with patch.object(lab.time, 'monotonic') as now, \
+                patch.object(lab.time, 'monotonic_ns') as stamp, \
+                patch.object(lab.time, 'time_ns') as utc, patch.object(lab, 'log', lines.append):
+            for i in range(3601):
+                now.return_value = 10.00001 + i/60
+                stamp.return_value = round(now.return_value * 1e9)
+                utc.return_value = 1_790_000_000_000_000_000 + round(i/60 * 1e9)
+                if i == 61:
+                    app.latest.devices[app.peer]['ConnectionInterval'] = 12
+                self.assertEqual(app.steady(), i < 3600)
+            self.assertEqual(stamp.call_count, 3600)
+        self.assertEqual(app.reason, 'complete')
+        self.assertEqual(reports, [lab.steady_report(i) for i in range(3600)])
+        self.assertEqual(sum(int.from_bytes(r[1:2], signed=True) for r in reports), 0)
+        self.assertEqual(len(lines), 61)
+        for second, line in enumerate(lines[:-1], 1):
+            self.assertEqual(line, f'steady60 utc_ms={1790000000000+second*1000} '
+                             f'second={second} total={second*60} max_gap_ms=16.667 '
+                             f'second_gap_ms=16.667 interval={"unknown" if second == 1 else 12}')
+
+    def timed(self, kind='steady'):
+        app = self.app(kind)
         app.manager = MagicMock()
         app.peer = '/org/bluez/hci0/dev_fixture'
         app.began = app.started = app.rate_time = app.next_report = app.block = 10

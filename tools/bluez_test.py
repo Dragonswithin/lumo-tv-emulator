@@ -37,7 +37,8 @@ DESC = 'org.bluez.GattDescriptor1'
 APP = '/org/lumo/fixture'
 BEACON = '/org/lumo/beacon'
 BASE = '0000{}-0000-1000-8000-00805f9b34fb'
-KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered', 'steady',
+TIMED = ('steady', 'steady60')
+KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered', *TIMED,
          'no-code', 'alternate', 'no-name', 'long-name', 'scan-name',
          'battery', 'sleep', 'vanish', 'heart-rate', 'speaker')
 START = time.monotonic()
@@ -174,7 +175,7 @@ class Value(Node):
         if not self.subscribed:
             return False
         self.PropertiesChanged(CHAR, {'Value': binary(value)}, [])
-        if self.app.kind != 'steady':
+        if self.app.kind not in TIMED:
             self.app.last_send_ns[0] = time.monotonic_ns()
         return True
 
@@ -201,6 +202,8 @@ class Application(dbus.service.Object):
         self.rate_sent = self.rate_seen = self.seen = 0
         self.last_send_ns = {}
         self.max_gap_ns = {60: 0, 125: 0}
+        self.second = self.second_gap_ns = 0
+        self.goal = 3600 if kind == 'steady60' else 5500
         self.connected_notice = None
         self.disconnect_seen = False
         self.manager = dbus.Interface(bus.get_object(self.owner, '/', introspect=False), MANAGER)
@@ -230,7 +233,7 @@ class Application(dbus.service.Object):
         self.hid = kind not in ('heart-rate', 'speaker')
         role = kind if kind in ('plain-mouse', 'keyboard', 'controller', 'remote',
                                 'reordered', 'alternate', 'no-code', 'steady') else 'mouse'
-        self.layout = f = layout(role)
+        self.layout = f = layout('steady' if kind in TIMED else role)
         label = f.name
         appearance = f.appearance
         if self.hid:
@@ -276,7 +279,7 @@ class Application(dbus.service.Object):
         path = str(path)
         # Initial authorization always checks live state. During timed motion
         # use only the already authenticated peer and a current snapshot.
-        if self.kind == 'steady' and self.started is not None:
+        if self.kind in TIMED and self.started is not None:
             if self.reason or self.latest is None or time.monotonic() >= self.valid_until:
                 raise Denied()
             now = self.latest
@@ -370,14 +373,15 @@ class Application(dbus.service.Object):
             self.sleep.finish(reason)
             if reason == 'deadline':
                 failed = True
-        if self.kind == 'steady' and not self.dry:
-            if reason == 'deadline' and self.sent < 5500:
+        if self.kind in TIMED and not self.dry:
+            if reason == 'deadline' and self.sent < self.goal:
                 failed = True
                 reason = ('link-gone' if not self.peer else 'unsubscribed' if not
                           self.reports[1].subscribed else 'deadline')
             self.rate(time.monotonic(), final=True)
-            log(f'steady max_gap_60hz_ms={self.max_gap_ns[60]/1e6:.3f} '
-                f'max_gap_125hz_ms={self.max_gap_ns[125]/1e6:.3f}')
+            if self.kind == 'steady':
+                log(f'steady max_gap_60hz_ms={self.max_gap_ns[60]/1e6:.3f} '
+                    f'max_gap_125hz_ms={self.max_gap_ns[125]/1e6:.3f}')
         self.reason = reason
         log(f'end reason={reason} sent={self.sent}')
         if failed:
@@ -495,14 +499,15 @@ class Application(dbus.service.Object):
             return True
         if self.started is None and now < self.next_report:
             return True
-        if self.kind == 'steady':
+        if self.kind in TIMED:
             self.valid_until = checked_at + 2
             if self.started is None and self.reports[1].subscribed:
                 if self.began + self.seconds - now < 60:
                     log('not enough visit time for 60 seconds of motion')
                     return self.stop(True, 'deadline')
                 self.started = self.block = self.rate_time = now
-                log('steady start, 18 blocks at 60 Hz then 37 at 125 Hz')
+                log('steady60 start, 36 blocks at 60 Hz' if self.kind == 'steady60'
+                    else 'steady start, 18 blocks at 60 Hz then 37 at 125 Hz')
                 GLib.timeout_add(1, self.steady)
             return True
         if self.kind == 'battery' and self.battery.value != bytes([5]):
@@ -529,6 +534,21 @@ class Application(dbus.service.Object):
     def rate(self, now, final=False):
         if self.rate_time is None:
             return
+        if self.kind == 'steady60':
+            # Keep second boundaries anchored to the first tick. Do not
+            # invent samples for a missed tick or infer a link interval
+            # from the advertising interval or host notification rate.
+            second = min(60, int(now - self.started))
+            if second <= self.second and (not final or self.rate_sent == self.sent):
+                return
+            peer = self.latest.devices.get(self.peer, {}) if self.latest else {}
+            interval = peer.get('ConnectionInterval')
+            raw = interval if type(interval) is int and 0 < interval <= 65535 else 'unknown'
+            log(f'steady60 utc_ms={time.time_ns()//1_000_000} second={second} '
+                f'total={self.sent} max_gap_ms={self.max_gap_ns[60]/1e6:.3f} '
+                f'second_gap_ms={self.second_gap_ns/1e6:.3f} interval={raw}')
+            self.second, self.rate_sent, self.second_gap_ns = second, self.sent, 0
+            return
         span = now - self.rate_time
         if span <= 0 or (not final and span < 1):
             return
@@ -551,10 +571,10 @@ class Application(dbus.service.Object):
             return self.stop(True, 'state-stale')
         elapsed = now - self.started
         if elapsed >= 60:
-            return self.stop(self.sent != 5500, 'complete' if self.sent == 5500 else 'dbus-slow')
-        if self.sent == 5500:
+            return self.stop(self.sent != self.goal, 'complete' if self.sent == self.goal else 'dbus-slow')
+        if self.sent == self.goal:
             return True
-        rate = 60 if self.sent < 1800 else 125
+        rate = 60 if self.kind == 'steady60' or self.sent < 1800 else 125
         target = self.sent / 60 if rate == 60 else 30 + (self.sent - 1800) / 125
         if elapsed < target or now < self.next_report:
             return True
@@ -567,12 +587,15 @@ class Application(dbus.service.Object):
             return self.stop(True, 'dbus-error')
         # Never span the change of pace, even if the two phases start far apart.
         if rate in self.last_send_ns:
-            self.max_gap_ns[rate] = max(self.max_gap_ns[rate], sent_ns - self.last_send_ns[rate])
+            gap = sent_ns - self.last_send_ns[rate]
+            self.max_gap_ns[rate] = max(self.max_gap_ns[rate], gap)
+            if self.kind == 'steady60':
+                self.second_gap_ns = max(self.second_gap_ns, gap)
         self.last_send_ns[rate] = sent_ns
         # No bursts after a scheduling delay. One dispatch emits one value.
         self.sent += 1
         self.next_report = now + .5 / rate
-        if self.sent % 100 == 0:
+        if self.kind == 'steady' and self.sent % 100 == 0:
             log(f'block={self.sent//100} target_hz={rate} elapsed_ms={(now-self.block)*1000:.1f} '
                 f'total={self.sent} late_ms={(elapsed-target)*1000:.1f}')
             self.block = now
