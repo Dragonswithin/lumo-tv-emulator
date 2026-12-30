@@ -13,10 +13,42 @@ if AVAILABLE:
     import hid_lab
     from bumble import att, core, device, gatt, link, smp
     from sim.le_accessories import Accessories, DEFAULT, NAMES, FIXTURES
+    from sim.le_radio import _Controller
 
 
 @unittest.skipUnless(AVAILABLE, "Opt in with Lumo TV's hid_lab and locked Bumble")
 class AccessoryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bulk_waits_for_encryption_change(self):
+        """Polling ACL before interrupt must never deliver protected data early."""
+        class Bus:
+            def __init__(self):
+                self.packets = []
+                self.read = False
+
+            def take(self, epoch):
+                return b""
+
+            def send(self, epoch, packet):
+                self.packets.append(packet)
+                return True
+
+            def events_read(self):
+                return self.read
+
+        bus = Bus()
+        tv = _Controller(link.LocalLink())
+        status = bytes.fromhex("04 0f 04 00 01 19 20")
+        change = bytes.fromhex("04 08 04 00 01 00 01")
+        acl = bytes.fromhex("02 01 20 04 00 00 00 04 00")
+        for packet in (status, change, acl):
+            tv.on_packet(packet)
+        tv.transfer(bus, 1)
+        tv.transfer(bus, 1)
+        self.assertEqual(bus.packets, [status, change])
+        bus.read = True
+        tv.transfer(bus, 1)
+        self.assertEqual(bus.packets, [status, change, acl])
+
     async def setup_lab(self, *, secure=True):
         air = link.LocalLink()
         self.addCleanup(self.assertFalse, air.controllers)

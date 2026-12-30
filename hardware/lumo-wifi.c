@@ -11,7 +11,7 @@
 #define LUMO_SX7A_488 1
 #include "hw/misc/lumo-bus.h"
 #include "hw/misc/lumo-wifi.h"
-#include "hw/misc/lumo-bluetooth.h"
+#include "hw/misc/lumo-hci.h"
 
 #define TYPE_SX7_WIFI "sx7-wifi"
 OBJECT_DECLARE_SIMPLE_TYPE(SX7WifiDevice, SX7_WIFI)
@@ -21,6 +21,7 @@ struct SX7WifiDevice {
     QEMUTimer *timer;
     SX7Wifi radio;
     SX7Bluetooth bt;
+    SX7HciPort port;
 };
 
 static const USBDescStrings wifi_strings = {
@@ -122,6 +123,7 @@ static void wifi_control(USBDevice *dev, USBPacket *p, int req, int value,
         if (req == (DeviceOutRequest | USB_REQ_SET_CONFIGURATION)) {
             stats->configured = dev->configuration;
             if (!stats->configured) {
+                sx7_hci_reset(&device->port, w->link);
                 sx7_bt_reset(&device->bt, stats);
             }
         } else if (req == (InterfaceOutRequest | USB_REQ_SET_INTERFACE) && index == 1 && value) {
@@ -129,14 +131,12 @@ static void wifi_control(USBDevice *dev, USBPacket *p, int req, int value,
         }
         return;
     }
-    /* USB HCI accepts both device-directed class requests and requests
-     * to interface zero. The WLAN driver uses the same bRequest on #2. */
-    if ((req >> 8) == 0x20 || ((req >> 8) == 0x21 && index == 0)) {
+    if (sx7_bt_usb_request(req, value, index)) {
         bool was_scanning = device->bt.scanning;
         if (!stats->configured) {
             stats->errors++;
             p->status = USB_RET_STALL;
-        } else if (sx7_bt_command(&device->bt, stats, data, length)) {
+        } else if (sx7_hci_command(&device->port, &device->bt, w->link, data, length)) {
             if (!was_scanning && device->bt.scanning) {
                 /* QEMU's virtual clock already includes the board time scale. */
                 device->bt.scan_start_us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
@@ -172,6 +172,26 @@ static void wifi_data(USBDevice *dev, USBPacket *p)
     uint8_t data[SX7_MTU + 4];
     if (p->ep->nr == 2) {
         w->link->bluetooth.history |= BT_ACL_TRAFFIC;
+        if (w->link->hci.enabled) {
+            if (p->pid == USB_TOKEN_IN) {
+                unsigned n = sx7_hci_read(&device->port, &device->bt, w->link, true, data, p->iov.size);
+                if (n) {
+                    usb_packet_copy(p, data, n);
+                } else {
+                    p->status = USB_RET_NAK;
+                }
+            } else if (p->pid != USB_TOKEN_OUT || p->iov.size > 512) {
+                p->status = USB_RET_STALL;
+            } else if (!sx7_hci_space(&w->link->hci.outgoing)) {
+                p->status = USB_RET_NAK;
+            } else {
+                usb_packet_copy(p, data, p->iov.size);
+                if (!sx7_hci_acl_out(w->link, data, p->iov.size)) {
+                    p->status = USB_RET_STALL;
+                }
+            }
+            return;
+        }
         SX7Peer *peer = &device->bt.peer;
         if (p->pid == USB_TOKEN_IN && peer->acl_size) {
             unsigned n = sx7_peer_in(peer, data, p->iov.size);
@@ -195,7 +215,7 @@ static void wifi_data(USBDevice *dev, USBPacket *p)
     if (p->pid == USB_TOKEN_IN) {
         if (p->ep->nr == BT_INTERRUPT) {
             w->link->bluetooth.history |= BT_EVENT_POLL;
-            unsigned n = sx7_bt_read(&device->bt, &w->link->bluetooth, data, p->iov.size);
+            unsigned n = sx7_hci_read(&device->port, &device->bt, w->link, false, data, p->iov.size);
             if (n) {
                 usb_packet_copy(p, data, n);
                 return;
@@ -251,7 +271,14 @@ static void wifi_tick(void *opaque)
     SX7WifiDevice *device = SX7_WIFI(dev);
     SX7Wifi *w = &device->radio;
     sx7_wifi_tick(w);
-    if (dev->attached && sx7_bt_beacon(&device->bt, &w->link->bluetooth,
+    if (dev->attached && w->link->hci.enabled) {
+        if (device->port.event.size || sx7_hci_pending(&w->link->hci.events)) {
+            usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, BT_INTERRUPT), 0);
+        }
+        if (device->port.acl.size || sx7_hci_pending(&w->link->hci.acl)) {
+            usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, 2), 0);
+        }
+    } else if (dev->attached && sx7_bt_beacon(&device->bt, &w->link->bluetooth,
                                        qemu_clock_get_us(QEMU_CLOCK_VIRTUAL))) {
         usb_wakeup(usb_ep_get(dev, USB_TOKEN_IN, BT_INTERRUPT), 0);
     }
@@ -265,15 +292,9 @@ static void wifi_tick(void *opaque)
 
 static void wifi_reset(USBDevice *dev)
 {
-    SX7Wifi *w = &SX7_WIFI(dev)->radio;
-    SX7Net *link = w->link;
-    memset(w, 0, sizeof(*w));
-    w->link = link;
-    sx7_drain(&link->to_device);
-    link->bluetooth.configured = 0;
-    sx7_bt_reset(&SX7_WIFI(dev)->bt, &link->bluetooth);
-    link->associated = 0;
-    link->resets++;
+    SX7WifiDevice *device = SX7_WIFI(dev);
+    sx7_hci_reset(&device->port, device->radio.link);
+    sx7_radio_reset(&device->radio, &device->bt);
 }
 
 static void wifi_realize(USBDevice *dev, Error **errp)

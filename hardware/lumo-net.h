@@ -4,6 +4,7 @@
  * guest address space. */
 #ifndef SX7_NET_H
 #define SX7_NET_H
+#include "lumo-hci-bus.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,6 +49,7 @@ typedef struct {
     SX7Frames to_host, to_device;
     uint32_t scans, associated, events;
     SX7BluetoothStatus bluetooth;
+    SX7HciBus hci;
 } SX7Net;
 _Static_assert(sizeof(SX7Net) <= SX7_NET_SIZE, "Virtual adapter exceeds the lab buffer");
 

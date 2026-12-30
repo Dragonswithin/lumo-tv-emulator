@@ -339,3 +339,37 @@ void bench_tick(Bench *b, int64_t now, unsigned port, unsigned level, unsigned m
     }
     sx7a_video_tick(f, video, m->registers);
 }
+
+/* The private LE test adapter uses the same queue operations on both
+ * sides of the sx7wifi mapping. Start and stop only with the CPU down. */
+#include "../hardware/lumo-net.h"
+
+void lumo_hci_enable(SX7Net *net, int enabled)
+{
+    memset(&net->hci, 0, sizeof(net->hci));
+    net->hci.enabled = enabled;
+}
+
+uint32_t lumo_hci_epoch(SX7Net *net)
+{
+    return sx7_hci_epoch(&net->hci);
+}
+
+unsigned lumo_hci_take(SX7Net *net, uint32_t epoch, uint8_t *dest)
+{
+    return sx7_hci_get(&net->hci.outgoing, epoch, dest);
+}
+
+int lumo_hci_events_read(SX7Net *net)
+{
+    SX7HciQueue *q = &net->hci.events;
+    return __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) == q->head;
+}
+
+int lumo_hci_send(SX7Net *net, uint32_t epoch, const uint8_t *p, unsigned n)
+{
+    if (n < 2 || n > HCI_PACKET || (p[0] != 2 && p[0] != 4)) {
+        return -1;
+    }
+    return sx7_hci_put(p[0] == 2 ? &net->hci.acl : &net->hci.events, epoch, p[0], p + 1, n - 1);
+}
