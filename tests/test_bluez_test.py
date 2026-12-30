@@ -27,6 +27,70 @@ class PeripheralTests(unittest.TestCase):
     def app(self, name, dry=False):
         return lab.Application(self.bus, MagicMock(), self.before, name, dry, 90)
 
+    def test_short_name_changes_only_name_and_traces_request(self):
+        short = lab.Application(self.bus, MagicMock(), self.before, 'steady60', False, 90, 14)
+        normal = self.app('steady60')
+        self.assertEqual(len(short.ad.props['LocalName'].encode('ascii')), 14)
+        self.assertEqual(len(normal.ad.props['LocalName'].encode('ascii')), 16)
+        self.assertEqual(short.ad.props, {**normal.ad.props, 'LocalName': 'Lumo test move'})
+        with patch('builtins.print') as output:
+            short.trace_ad()
+        output.assert_called_once_with(
+            'trace ad flags_bytes=auto(0|3) uuid_ad_bytes=6 appearance_ad_bytes=4 '
+            'name_bytes=14 name_ad_bytes=16 name_location=unknown', flush=True)
+
+    def test_trace_from_first_connection_and_early_down(self):
+        app = self.app('steady60')
+        peer = '/org/bluez/hci0/dev_12_34_56_78_90_AB'
+        other = '/org/bluez/hci0/dev_00_11_22_33_44_55'
+        app.began = 1
+        app.loop = MagicMock()
+        lines = []
+        with patch.object(lab, 'trace', lines.append), patch.object(lab, 'log'), \
+                patch.object(lab.GLib, 'timeout_add'), patch.object(lab, 'utc_ms') as utc:
+            app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+            self.assertFalse(lines)
+            app.on_air = True
+            utc.return_value = 1000
+            app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+            app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+            app.disconnected('org.bluez.Reason.Remote', 'private', other, app.owner)
+            app.disconnected('org.bluez.Reason.Remote', 'private', peer, ':9.9')
+            utc.return_value = 1023
+            app.changed(lab.DEVICE, {'Connected': False}, [], peer)
+            utc.return_value = 1035
+            app.disconnected('org.bluez.Reason.Remote', 'private', peer, app.owner)
+            app.disconnect_timeout()
+        self.assertEqual(lines, ['link up utc_ms=1000',
+                                 'link down utc_ms=1023 reason=org.bluez.Reason.Remote'])
+        self.assertFalse(app.guard.send.called)
+
+    def test_trace_pair_and_secure_once_known_forbidden(self):
+        app = self.app('steady60')
+        peer = '/org/bluez/hci0/dev_fixture'
+        old = '/org/bluez/hci0/dev_old'
+        app.before.devices[old] = {}
+        app.began, app.on_air = 1, True
+        current = MagicMock(connected={peer}, devices={peer: {}})
+        agent = lab.Agent(self.bus, app)
+        agent.start()
+        lines = []
+        with patch.object(lab, 'trace', lines.append), patch.object(lab, 'log'), \
+                patch.object(lab, 'state', return_value=current), patch.object(lab.GLib, 'idle_add'), \
+                patch.object(lab, 'utc_ms', side_effect=[1000, 1001, 1004, 1100]):
+            app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+            agent.RequestAuthorization(peer, app.owner)
+            agent.RequestAuthorization(peer, app.owner)
+            current.devices[peer] = dict(Paired=True, Bonded=True)
+            for _ in range(2):
+                app.reports[1].ReadValue({'device': peer}, app.owner)
+            app.disconnected('org.bluez.Reason.Local', 'private', peer, app.owner)
+            app.changed(lab.DEVICE, {'Connected': True}, [], old)
+        self.assertEqual(app.reason, 'foreign')
+        self.assertEqual(lines, ['link up utc_ms=1000', 'pairing started utc_ms=1001',
+                                 'encrypted utc_ms=1004',
+                                 'link down utc_ms=1100 reason=org.bluez.Reason.Local'])
+
     def test_dry_never_sends(self):
         for role in lab.KINDS:
             with self.subTest(role=role):

@@ -49,6 +49,14 @@ def log(message):
     print(f'{time.monotonic() - START:6.2f}s {message}', flush=True)
 
 
+def trace(message):
+    print(f'trace {message}', flush=True)
+
+
+def utc_ms():
+    return time.time_ns() // 1_000_000
+
+
 def error_text(exc):
     if isinstance(exc, dbus.DBusException):
         msg = f'{exc.get_dbus_name()}: {exc.get_dbus_message()}'
@@ -181,7 +189,7 @@ class Value(Node):
 
 
 class Application(dbus.service.Object):
-    def __init__(self, bus, guard, before, kind, dry, seconds):
+    def __init__(self, bus, guard, before, kind, dry, seconds, name_bytes=16):
         self.bus, self.guard, self.before = bus, guard, before
         self.owner = bus.get_name_owner(BLUEZ)
         self.kind, self.dry = kind, dry
@@ -190,6 +198,10 @@ class Application(dbus.service.Object):
         self.loop = GLib.MainLoop()
         self.on_air = self.registered = self.suspended = self.claimed = False
         self.peer = None
+        self.name_bytes = name_bytes
+        # A timing observation cannot authorize GATT or bond cleanup.
+        self.trace_peer = self.down_stamp = None
+        self.trace_up = self.trace_pair = self.trace_secure = False
         self.failed = True
         self.sent = self.batteries = self.step = self.cycles = 0
         self.pending = []
@@ -262,9 +274,43 @@ class Application(dbus.service.Object):
                      MinInterval=dbus.UInt32(INTERVAL_MS), MaxInterval=dbus.UInt32(INTERVAL_MS))
         if kind == 'long-name':
             label = 'Lumo test été à la côte · clavier et souris de démonstration'
-        if kind != 'no-name':
+        if self.name_bytes == 14:
+            props['LocalName'] = 'Lumo test move'
+        elif kind != 'no-name':
             props['LocalName'] = label
         self.ad = Advertisement(self, BEACON, ADV, **props)
+
+    def trace_ad(self):
+        # Count the requested AD structures including length and type.
+        # D-Bus does not return the final split, shortening or flags.
+        props = self.ad.props
+        name = len(props.get('LocalName', '').encode('utf-8'))
+        trace(f'ad flags_bytes=auto(0|3) uuid_ad_bytes={2+2*len(props["ServiceUUIDs"])} '
+              f'appearance_ad_bytes=4 name_bytes={name} name_ad_bytes={name+2 if name else 0} '
+              f'name_location={"unknown" if name else "absent"}')
+
+    def link_notice(self, path):
+        if (not self.on_air or self.dry or self.reason or self.began is None or
+                not path or path in self.before.devices or self.trace_up or
+                self.trace_peer not in (None, path) or self.peer not in (None, path)):
+            return
+        self.trace_peer = path
+        self.trace_up = True
+        self.trace_pair = self.trace_secure = False
+        self.down_stamp = None
+        trace(f'link up utc_ms={utc_ms()}')
+
+    def pairing_notice(self, path):
+        if self.trace_up and path == self.trace_peer and not self.trace_pair:
+            self.trace_pair = True
+            trace(f'pairing started utc_ms={utc_ms()}')
+
+    def link_gone(self, path, reason):
+        if self.trace_up and path == self.trace_peer:
+            self.trace_up = False
+            stamp = self.down_stamp if self.down_stamp is not None else utc_ms()
+            trace(f'link down utc_ms={stamp} reason={reason}')
+        return False
 
     @dbus.service.method(MANAGER, in_signature='', out_signature='a{oa{sa{sv}}}', sender_keyword='sender')
     def GetManagedObjects(self, sender=None):
@@ -285,11 +331,15 @@ class Application(dbus.service.Object):
             now = self.latest
         else:
             now = state(self.bus)
-        if now.connected != {path} or (self.peer and self.peer != path):
+        if (now.connected != {path} or (self.peer and self.peer != path)
+                or self.trace_peer not in (None, path)):
             self.stop(True, 'foreign')
             raise Denied()
         self.claim(path)
         values = now.devices[path]
+        if protected and self.trace_up and self.trace_peer == path and not self.trace_secure:
+            self.trace_secure = True
+            trace(f'encrypted utc_ms={utc_ms()}')
         if self.sleep and self.claimed and not self.sleep.check(now):
             raise Denied()
         if protected and values.get('Paired') and values.get('Bonded') and not self.claimed:
@@ -297,13 +347,11 @@ class Application(dbus.service.Object):
                 raise Denied()
             self.guard.send(str(path).encode('ascii'))
             self.claimed = True
-            self.bus.add_signal_receiver(self.disconnected, signal_name='Disconnected',
-                dbus_interface=DEVICE, bus_name=self.owner, path=path,
-                path_keyword='path', sender_keyword='sender')
             self.next_report = time.monotonic() + 1
             log('one encrypted, bonded test peer confirmed')
 
     def claim(self, path):
+        self.link_notice(path)
         if self.peer is None:
             self.peer = path
             self.connected_at = (self.connected_notice[1] if self.connected_notice and
@@ -311,16 +359,18 @@ class Application(dbus.service.Object):
             GLib.idle_add(self.withdraw)
 
     def disconnected(self, reason, message, path, sender):
-        if (self.dry or not self.claimed or self.disconnect_seen or sender != self.owner or
-                not self.peer or path != self.peer or path in self.before.devices):
+        if self.dry or sender != self.owner or path in self.before.devices:
+            return
+        if not re.fullmatch(r'org\.bluez\.Reason\.[A-Za-z]+', reason):
+            reason = 'unrecognized'
+        self.link_gone(path, reason)
+        if not self.claimed or self.disconnect_seen or not self.peer or path != self.peer:
             return
         self.disconnect_seen = True
         now = time.monotonic_ns()
         connected = (now / 1e9 - self.connected_at) * 1000
         last = (f'{(now-max(self.last_send_ns.values()))/1e6:.1f}'
                 if self.last_send_ns else 'none')
-        if not re.fullmatch(r'org\.bluez\.Reason\.[A-Za-z]+', reason):
-            reason = 'unrecognized'
         plain = ' '.join(str(message).split())
         plain = re.sub(r'(?i)(?:[a-f0-9]{2}[:._-]?){5}[a-f0-9]{2}', '[peer]', plain)
         log(f'disconnected reason={reason} message="{plain[:160]}" '
@@ -329,7 +379,8 @@ class Application(dbus.service.Object):
             self.loop.quit()
 
     def disconnect_timeout(self):
-        if not self.disconnect_seen:
+        self.link_gone(self.trace_peer, 'no-signal')
+        if self.claimed and not self.disconnect_seen:
             log('disconnected reason=no-signal')
         self.loop.quit()
         return False
@@ -388,7 +439,7 @@ class Application(dbus.service.Object):
             self.failed = True
         # Connected=false or StopNotify can precede Device1.Disconnected.
         # All sending is already stopped. Drain only the late reason signal.
-        if (self.claimed and not self.disconnect_seen and
+        if ((self.trace_up or (self.claimed and not self.disconnect_seen)) and
                 reason in ('link-gone', 'unsubscribed', 'bond-lost')):
             GLib.timeout_add(200, self.disconnect_timeout)
         else:
@@ -405,6 +456,7 @@ class Application(dbus.service.Object):
         self.failed = False
         log(f'{self.kind} advertising for up to {self.seconds}s interval_requested_ms={INTERVAL_MS}' +
             (' without connections or reports' if self.dry else ''))
+        self.trace_ad()
         GLib.timeout_add(self.seconds * 1000, self.stop, False, 'deadline')
         if not self.dry:
             GLib.timeout_add(50 if self.kind == 'sleep' else 125, self.tick)
@@ -426,15 +478,25 @@ class Application(dbus.service.Object):
         if iface != DEVICE or self.reason:
             return
         if changes.get('Connected') and (path in self.before.devices or
+                                         (self.trace_peer and path != self.trace_peer) or
                                          (self.peer and path != self.peer)):
             self.stop(True, 'foreign')
             return
         if changes.get('Connected'):
+            self.link_notice(path)
             self.connected_notice = (path, time.monotonic())
             if self.disconnect_seen and path == self.peer:
                 self.connected_at = self.connected_notice[1]
                 self.disconnect_seen = False
                 self.last_send_ns.clear()
+        elif ('Connected' in changes and self.trace_up and path == self.trace_peer
+              and self.down_stamp is None):
+            self.down_stamp = utc_ms()
+            if self.sleep and self.claimed:
+                GLib.timeout_add(200, self.link_gone, path, 'no-signal')
+            elif not self.peer:
+                self.stop(False, 'link-gone')
+                return
         if path == self.peer and self.peer is not None:
             if self.claimed and any(k in changes and not changes[k] for k in ('Paired', 'Bonded')):
                 self.stop(True, 'bond-lost')
@@ -488,6 +550,7 @@ class Application(dbus.service.Object):
         if not current.connected:
             return self.stop(self.started is not None, 'link-gone') if self.peer else True
         if (len(current.connected) != 1 or current.connected.intersection(self.before.devices)
+                or (self.trace_peer and self.trace_peer not in current.connected)
                 or (self.peer and self.peer not in current.connected)):
             return self.stop(True, 'foreign')
         self.claim(next(iter(current.connected)))
@@ -602,6 +665,9 @@ class Application(dbus.service.Object):
         return True
 
     def run(self):
+        self.bus.add_signal_receiver(self.disconnected, signal_name='Disconnected',
+            dbus_interface=DEVICE, bus_name=self.owner,
+            path_keyword='path', sender_keyword='sender')
         self.bus.add_signal_receiver(self.changed, signal_name='PropertiesChanged',
             dbus_interface=PROPS, bus_name=self.owner, arg0=DEVICE, path_keyword='path')
         self.bus.add_signal_receiver(
@@ -610,7 +676,7 @@ class Application(dbus.service.Object):
             signal_name='InterfacesAdded', dbus_interface=MANAGER, bus_name=self.owner)
         self.bus.add_signal_receiver(
             lambda path, ifaces: self.stop(True, 'link-gone')
-            if self.peer == path and DEVICE in ifaces else None,
+            if path in (self.peer, self.trace_peer) and DEVICE in ifaces else None,
             signal_name='InterfacesRemoved', dbus_interface=MANAGER, bus_name=self.owner)
         self.bus.add_signal_receiver(lambda name, old, new: self.stop(True, 'owner-lost')
             if new != self.owner else None, dbus_interface='org.freedesktop.DBus',
@@ -642,7 +708,7 @@ def worker(guard, before, daemon, args):
         if (bus.get_name_owner(BLUEZ) != daemon or current.settings != before.settings
                 or current.devices != before.devices):
             raise ValueError('Bluetooth state changed before registration')
-        app = Application(bus, guard, current, args.role, args.dry_run, args.seconds)
+        app = Application(bus, guard, current, args.role, args.dry_run, args.seconds, args.name_bytes)
         guard.setblocking(False)
 
         def lost(*_):
@@ -763,6 +829,8 @@ def main():
     parser.add_argument('--dry-run', action='store_true',
                         help='nonconnectable GATT registration and advertisement for five seconds')
     parser.add_argument('--seconds', type=int, metavar='1..300')
+    parser.add_argument('--name-bytes', type=int, choices=(14, 16), default=16,
+                        help='14 selects a short ASCII name. 16 keeps the normal role name.')
     args = parser.parse_args()
     if args.seconds is None:
         args.seconds = 240 if args.role == 'sleep' else 90

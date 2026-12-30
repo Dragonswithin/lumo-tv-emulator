@@ -30,6 +30,20 @@ device. A refused or incomplete pairing can leave an unpaired cache entry.
 The program prints elapsed times, counts and errors only. It counts D-Bus
 notifications submitted. Compare actual arrivals at the receiver.
 
+For the timed mouse, `--name-bytes 14` changes only the local name to
+14 ASCII bytes. The default 16 preserves the usual role names. The
+`trace ad` line counts requested advertising structures with their two
+header bytes. BlueZ chooses flags, placement and any shortening. D-Bus
+does not confirm the final name location or scan response size.
+
+Lines starting with `trace ` use UTC milliseconds for observed events.
+Pairing starts at the agent's first authorization or passkey request.
+Encryption is first confirmed by a protected GATT operation. These
+are application observations. A link with no agent callback or protected
+access has no corresponding timestamp. A disconnect time uses the first
+notice, allowing up to 200 ms for BlueZ's reason. None of these lines
+authorizes a peer or changes which pairing the supervisor can remove.
+
 On exit the worker unregisters its own agent. [BlueZ 5.88's agent
 manager](https://github.com/bluez/bluez/blob/5.88/src/agent.c#L147-L163)
 returns to the next registered default. The public

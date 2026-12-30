@@ -58,6 +58,7 @@ class Agent(dbus.service.Object):
         if self.keyboard:
             raise Reject()
         self.check(sender, device)
+        self.app.pairing_notice(str(device))
         if self.app.sleep and self.app.claimed:
             self.app.stop(True, 'new-pairing')
             raise Reject()
@@ -91,6 +92,7 @@ class Agent(dbus.service.Object):
         if not self.keyboard or self.prompt or not sys.stdin.isatty():
             raise Reject()
         self.check(sender, device)
+        self.app.pairing_notice(str(device))
         fd = sys.stdin.fileno()
         original = termios.tcgetattr(fd)
         private = list(original)
