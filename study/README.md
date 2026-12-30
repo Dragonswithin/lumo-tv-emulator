@@ -91,7 +91,8 @@ of the Start menu. Nothing watches in between. A new browser tab shows
 [start.html](start.html): an address field, nothing from the network and no
 list of visited pages. From there the same tab goes on to websites
 ([desktop-sites.h](desktop-sites.h)), but only through the relay of `lumo-desktop`.
-Without it, or without the person's permission, every site is refused. The
+Without it, or without the person's permission, every site is refused.
+A file that is no page goes to Downloads. The network process writes it there. The
 window ([browser-sites.h](browser-sites.h)) has the address field, Back,
 Forward, Reload and Stop for that tab. The other pages stay offline.
 

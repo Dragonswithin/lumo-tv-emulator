@@ -8,7 +8,45 @@
 +#endif
  #include "films.h"
  #ifdef LUMO_MEDIA_TEST
-@@ -254,4 +257,11 @@
+@@ -28,13 +31,20 @@
+ #ifdef LUMO_DESKTOP
+ static void desktop_creation_mask(int role) {
+-    // Downloads supplies its own group by inheritance. No child joins that group.
+-    if (role == UI)
++    // Downloads supplies its own group by inheritance.
++    if (role != WEB)
+         umask(0007);
+ }
++// Only the network process joins that group. It writes downloads itself, and
++// Home's disk is their only limit.
++#define GROUPS(role) ((role) == NET)
++#define LARGEST(role) ((role) == NET ? 536870912 : 12582912)
++#else
++#define GROUPS(role) 0
++#define LARGEST(role) 12582912
+ #endif
+ 
+ static int start(int role, int online, int login) {
+     unsigned uid = UI_UID + role;
+-    CHECK(setgroups(0, NULL));
++    CHECK(setgroups(GROUPS(role), &(gid_t){DESKTOP_HOME_GID}));
+     CHECK(setgid(uid));
+     CHECK(setuid(uid));
+@@ -43,5 +53,5 @@
+     CHECK(setrlimit(RLIMIT_NOFILE, &(struct rlimit){512, 512}));
+     CHECK(setrlimit(RLIMIT_NPROC, &(struct rlimit){80, 80}));
+-    CHECK(setrlimit(RLIMIT_FSIZE, &(struct rlimit){12582912, 12582912}));
++    CHECK(setrlimit(RLIMIT_FSIZE, &(struct rlimit){LARGEST(role), LARGEST(role)}));
+     CHECK(prctl(PR_SET_PDEATHSIG, SIGKILL));
+     struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+@@ -70,5 +80,5 @@
+     // Leave PID 1 to Bubblewrap's dedicated reaper on the 3.10 kernel.
+     if (getpid() != 2 || getppid() != 1 || getuid() != uid || geteuid() != uid || getgid() != uid ||
+-        getegid() != uid || getgroups(0, NULL) != 0 || prctl(PR_GET_SECCOMP) != 2 ||
++        getegid() != uid || getgroups(0, NULL) != GROUPS(role) || prctl(PR_GET_SECCOMP) != 2 ||
+         prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || wrong_net || !access("/system", F_OK) ||
+         !access("/data", F_OK) || !access("/dev/mem", F_OK) || !access("/dev/mali", F_OK) ||
+@@ -254,4 +264,11 @@
      if (getppid() != parent)
          return 79;
 +#ifdef LUMO_DESKTOP
@@ -20,7 +58,14 @@
 +#endif
      if (role) {
          int null = open("/dev/null", O_RDWR | O_CLOEXEC);
-@@ -419,5 +429,9 @@
+@@ -381,5 +398,5 @@
+ #ifdef LUMO_DESKTOP
+     for (size_t i = 0; i < FOLDERS; i++) {
+-        if (folders[i].role == role) {
++        if (folders[i].role == role || (GROUPS(role) && folders[i].group == DESKTOP_HOME_GID)) {
+             args[k++] = "--bind";
+             args[k++] = folders[i].path;
+@@ -419,5 +436,9 @@
      return 87;
  }
 +#ifdef LUMO_DESKTOP
@@ -30,7 +75,7 @@
 +#endif
  static int run(void) {
      pid_t parent = getpid();
-@@ -429,4 +443,7 @@
+@@ -429,4 +450,7 @@
          return 85;
      close(id);
 +#ifdef LUMO_DESKTOP
@@ -38,7 +83,7 @@
 +#endif
      for (int role = NET; role >= UI; role--) {
          if (stopping)
-@@ -460,4 +477,7 @@
+@@ -460,4 +484,7 @@
          }
      }
 +#ifdef LUMO_DESKTOP
@@ -46,13 +91,13 @@
 +#else
      // A single visit owns these workers. No restart or unsandboxed launch.
      int st;
-@@ -472,4 +492,5 @@
+@@ -472,4 +499,5 @@
              pids[role] = 0;
      return done > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 86;
 +#endif
  }
  int main(int argc, char **argv) {
-@@ -597,5 +618,5 @@
+@@ -597,5 +625,5 @@
          CHECK(chdir("/"));
          int result = run();
 -        for (int k = 0; k < ROLES; k++)
@@ -68,7 +113,7 @@
 +#define LUMO_RELAY
 +#include "launcher-watch.h"
 +#endif
-
+ 
  /* One IPC pair for one preconfined WebKit process. No file, command or environment inputs. */
 @@ -22,5 +26,11 @@
      int fd = num;

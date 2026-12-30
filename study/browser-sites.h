@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The browser window's side of websites: what it keeps about the tab that
-// begins with the start page, and the words for a site that did not come.
+// begins with the start page, and the words for a site that did not come and
+// for a file that did.
 // browser-ui.cpp includes this once. desktop-sites.h, in the page view, has the
 // messages; the view alone decides where a tab may go.
 //
@@ -28,8 +29,9 @@ struct Site {
     }
 };
 
+// `host` is the name of the file for the last three.
 inline QString siteError(quint32 reason, const QString &host) {
-    const QString name = host.isEmpty() ? QStringLiteral("the site")
+    const QString name = host.isEmpty() ? reason < 6 ? QStringLiteral("the site") : QStringLiteral("the file")
                          : host.size() > 40 ? host.left(39) + QChar(0x2026)
                                             : host;
     switch (reason) {
@@ -41,6 +43,12 @@ inline QString siteError(quint32 reason, const QString &host) {
         return "The TV's clock is wrong, so " + name + " can't be checked.";
     case 4:
         return "That isn't a web address.";
+    case 6:
+        return "Downloading " + name + "…";
+    case 7:
+        return name + " is in Downloads.";
+    case 8:
+        return "Couldn't download " + name + ".";
     default:
         return "This kind of file can't be opened.";
     }

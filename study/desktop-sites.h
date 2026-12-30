@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Websites in the tab that begins with the start page. desktop-view.c includes
-// this file once. It has what the person typed, where a page may go, and what
-// the browser's window hears about it. Everything else of a tab stays there.
+// this file once. It has what the person typed, where a page may go, its downloads
+// and what the browser's window hears about it. Everything else of a tab stays there.
 //
 // The way out is the relay on this tab's own loopback (relay_guard). Whether a
 // site may be reached is decided there and by lumo-net, never here.
@@ -11,7 +11,7 @@
 //   ADDR  the address that is loaded, and SECURE | SAME_PAGE
 //   TITL  the page's title
 //   STAT  LOADING | HAS_BACK | HAS_FORWARD
-//   ERRO  a reason and the host that it is about. The tab lives on.
+//   ERRO  a reason and the host or the file that it is about. The tab lives on.
 // TITL and STAT begin with the first of these commands. A window without an address
 // field knows neither, and would give up the tab.
 #pragma once
@@ -20,6 +20,8 @@ enum { ADDRESS_MAX = 2048, TITLE_MAX = 256, HOST_MAX = 253 };
 enum { SECURE = 1, SAME_PAGE = 2 };
 enum { LOADING = 1, HAS_BACK = 2, HAS_FORWARD = 4 };
 enum { NO_CONNECTION = 1, BAD_CERTIFICATE, WRONG_CLOCK, NOT_AN_ADDRESS, NOT_A_PAGE };
+// The same message, with the name of the file.
+enum { DOWNLOADING = 6, DOWNLOADED, NOT_DOWNLOADED };
 // A page can change its title and address all the time. The window hears the
 // last state ten times a second at most.
 enum { REPORT_MS = 100 };
@@ -72,10 +74,14 @@ static char *address_for(const char *typed) {
     return strchr(host, '.') ? g_steal_pointer(&full) : NULL;
 }
 
+static void tell(uint32_t reason, const char *text) {
+    post((Header){.tag = {'E', 'R', 'R', 'O'}, .length = text ? strlen(text) : 0, .arg = reason},
+         text, -1);
+}
+
 static void complain(uint32_t reason, const char *address) {
     g_autofree char *host = address ? host_of(address) : NULL;
-    post((Header){.tag = {'E', 'R', 'R', 'O'}, .length = host ? strlen(host) : 0, .arg = reason},
-         host, -1);
+    tell(reason, host);
 }
 
 static gboolean same_origin(const char *a, const char *b) {
@@ -159,12 +165,18 @@ static gboolean may_go(WebKitNavigationAction *action, const char *address) {
 static gboolean site_policy(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         WebKitResponsePolicyDecision *response = WEBKIT_RESPONSE_POLICY_DECISION(decision);
-        if (webkit_response_policy_decision_is_mime_type_supported(response))
+        // A site that gives a name wants the file to be saved.
+        const char *name = webkit_uri_response_get_suggested_filename(
+            webkit_response_policy_decision_get_response(response));
+        gboolean shown = webkit_response_policy_decision_is_mime_type_supported(response);
+        if (shown && !name)
             return FALSE;
         if (webkit_response_policy_decision_is_main_frame_main_resource(response))
-            complain(NOT_A_PAGE, webkit_uri_request_get_uri(
-                                     webkit_response_policy_decision_get_request(response)));
-        webkit_policy_decision_ignore(decision);
+            webkit_policy_decision_download(decision);
+        else if (shown)
+            return FALSE;
+        else
+            webkit_policy_decision_ignore(decision);
         return TRUE;
     }
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
@@ -210,6 +222,52 @@ static gboolean site_certificate(const char *address, GTlsCertificateFlags error
     complain(errors & G_TLS_CERTIFICATE_NOT_ACTIVATED ? WRONG_CLOCK : BAD_CERTIFICATE, address);
     soon();
     return TRUE;
+}
+
+// The network process writes the file itself. Its name comes from the site: no
+// folder, not hidden, and a number if there is one with this name already.
+static gboolean download_to(WebKitDownload *download, char *suggested, gpointer unused) {
+    g_autofree char *name = g_utf8_make_valid(suggested ? suggested : "", -1);
+    for (char *p = name; *p; ++p)
+        if (*p == '/' || *p == '\\' || g_ascii_iscntrl(*p))
+            *p = '_';
+    const char *begin = name + strspn(name, ". ");
+    if (!*begin)
+        begin = "Download";
+    const char *end = strrchr(begin, '.');
+    if (!end || end == begin || strlen(end) > 12)
+        end = begin + strlen(begin);
+    int stem = MIN(end - begin, 150);
+    while (stem < end - begin && (begin[stem] & 0xc0) == 0x80)
+        --stem;
+    g_autofree char *path = g_strdup_printf("/Downloads/%.*s%s", stem, begin, end);
+    struct stat there;
+    for (int n = 2; !lstat(path, &there); ++n) {
+        g_free(path);
+        path = g_strdup_printf("/Downloads/%.*s (%d)%s", stem, begin, n, end);
+    }
+    webkit_download_set_allow_overwrite(download, FALSE);
+    webkit_download_set_destination(download, path);
+    tell(DOWNLOADING, strrchr(path, '/') + 1);
+    return TRUE;
+}
+
+static void download_failed(WebKitDownload *download, GError *error, gpointer unused) {
+    g_object_set_data(G_OBJECT(download), "failed", download);
+}
+
+// This comes after a failure too.
+static void download_ended(WebKitDownload *download, gpointer unused) {
+    const char *path = webkit_download_get_destination(download);
+    const char *name = path ? strrchr(path, '/') : NULL;
+    gboolean failed = g_object_get_data(G_OBJECT(download), "failed") != NULL;
+    tell(failed ? NOT_DOWNLOADED : DOWNLOADED, name ? name + 1 : NULL);
+}
+
+static void download_started(WebKitNetworkSession *net, WebKitDownload *download, gpointer unused) {
+    g_signal_connect(download, "decide-destination", G_CALLBACK(download_to), NULL);
+    g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
+    g_signal_connect(download, "finished", G_CALLBACK(download_ended), NULL);
 }
 
 // Whether this message was one for websites.

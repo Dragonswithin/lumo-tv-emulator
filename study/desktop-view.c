@@ -668,6 +668,8 @@ int main(int argc, char **argv) {
     g_autoptr(WebKitUserContentManager) guarded_content = webkit_user_content_manager_new();
     if (guarded)
         relay_guard(net, guarded_settings, guarded_content);
+    if (online)
+        g_signal_connect(net, "download-started", G_CALLBACK(download_started), NULL);
     webkit_network_session_set_tls_errors_policy(net, WEBKIT_TLS_ERRORS_POLICY_FAIL);
     webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(net),
                                                  cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);

@@ -73,10 +73,10 @@ static bool report(int role, int out) {
     static const char *const names[] = {"UI", "WEB", "NET"};
     uid_t uid = UI_UID + role;
     bool identity = getuid() == uid && geteuid() == uid && getgid() == uid &&
-                    getegid() == uid && getgroups(0, NULL) == 0;
+                    getegid() == uid && getgroups(0, NULL) == (role == NET);
     bool profile = role == UI ? store("/profile", UI_UID, UI_UID, 0700) : absent("/profile");
-    bool downloads = role == UI ? store("/Downloads", UI_UID, DESKTOP_HOME_GID, 02770)
-                                : absent("/Downloads");
+    bool downloads = role != WEB ? store("/Downloads", UI_UID, DESKTOP_HOME_GID, 02770)
+                                 : absent("/Downloads");
     bool cookies = role == NET ? store("/cookies", uid, uid, 0700) : absent("/cookies");
     bool home = absent("/home/Home"), dummy = absent("/home/Home/.ssh/dummy");
     bool pid = absent("/proc/3"), display = no_display();
