@@ -63,9 +63,7 @@ class SleepRounds:
                  f'first_ms={ms(self.first)} sent={self.count} result={reason}')
 
     def subscription(self, stamp):
-        if self.phase == 'awake' and self.first is None:
-            self.subscribed = stamp
-        elif self.phase == 'listening':
+        if self.phase in ('awake', 'listening') and self.first is None:
             self.subscribed = stamp
 
     def link(self, up, now):
@@ -96,6 +94,7 @@ class SleepRounds:
         self.logged = False
         self.count = 0
         self.phase, self.changed_at = 'quiet', now
+        a.next_report = now  # Cancel the drain timer or standby window.
         self.connected = self.ad_at = self.first = self.subscribed = None
         a.suspended = False
         for val in [*a.reports.values(), a.battery]:
@@ -153,7 +152,14 @@ class SleepRounds:
         if self.count == len(self.burst):
             # Let the final notification leave BlueZ before ending the link.
             self.finish('ok')
-            if self.planned == len(self.delays) or self.number == self.limit:
+            if self.number == self.limit:
+                return a.stop(reason='complete')
+            if self.planned == len(self.delays):
+                if self.source == 'mouse' and self.phase != 'standby':
+                    self.phase = 'standby'
+                    a.next_report = min(now + 30, a.began + a.seconds - .25)
+                    self.log('standby window open for up to 30s, no reports')
+                    return True
                 return a.stop(reason='complete')
             self.phase, self.changed_at = 'disconnect', now
             return a.disconnect(current)

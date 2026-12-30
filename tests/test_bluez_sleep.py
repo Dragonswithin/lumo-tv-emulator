@@ -114,6 +114,9 @@ class SleepTests(unittest.TestCase):
                 self.return_peer()
                 self.assertEqual(self.app.sent, i * 20)
                 self.burst()
+            self.advance(29.9)
+            self.assertIsNone(self.app.reason)
+            self.advance(.2)
 
         self.visit(events, 'complete')
         self.assertEqual(self.app.sent, 80)
@@ -137,10 +140,31 @@ class SleepTests(unittest.TestCase):
                 self.quiet(seconds)
                 self.return_peer()
                 self.burst()
+            self.advance(31)
 
         self.visit(events, 'complete')
         self.assertEqual(self.device.Disconnect.call_count, 3)
         self.assertTrue(any('round=1 source=tv silence_s=5' in s for s in self.lines))
+
+    def test_standby_after_last_scheduled_round(self):
+        def events():
+            self.burst()
+            for seconds in (5, 5, 45):
+                self.quiet(seconds)
+                self.return_peer()
+                self.burst()
+            self.advance(15)
+            self.assertEqual(self.app.sent, 80)
+            self.assertTrue(any('round=3 ' in s and 'result=ok' in s for s in self.lines))
+            self.quiet(5)
+            self.return_peer()
+            self.burst()
+
+        self.visit(events, 'complete')
+        self.assertEqual(self.app.sent, 100)
+        self.assertEqual(self.device.Disconnect.call_count, 3)
+        self.assertTrue(any('round=4 source=tv silence_s=5' in s and 'first_ms=360.0' in s
+                            for s in self.lines))
 
     def test_tv_returns_late(self):
         def events():

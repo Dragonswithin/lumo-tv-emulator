@@ -56,7 +56,9 @@ true and a fresh StartNotify for the mouse. A cached subscription flag
 alone never counts. Expect 80 submissions in an uninterrupted test.
 
 A TV-initiated drop while connected adds a five-second round. For standby
-press Power while connected, then wake the TV during that silence. The
+press Power when the tool prints `standby window open` after round three.
+It holds the link quietly for up to 30 seconds. Wake the TV during the
+five-second silence after its drop. Expect 100 submissions in all. The
 limit is six rounds in total. No registration extends the visit. A new
 pairing request, lost bond, changed existing device or foreign connection
 stops the run. An incomplete burst is marked interrupted.
