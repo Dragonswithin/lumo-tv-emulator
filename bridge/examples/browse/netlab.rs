@@ -30,7 +30,7 @@ pub fn routes() -> io::Result<Routes> {
     Routes::new(&[TV, TV6], &[(TV, 24), (TV6, 64)], [true, true])
 }
 
-fn install(routes: &Routes, ipv6: bool) -> io::Result<()> {
+fn install(routes: &Routes, ipv6: bool, server: Option<IpAddr>) -> io::Result<()> {
     let exe = if ipv6 {
         "/usr/sbin/ip6tables-legacy-restore"
     } else {
@@ -48,7 +48,10 @@ fn install(routes: &Routes, ipv6: bool) -> io::Result<()> {
         });
     }
     // Deliberately unanswered alias in the isolated lab only.
-    let mut rules = firewall::rules(routes, ipv6);
+    let mut rules = match server {
+        Some(address) => lumo_desktop::network::dns::Pinned::new(routes, address)?.rules(ipv6),
+        None => firewall::rules(routes, ipv6),
+    };
     if !ipv6 {
         rules = rules.replace(
             "COMMIT\n",
@@ -65,6 +68,16 @@ fn install(routes: &Routes, ipv6: bool) -> io::Result<()> {
 }
 
 pub fn setup() -> io::Result<()> {
+    prepare(None)
+}
+
+#[allow(dead_code)]
+pub fn setup_dns(server: IpAddr) -> io::Result<()> {
+    require(server == HOME)?;
+    prepare(Some(server))
+}
+
+fn prepare(server: Option<IpAddr>) -> io::Result<()> {
     require(
         cfg!(all(target_arch = "arm", target_endian = "little"))
             && fs::read_to_string("/proc/sys/kernel/osrelease")?.trim() == "3.10.0",
@@ -87,8 +100,8 @@ pub fn setup() -> io::Result<()> {
     }
     eprintln!("isolated private aliases ready");
     let r = routes()?;
-    install(&r, false)?;
-    install(&r, true)?;
+    install(&r, false, server)?;
+    install(&r, true, server)?;
     Ok(())
 }
 

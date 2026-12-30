@@ -12,7 +12,7 @@ use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[path = "netlab.rs"]
-mod netlab;
+pub(crate) mod netlab;
 use netlab::require;
 
 struct Names;
@@ -141,10 +141,16 @@ pub fn run() -> Result<()> {
     )?;
     require(fs::read_to_string("/proc/net/route")?.lines().count() <= 1)?;
     check_loopback()?;
-    let control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    let grant = Grant::receive(Client::Browser, control)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 1080))?;
     listener.set_nonblocking(true)?;
+    #[cfg(feature = "dns-fixture")]
+    if cfg!(feature = "dns-fixture") {
+        netlab::setup_dns(netlab::HOME)?;
+        let _site = server()?;
+        return crate::dns_relay::serve(listener);
+    }
+    let control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let grant = Grant::receive(Client::Browser, control)?;
     netlab::setup()?;
     let _site = server()?;
     netlab::drop_identity(grant.uid())?;

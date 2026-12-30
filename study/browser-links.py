@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Generate a two-site WPE check only in the disposable guest build.
+"""Generate WPE checks only in the disposable guest build.
 
 From the private project_step run this script with no arguments for the
 full check or --one for the single-WEB negative control. --many and
 --many-old exercise unanswered names. --keep and --keep-old exercise
-persistent HTTPS across a click. Stage via build-links.sh and run the
+persistent HTTPS across a click. --dns loads one image per name from
+40 names on the private resolver. Stage via build-links.sh and run the
 scratch browse with --https.
 """
 import os
@@ -33,7 +34,7 @@ early = lake + "early.html"
 original = "https://127.0.0.1:8443/plain/index.html"
 many_modes = (["--many"], ["--many-old"])
 keep_modes = (["--keep"], ["--keep-old"])
-count_modes = many_modes + keep_modes
+count_modes = many_modes + keep_modes + (["--dns"],)
 
 
 def tiny_png(host, part, blue):
@@ -51,7 +52,8 @@ def pages(root, mode):
     if root.resolve() != root or not root.is_relative_to(scratch) or any(root.iterdir()):
         raise SystemExit("Expected empty private document directory")
     base = scratch / "web-data/lumo-extras/web-apps/heavy/assets"
-    keep = mode in keep_modes
+    dns = mode == ["--dns"]
+    keep = mode in keep_modes or dns
     protocol, connection = ("HTTP/1.1", "keep-alive") if keep else ("HTTP/1.0", "close")
 
     def response(name, body, mime="text/html; charset=utf-8", target=None):
@@ -78,16 +80,18 @@ def pages(root, mode):
         return f'<!doctype html><meta charset="utf-8"><body style="background:#{colour}">'
 
     def batch(prefix, parts, marker):
-        # Issue a round across all ten names before repeating any name.
+        # Issue a round across all names before repeating any name.
         # For --many, interleave unanswered names and serve even those
         # paths so a wrong resolution can actually load.
-        order = range(10) if keep else (8, 0, 1, 2, 3, 9, 4, 5, 6, 7)
+        order = range(40 if dns else 10) if keep else (8, 0, 1, 2, 3, 9, 4, 5, 6, 7)
         images = []
         for part in range(parts):
             for host in order:
                 site = f"{prefix}{host}"
                 name = f"{site}-{part}.png"
-                response(name, tiny_png(host, part, marker if keep else 128), "image/png")
+                # Each of the 40 DNS images has its own two-channel colour.
+                x, y = (host % 10, host // 10) if dns else (host, part)
+                response(name, tiny_png(x, y, marker if keep else 128), "image/png")
                 count = "loaded" if keep or host < 8 else "unexpected"
                 images.append(f'<img loading="eager" width="1" height="1" '
                               f'onload="{count}++" onerror="failed++" '
@@ -103,6 +107,9 @@ window.onload = () => {
 </script>""" % (len(images), marker, "failed" if keep else "unexpected")
         return page("233343") + script + "".join(images)
 
+    if dns:
+        response("index.html", batch("many", 1, 176).encode())
+        return
     if keep:
         response("index.html", (batch("k", 4, 174) + link(other)).encode())
         response("other.html", batch("n", 1, 175).encode())
@@ -238,7 +245,7 @@ def linked_sites(src):
 
 def toolbar(mode):
     src = change((study / "browser-ui.cpp").read_text(), original, first)
-    if mode not in many_modes:
+    if mode not in many_modes and mode != ["--dns"]:
         src = linked_sites(src)
     if mode in count_modes:
         src = change(src, "const char *s = states[tab.state];", "QByteArray s = states[tab.state];")
@@ -256,6 +263,8 @@ def toolbar(mode):
             }}
 '''
 
+    if mode == ["--dns"]:
+        return src[:start] + counter(5, 176, "dns", "failed") + src[end:]
     if mode in keep_modes:
         return (src[:start] + counter(5, 174, "keep page=1", "failed")
                 + counter(6, 175, "keep page=2", "failed") + src[end:])
@@ -286,7 +295,9 @@ def broker(mode):
             local phase
             phase=$(</run/user/browser.phase)
             if [[ $phase == "$1 "* ]]; then
-                if [[ $phase == '0 2 many '* ]]; then
+                if [[ $phase == '0 2 dns '* ]]; then
+                    echo "DNS ${phase#0 2 dns }"
+                elif [[ $phase == '0 2 many '* ]]; then
                     echo "MANY ${phase#0 2 many }"
                 else
                     echo "KEEP ${phase#0 2 keep }"
@@ -308,7 +319,11 @@ def broker(mode):
     replay = """    check '0 2 trail'
     wayprobe click 430 380
 """
-    if mode in keep_modes:
+    if mode == ["--dns"]:
+        replay = """    check '0 2 dns' 'loaded=40 failed=0'
+    [[ $(grep -c '^live slot=0 generation=2$' "$HOME/browser-log") == 1 ]]
+"""
+    elif mode in keep_modes:
         replay = """    check '0 2 keep page=1' 'loaded=40 failed=0'
     wayprobe click 430 380
     check '0 2 keep page=2' 'loaded=10 failed=0'
@@ -440,4 +455,4 @@ elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *co
             staged.write_text(source)
             staged.replace(dest)
 else:
-    raise SystemExit("Usage: browser-links.py [--one|--isolate|--relay|--deny|--many|--many-old|--keep|--keep-old]")
+    raise SystemExit("Usage: browser-links.py [--one|--isolate|--relay|--deny|--many|--many-old|--keep|--keep-old|--dns]")

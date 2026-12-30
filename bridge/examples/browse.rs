@@ -14,6 +14,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 #[path = "browse/tls.rs"]
 mod tls;
+#[cfg(feature = "dns-fixture")]
+use tls::adapter::netlab;
+#[cfg(feature = "dns-fixture")]
+#[path = "browse/dns_fixture.rs"]
+mod dns_fixture;
+#[cfg(feature = "dns-fixture")]
+#[path = "browse/dns_relay.rs"]
+mod dns_relay;
 
 const START: &str = r#"
 set -eu
@@ -383,6 +391,12 @@ struct Tab<'a> {
 
 impl<'a> Tab<'a> {
     fn stop(&mut self) -> Result<bool> {
+        #[cfg(feature = "dns-fixture")]
+        if self.generation == 2
+            && let Some(child) = &self.live
+        {
+            eprintln!("dns tab at close {:?}", child.usage()?);
+        }
         self.retry = Retry::None;
         self.server.take();
         if let Some(mut child) = self.live.take() {
@@ -760,6 +774,12 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "dns-fixture")]
+    match std::env::args().nth(1).as_deref() {
+        Some("--desktop-lookup") => return lumo_desktop::network::dns::worker(),
+        Some("--local-dns-relay") => return dns_relay::relay(),
+        _ => {}
+    }
     #[cfg(feature = "relay-fixture")]
     if std::env::args_os()
         .skip(1)

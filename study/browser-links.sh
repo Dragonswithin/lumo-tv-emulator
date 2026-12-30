@@ -22,6 +22,10 @@ elif [[ ${1:-} == --keep || ${1:-} == --keep-old ]]; then
     ca=https-keep
     hosts+=({k,n}{0..9}.test)
     pages=("$1")
+elif [[ ${1:-} == --dns ]]; then
+    ca=https-dns
+    hosts=(trail.test many{0..39}.test)
+    pages=("$1")
 fi
 if [[ ! -e $ca ]]; then
     printf -v san ',DNS:%s' "${hosts[@]}"
@@ -41,7 +45,7 @@ d=$stage/root/tls
 web=$stage/root/browser-root/lumo-extras
 install -d -m755 "$d"/{dev,lib,usr/bin,usr/lib,www/plain} "$web"/{web/foreground,web-apps/secure/assets}
 install -m755 tls-extra/usr/bin/openssl "$d/usr/bin/"
-if [[ $ca == https-keep ]]; then
+if [[ $ca == https-keep || $ca == https-dns ]]; then
     bash "$here/keep-build.sh"
     install -m755 keep-server "$d/usr/bin/keep-server"
     install -m755 desktop-extra/root/usr/lib/libgcc_s.so.1 "$d/usr/lib/libgcc_s.so.1"

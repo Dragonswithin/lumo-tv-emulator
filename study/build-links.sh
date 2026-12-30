@@ -11,6 +11,7 @@ mkdir -p links/bridge/examples/browse
 target=$PWD/links-target
 extra=()
 case ${1:-} in
+    --dns) extra=(--features dns-fixture) ;;
     --relay|--deny|--many|--many-old|--keep|--keep-old) extra=(--features relay-fixture) ;;
 esac
 # A replay can switch relay generations in the same private scratch step.
@@ -42,6 +43,13 @@ else
         cp "$E"/bridge/examples/browse/{netlab,adapter}.rs links/bridge/examples/browse/
     fi
 fi
+if [[ ${1:-} == --keep-old ]]; then
+    git --no-replace-objects -C "$E" archive 574cf4d -- bridge/examples/browse/netlab.rs |
+        tar -xmf - -C links
+fi
+if [[ ${1:-} == --dns ]]; then
+    cp "$E"/bridge/examples/browse/{dns_fixture,dns_relay}.rs links/bridge/examples/browse/
+fi
 sed -i 's/"-WWW"/"-HTTP"/' links/bridge/examples/browse/tls.rs
 if ((${#extra[@]})); then
     bash "$study/wpe-build.sh" --links-fixture --relay
@@ -51,7 +59,7 @@ else
     bash "$study/wpe-build.sh" --links-fixture
 fi
 unset LUMO_KEEP_FIXTURE
-if [[ ${1:-} == --keep || ${1:-} == --keep-old ]]; then
+if [[ ${1:-} == --keep || ${1:-} == --keep-old || ${1:-} == --dns ]]; then
     export LUMO_KEEP_FIXTURE=1
 fi
 E=$PWD/links CARGO_TARGET_DIR=$target bash "$study/bridgebuild.sh" --example browse "${extra[@]}"
