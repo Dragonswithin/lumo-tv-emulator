@@ -19,7 +19,8 @@ HD = (2200, 1125, 1920, 1080)
 WORDS = (window.CROP, window.ZONES + 8, window.STEPS, window.LINES, window.COLUMN, window.COLUMNS,
          window.INPUT, window.START, window.END, window.WIDE_START, window.TAKEN)
 # (source size, panel raster, words, left, right, top and bottom of the
-# visible source, then of the panel). HDMI unless noted.
+# visible source, then of the panel). HDMI unless noted. Beyond an edge of the
+# panel the firmware leaves out that part of the source.
 WHOLE = (0x00f00437, 0x43010000, 0x4c010000, 0x04480010, 0x00fc0780, 0x00000780, 0x003804a8, 0x003a0140, 0x830707ba,
          0x07700013, 0x043a0784)
 ORDERS = {
@@ -36,6 +37,27 @@ ORDERS = {
                             (0, 1280, 0, 720), (647, 1017, 38, 245)),
     "decoded 1080p": ((1920, 1080), HD, (0x00f00437, 0x43010000, 0x4c010000, 0x04480010, 0x00fc0780, 0x780, 0x003804ac,
                       0x00380140, 0x030707b8, 0x076c0013, 0x04380780), (0, 1920, 0, 1080), (0, 1920, 0, 1080)),
+    "decoded 360p, small": ((640, 360), UHD, (0x00500168, 0x3200d555, 0x4c006aaa, 0x052001c0,
+        0x027c0300, 0x00040600, 0x003804ac, 0x00380140, 0x030702b8, 0x02780006, 0x016802a0),
+        (0, 640, 0, 360), (384, 1920, 432, 1296)),
+    "decoded 360p, beyond a corner": ((640, 360), UHD, (0x003c4110, 0x3200d57b, 0x4c006aa2, 0x088005f8,
+        0x0b7c0240, 0x00040480, 0x003804ac, 0x00380140, 0x0307021c, 0x02780006, 0x011002a0),
+        (0, 480, 0, 270), (2688, 3840, 1512, 2160)),
+    "decoded 480p, cut above and below": ((640, 480), UHD, (0x00500168, 0x32005555, 0x4c002aaa, 0x08800010,
+        0x00fc0780, 0x00040f00, 0x003804ac, 0x00380140, 0x030702b8, 0x02780006, 0x01a402a0),
+        (0, 640, 60, 420), (0, 3840, 0, 2160)),
+    "decoded 1080p on 2160p": ((1920, 1080), UHD, (0x00f00438, 0x42010000, 0x4c008000, 0x08800010,
+        0x00fc0780, 0x00040f00, 0x003804ac, 0x00380140, 0x030707b8, 0x076c0013, 0x04380780),
+        (0, 1920, 0, 1080), (0, 3840, 0, 2160)),
+    "decoded 1080p, beyond a corner": ((1920, 1080), UHD, (0x00b4032a, 0x33006666, 0x4c00cccc, 0x088005f8,
+        0x0b7c0240, 0x00040480, 0x003804ac, 0x00380140, 0x030705d8, 0x076c0013, 0x032a0780),
+        (0, 1440, 0, 810), (2688, 3840, 1512, 2160)),
+    "decoded 1080p, beyond the left": ((1920, 1080), UHD, (0x00a00438, 0x32009999, 0x4c00d555, 0x07a80298,
+        0x00fc0300, 0x00040600, 0x003804ac, 0x02b80140, 0x030707b8, 0x076c0013, 0x04380780),
+        (640, 1920, 0, 1080), (0, 1536, 648, 1944)),
+    "decoded 1080p, lower half": ((1920, 1080), UHD, (0x00f0021c, 0x42010000, 0x4c008000, 0x08800448,
+        0x00fc0780, 0x00040f00, 0x003804ac, 0x00380140, 0x030707b8, 0x076c0013, 0x021c0780),
+        (0, 1920, 0, 540), (0, 3840, 1080, 2160)),
 }
 
 

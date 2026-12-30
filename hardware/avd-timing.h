@@ -15,6 +15,11 @@
  * stream moves 4,400 MB/s, so the bus carries at least AVD_BUS_MB_S. With
  * it, 1,000,000 blocks/s give 93 H.264 pictures/s at 1080p.
  *
+ * VP8 in 1080p came out with 55.5 pictures/s of a movie that needed 63 on
+ * December 28, hidden ones included, while the display showed it. That is
+ * twice the core's time for H.264. In 720p a picture took at least 9.6 ms,
+ * which is more than these rules give.
+ *
  * How the time divides between core and bus is an estimate. Count whole
  * 16 x 16 blocks, including cropped rows. One 8-bit 4:2:0 block writes 384
  * bytes. Use a frame-equivalent read for
@@ -46,6 +51,7 @@ struct avd_work {
     unsigned width, height, directions, rate_x100;
     uint64_t input, payload; /* ring bytes, then bytes without PES headers */
     bool lost;
+    bool slow; /* VP8 */
 };
 
 struct avd_job {
@@ -161,7 +167,7 @@ static inline bool avd_submit(struct avd_timing *t, uint64_t now, unsigned strea
         .stream = stream, .store = store, .queued = now,
         .period = w.rate_x100 ? avd_duration(100, w.rate_x100) : 0,
         .input = w.input, .references = blocks * 384 * w.directions, .output = blocks * 384,
-        .core_ns = AVD_SETUP_NS + avd_duration(blocks, t->blocks_s) + AVD_BYTE_NS * w.payload,
+        .core_ns = AVD_SETUP_NS + avd_duration(w.slow ? 2 * blocks : blocks, t->blocks_s) + AVD_BYTE_NS * w.payload,
     };
     if (t->count == 1) {
         avd_begin(t, now);

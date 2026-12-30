@@ -15,8 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from sim import board_counters, board_monitor, decoder, media
-from tests.test_decoder import (ABORT, ABORTED, ANY, ATTACH, CLEARED, COMMANDS, DECODE, DECODED, END,
-                                EVENTS, HEIGHT, INPUT, INPUT_SIZE, INTRA, LOW, MEMORY, MPEG2_ROWS, PAGE, PARSE,
+from tests.test_decoder import (ABORT, ABORTED, ANY, ATTACH, B, CLEARED, COMMANDS, DECODE, DECODED, END,
+                                EVENTS, HEIGHT, I, INPUT, INPUT_SIZE, INTRA, LOW, MEMORY, MPEG2_ROWS, P, PAGE, PARSE,
                                 PES, PICTURE, RELEASE, RESET, SEQUENCE, SHOW, SLOTS, START, STARTED, STOP, STOPPED,
                                 STORES, STORES_FILE, WIDTH, Firmware, encode, level, packet)
 
@@ -372,8 +372,8 @@ class DecoderTiming(unittest.TestCase):
             types.append(fw.get(0x1410))
             stats = fw.stats()
             self.assertEqual(stats.output_bytes, FRAME * len(types))
-            self.assertEqual(stats.reference_bytes, FRAME * (2 * types.count(0) + types.count(1)))
-        self.assertTrue({0, 1, 3} <= set(types))
+            self.assertEqual(stats.reference_bytes, FRAME * (2 * types.count(B) + types.count(P)))
+        self.assertEqual({I, P, B}, set(types))
         self.assertEqual(fw.stats().input_bytes, len(stream))
         self.assertEqual(fw.stats().remaining_bytes, 0)
         while len(fw.shown) < 6:

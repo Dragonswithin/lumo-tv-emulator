@@ -2140,7 +2140,7 @@ Hantro parts.
 | HEVC decoder: task databases, queues and frame regions | [avd-vdsp.h](../hardware/avd-vdsp.h) in the decoder process | [Upper limit of the speed](#speed-of-hevc-and-vp9). HDR10 brightness, but no dynamic HDR metadata, error reports or input from the hardware demultiplexer's own queues |
 | VP9 decoder: start, result, identity and interrupt 30 | [lumo-g2.h](../hardware/lumo-g2.h) in the AV core | The largest picture size is inferred |
 | VP9 decoder: frame registers | [avd-g2.h](../hardware/avd-g2.h) in the decoder process | [Upper limit of the speed](#speed-of-hevc-and-vp9). Display output only, eight bits. No tiled reference frames, motion vectors, segment maps or symbol counts |
-| Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2 and H.264 in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6, VP8 or JPEG |
+| Pixels | FFmpeg's libavcodec, through [avd-codec.h](../hardware/avd-codec.h) | MPEG-2, MPEG-4 part 2, H.264 and [VP8](../hardware/avd-vp8.h) in the stream decoder, HEVC and VP9 in theirs. All but VP9 bare or in PES packets ([avd-pes.h](../hardware/avd-pes.h)). No captions, VC-1, AVS, RealVideo, VP6 or JPEG |
 | Field timing and interrupts 18 and 26 | [lumo-mpegdisp.h](../hardware/lumo-mpegdisp.h) in the AV core | The rate follows the programmed raster. The first polarity after a start is an assumption |
 | Audio rings, sample clocks and interrupts 23 and 25 | [lumo-audio.h](../hardware/lumo-audio.h) in the AV core | An output repeats its last burst length until it gets a new one. No FIFO errors |
 | HDMI sound: format detection and capture streams 0 and 1 | [lumo-audio-in.h](../hardware/lumo-audio-in.h) and [lumo-coded.h](../hardware/lumo-coded.h) in the AV core | A 48 kHz test tone in 16-bit PCM, AC-3 or E-AC-3. No DTS and no analog inputs |
@@ -2188,13 +2188,22 @@ decoder keeps the stream's parameter sets across a flush. The fast playback
 modes use the value 5, which the model takes for any picture. That is an
 assumption.
 
-A player can finish an H.264 stream by setting the end bit in its
-configuration or sending an Annex B end-of-stream unit (`00 00 01 0b 80`).
+A player finishes an H.264 stream with an Annex B end-of-stream unit
+(`00 00 01 0b`, with a stop bit or zeros behind it, as the firmware writes
+it). The end bit in the configuration counts only if it is there when the
+stream starts. The decoder's own program reads that word for its start, its
+decode and its release command, and takes the end bit only from the first.
+The firmware sets the bit when a movie is over and leaves it there over a
+flush, so it says nothing about the next movie in the same stream.
 When the ring runs out, either one releases the last picture held by the
 parser. Its timed completion releases any remaining reordered frames,
 even if the player never asks for an end reply. An empty ring by
 itself, a split marker or an end-of-sequence unit alone leaves the request
 waiting for more input.
+
+For MPEG-2 and MPEG-4 the model reads the current end bit when input
+runs out. Setting it after a low-input event releases the last picture.
+The next decode request reports the end of the stream (`0x666`).
 
 A stream can change its picture size, as live channels do for their
 advertisements. The decoder then shows the last frames of the old size,
@@ -2210,6 +2219,18 @@ memory. The decoder leaves their bytes alone until the firmware releases
 them. A release names a frame by its store number and its address, because
 the number can already belong to a new frame. A picture that cannot be
 decoded gives its store back.
+
+VP8 has no start codes. Whoever fills the ring puts sixteen bytes with a
+start code and a length in front of every picture, as the Linux driver for
+the same decoder does ([avd-vp8.h](../hardware/avd-vp8.h)). A picture comes
+out only when the next one is decoded or another stream begins, and
+nothing else ends a stream. A hidden picture counts as decoded, and at its
+turn the decoder reports `0x100` in place of a frame store. No side can be
+longer than 2048, and the reported rate is always 30. All of this was read
+in the decoder's own program and has not been compared with the TV. On
+older versions of the block that program also refuses some pictures, such
+as those that are wider than 512 and divided into segments. The model takes
+them, because nobody knows the version in this TV.
 
 The decoder process is optional. It needs a C compiler and FFmpeg's
 development files. Without them a stream open fails in
@@ -2441,12 +2462,12 @@ decoded video. Offsets are on the media bus:
 
 | Registers | Meaning |
 | --- | --- |
-| `0x09560250`, `0x095603a4`, `0x095603ac` | Place on the panel |
+| `0x09560250`, `0x095603a4`, `0x095603ac` | Place on the panel. The lower half of the second one is the number of columns that the scaler makes: half of the visible ones when a source up to 1,920 wide fills a panel of 3,840 columns |
 | `0x0930305c` | Columns and lines that the scaler takes |
 | `0x09600014`, `0x09600018` | First and last column of a source up to 1,920 wide. HDMI counts from 58, decoded video from 56 |
 | `0x09560260` | First column of a wider source, plus 20. It takes two paths, and each reads 16 columns beyond the middle |
-| `0x09601490` | Last line, plus 2 for progressive and 6 for interlaced HDMI up to 1080 lines. The lower half holds the width of the source |
-| `0x09303030`, `0x09303064` | Source samples per panel pixel as 16.16, or the inverse in a picture smaller than its source |
+| `0x09601490` | Last line, plus 2 for progressive and 6 for interlaced HDMI up to 1080 lines. The lower half holds the width of the source, for a decoded picture of 640 columns 672 |
+| `0x09303030`, `0x09303064` | Source samples per column and per line that the scaler makes as 16.16, or the inverse in a picture smaller than its source |
 | `0x09303028` to `0x09303054` | Three zones of a line with a step, slope and curvature each, for the **Panoramic** picture size |
 
 **The scaler has two banks.** The registers from `0x09303000` exist a second
@@ -2460,8 +2481,10 @@ and a film's signal was known after 0.7 s instead of 0.2 s.
 
 The scaler takes about two more samples for its filter on a side that is cut.
 They do not reach the panel, so the steps decide what is visible. 120
-requests in ten HDMI formats came back within 1.7 source samples. A source
-with 4,096 columns is reduced to 3,840 before the scaler.
+requests in ten HDMI formats came back within 1.7 source samples, and so did
+windows for decoded video that reach beyond the panel: the firmware leaves out
+that part of the source. A source with 4,096 columns is reduced to 3,840 before
+the scaler.
 
 Until the first request for a picture size the registers keep their reset
 values. What a TV shows then is not known, so the panel stays black, the
