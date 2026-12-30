@@ -541,6 +541,11 @@ static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
 // WPE 2.54 takes a copy at context creation and a separate one for NET.
 // This is a launch hint. The Rust owner enforces the current aggregate
 // cap and may ask for earlier relief if the free memory changes.
+// With the 256 MiB hint WebKit starts to free memory at 96 MiB and gets
+// strict at 160 MiB. At 42 and 56 MiB it did so while pages were still
+// loading: on two saved pages that cost about a fifth more CPU time up to
+// the first paint and delayed the end of loading (study/README.md). The
+// owner's limits do not depend on these two numbers.
 static WebKitWebContext *tab_context(unsigned tab_mib) {
     g_autoptr(WebKitMemoryPressureSettings) settings = webkit_memory_pressure_settings_new();
     webkit_memory_pressure_settings_set_memory_limit(settings, tab_mib - 16);

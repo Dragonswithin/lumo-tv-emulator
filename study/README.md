@@ -439,8 +439,11 @@ used the same growing outer limit.
 
 Wikipedia served 37/37 in both runs. Guardian is partial with 42 hits
 and 85 / 97 misses. *The first subsequent frame after a scroll notification
-fell outside row matching. The other three shifts were verified. No
-threshold choice yet. Keep LowFree diagnostic pending measurements of
+fell outside row matching. The other three shifts were verified.
+
+Decision, provisional after two pages: 96/160 MiB. This is what the view
+already sets when the owner sends the 256 MiB hint. A tab hinted 128 MiB
+keeps 42/56. The outer memory guard is unchanged. Keep LowFree diagnostic pending measurements of
 Normal-zone pressure on the TV. A 64 MiB floor would reject the successful
 clean-cache case even though total MemFree reached only 44 MiB.
 
@@ -463,8 +466,7 @@ project step from this checkout, run
 
 The temporary HTTPS replay and sampling harness was removed with the
 build tree. Recreate it before using its batch command below. Compare
-the four pages and profile Debian, MDN and Guardian. Set `v=b` for 42/56
-or `v=c` for 96/160 after the threshold decision. Keep the same five
+the four pages and profile Debian, MDN and Guardian. Use `v=c`. Keep the same five
 wheel ticks at 6 Hz, five and twenty seconds after load and first paint.
 
 ```sh
