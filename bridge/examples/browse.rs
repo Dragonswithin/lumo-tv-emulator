@@ -229,7 +229,7 @@ else
     key Return
     check '1 2 ready'
     sleep .4
-    key Down
+    if [[ $1 == burst ]]; then key Right; else key Down; fi
     check '1 2 full'
     sleep .25
     wayprobe shot "$HOME/browser-full.ppm"
@@ -341,11 +341,65 @@ enum Run {
     Interactive,
     Crash,
     Pressure,
+    Burst,
     Gestures,
     Edit(&'static str),
     Https,
     Start,
     Loss,
+}
+
+// Test only. Keep recent charges until the first observed kernel notification.
+// Measure a lower bound on the rise within one 50 ms sampler interval.
+#[derive(Default)]
+struct Burst {
+    recent: std::collections::VecDeque<(Instant, u64)>,
+    observed: bool,
+}
+
+impl Burst {
+    fn sample(&mut self, child: &Browser<'_>) -> Result<()> {
+        if self.observed {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let usage = child.usage()?;
+        if !child.kernel_pressure()? {
+            self.recent.push_back((start, usage.anon_bytes));
+            while self
+                .recent
+                .front()
+                .is_some_and(|(t, _)| t.elapsed() >= Duration::from_millis(50))
+            {
+                self.recent.pop_front();
+            }
+            return Ok(());
+        }
+        self.observed = true;
+        let now = Instant::now();
+        let mut samples = self
+            .recent
+            .iter()
+            .copied()
+            .filter(|(t, _)| now.duration_since(*t) < Duration::from_millis(50));
+        let (at, rss) = samples
+            .next()
+            .ok_or_else(|| Error::other("no sub-50 ms burst sample"))?;
+        let high = samples
+            .map(|(_, bytes)| bytes)
+            .max()
+            .unwrap_or(rss)
+            .max(usage.anon_bytes);
+        println!(
+            "kernel OOM, RSS {rss} to {high}, peak charge={} interval_us={}",
+            usage.peak_bytes,
+            now.duration_since(at).as_micros()
+        );
+        if high <= rss {
+            return Err(Error::other("no RSS rise within 50 ms of the kernel event"));
+        }
+        Ok(())
+    }
 }
 
 fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
@@ -360,6 +414,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut desk = false;
     let start = Instant::now();
     let mut queued = 0;
+    let mut burst = Burst::default();
     loop {
         if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
             return Err(ErrorKind::TimedOut.into());
@@ -369,8 +424,9 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             events: libc::POLLIN,
             revents: 0,
         };
+        let timing = run == Run::Burst && tabs[1].generation == 2 && tabs[1].live.is_some();
         // SAFETY: one initialized poll descriptor for the borrowed stream.
-        let n = unsafe { libc::poll(&mut control, 1, 50) };
+        let n = unsafe { libc::poll(&mut control, 1, if timing { 5 } else { 50 }) };
         if n < 0 {
             let error = Error::last_os_error();
             if error.kind() == ErrorKind::Interrupted {
@@ -423,7 +479,14 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                     let tab = &mut tabs[id];
                     tab.open = true;
                     tab.generation = generation;
-                    match Browser::connect(owner, root, name) {
+                    // Lower only this guest control's hard limit below the 96 MiB
+                    // sampled threshold. The sampler cannot produce a false pass.
+                    let child = if run == Run::Burst && *name == "pressure" && generation == 2 {
+                        Browser::connect_capped(owner, root, name, 80)
+                    } else {
+                        Browser::connect(owner, root, name)
+                    };
+                    match child {
                         Ok((child, socket)) => {
                             if *name == "secure" {
                                 tab.server = Some(
@@ -477,11 +540,20 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
         queued = 0;
+        if timing && let Some(child) = &tabs[1].live {
+            burst.sample(child)?;
+        }
         for (id, tab) in tabs.iter_mut().enumerate() {
             if let Some(child) = &mut tab.live
                 && let Some(status) = child.poll()?
             {
                 let pressure = child.pressure_stopped();
+                if run == Run::Burst && id == 1 && tab.generation == 2 {
+                    burst.sample(child)?;
+                    if !burst.observed || !pressure {
+                        return Err(Error::other("missing kernel memory stop"));
+                    }
+                }
                 println!("tab={id} ended {status}");
                 if pressure {
                     println!("tab={id} pressure usage={:?}", child.usage());
@@ -497,7 +569,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
     }
-    if (run == Run::Crash && !crashed) || (run == Run::Pressure && !full) {
+    if (run == Run::Crash && !crashed) || (matches!(run, Run::Pressure | Run::Burst) && !full) {
         return Err(Error::other("missing tab lifecycle control"));
     }
     if matches!(run, Run::Gestures | Run::Edit(_)) && !desk {
@@ -514,6 +586,7 @@ fn main() -> Result<()> {
         None => Run::Interactive,
         Some("--test") => Run::Crash,
         Some("--pressure") => Run::Pressure,
+        Some("--burst") => Run::Burst,
         Some("--gestures") => Run::Gestures,
         Some("--edit-escape") => Run::Edit("edit-escape"),
         Some("--edit-cut") => Run::Edit("edit-cut"),
@@ -535,6 +608,7 @@ fn main() -> Result<()> {
         Run::Interactive => "interactive",
         Run::Crash => "test",
         Run::Pressure => "pressure",
+        Run::Burst => "burst",
         Run::Gestures => "gestures",
         Run::Edit(case) => case,
         Run::Https => "https",

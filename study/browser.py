@@ -249,6 +249,16 @@ function next() {
 }
 addEventListener('keydown',e=>{
   if (e.key==='ArrowUp') release();
+  if (e.key==='ArrowRight' && !started && !e.repeat) {
+    // One synchronous burst, only under the disposable guest tab's hard cap.
+    started=true;
+    for (let i=0;i<80;i++) {
+      const slab=new Uint8Array(1024*1024);
+      for (let p=0;p<slab.length;p+=4096) slab[p]=1;
+      buffers.push(slab);
+    }
+    return;
+  }
   if (e.key==='ArrowDown' && !started && !e.repeat) {
     started=true;
     next();

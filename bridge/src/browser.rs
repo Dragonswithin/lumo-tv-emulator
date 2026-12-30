@@ -113,7 +113,10 @@ struct Slot {
 }
 
 impl Slot {
-    fn reserve(owner: &Session) -> Result<Self> {
+    fn reserve(owner: &Session, cap: u64) -> Result<Self> {
+        if !(MIB..=TAB_SIZE).contains(&cap) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let budget = owner.budget.try_clone()?;
         let base = PathBuf::from(format!("/proc/self/fd/{}/browser", budget.as_raw_fd()));
         for name in TAB_NAMES {
@@ -124,7 +127,7 @@ impl Slot {
                         path,
                         _budget: budget,
                     };
-                    set_limit(&slot.path, TAB_SIZE)?;
+                    set_limit(&slot.path, cap)?;
                     return Ok(slot);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -150,6 +153,21 @@ impl Slot {
             anon_bytes: anon(&fs::read_to_string(self.path.join("memory.stat"))?)?,
         })
     }
+
+    // The v1 memory controller signals the event before picking a victim.
+    // Subscribe while the leaf is still empty. Do not disable the kernel killer.
+    fn oom_notification(&self) -> Result<OwnedFd> {
+        let control = fs::File::open(self.path.join("memory.oom_control"))?;
+        // SAFETY: eventfd returns one new descriptor on success.
+        let event = unsafe {
+            let fd = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
+            check(fd)?;
+            OwnedFd::from_raw_fd(fd)
+        };
+        let pair = format!("{} {}", event.as_raw_fd(), control.as_raw_fd());
+        fs::write(self.path.join("cgroup.event_control"), pair)?;
+        Ok(event)
+    }
     fn release(&mut self) -> Result<()> {
         if !self.path.as_os_str().is_empty() {
             retire(&self.path)?;
@@ -171,6 +189,8 @@ pub struct Browser<'a> {
     output: Option<ChildStdout>,
     slot: Arc<Slot>,
     pressure: Arc<AtomicBool>,
+    oom: OwnedFd,
+    kernel_stop: bool,
     watcher: Option<JoinHandle<Result<()>>>,
     owner: &'a Session,
 }
@@ -213,12 +233,22 @@ impl<'a> Browser<'a> {
     /// Both pipes are separate for each tab. The hidden entry below execs
     /// launch in place, so the handle continues to own the actual supervisor.
     pub fn open(owner: &'a Session, root: &Path) -> Result<Self> {
-        Self::start(owner, root, "desk", None)
+        Self::start(owner, root, "desk", None, TAB_SIZE)
     }
 
     /// Private Qt to UI channel. No WebKit bytes or filenames are interpreted
     /// by the privileged supervisor. Workers have /dev/null for both streams.
     pub fn connect(owner: &'a Session, root: &Path, name: &str) -> Result<(Self, OwnedFd)> {
+        Self::connect_capped(owner, root, name, (TAB_SIZE / MIB) as u32)
+    }
+
+    /// A trusted caller can reserve less than a full tab, never more.
+    pub fn connect_capped(
+        owner: &'a Session,
+        root: &Path,
+        name: &str,
+        mib: u32,
+    ) -> Result<(Self, OwnedFd)> {
         let mut pair = [-1; 2];
         // SAFETY: socketpair initializes both descriptors on success.
         let (ui, view) = unsafe {
@@ -230,16 +260,26 @@ impl<'a> Browser<'a> {
             ))?;
             (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
         };
-        Ok((Self::start(owner, root, name, Some(view))?, ui))
+        Ok((
+            Self::start(owner, root, name, Some(view), u64::from(mib) * MIB)?,
+            ui,
+        ))
     }
 
-    fn start(owner: &'a Session, root: &Path, name: &str, socket: Option<OwnedFd>) -> Result<Self> {
+    fn start(
+        owner: &'a Session,
+        root: &Path,
+        name: &str,
+        socket: Option<OwnedFd>,
+        cap: u64,
+    ) -> Result<Self> {
         let name = page(name)?;
         if root != Path::new(ROOT) || !cfg!(target_arch = "arm") {
             return Err(ErrorKind::PermissionDenied.into());
         }
         active(owner)?;
-        let slot = Arc::new(Slot::reserve(owner)?);
+        let slot = Arc::new(Slot::reserve(owner, cap)?);
+        let oom = slot.oom_notification()?;
         let freeze_tasks = fs::File::options()
             .write(true)
             .open(freezer(owner).join("tasks"))?;
@@ -339,6 +379,8 @@ impl<'a> Browser<'a> {
                 output,
                 slot,
                 pressure,
+                oom,
+                kernel_stop: false,
                 watcher: Some(watcher),
                 owner,
             }),
@@ -373,7 +415,34 @@ impl<'a> Browser<'a> {
     }
 
     pub fn pressure_stopped(&self) -> bool {
-        self.pressure.load(Ordering::Acquire)
+        self.kernel_stop || self.pressure.load(Ordering::Acquire)
+    }
+
+    /// Readiness is sticky. Never drain from the sampler or count a notification
+    /// from removing a cgroup. Save the answer before releasing the slot.
+    pub fn kernel_pressure(&self) -> Result<bool> {
+        if self.kernel_stop || self.watcher.is_none() {
+            return Ok(self.kernel_stop);
+        }
+        let mut p = libc::pollfd {
+            fd: self.oom.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one initialized pollfd with a live event descriptor.
+            if unsafe { libc::poll(&mut p, 1, 0) } >= 0 {
+                break;
+            }
+            let e = Error::last_os_error();
+            if e.kind() != ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        if p.revents & !libc::POLLIN != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(p.revents & libc::POLLIN != 0 && self.slot.path.try_exists()?)
     }
 
     pub fn usage(&self) -> Result<Usage> {
@@ -386,7 +455,11 @@ impl<'a> Browser<'a> {
     /// Check termination without discarding the output or memory counters.
     /// close(), stop_now() or Drop releases the slot after the last read.
     pub fn poll(&mut self) -> Result<Option<ExitStatus>> {
-        self.child.lock().unwrap().try_wait()
+        let status = self.child.lock().unwrap().try_wait()?;
+        if status.is_some() {
+            self.kernel_stop = self.kernel_pressure()?;
+        }
+        Ok(status)
     }
 
     pub fn stop_now(&mut self) -> Result<ExitStatus> {
@@ -401,6 +474,7 @@ impl<'a> Browser<'a> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        self.kernel_stop = self.kernel_pressure()?;
         let result = match self.watcher.take() {
             Some(watcher) => watcher
                 .join()
