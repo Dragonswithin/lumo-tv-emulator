@@ -12,6 +12,8 @@
 //   TITL  the page's title
 //   STAT  LOADING | HAS_BACK | HAS_FORWARD
 //   ERRO  a reason and the host that it is about. The tab lives on.
+// TITL and STAT begin with the first of these commands. A window without an address
+// field knows neither, and would give up the tab.
 #pragma once
 
 enum { ADDRESS_MAX = 2048, TITLE_MAX = 256, HOST_MAX = 253 };
@@ -22,7 +24,7 @@ enum { NO_CONNECTION = 1, BAD_CERTIFICATE, WRONG_CLOCK, NOT_AN_ADDRESS, NOT_A_PA
 // last state ten times a second at most.
 enum { REPORT_MS = 100 };
 
-static gboolean online;
+static gboolean online, spoken_to;
 // What the window has heard last.
 static char shown[ADDRESS_MAX + 1], heading[TITLE_MAX + 1];
 static uint32_t state = UINT32_MAX;
@@ -129,7 +131,7 @@ static gboolean report(gpointer unused) {
 }
 
 static void soon(void) {
-    if (online && !reporting)
+    if (spoken_to && !reporting)
         reporting = g_timeout_add(REPORT_MS, report, NULL);
 }
 
@@ -230,6 +232,7 @@ static gboolean site_command(const Header *h, const char *text) {
         webkit_web_view_stop_loading(web);
     else
         return FALSE;
+    spoken_to = TRUE;
     soon();
     return TRUE;
 }
