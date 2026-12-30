@@ -6,7 +6,9 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include "guest-calibrate-raster.h"
 
 enum { W = 1280, H = 720, FRAMES = 8, STEP = 16, RUNS = 3 };
 static uint32_t backdrop[H][W], layer[H + FRAMES * STEP][W], output[H][W];
@@ -87,6 +89,14 @@ static uint64_t median(uint64_t a, uint64_t b, uint64_t c) {
     return b < c ? b : (a > c ? a : c);
 }
 
+static void report(const char *name, const uint64_t wall[RUNS], const uint64_t cpu[RUNS],
+                   uint32_t digest) {
+    printf("calibration=1 test=%s runs=%d wall_median_us=%" PRIu64
+           " cpu_median_us=%" PRIu64 " digest=%08" PRIx32 "\n",
+           name, RUNS, median(wall[0], wall[1], wall[2]) / 1000,
+           median(cpu[0], cpu[1], cpu[2]) / 1000, digest);
+}
+
 static void measure(const char *name, uint32_t (*work)(void)) {
     uint64_t wall[RUNS], cpu[RUNS];
     uint32_t digest = work(); // Untimed warm-up and first touch.
@@ -101,15 +111,56 @@ static void measure(const char *name, uint32_t (*work)(void)) {
             exit(1);
         }
     }
-    printf("calibration=1 test=%s runs=%d wall_median_us=%" PRIu64
-           " cpu_median_us=%" PRIu64 " digest=%08" PRIx32 "\n",
-           name, RUNS, median(wall[0], wall[1], wall[2]) / 1000,
-           median(cpu[0], cpu[1], cpu[2]) / 1000, digest);
+    report(name, wall, cpu, digest);
+}
+
+static void compare_raster(void) {
+    static SourceRows src;
+    static Pictures pixels[2];
+    Paint *const paint[] = {paint_scalar, paint_neon};
+    uint64_t wall[2][RUNS], cpu[2][RUNS];
+    uint32_t digest = 0;
+    for (unsigned y = 0; y < TILE_H; ++y) {
+        for (unsigned x = 0; x < TILE_W; ++x)
+            src[y][x] = 0xff000000u | (((x + y * 5) & 255u) << 16) |
+                (((y + x * 3) & 255u) << 8) | ((x ^ y) & 255u);
+        src[y][TILE_W] = src[y][TILE_W - 1];
+    }
+    memcpy(src[TILE_H], src[TILE_H - 1], sizeof src[0]);
+    // Different initial contents expose unwritten pixels. Alternate which
+    // path goes first. Run zero warms both. Check every byte outside timing.
+    memset(pixels[1], 0xff, sizeof pixels[1]);
+    for (unsigned run = 0; run <= RUNS; ++run) {
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned path = j ^ (run & 1u);
+            uint64_t start = ns(CLOCK_MONOTONIC);
+            uint64_t active = ns(CLOCK_PROCESS_CPUTIME_ID);
+            paint[path](src, pixels[path]);
+            uint64_t used = ns(CLOCK_PROCESS_CPUTIME_ID) - active;
+            uint64_t elapsed = ns(CLOCK_MONOTONIC) - start;
+            if (run) {
+                cpu[path][run - 1] = used;
+                wall[path][run - 1] = elapsed;
+            }
+        }
+        uint32_t sum = 0;
+        const unsigned char *bytes = (const unsigned char *)&pixels[0];
+        for (size_t i = 0; i < sizeof pixels[0]; ++i)
+            sum = sum * 33u + bytes[i];
+        if (memcmp(pixels[0], pixels[1], sizeof pixels[0]) || (run && sum != digest)) {
+            fprintf(stderr, "raster pixels differ on run %u\n", run);
+            exit(1);
+        }
+        digest = sum;
+    }
+    report("raster-vfpv3-d16-320x180x4", wall[0], cpu[0], digest);
+    report("raster-neon-320x180x4", wall[1], cpu[1], digest);
 }
 
 int main(void) {
     measure("integer-384x256", calculate);
     prepare();
     measure("scroll-alpha-1280x720x8", draw);
+    compare_raster();
     return 0;
 }

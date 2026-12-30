@@ -16,12 +16,19 @@ Build the static ARM binary with `bash "$S/guest-calibrate.sh"` inside
 the prepared WPE scratch. It uses one thread and cached memory without
 opening the display. A warm-up precedes three measured runs per test.
 The guest binary SHA-256 was
-`0bfef858fb49d210a50b58fd3d1be02e3bbc267d41bf224509bd4d5d3501a5eb`.
+`fc5e474576fc6c18823c29a7dec238810c6be7aa000afeb27fcd9954e19697a4`.
 
 | Fixed work | Digest | Guest median elapsed µs | Guest median CPU µs |
 | --- | --- | ---: | ---: |
-| 384×256 integer escape times | dbb511e3 | 82915 | 81793 |
-| Eight 1280×720 alpha composites with a 16 px scroll | c2f844d1 | 77138 | 72324 |
+| 384×256 integer escape times | dbb511e3 | 82674 | 81896 |
+| Eight 1280×720 alpha composites with a 16 px scroll | c2f844d1 | 72207 | 72194 |
+| Four 320×180 raster frames, VFPv3-D16 | 613ae27b | 65950 | 65928 |
+| Same four frames, NEON | 613ae27b | 47225 | 47203 |
+
+The last pair samples at fractional offsets, adjusts contrast, clamps,
+swaps red and blue and packs pixels. Each run compares all 921,600
+output bytes outside the timing interval. This small raster workload
+is independent of WebKit. The emulator translates NEON instructions.
 
 Compare identical binaries and matching digests. Divide the TV median
 by the guest median separately for each workload. No TV measurement
