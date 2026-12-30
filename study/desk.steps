@@ -1,0 +1,207 @@
+# Steps for image-guest.sh apps, run by bridge/examples/desk.rs: every program
+# of the Start menu, one small file task, a stop for memory, a full Home and
+# "Return to Hub". Test content only. The menu opens with Files selected, so
+# program N is N times Down, then Enter.
+session programs
+settle
+mem
+click 33 696
+settle
+key enter
+settle
+mem
+shot files
+key alt+f4
+settle
+mem
+mem
+click 33 696
+settle
+key down
+key enter
+settle
+mem
+shot editor
+key alt+f4
+settle
+mem
+mem
+click 33 696
+settle
+key down
+key down
+key enter
+settle
+mem
+shot pictures
+key alt+f4
+settle
+mem
+mem
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+mem
+shot terminal
+key alt+f4
+settle
+mem
+mem
+click 33 696
+settle
+key down
+key down
+key down
+key down
+key enter
+settle
+mem
+shot settings
+key alt+f4
+settle
+mem
+session task
+click 33 696
+settle
+key down
+key enter
+settle
+click 830 413
+settle
+type Grün und schön, der Bär läuft.
+settle
+shot task-typed
+key ctrl+s
+settle
+shot task-save-dialog
+type ein sehr langer dateiname mit umlaut für die prüfung der anzeige.txt
+shot task-name
+key enter
+settle
+shot task-saved
+type ungespeichert
+settle
+shot task-unsaved
+pause 5
+settle
+shot task-thawed
+key alt+f4
+settle
+shot task-close-question
+key esc
+settle
+session manage
+click 33 696
+settle
+key enter
+settle
+shot manage-home
+type ein
+settle
+key f2
+settle
+type notiz
+key enter
+settle
+shot manage-renamed
+key ctrl+c
+key ctrl+v
+settle
+shot manage-copy
+key enter
+settle
+shot manage-copied
+key del
+settle
+shot manage-delete
+key enter
+settle
+shot manage-deleted
+key alt+f4
+settle
+click 33 696
+settle
+key enter
+settle
+type sam
+settle
+key enter
+settle
+mem
+shot manage-picture
+session memory
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+mem
+type tail /dev/zero
+key enter
+sleep 3
+settle
+shot memory-stop
+mem
+session fullhome full
+click 33 696
+settle
+key down
+key enter
+settle
+click 830 413
+settle
+type voll
+key ctrl+s
+settle
+type voll.txt
+key enter
+settle
+shot full-save
+key esc
+settle
+click 33 696
+settle
+key enter
+settle
+shot full-files
+session return
+click 33 696
+settle
+key down
+key enter
+settle
+click 830 413
+settle
+type offen
+click 33 696
+settle
+key down
+key down
+key down
+key down
+key down
+key enter
+settle
+shot return-question
+key esc
+settle
+key alt+f4
+settle
+key tab
+shot return-after
+click 33 696
+settle
+key down
+key down
+key down
+key down
+key down
+key enter
+settle
+sleep 5

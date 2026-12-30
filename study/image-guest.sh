@@ -66,6 +66,16 @@ for name in browse desk; do
 done
 
 
+# Logs and screen shots so far, as PNG.
+save() {
+    local shot
+    mkdir -p "$LUMO_GUEST_OUT"
+    cp log.* "$LUMO_GUEST_OUT/" 2>/dev/null || :
+    for shot in shots/*.ppm; do
+        [[ ! -s $shot ]] || magick "$shot" "$LUMO_GUEST_OUT/$(basename "${shot%.ppm}").png"
+    done
+}
+
 # Each session is one guest command: the driver runs its steps and ends.
 apps() {
     local steps=${LUMO_DESK_STEPS:-$S/desk.steps} name full
@@ -85,9 +95,11 @@ apps() {
             \$b mount -o remount,size=\${size}k /data"
         { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
+        # Out at once, so that a run cut short keeps what it saw.
+        bash "$S/ask.sh" '/data/busybox tar -cf - -C /data/shots .' </dev/null >shots.tar || :
+        mkdir -p shots && tar -xf shots.tar -C shots && bash "$S/ask.sh" '/data/busybox sh -c "/data/busybox rm /data/shots/*"' </dev/null || :
+        [[ -z ${LUMO_GUEST_OUT:-} ]] || save
     done < <(awk '$1=="session" {print $2, $3}' "$steps")
-    bash "$S/ask.sh" '/data/busybox tar -cf - -C /data/shots .' </dev/null >shots.tar || :
-    mkdir -p shots && tar -xf shots.tar -C shots || :
 }
 
 guest=
@@ -132,11 +144,7 @@ rm -f browser.ppm
 [[ " ${checks[*]} " != *' start '* && " ${checks[*]} " != *' measure '* ]] ||
     bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser.ppm' </dev/null >browser.ppm || :
 if [[ -n ${LUMO_GUEST_OUT:-} ]]; then
-    mkdir -p "$LUMO_GUEST_OUT"
-    for mode in "${checks[@]}"; do cp "log.$mode" "$LUMO_GUEST_OUT/"; done
-    for shot in shots/*.ppm; do
-        [[ ! -s $shot ]] || magick "$shot" "$LUMO_GUEST_OUT/$(basename "${shot%.ppm}").png"
-    done
+    save
     [[ ! -s browser.ppm ]] || magick browser.ppm "$LUMO_GUEST_OUT/browser.png"
 fi
 exit $failed
