@@ -241,7 +241,9 @@ static unsigned frcx_lanes_needed(const SX7Frcx *f)
 static bool frcx_unlocked(const SX7Frcx *f)
 {
     unsigned needed = frcx_lanes_needed(f);
-    return f->route == 5 && f->lanes && needed && (f->unmeasured || f->lanes != needed);
+    /* Even an automatically selected lane count needs a running raster.
+     * A locked HDMI receiver alone cannot drive this link. */
+    return f->route == 5 && f->bus && (!needed || (f->lanes && (f->unmeasured || f->lanes != needed)));
 }
 
 /* The format of the source at HDMI 5, 0 while it is not shown. */

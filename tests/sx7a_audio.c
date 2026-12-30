@@ -9,7 +9,9 @@
  * Register contents and samples are made up. No QEMU or firmware is
  * involved. */
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -626,6 +628,54 @@ static void check_effects(void)
     assert(!srs.surround);
 }
 
+/* A synthetic guest loops the input ring into the speaker output. The
+ * HDMI receiver stays locked. Change the route near both tones' peaks,
+ * first abruptly, then with a guest-written 0.25 dB step every 0.5 ms
+ * down to -48 dB and back. The controller does not make this ramp itself. */
+static unsigned hub_switch(uint8_t *ram, bool ramp)
+{
+    enum { BLOCK = 24, OFF = 201, ON = OFF + 2000, FADE = 192 };
+    uint8_t *page = calloc(1, 1u << 20);
+    assert(page);
+    record(ram);
+    audio.sound = (SX7Sound){.ram = ram, .page = page};
+    processor[SND_TRIM(0)] = processor[SND_TRIM(1)] = 0;
+    const uint32_t *head = (const uint32_t *)(page + SND_PAGE);
+    int last[2] = {0}, peak = 0;
+    for (int block = 0; block < ON + OFF; ++block) {
+        bool hub = block >= OFF && block < ON;
+        int distance = block < OFF ? OFF - block - 1 : hub ? 0 : block - ON;
+        int steps = ramp && distance < FADE ? distance - FADE : 0;
+        processor[AIN_ROUTE] = hub ? 0 : 0x1617;
+        processor[SND_VOLUME] = steps * 64;
+        snd_volume(&audio.sound, processor);
+        SX7AudioRun run = {.start = RING, .ring = 4096, .position = heard.position,
+                           .frames = BLOCK, .rate = AIN_RATE, .channels = 2, .bytes = 2};
+        ain_tick(&heard, &audio, bus, AIN_MAIN, (block + 1) * 500000LL);
+        assert(heard.position == (run.position + BLOCK * 4) % run.ring);
+        snd_play(&audio.sound, &run, NULL, 0);
+        assert(head[SND_RATE] == AIN_RATE && head[SND_COUNT] == (unsigned)(block + 1) * BLOCK);
+        for (unsigned k = 0; k < 2; ++k) {
+            /* The host applies the published gain, as in sim.sound.Samples. */
+            int gain = (int16_t)(head[SND_GAINS] >> (k * 16));
+            assert(gain == steps);
+            double factor = pow(10, gain / 80.0);
+            for (unsigned i = head[SND_COUNT] - BLOCK; i < head[SND_COUNT]; ++i) {
+                int16_t raw;
+                memcpy(&raw, page + SND_RING + 4 * (i % SND_FRAMES) + 2 * k, 2);
+                double wave = sin(6.283185307179586 * (400 + 200 * k) * i / AIN_RATE);
+                assert(hub ? raw == 0 : fabs(raw - 4096 * wave) < 9);
+                int sample = lrint(raw * factor), step = abs(sample - last[k]);
+                peak = step > peak ? step : peak;
+                last[k] = sample;
+            }
+        }
+    }
+    audio.sound.page = NULL;
+    free(page);
+    return peak;
+}
+
 static void check_capture(void)
 {
     uint8_t *ram = calloc(1, RING + 65536 + 4096);
@@ -634,6 +684,10 @@ static void check_capture(void)
     check_detection(ram);
     check_recording(ram);
     check_coded(ram);
+    unsigned cut = hub_switch(ram, false), smooth = hub_switch(ram, true);
+    /* At most 330 counts for the 600 Hz tone plus 117 for a gain step. */
+    printf("Hub speaker PCM, peak sample step: abrupt %u, ramped %u\n", cut, smooth);
+    assert(cut > 3800 && smooth <= 447);
     assert(ain_register(AIN_STREAM + AIN_WRITE) && aud_register(AIN_STATUS));
     assert(!ain_register(AIN_STREAM - 4) && !ain_register(AIN_STREAM + 0x80));
     heard = (SX7AudioIn){0};

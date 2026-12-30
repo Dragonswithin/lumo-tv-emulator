@@ -110,9 +110,9 @@ static void sx7a_publish_pattern(SX7Frcx *f, uint8_t *video, uint32_t key)
 static void sx7a_video_tick(SX7Frcx *f, uint8_t *video, uint8_t *bus)
 {
     uint32_t key = sx7a_routed_source(f, video);
-    /* A locked cable stays accepted behind decoded video. The guest can
-     * select it again without another cover. */
-    if (f->route == 5 && sx7a_feed_selected(bus)) {
+    /* A locked cable stays accepted behind decoded video or while the
+     * main link is down. Neither condition can show it on the panel. */
+    if (f->route == 5 && (sx7a_feed_selected(bus) || frcx_unlocked(f))) {
         key = 0;
     }
     if (sx7_get(video, SX7A_FRC_SOURCE, 4) != f->route) {

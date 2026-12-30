@@ -1325,6 +1325,72 @@ static void check_reset(void)
     assert(f->flash_writes == writes + 4 && sx7_get(board.video, FRCX_LINE, 4) >> 16 == f->flash_writes);
 }
 
+/* The Hub uses the converter's independent menu. The HDMI receiver can
+ * remain locked even when the main chip has stopped sending its raster. */
+static void hub_input(void)
+{
+    static const struct { uint16_t word; uint8_t selector, lanes, format, rate; } paths[] = {
+        {0x8010, 2, 2, 0x9f, 60}, {0x803f, 1, 4, 0x9f, 120}, {0x8061, 0, 8, 0x61, 60}
+    };
+    uint8_t reply[FRCX_REPLY], input = 0;
+    board.frcx = (SX7Frcx){.bus = board.registers};
+    panel_family = 98;
+    panel_total = 0;
+    sx7_put(board.video, SX7A_CABLES, 4, 0);
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){5, 0, 0, 0, 0}, 5, reply));
+    assert(!ask(FRCX_OSD_PLANE, (uint8_t[]){1}, 1, reply));
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
+    assert(!sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+    sx7_put(board.video, SX7A_CABLES, 4, 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t key = 0x10000 | paths[i].word;
+        uint8_t lanes = paths[i].lanes;
+        sx7_put(board.video, SX7A_SOURCE(0), 4, paths[i].word);
+        sx7_put(board.video, SX7A_RX_CLOCK, 4, key);
+        sx7_put(board.video, SX7A_RX_READ, 4, key);
+        panel_total = lanes == 8 ? 2249u << 16 | 4399 : 1120u << 16 | 2207;
+        panel_select = paths[i].selector << 3;
+        assert(!ask(FRCX_LANES, &lanes, 1, reply));
+        assert(!ask(FRCX_MEASURE_LANES, (uint8_t[]){5, lanes, 0}, 3, reply));
+        assert(!ask(FRCX_VIDEO_BLANK, (uint8_t[4]){0}, 4, reply));
+        assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == key);
+        uint32_t timing = panel_total;
+        panel_total = 0;
+        for (unsigned minute = 0; minute <= 60; ++minute) {
+            i2c_tick(&board, now += minute ? 60000000000LL : 1);
+            assert(ask(FRCX_INPUT, &input, 1, reply) == 13 && reply[0] == FRCX_NO_SIGNAL);
+            assert(sx7_get(board.video, SX7A_RX_CLOCK, 4) == key && board.frcx.osd_plane == 2);
+            assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
+            assert(!sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+        }
+        /* Keep a black cover until the correct timing has been confirmed. */
+        assert(!ask(FRCX_VIDEO_BLANK, (uint8_t[4]){255}, 4, reply));
+        panel_total = timing;
+        i2c_tick(&board, ++now);
+        assert(ask(FRCX_INPUT, &input, 1, reply) == 13);
+        assert(reply[0] == paths[i].format && reply[8] == paths[i].rate);
+        assert(!sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+        assert(!ask(FRCX_VIDEO_BLANK, (uint8_t[4]){0}, 4, reply));
+        assert(!sx7_get(board.video, FRCX_SCREEN, 4));
+        assert(sx7_get(board.video, SX7A_FRC_ACTIVE, 4) == key);
+    }
+
+    /* Standby, reset, then start the menu before selecting lanes. Keep
+     * HDMI connected and explicitly open the cover to detect leaks. */
+    assert(!ask(FRCX_POWER_OFF, (uint8_t[]){1}, 1, reply));
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_SCREEN_OFF);
+    assert(frcx_reset_line(&board.frcx, ~FRCX_RESET_PIN, board.video, now));
+    panel_total = 0;
+    assert(frcx_reset_line(&board.frcx, ~0u, board.video, now));
+    i2c_tick(&board, now += FRCX_START_NS);
+    assert(!ask(FRCX_MP_SOURCE, (uint8_t[]){5, 0, 0, 0, 0}, 5, reply));
+    assert(!ask(FRCX_OSD_PLANE, (uint8_t[]){1}, 1, reply));
+    assert(!ask(FRCX_VIDEO_BLANK, (uint8_t[4]){0}, 4, reply));
+    assert(board.frcx.accepted == 0x18061 && board.frcx.osd_plane == 2);
+    assert(sx7_get(board.video, FRCX_SCREEN, 4) == FRCX_MAIN_LOST);
+    assert(!sx7_get(board.video, SX7A_FRC_ACTIVE, 4));
+}
+
 int main(void)
 {
     SX7Frcx *f = &board.frcx;
@@ -1504,5 +1570,6 @@ int main(void)
     main_timing();
     check_panel_power();
     check_reset();
+    hub_input();
     return 0;
 }

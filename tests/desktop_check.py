@@ -160,6 +160,105 @@ def overlay_visibility():
         board.doCleanups()
 
 
+def hub_input():
+    """A synthetic menu on layer 2, with a real bench receiver behind it.
+
+    sx7a_frcx.c checks the converter commands that publish MAIN_LOST and
+    the black cover. Supply those observations here at the panel boundary.
+    """
+    import struct
+    from types import SimpleNamespace
+    from PySide6.QtGui import QImage
+    from sim import sx7_display as display, sx7a_cables as cables
+    from sim.desktop import Panel, Window
+    from tests.test_scanout import ScanoutMemory
+
+    with contextlib.ExitStack() as stack:
+        bench = Bench(stack, cables.Cables())
+        guest = ScanoutMemory()
+        guest.bus, guest.video = bench.bus, bench.video
+        guest.ram = bench.disk("sx7ram", 1024)
+        guest.monitor, guest.driver, guest.last_boot = bench.monitor, False, None
+        primary, overlay = planes.SX7A_BUFFERS[0], 0x2a000000
+        guest.table(planes.SX7A_OSD, primary)
+        guest.table(display.PLANE + 0x800, overlay)
+        os.pwrite(guest.video, struct.pack("<I", overlay), planes.SX7A_LATCHED_OVERLAY)
+        os.pwrite(guest.bus, b"\x06", display.PLANE + 0x1803)
+        os.pwrite(guest.bus, b"\x04", planes.SX7A_OSD + 0x40)
+        os.pwrite(guest.bus, b"\x04", display.PLANE + 0x840)
+        # Translucent red top half, fully transparent bottom. Neither the
+        # moving source nor an opaque blue layer 1 may show through.
+        os.pwrite(guest.ram, b"\0\0\xff\x80" * (display.SIZE // 8), primary)
+        os.pwrite(guest.ram, b"\xff\0\0\xff" * (display.SIZE // 4), overlay)
+        panel, reference = Panel(), Panel()
+        panel.resize(640, 360)
+        view = SimpleNamespace(board=guest, panel=panel, native=SimpleNamespace(setChecked=panel.inspect),
+                               inputs=SimpleNamespace(record=[].append), source_cover=lambda: guest.cover)
+        Window.reset_scanout(view)
+        black = QImage(640, 360, QImage.Format_RGB32)
+        black.fill(0xff000000)
+        menu = black.copy()
+        menu.bits()[:640 * 180 * 4] = b"\0\0\x80\xff" * (640 * 180)
+        ns = 0
+
+        def advance(ticks):
+            nonlocal ns
+            for _ in range(ticks):
+                ns += 20_000_000
+                bench.advance(ns)
+            return bench.observe()["sockets"]["cables"]
+
+        def render(state, cover=1):
+            os.pwrite(guest.video, struct.pack("<I", state), planes.FRCX_SCREEN)
+            os.pwrite(guest.video, bytes([cover]), planes.FRCX_COVER)
+            guest.screen_off, guest.cover, guest.main_lost = planes.converter_output(guest.video)
+            wire = bench.observe()["sockets"]["cables"]
+            picture = (1, wire["devices"][0]) if wire.get("active") == 1 and not bench.standby else None
+            Window.render_source(view, picture)
+            Window.render_planes(view)
+            panel.blank(guest.screen_off or bench.standby)
+            # capture() deliberately omits screen power. For standby use
+            # the painted widget and account for the desktop pixel ratio.
+            if panel.screen_off:
+                return panel.grab().toImage().scaled(640, 360).convertToFormat(QImage.Format_RGB32)
+            return panel.capture(640)
+
+        assert "active" not in advance(40)
+        guest.switches(5, 9)
+        assert render(planes.MAIN_LOST) == menu and view.current is None
+        bench.monitor.motion(0, True)
+        for i, (word, width, height, rate) in enumerate(((0x8010, 1920, 1080, 60),
+                                                         (0x803f, 1920, 1080, 120),
+                                                         (0x8061, 3840, 2160, 60))):
+            bench.cables.connect(bench.video, cables.packet(0, word))
+            wire = advance(40)
+            assert wire["active"] == 1 and abs(wire["cadence"]["hz"] - rate) < .01
+            assert render(planes.MAIN_LOST) == menu and view.current == (1, word)
+            first = view.publication[3]
+            advance(3)
+            assert render(planes.MAIN_LOST) == menu and view.publication[3] > first
+            guest.switches(9 + 8 * i, 0)  # retire layer 1 before restoring the raster
+            assert render(0, cover=2) == menu
+            guest.switches(0, 0)
+            shown = render(0)
+            assert panel.pattern.size().toTuple() == (width, height)
+            reference.set_pattern(bench.monitor.read(0, word), signals.SOURCES[0][word].mode)
+            assert shown == reference.capture(640) and shown != menu
+            advance(3)
+            assert render(0) != shown
+            guest.switches(13 + 8 * i, 13 + 4 * i)
+            assert render(planes.MAIN_LOST) == menu
+
+        bench.action("power")
+        assert bench.standby and render(0) == black
+        guest.last_boot = object()
+        Window.reset_scanout(view)
+        bench.action("power")
+        assert not bench.standby and advance(10)["active"] == 1
+        assert render(planes.MAIN_LOST) == menu and view.current == (1, 0x8061)
+        print("PASS  Hub menu, live HDMI hidden, 1080p60/120 and 2160p60 restored, standby and Hub wake")
+
+
 def video_window():
     """Draw half of a two-color source into the guest's scaler window, then stretch its left side."""
     from PySide6.QtGui import QColor, QImage
@@ -552,6 +651,7 @@ def main(*, profiles=False, hdmi=False, library=False):
         from sim.launcher import CardDialog, Session
         app = application()
         overlay_visibility()
+        hub_input()
         video_window()
         decoder_cover()
         late_lines()
