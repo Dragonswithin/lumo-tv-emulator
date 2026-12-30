@@ -17,7 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { WIDTH = 1280, HEIGHT = 600, LIMIT = 4096 };
+enum { WIDTH = 1280, HEIGHT = 600, LIMIT = 64 * 1024 };
 typedef struct {
     char tag[4];
     uint16_t x, y, w, h;
@@ -215,10 +215,13 @@ static void copy_ready(GObject *object, GAsyncResult *result, gpointer data) {
     JSCValue *v = webkit_web_view_evaluate_javascript_finish(web, result, NULL);
     char *text = v && jsc_value_is_string(v) ? jsc_value_to_string(v) : NULL;
     size_t n = text ? strlen(text) : 0;
-    if (n > LIMIT || !committed)
-        n = 0;
-    post((Header){.tag = {'C', 'O', 'P', 'Y'}, .seq = GPOINTER_TO_UINT(data), .length = n}, text,
-         -1);
+    uint32_t seq = GPOINTER_TO_UINT(data);
+    // An oversized selection returns a boolean sentinel, never a text prefix.
+    if (n > LIMIT || (v && jsc_value_is_boolean(v)))
+        post((Header){.tag = {'L', 'O', 'N', 'G'}, .seq = seq}, NULL, -1);
+    else
+        post((Header){.tag = {'C', 'O', 'P', 'Y'}, .seq = seq, .length = committed ? n : 0}, text,
+             -1);
     g_free(text);
     g_clear_object(&v);
 }
@@ -234,11 +237,11 @@ static const char selection[] =
     "let text,unchanged;"
     "if(e && typeof e.selectionStart==='number'){"
     "const a=e.selectionStart,b=e.selectionEnd;"
-    "text=e.value.slice(a,Math.min(b,a+4097));"
+    "if(b-a>65536)return false;text=e.value.slice(a,b);"
     "unchanged=()=>e.selectionStart===a&&e.selectionEnd===b&&e.value.slice(a,b)===text;"
     "}else{const s=getSelection();if(!s.rangeCount)return '';"
     "const {anchorNode:a,focusNode:b,anchorOffset:i,focusOffset:j}=s;"
-    "text=String(s).slice(0,4097);"
+    "text=String(s);if(text.length>65536)return false;"
     "unchanged=()=>e.isContentEditable&&s.anchorNode===a&&s.focusNode===b&&"
     "s.anchorOffset===i&&s.focusOffset===j&&String(s)===text;}"
     "if(ticket&&text)globalThis.finishCut=id=>{globalThis.finishCut=null;"
@@ -350,7 +353,8 @@ static void input(const Header *h, const char *text) {
 }
 
 static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
-    struct {
+    // The single main-loop source consumes messages synchronously.
+    static struct {
         Header h;
         char text[LIMIT + 1];
     } msg;
@@ -361,6 +365,7 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
         _exit(76); // distinguish lost toolbar from a worker's successful exit
     Header *h = &msg.h;
     if (count < (ssize_t)sizeof *h || h->length > LIMIT ||
+        (h->length > 32 && memcmp(h->tag, "PSTE", 4)) ||
         count != (ssize_t)(sizeof *h + h->length) || !g_utf8_validate(msg.text, h->length, NULL))
         _exit(21);
     msg.text[h->length] = 0;

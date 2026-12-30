@@ -2,6 +2,7 @@
 // Private labwc guest. The broker stream carries four-byte requests and
 // six-byte notices. Only LIVE passes a connected socket. Pixel and input
 // packets stay between Qt and that tab's WPE process.
+#include "browser-wire.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -26,129 +27,12 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
 namespace {
-constexpr int Width = 1280, Height = 600, Limit = 4096;
-struct Header {
-    char tag[4];
-    quint16 x = 0, y = 0, w = 0, h = 0;
-    quint32 seq = 0, len = 0, arg = 0;
-    explicit Header(const char (&name)[5]) { std::memcpy(tag, name, 4); }
-    bool is(const char (&name)[5]) const { return !std::memcmp(tag, name, 4); }
-};
-struct Packet {
-    Header header;
-    char data[Limit];
-};
-static_assert(Q_BYTE_ORDER == Q_LITTLE_ENDIAN && sizeof(Header) == 24 &&
-              sizeof(Packet) == 24 + Limit);
-
-struct Descriptor {
-    int fd = -1;
-    Descriptor() = default;
-    Descriptor(const Descriptor &) = delete;
-    Descriptor &operator=(const Descriptor &) = delete;
-    ~Descriptor() { drop("scope-exit"); }
-    void drop(const char *reason) {
-        if (fd >= 0) {
-            std::fprintf(stderr, "descriptor-drop reason=%s\n", reason);
-            ::close(std::exchange(fd, -1));
-        }
-    }
-    void reset(int next) {
-        drop("replaced");
-        fd = next;
-    }
-    int take() { return std::exchange(fd, -1); }
-};
-
-// A descriptor may accompany any fragment of a stream notice. Never retain
-// extra descriptors, even when the message is truncated or out of date.
-ssize_t receiveFd(int socket, void *data, size_t size, Descriptor &pending) {
-    iovec buf{data, size};
-    alignas(cmsghdr) char control[CMSG_SPACE(4 * sizeof(int))]{};
-    msghdr msg{};
-    msg.msg_iov = &buf;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof control;
-    ssize_t n = recvmsg(socket, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (n < 0)
-        return n;
-    bool ok = !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
-    for (auto *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
-            c->cmsg_len < CMSG_LEN(sizeof(int))) {
-            ok = false;
-            continue;
-        }
-        size_t bytes = c->cmsg_len - CMSG_LEN(0);
-        ok &= bytes == sizeof(int);
-        for (size_t i = 0; i + sizeof(int) <= bytes; i += sizeof(int)) {
-            int fd;
-            std::memcpy(&fd, CMSG_DATA(c) + i, sizeof fd);
-            if (pending.fd < 0)
-                pending.reset(fd);
-            else {
-                std::fprintf(stderr, "descriptor-drop reason=extra-rights\n");
-                ::close(fd);
-                ok = false;
-            }
-        }
-    }
-    if (!ok) {
-        pending.drop("bad-rights");
-        errno = EPROTO;
-        return -1;
-    }
-    return n;
-}
-
-bool tabSocket(int fd) {
-    int type;
-    socklen_t n = sizeof type;
-    sockaddr_storage peer{};
-    socklen_t length = sizeof peer;
-    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) && type == SOCK_SEQPACKET &&
-           !getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) &&
-           peer.ss_family == AF_UNIX;
-}
-
-bool pixelFile(int fd) {
-    struct stat st{};
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && !(flags & O_PATH) && (flags & O_ACCMODE) == O_RDONLY && !fstat(fd, &st) &&
-           S_ISREG(st.st_mode) && st.st_size == Width * Height * 4;
-}
-
-// The producer may truncate an unsealed file. Read only the requested
-// rows into private memory so a short read can fail without a SIGBUS.
-bool copyRows(int fd, QImage &image, const Header &h) {
-    if (image.isNull() || !h.w || !h.h || h.x + h.w > Width || h.y + h.h > Height)
-        return false;
-    const int rows = h.w == Width ? h.h : 1;
-    for (int y = h.y; y < h.y + h.h; y += rows) {
-        int offset = (y * Width + h.x) * 4;
-        int remaining = rows * h.w * 4;
-        auto *out = image.scanLine(y) + h.x * 4;
-        while (remaining) {
-            ssize_t n = pread(fd, out, remaining, offset);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                return false;
-            remaining -= int(n);
-            offset += int(n);
-            out += n;
-        }
-    }
-    return true;
-}
-
 enum State { Loading, Ready, Failed, Full, Sleeping, Stopped };
 struct Tab {
     QList<int> history;
@@ -198,6 +82,7 @@ class Browser final : public QWidget {
     uchar notice[6]{};
     int used = 0;
     Descriptor pending;
+    std::unique_ptr<Packet> incoming = std::make_unique<Packet>();
     quint32 sequence = 0;
     struct {
         int tab = -1;
@@ -496,8 +381,7 @@ class Browser final : public QWidget {
 
     void receivePage(int id) {
         auto &tab = tabs[id];
-        Packet packet{Header("    "), {}};
-        Header &h = packet.header;
+        Packet &packet = *incoming;
         Descriptor fd;
         ssize_t n = receiveFd(tab.socket.fd, &packet, sizeof packet, fd);
         if (n < 0 && (errno == EAGAIN || errno == EINTR))
@@ -506,11 +390,11 @@ class Browser final : public QWidget {
             return peerClosed(id, !n ? "view-eof" : "view-reset");
         if (n < 0)
             return end(id, Failed, errno == EPROTO ? "view-rights" : "view-read");
-        if (n < ssize_t(sizeof h) || h.len > Limit || n != ssize_t(sizeof h + h.len) ||
-            (fd.fd >= 0) != h.is("FILE") || (h.len && !h.is("ADDR") && !h.is("COPY"))) {
+        if (!validPacket(packet, n, fd.fd >= 0)) {
             fd.drop("bad-packet");
             return end(id, Failed, "bad-packet");
         }
+        const Header h = packet.header;
         if (h.is("FILE")) {
             if (tab.pixels.fd >= 0 || h.w != Width || h.h != Height || !pixelFile(fd.fd)) {
                 const char *why = tab.pixels.fd >= 0              ? "duplicate-file"
@@ -574,22 +458,25 @@ class Browser final : public QWidget {
                 toolbar();
                 page->update();
             }
-        } else if (h.is("COPY")) {
+        } else if (h.is("COPY") || h.is("LONG")) {
             if (copy.tab != id || h.seq != copy.seq)
                 return;
             copy.tab = -1;
+            if (copy.document != tab.document || copy.deadline.hasExpired() || !focused(id))
+                return;
+            if (h.is("LONG"))
+                return tooLong(id, "Selection too long to copy");
             QByteArray text(packet.data, h.len);
             if (testing)
                 std::fprintf(stderr, "selection=%s\n", text.isEmpty() ? "empty" : "text");
-            if (copy.document == tab.document && !copy.deadline.hasExpired() && focused(id) &&
-                !text.isEmpty() && !text.contains('\0') && text.isValidUtf8()) {
+            if (!text.isEmpty() && !text.contains('\0') && text.isValidUtf8()) {
                 auto *board = QApplication::clipboard();
                 const auto value = QString::fromUtf8(text);
                 board->setText(value);
                 bool taken = board->ownsClipboard() && board->text() == value;
                 if (testing)
                     std::fprintf(stderr, "clipboard=%s\n", taken ? "taken" : "unconfirmed");
-                if (copy.cut && taken && copy.seq == h.seq && copy.document == tab.document &&
+                if (copy.cut && taken && sequence == h.seq && copy.document == tab.document &&
                     focused(id) && !copy.deadline.hasExpired()) {
                     Header remove("DELE");
                     remove.seq = h.seq;
@@ -620,26 +507,39 @@ class Browser final : public QWidget {
             toolbar();
     }
 
+    void tooLong(int id, const char *message) {
+        tabs[id].result = QString::fromLatin1(message);
+        toolbar();
+        if (testing)
+            std::fprintf(stderr, "%s\n", message);
+    }
+
     void clipboard(bool paste, bool cut = false) {
         int id = slot();
         if (!focused(id))
             return;
         auto document = tabs[id].document;
         copy.tab = -1;
+        tabs[id].result.clear();
+        toolbar();
+        if (!++sequence)
+            ++sequence;
         if (!paste) {
             Header h("COPY");
             h.arg = cut;
-            h.seq = ++sequence;
+            h.seq = sequence;
             if (post(id, h))
                 copy = {id, document, h.seq, QDeadlineTimer(2000, Qt::PreciseTimer), cut};
         } else {
             // Reading another client's clipboard can spin a nested event loop.
+            auto seq = sequence;
             const auto source = QApplication::clipboard()->text();
-            if (source.size() > Limit)
+            if (sequence != seq || !focused(id) || tabs[id].document != document)
                 return;
-            const auto text = source.toUtf8();
-            if (focused(id) && tabs[id].document == document && !text.isEmpty() &&
-                text.size() <= Limit && !text.contains('\0') && text.isValidUtf8())
+            QByteArray text;
+            if (!pasteBytes(source, text))
+                return tooLong(id, "Text too long to paste");
+            if (!text.isEmpty() && !text.contains('\0') && text.isValidUtf8())
                 post(id, Header("PSTE"), text);
         }
     }

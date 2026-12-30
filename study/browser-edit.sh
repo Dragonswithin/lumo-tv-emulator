@@ -23,5 +23,23 @@ case "$1" in
         marker 1864b3 100
         echo 'Desktop clipboard restored the cut text'
         ;;
+    limit)
+        key 3
+        marker 6a31b9 100
+        key ctrl+c
+        sleep 1
+        key Delete
+        marker e1aa37 100
+        key ctrl+v
+        marker 1864b3 100
+        echo '65536 UTF-8 bytes round-tripped'
+        key 4
+        marker 7c318a 100
+        key ctrl+x
+        sleep .8
+        marker 7c318a 100
+        grep -Fxq 'Selection too long to copy' "$HOME/browser-log"
+        echo '65537 bytes refused without deleting the selection'
+        ;;
     *) exit 2 ;;
 esac

@@ -16,7 +16,7 @@ input { width:550px; padding:14px 20px; background:#102030; color:white;
 "use strict";
 const field = document.querySelector("input");
 const mark = document.querySelector("#mark");
-let bad = false, empty = false, pasted = false;
+let bad = false, empty = false, pasted = false, expected = "Lumo sample";
 function fail() {
     bad = true;
     mark.style.background = "#d03457";
@@ -28,6 +28,14 @@ async function blocked() {
     return false;
 }
 addEventListener("keydown", event => {
+    if (event.key === "3" || event.key === "4") {
+        event.preventDefault();
+        expected = "é".repeat(32768) + (event.key === "4" ? "!" : "");
+        field.value = expected;
+        field.select();
+        mark.style.background = event.key === "4" ? "#7c318a" : "#6a31b9";
+        return;
+    }
     if (event.key === "Escape" && field.value === "Lumo sample") {
         mark.style.background = "#6a31b9";
         event.preventDefault();
@@ -44,7 +52,7 @@ field.addEventListener("input", async () => {
         empty = true;
         pasted = false;
         if (await blocked() && !bad) mark.style.background = "#e1aa37";
-    } else if (empty && field.value === "Lumo sample") {
+    } else if (empty && field.value === expected) {
         pasted = true;
         mark.style.background = "#1864b3";
     } else fail();

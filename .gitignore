@@ -105,6 +105,7 @@
 !/study/labwc.png
 !/study/*.cpp
 !/study/launcher-return.patch
+!/study/browser-wire.h
 !/study/desktop.lock
 !/study/icons.txt
 !/study/qt*.png
