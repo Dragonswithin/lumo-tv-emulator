@@ -97,7 +97,7 @@ if [[ $1 == https ]]; then
     wait "$ui"
     exit 0
 fi
-if [[ $1 == gestures ]]; then
+if [[ $1 == gestures || $1 == edit-* ]]; then
     set -o pipefail
     # Check synthetic markers in the composited output. Keep the PPM on
     # the pipe and report only pixel counts, never text or clipboard data.
@@ -141,6 +141,12 @@ if [[ $1 == gestures ]]; then
     desk
     check '0 2 ready'
     marker 12a961 100
+    if [[ $1 == edit-* ]]; then
+        source /usr/local/bin/browser-edit "${1#edit-}"
+        key ctrl+w
+        wait "$ui"
+        exit 0
+    fi
     # Enter the same name again, without replacing the page or its selection.
     # The page turns permanently red if an address letter reaches it.
     desk
@@ -336,6 +342,7 @@ enum Run {
     Crash,
     Pressure,
     Gestures,
+    Edit(&'static str),
     Https,
     Start,
     Loss,
@@ -397,7 +404,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                     if *name == "secure" && run != Run::Https {
                         return Err(ErrorKind::PermissionDenied.into());
                     }
-                    if run == Run::Gestures {
+                    if matches!(run, Run::Gestures | Run::Edit(_)) {
                         match (id, generation, *name) {
                             (0, 1, "medium") if !desk => (),
                             (0, 2, "desk") if !desk => desk = true,
@@ -493,7 +500,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     if (run == Run::Crash && !crashed) || (run == Run::Pressure && !full) {
         return Err(Error::other("missing tab lifecycle control"));
     }
-    if run == Run::Gestures && !desk {
+    if matches!(run, Run::Gestures | Run::Edit(_)) && !desk {
         return Err(Error::other("missing gesture fixture"));
     }
     Ok(())
@@ -508,6 +515,11 @@ fn main() -> Result<()> {
         Some("--test") => Run::Crash,
         Some("--pressure") => Run::Pressure,
         Some("--gestures") => Run::Gestures,
+        Some("--edit-escape") => Run::Edit("edit-escape"),
+        Some("--edit-cut") => Run::Edit("edit-cut"),
+        Some("--edit-limit") => Run::Edit("edit-limit"),
+        Some("--edit-click") => Run::Edit("edit-click"),
+        Some("--edit-keys") => Run::Edit("edit-keys"),
         Some("--https") => Run::Https,
         Some("--start") => Run::Start,
         Some("--loss") => Run::Loss,
@@ -524,6 +536,7 @@ fn main() -> Result<()> {
         Run::Crash => "test",
         Run::Pressure => "pressure",
         Run::Gestures => "gestures",
+        Run::Edit(case) => case,
         Run::Https => "https",
         Run::Start => "start",
         Run::Loss => "loss",

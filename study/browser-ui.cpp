@@ -189,6 +189,7 @@ class Browser final : public QWidget {
     QComboBox *address = new QComboBox;
     QLabel *origin = new QLabel, *status = new QLabel;
     QPushButton *back, *forward, *add, *stop;
+    QShortcut *cancelLoad;
     QAction *save;
     QWidget *page = new QWidget;
     int input, output;
@@ -279,7 +280,8 @@ class Browser final : public QWidget {
         save->setEnabled(tab.state == Ready && tab.host >= 0 && !tab.saving);
         back->setEnabled(tab.pos > 0);
         forward->setEnabled(tab.pos + 1 < tab.history.size());
-        stop->setEnabled(tab.live());
+        stop->setEnabled(tab.state == Loading);
+        cancelLoad->setEnabled(tab.state == Loading);
         add->setEnabled(strip->count() < 3);
     }
 
@@ -897,7 +899,7 @@ class Browser final : public QWidget {
         });
         connect(reload, &QPushButton::clicked, this, [this] { showCurrent(true); });
         connect(stop, &QPushButton::clicked, this, [this] {
-            if (!tabs[slot()].live())
+            if (tabs[slot()].state != Loading)
                 return;
             request('S', slot());
             end(slot(), Stopped, "stop");
@@ -934,7 +936,8 @@ class Browser final : public QWidget {
                          strip->setCurrentIndex(i);
                  });
         bind("Ctrl+R", [reload] { reload->click(); });
-        bind("Escape", [this] { stop->click(); });
+        cancelLoad = new QShortcut(QKeySequence(Qt::Key_Escape), this, [this] { stop->click(); });
+        cancelLoad->setAutoRepeat(false);
         bind("Alt+Left", [this] { back->click(); });
         bind("Alt+Right", [this] { forward->click(); });
         bind("Ctrl+S", [this] {

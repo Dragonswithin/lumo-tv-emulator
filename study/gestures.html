@@ -28,6 +28,10 @@ async function blocked() {
     return false;
 }
 addEventListener("keydown", event => {
+    if (event.key === "Escape" && field.value === "Lumo sample") {
+        mark.style.background = "#6a31b9";
+        event.preventDefault();
+    }
     if (/^[a-z]$/i.test(event.key) && !event.ctrlKey) fail();
     if (event.key === "ArrowDown" && pasted) {
         event.preventDefault();

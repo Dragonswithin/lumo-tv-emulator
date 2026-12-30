@@ -43,6 +43,7 @@ chmod 755 "$d/lumo-session" "$d/lumo-profile" "$d/term-echo"
 [[ ${BROWSER:-0} == 1 ]] || exit 0
 install -m755 "$S/session.sh" "$d/lumo-session"
 install -m755 browser-ui aroot/usr/local/bin/wayprobe "$d/"
+install -m644 "$S/browser-edit.sh" "$d/browser-edit"
 for name in browse roles; do
     install -m755 "$bin/$name" "bench-add/$name"
     patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \

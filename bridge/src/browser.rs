@@ -5,6 +5,8 @@
 //! The owner serializes tab creation with freeze/thaw and closes tabs
 //! before closing the enclosing desktop session. Parking keeps the same
 //! pipes and processes. Suppress input and stop polling frames until thaw.
+//! Call Browser::start via open or connect on the thread that lives as long
+//! as the session. Linux ties PDEATHSIG to that thread's lifetime.
 use crate::session::{MIB, Session, TAB_NAMES, TAB_SIZE, retire, set_limit};
 use std::ffi::CStr;
 use std::fs;
