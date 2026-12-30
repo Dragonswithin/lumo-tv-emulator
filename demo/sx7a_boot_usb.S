@@ -317,10 +317,11 @@ usb_transfer:
 .ltorg
 
 #ifdef DEMO_HCI
-/* The in-memory test host owns one outgoing USB packet at a time.
+/* The in-memory test host owns one outgoing HCI transfer at a time.
  * 0x13000 holds (H4 type << 16 | byte count), then the lengths of the
- * two incoming fragments and a nonzero error word on failure. Payloads
- * begin at +0x100, +0x300 and +0x400 respectively, without H4 prefixes.
+ * two incoming fragments and a nonzero error word on failure. Commands,
+ * events, ACL IN and ACL OUT use separate buffers without H4 prefixes.
+ * All fit in one 4 KiB page, including a 1021-byte classic ACL payload.
  * Each producer publishes length last. Each consumer clears it last.
  *
  * EHCI follows three independent queue heads on the async schedule.
@@ -331,6 +332,10 @@ usb_transfer:
 .equ HCI_QH, 0x34000
 .equ HCI_RAM, 0x13000
 .equ HCI_SETUP, HCI_RAM + 0x40
+.equ HCI_CMD, 0x100
+.equ HCI_EVENT, 0x300
+.equ HCI_ACL_IN, 0x400
+.equ HCI_ACL_OUT, 0x800
 
 .macro hci_head offset, next, endpoint
     ldr     r0, =(HCI_QH + \next + 2)
@@ -408,8 +413,8 @@ hci_start:
     ldr     r1, =RADIO
     str     r0, [r1]
 hci_poll:
-    hci_in 0x100, 4, 0x300, 16, r12
-    hci_in 0x200, 8, 0x400, 512, r6
+    hci_in 0x100, 4, HCI_EVENT, 16, r12
+    hci_in 0x200, 8, HCI_ACL_IN, 512, r6
     cmp     r5, #0
     beq     hci_tx
     ldr     r0, [r10, #24]        /* halted on SETUP, DATA or STATUS? */
@@ -444,7 +449,7 @@ hci_tx:
     str     r1, [r9, #0x44]
     ldr     r0, =HCI_SETUP
     str     r0, [r10, #0x6c]
-    add     r0, r9, #0x100
+    add     r0, r9, #HCI_CMD
     str     r0, [r10, #0x8c]
     ldr     r0, =0x0040e001
     str     r0, [r10, #4]
@@ -455,20 +460,26 @@ hci_tx:
     str     r1, [r10, #0x88]
     ldr     r0, =0x80000d80
     ldr     r1, =(HCI_QH + 0x60)
+    add     r2, r9, #HCI_CMD
     b       hci_post
 hci_bulk:
     cmp     r1, #4
     blo     hci_failed
-    cmp     r1, #512
+    movw    r2, #1025             /* 4-byte header and up to 1021 data */
+    cmp     r1, r2
     bhi     hci_failed
     ldr     r0, =0x0200e201
     str     r0, [r10, #4]
     orr     r0, r7, r1, lsl #16
     orr     r0, r0, #0xc80
-    eor     r7, r7, #0x80000000
+    /* One qTD covers one complete OUT transfer. Change the next data
+     * toggle only for an odd number of 512-byte USB packets. */
+    sub     r2, r1, #1
+    tst     r2, #512
+    eoreq   r7, r7, #0x80000000
     ldr     r1, =(HCI_QH + 0x40)
+    add     r2, r9, #HCI_ACL_OUT
 hci_post:
-    add     r2, r9, #0x100
     str     r2, [r10, #0x4c]
     str     r0, [r10, #0x48]
     mov     r5, #1

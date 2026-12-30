@@ -23,6 +23,8 @@ class Arm:
     """Exchange complete H4 packets through the test ARM's USB mailboxes."""
 
     BASE = 0x13000
+    COMMAND, EVENT, ACL_IN, ACL_OUT = 0x100, 0x300, 0x400, 0x800
+    MAX_ACL = 4 + 1021  # classic header + payload, also fits the smaller LE packets
 
     def __init__(self, board):
         self.ram = board.ram
@@ -35,22 +37,29 @@ class Arm:
         self.sink = sink
 
     def on_packet(self, packet):
-        assert (packet[0] == 1 and 4 <= len(packet) <= 259 or
-                packet[0] == 2 and 5 <= len(packet) <= 513)
-        self.pending.append(packet)
+        assert packet and (packet[0] == 1 and len(packet) >= 4 and len(packet) == 4 + packet[3] or
+                           packet[0] == 2 and 5 <= len(packet) <= 1 + self.MAX_ACL and
+                           len(packet) == 5 + int.from_bytes(packet[3:5], "little"))
+        self.pending.append(bytes(packet))
 
     def receive(self, kind, position, buffer, size, payload):
         if not size:
             return
         assert size <= (16 if kind == 4 else 512)
-        buffer.extend(os.pread(self.ram, size, self.BASE + payload))
+        fragment = os.pread(self.ram, size, self.BASE + payload)
+        assert len(fragment) == size
+        buffer.extend(fragment)
         os.pwrite(self.ram, bytes(4), self.BASE + position)
+        # EHCI posts a single packet per IN request. A classic ACL
+        # transfer may require three reads. Use the HCI length so that
+        # exact multiples of 512 complete without a short USB packet.
+        if len(buffer) < (2 if kind == 4 else 4):
+            return
         if kind == 4:
-            assert len(buffer) >= 2
             total = buffer[1] + 2
         else:
-            assert len(buffer) >= 4
             total = int.from_bytes(buffer[2:4], "little") + 4
+            assert total <= self.MAX_ACL
         assert len(buffer) <= total
         if len(buffer) == total:
             packet = bytes([kind]) + bytes(buffer)
@@ -65,10 +74,12 @@ class Arm:
                 packet = self.pending.popleft()
                 self.commands += packet[0] == 1
                 self.data += packet[0] == 2
-                os.pwrite(self.ram, packet[1:], self.BASE + 0x100)
+                offset = self.COMMAND if packet[0] == 1 else self.ACL_OUT
+                written = os.pwrite(self.ram, packet[1:], self.BASE + offset)
+                assert written == len(packet) - 1
                 os.pwrite(self.ram, struct.pack("<HH", len(packet) - 1, packet[0]), self.BASE)
-            self.receive(4, 4, self.event, event, 0x300)
-            self.receive(2, 8, self.acl, acl, 0x400)
+            self.receive(4, 4, self.event, event, self.EVENT)
+            self.receive(2, 8, self.acl, acl, self.ACL_IN)
             await asyncio.sleep(.001)
 
 
