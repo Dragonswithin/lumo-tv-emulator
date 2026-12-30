@@ -55,10 +55,12 @@ cp aroot/usr/local/bin/wayprobe bench-add/desktop/usr/local/bin/
 bsdtar -xOf deb/busybox-static_*.deb 'data.tar.*' | bsdtar -C desktopfs --no-same-owner -xf -
 cp "$store"/samples/Sample.{png,jpg} .
 (cd "$store/samples" && sha256sum --quiet -c SHA256SUMS)
-CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target bash "$S/bridgebuild.sh" --locked --example browse >log.driver 2>&1
-install -m755 target/armv7-alpine-linux-musleabihf/release/examples/browse bench-add/browse
-patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
-    --set-rpath /data/desktop/lib:/data/desktop/usr/lib bench-add/browse
+CARGO_HOME=$store/cargo CARGO_TARGET_DIR=$TMPDIR/target bash "$S/bridgebuild.sh" --locked --example browse --example desk >log.driver 2>&1
+for name in browse desk; do
+    install -m755 "target/armv7-alpine-linux-musleabihf/release/examples/$name" "bench-add/$name"
+    patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
+        --set-rpath /data/desktop/lib:/data/desktop/usr/lib "bench-add/$name"
+done
 
 cp "$image" bench-add/desktop.squashfs
 
@@ -81,6 +83,13 @@ echo "guest ready after $((i / 2)) s"
 bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
 failed=0
 for mode in "${checks[@]}"; do
+    if [[ $mode == hold ]]; then
+        # For a person or agent driving ask.sh from outside, until "release".
+        echo "holding the guest in $TMPDIR"
+        while [[ ! -e release ]]; do sleep 1; done
+        : >log.hold
+        continue
+    fi
     if [[ $mode == measure ]]; then
         bash "$S/ask.sh" '/data/busybox sh -s' <"$S/image-measure.sh" >log.measure 2>&1 || failed=1
         cat log.measure

@@ -41,6 +41,7 @@ if [[ $1 == measure ]]; then
     sleep 20
     /usr/local/bin/browser-ui 2>"$HOME/browser-log" &
     sleep 30
+    wayprobe shot "$HOME/browser.ppm"
     exit 0
 fi
 if [[ $1 == interactive ]]; then
