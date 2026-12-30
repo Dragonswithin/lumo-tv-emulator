@@ -714,8 +714,12 @@ class Browser final : public QWidget {
                 else if (pixel(120, 40) == 0x7544ac)
                     s = "return";
             }
-            if (tab.host == 3 && pixel(8, 32) != 0x653580)
-                s = "painting";
+            if (tab.host == 3) {
+                if (pixel(8, 32) != 0x653580)
+                    s = "painting";
+                else if (pixel(40, 40) == 0x439d76)
+                    s = ruler > 0x315000 && ruler <= 0x3150f0 ? "scrolled" : "held";
+            }
             if (tab.host < 3) {
                 if (pixel(40, 40) != 0x43d584)
                     s = "painting";

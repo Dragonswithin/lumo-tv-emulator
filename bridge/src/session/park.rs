@@ -50,22 +50,8 @@ impl Prompt {
 }
 
 pub(super) fn pressure(reserve: u32) -> bool {
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
-        return true;
-    };
-    // 3.10 has no MemAvailable. Do not promise reclaim of file cache,
-    // tmpfs, decoder allocations or buffers in this conservative guard.
-    let free = text
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("MemFree:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-        .unwrap_or(0);
-    free < (u64::from(PRESSURE_MIB) + u64::from(reserve)) * 1024
+    let needed = (u64::from(PRESSURE_MIB) + u64::from(reserve)) * MIB;
+    memory::available().is_none_or(|available| available < needed)
 }
 
 impl Session {
@@ -124,7 +110,7 @@ impl Session {
         release
     }
     /// Tell the guard how much the next app expects to allocate, in MiB.
-    /// It also samples real free memory twice per second without any request.
+    /// It also estimates available memory twice per second without any request.
     pub fn reserve(&self, mb: u32) -> Result<()> {
         let ticket = self.ticket.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let mut command = [0; 8];

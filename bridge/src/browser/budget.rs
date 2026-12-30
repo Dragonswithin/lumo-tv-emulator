@@ -8,10 +8,6 @@ const MAX: u64 = 256 * MIB;
 const STEP: u64 = 16 * MIB;
 const RESERVE: u64 = PRESSURE_MIB as u64 * MIB;
 
-pub(super) fn available() -> Option<u64> {
-    memfree(&std::fs::read_to_string("/proc/meminfo").ok()?)
-}
-
 // The watcher enforces this deadline even if Qt has stopped reading.
 // Wake the broker one step before it. At the normal allocation rate that
 // leaves time to retire another tab and to ask WebKit for a cache purge.
@@ -56,23 +52,6 @@ impl Budget {
     }
 }
 
-/// Linux 3.10 reports MemFree in KiB. Never pledge reclaim of file cache.
-pub(super) fn memfree(text: &str) -> Option<u64> {
-    let mut rows = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("MemFree:"));
-    let mut words = rows.next()?.split_ascii_whitespace();
-    let value = words.next()?;
-    if !value.bytes().all(|b| b.is_ascii_digit())
-        || words.next()? != "kB"
-        || words.next().is_some()
-        || rows.next().is_some()
-    {
-        return None;
-    }
-    value.parse::<u64>().ok()?.checked_mul(1024)
-}
-
 /// WebKit receives a startup hint. Only the guard changes the hard limit.
 pub(super) fn hint_mib(free: Option<u64>, eligible: bool) -> u32 {
     let hint = if eligible && free.is_some_and(|n| n >= RESERVE + MAX) {
@@ -84,7 +63,7 @@ pub(super) fn hint_mib(free: Option<u64>, eligible: bool) -> u32 {
 }
 
 /// Cover both reservations before launching another 128 MiB worker.
-/// The caller reads sibling usage first, then MemFree.
+/// The caller reads sibling usage first, then available memory.
 pub(super) fn admit(free: Option<u64>, unspent: u64) -> bool {
     free.is_some_and(|n| n.saturating_sub(unspent) >= RESERVE + TAB_SIZE)
 }
@@ -104,7 +83,7 @@ pub(super) fn wants_growth(cap: u64, anon: u64) -> bool {
     expandable(cap) && anon >= threshold(cap) - STEP
 }
 
-/// Sample charge first and MemFree last, after retiring any sibling.
+/// Sample charge first and estimated headroom last, after retiring any sibling.
 /// The existing limit may still have unused room. Cover it as well as
 /// the new step and leave at least the TV reserve outside that promise.
 pub(super) fn next(
@@ -123,23 +102,6 @@ pub(super) fn next(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn use_only_unambiguous_memfree() {
-        let text = "MemFree:        272384 kB\nCached: 90112 kB\nBuffers: 4096 kB\n";
-        assert_eq!(memfree(text), Some(266 * MIB));
-        for text in [
-            "MemAvailable: 999999 kB",
-            "MemFree: 300 MB",
-            "MemFree: 999999",
-            "MemFree: 999999 kB extra",
-            "MemFree: -2 kB",
-            "MemFree: 18446744073709551615 kB",
-            "MemFree: 999999 kB\nMemFree: 123 kB",
-        ] {
-            assert_eq!(memfree(text), None);
-        }
-    }
 
     #[test]
     fn hint_requires_the_entire_maximum_at_launch() {

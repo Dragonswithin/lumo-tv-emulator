@@ -84,6 +84,33 @@ check '0 1 ready'
 # Give the browser, not a newly mapped panel or desktop icon, keyboard focus.
 wayprobe click 430 380
 sleep .25
+if [[ $1 == cache || $1 == shortage ]]; then
+    if [[ $1 == cache ]]; then
+        key ctrl+l
+        for letter in p r e s s u r e; do key "$letter"; done
+        key Return
+        check '0 2 ready'
+        key Left
+        check '0 2 held'
+        sleep 2
+        wayprobe scroll 620 365 3 6
+        check '0 2 scrolled'
+        key ctrl+t
+        check '1 1 ready'
+        key Down
+        check '1 1 scrolled'
+    else
+        # This test runs an external bounded allocator. A new tab must
+        # be refused after the first page has stopped under real pressure.
+        check '0 1 full'
+        key ctrl+t
+        check '1 1 full'
+    fi
+    key ctrl+w
+    key ctrl+w
+    wait "$ui"
+    exit 0
+fi
 if [[ $1 == net-before || $1 == net-after ]]; then
     if [[ $1 == net-before ]]; then
         [[ $(grep -c '^request=R ' "$HOME/browser-log") == 1 ]]
@@ -489,6 +516,8 @@ enum Run {
     Crash,
     Pressure,
     Grow,
+    Cache,
+    Shortage,
     Burst,
     Gestures,
     Edit(&'static str),
@@ -653,6 +682,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut queued = 0;
     let mut burst = Burst::default();
     let mut reached_max = false;
+    let mut shortage_started = false;
     loop {
         if run != Run::Interactive && start.elapsed() > Duration::from_secs(160) {
             return Err(ErrorKind::TimedOut.into());
@@ -739,6 +769,16 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                         tabs[id].retry = Retry::Fresh(name);
                         notice = tabs[id].launch(owner, root, run, name)?;
                     }
+                    // A worker admitted by mistake could also paint Full
+                    // later. Check the admission decision before notifying Qt.
+                    if run == Run::Shortage
+                        && id == 1
+                        && (!shortage_started
+                            || !matches!(notice, Notice::Full)
+                            || tabs[id].live.is_some())
+                    {
+                        return Err(Error::other("new tab admitted during shortage"));
+                    }
                     notify(ui, id, generation, notice)?;
                 }
                 b'R' | b'D' => {
@@ -798,11 +838,31 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
             }
         }
         queued = 0;
+        if matches!(run, Run::Cache | Run::Shortage) {
+            let snapshot = session::memory_sample().ok_or(ErrorKind::InvalidData)?;
+            eprintln!(
+                "headroom ms={} free={} available={}",
+                start.elapsed().as_millis(),
+                snapshot.free,
+                snapshot.available
+            );
+            if run == Run::Shortage
+                && !shortage_started
+                && tabs[0].live.is_some()
+                && start.elapsed() >= Duration::from_secs(12)
+            {
+                std::fs::File::create_new("/data/cache-lab-now")?;
+                shortage_started = true;
+            }
+        }
         if owner.visible() {
             balance(ui, &mut tabs, active)?;
         }
         if run == Run::Grow && tabs[1].generation == 2 {
             reached_max |= tabs[1].live.as_ref().is_some_and(|b| b.limit_mib() == 256);
+        }
+        if run == Run::Cache && tabs[0].generation == 2 {
+            reached_max |= tabs[0].live.as_ref().is_some_and(|b| b.limit_mib() == 256);
         }
         if timing && let Some(child) = &tabs[1].live {
             burst.sample(child)?;
@@ -841,7 +901,8 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
         }
     }
     if (run == Run::Crash && !crashed)
-        || (run == Run::Grow && !reached_max)
+        || (matches!(run, Run::Grow | Run::Cache) && !reached_max)
+        || (run == Run::Shortage && !shortage_started)
         || (matches!(run, Run::Pressure | Run::Burst | Run::Grow) && !full)
     {
         return Err(Error::other("missing tab lifecycle control"));
@@ -874,6 +935,8 @@ fn main() -> Result<()> {
         Some("--test") => Run::Crash,
         Some("--pressure") => Run::Pressure,
         Some("--grow") => Run::Grow,
+        Some("--cache") => Run::Cache,
+        Some("--shortage") => Run::Shortage,
         Some("--burst") => Run::Burst,
         Some("--gestures") => Run::Gestures,
         Some("--edit-escape") => Run::Edit("edit-escape"),
@@ -900,6 +963,8 @@ fn main() -> Result<()> {
         Run::Crash => "test",
         Run::Pressure => "pressure",
         Run::Grow => "grow",
+        Run::Cache => "cache",
+        Run::Shortage => "shortage",
         Run::Burst => "burst",
         Run::Gestures => "gestures",
         Run::Edit(case) => case,

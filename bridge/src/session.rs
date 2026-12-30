@@ -10,6 +10,8 @@
 //! Only home/Home persists across sessions. Removing this extra or resetting
 //! the household must remove its private home too, after stopping the session.
 use crate::pcm;
+pub(crate) mod memory;
+pub use memory::{Sample as Memory, sample as memory_sample};
 mod mounts;
 use mounts::{enter, mount, prepare};
 mod park;

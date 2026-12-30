@@ -322,6 +322,56 @@ background tab, missing MemFree and recovery during the grace period.
 The 250 MiB reserve can prevent a new launch or a growth step. No
 software check here reserves physical RAM against other kernel clients.
 
+### File cache and real shortages
+
+Use a separate disposable 3.10 ARM guest per case, with no swap. Build
+`cache-load.c` as a static ARM executable in scratch and stage it at
+`/data/cache-load`. After `browser-init.sh`, run for example
+`bash "$S/ask.sh" '/data/busybox sh -s dirty' <"$S/cache-check.sh"`.
+The helper reads 800 MiB from an unlinked sparse ext4 file. This exercises
+the file cache without timing a physical USB drive. The writer overwrites
+a second unlinked 160 MiB file at up to 12.5 MiB/s outside the desktop
+group. In `dirty` it starts before the browser, in `late` nine seconds
+after priming. Both keep writing through the pressure page.
+
+| Guest case | Lowest MemFree MiB | Lowest estimate MiB | Peak Dirty + Writeback MiB | Step median / max ms |
+| --- | ---: | ---: | ---: | ---: |
+| clean | 44.25 | 396.73 | 0.27 | 0.98 / 1.64 |
+| dirty, writer first | 44.61 | 384.95 | 9.95 | 0.90 / 1.25 |
+| late, window first | 45.02 | 393.63 | 9.56 | 1.11 / 2.37 |
+
+The minima are independent samples in the owner loop. Step time covers
+sampling, setting and verifying the new limit. Later page faults and
+reclaim can cost more. In each row all eight steps ran, the page scrolled,
+the owner put it to sleep to open a second tab, and that tab scrolled too.
+No kernel kills appeared. The bounded page holds 168 MiB of touched arrays.
+An initial 152 MiB trial reached only a 240 MiB cap and failed the check.
+The writer did not push headroom below admission in these runs. A separate
+test deducts 20 MiB dirty and 12 MiB in writeback at the admission boundary.
+That changes the estimate from 393 to 377 MiB and rules out a 378 MiB launch.
+
+The `anon` case touched 706,296 KiB of anonymous memory outside the
+desktop after the first page reached Ready. The owner's lowest MemFree
+was 164.69 MiB and its lowest estimate was 207.52 MiB. The guard requested
+relief, then ended the tab after its grace period. The second request got
+the memory message before launching a worker. No growth step ran and no
+kernel kill was logged. LowFree went from 150,204 to a minimum of 137,788
+KiB. Page tables peaked at 4,372 KiB and slab at 15,168 KiB across the
+whole guest, including the allocator.
+
+The TV session supplied these separate snapshots. Low watermarks were
+1,280 Normal and 1,859 HighMem pages at 4 KiB, also seen in the guest.
+
+| TV state | MemFree KiB | File credit KiB | Estimate KiB | LowFree KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Asleep, uptime 7,095 s | 779,600 | 26,048 | 805,648 | 99,732 |
+| 62 s after start | 851,280 | 22,952 | 874,232 | 101,352 |
+| Awake on HDMI-5 | 818,316 | 25,918 | 844,234 | 100,132 |
+
+The snapshots do not establish the file credit after a film or copy.
+HighMem cannot cover all kernel allocations. Record LowFree alongside
+headroom, especially when opening sockets and growing page tables.
+
 A real TV reserve, a fixed writable disk budget, per-site storage limits,
-full tab restoration
-and public browsing remain unverified. Internet stays out of Start.
+full tab restoration and public browsing remain unverified. Internet stays
+out of Start.

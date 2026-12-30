@@ -72,7 +72,17 @@ at the next start. The trusted launcher and monitor must outlive the work.
 A hard kill of both still needs the next launch to reclaim a frozen group.
 
 Use `reserve(mib)` to account for the next app before starting it. The guard
-uses MemFree and keeps a conservative 250 MiB margin. The TV measurements in
+keeps a 250 MiB margin. Both the parked session and browser use the same
+[headroom estimate](src/session/memory.rs) on Linux 3.10. Start with
+`MemFree`. From the sum of the two file LRUs deduct Dirty, Writeback
+and Mapped. Take half of the remainder, subtract all zone low watermarks
+in bytes, and credit only a positive result. This avoids promising pages
+that may require disk writes or be in active use. There is no separate
+credit for shmem, tmpfs, decoder buffers or unevictable pages. Incomplete
+or inconsistent inputs leave only `MemFree`. An invalid free counter
+blocks a new reservation.
+
+The TV measurements in
 `lumo-tv/docs/changes/player-install.md` report 9,712 KiB RSS in a 1080p24
 sample and a 15,008 KiB photo peak. These exclude Base's decoder allocations.
 `lumo-tv/docs/roadmap.md` reports 150–200 MB for a web app and one 360 MB
@@ -134,18 +144,18 @@ checks four distinct namespaces with both tabs live.
 
 The 460 MiB session cap splits into 204 MiB for the workspace and 256 MiB
 for the browser. Each new live tab starts with 128 MiB. Admission requires
-enough MemFree for 250 MiB plus the new reservation and any unused part of
+enough estimated headroom for 250 MiB plus the new reservation and any unused part of
 the sibling's limit. A visible tab can claim 16 MiB at a time up to the
 browser cap. Each step requires another reserve check after putting the
 background tab to sleep. Opening another tab sleeps an expanded page first.
 Sleeping retires the old processes. Selecting the tab loads its address again.
 
 Every 50 ms the watcher checks the page's RSS plus shared memory where
-available. At 48 MiB below the current limit, or below 266 MiB free, the
+available. At 48 MiB below the current limit, or below 266 MiB estimated, the
 owner retires background work before trying to grow the selected tab or
 asking WebKit to clear its memory cache. The stop threshold tracks the
 limit 32 MiB below it, from 96 to 224 MiB. Above that threshold or below
-250 MiB free there is up to 1.25 s to recover. With only 16 MiB of
+250 MiB estimated there is up to 1.25 s to recover. With only 16 MiB of
 headroom left the watcher stops the tab immediately.
 Linux 3.10 can charge pages that are absent from this statistic. In one
 control the kernel reached the cap with only 112 MiB visible to the sampler.

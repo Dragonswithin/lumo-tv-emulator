@@ -224,13 +224,14 @@ def package(data, name, title, files):
 def pressure(data):
     # Use only in a disposable tab with the supervisor's kernel hard cap.
     # Keep allocating until the supervisor stops the tab or Up releases it.
-    page = '<!doctype html><meta charset=utf-8><title>Memory check</title>' + STYLE + """
+    ruler = ''.join(f'<i style="background:#{0x315000+i:06x}"></i>' for i in range(242))
+    page = '<!doctype html><meta charset=utf-8><title>Memory check</title>' + STYLE + f'<aside>{ruler}</aside>' + """
 <header style="background:#653580"><span id=ready></span>Memory check</header>
 <main><p id=result>Down starts the check. Up releases the buffers.</p></main>
 <script>
 const label=document.querySelector('#result'), marker=document.querySelector('#ready');
 const buffers=[];
-let timer, started=false;
+let timer, started=false, bounded=false;
 marker.style.background='#5a0000';
 function release() {
   clearTimeout(timer);
@@ -244,6 +245,12 @@ function next() {
   buffers.push(slab);
   const mib=buffers.length*4;
   label.textContent=mib+' MiB held. Up releases the buffers.';
+  // The ARM fixture needs 192 MiB RSS before the final 16 MiB step.
+  // Hold the allocation below the 224 MiB stop while the driver scrolls.
+  if (bounded && mib===168) {
+    marker.style.background='#439d76';
+    return;
+  }
   marker.style.background='#'+(0x5a0000+mib).toString(16);
   timer=setTimeout(next,100);
 }
@@ -259,7 +266,9 @@ addEventListener('keydown',e=>{
     }
     return;
   }
-  if (e.key==='ArrowDown' && !started && !e.repeat) {
+  if ((e.key==='ArrowDown' || e.key==='ArrowLeft') && !started && !e.repeat) {
+    bounded=e.key==='ArrowLeft';
+    e.preventDefault();
     started=true;
     next();
   }

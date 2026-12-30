@@ -8,7 +8,7 @@
 //! Call Browser::start via open or connect on the thread that lives as long
 //! as the session. Linux ties PDEATHSIG to that thread's lifetime.
 mod budget;
-use crate::session::{MIB, Session, TAB_NAMES, TAB_SIZE, retire, set_limit};
+use crate::session::{MIB, Session, TAB_NAMES, TAB_SIZE, memory, retire, set_limit};
 use std::ffi::CStr;
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
@@ -134,7 +134,7 @@ impl Slot {
             }
             unspent += cap.saturating_sub(read("memory.usage_in_bytes")?);
         }
-        if !budget::admit(budget::available(), unspent) {
+        if !budget::admit(memory::available(), unspent) {
             return Err(ErrorKind::OutOfMemory.into());
         }
         Ok(())
@@ -303,7 +303,7 @@ impl<'a> Browser<'a> {
         };
         // Reserve the first packet before handing the socket to Qt. This
         // is a pressure hint, never permission to increase the cgroup.
-        let hint = budget::hint_mib(budget::available(), adaptive).to_le_bytes();
+        let hint = budget::hint_mib(memory::available(), adaptive).to_le_bytes();
         // SAFETY: one packet on a new private socket, with a live peer.
         let n = unsafe {
             libc::send(
@@ -418,7 +418,7 @@ impl<'a> Browser<'a> {
                 }
                 let reason = match fs::read_to_string(&stat).and_then(|data| anon(&data)) {
                     Ok(n) => {
-                        let free = if adaptive { budget::available() } else { None };
+                        let free = if adaptive { memory::available() } else { None };
                         let over =
                             watch_slot
                                 .limit
@@ -517,9 +517,11 @@ impl<'a> Browser<'a> {
         if !limit.pending || !limit.adaptive {
             return Ok(false);
         }
+        let began = Instant::now();
         let usage = self.slot.usage()?;
         let old = limit.cap;
-        let free = budget::available();
+        let sample = memory::sample();
+        let free = sample.map(|s| s.available);
         let alone = !TAB_NAMES.iter().any(|name| {
             let other = self.slot.path.parent().unwrap().join(name);
             other != self.slot.path && other.try_exists().unwrap_or(true)
@@ -538,11 +540,13 @@ impl<'a> Browser<'a> {
             drop(limit);
             drop(child);
             eprintln!(
-                "tab growth cap={} rss_stop={} charge={} free={}",
+                "tab growth cap={} rss_stop={} charge={} free={} available={} elapsed_us={}",
                 cap / MIB,
                 budget::threshold(cap) / MIB,
                 usage.tab_bytes,
-                free.unwrap_or_default()
+                sample.map_or(0, |s| s.free),
+                free.unwrap_or_default(),
+                began.elapsed().as_micros()
             );
             return Ok(false);
         }
