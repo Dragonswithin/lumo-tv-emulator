@@ -1,20 +1,24 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# One headless guest start of the desktop image, then the browser checks.
+# One headless guest start of the desktop image, then checks and numbers.
 #
-# Under project_step.py: image-guest.sh IMAGE (a desktop.squashfs from
-# prepare.sh desktop). Rebuilds the same inputs in scratch for the tools the
+# Under project_step.py: image-guest.sh IMAGE [CHECK...] (a desktop.squashfs
+# from prepare.sh desktop; CHECK is start, pauses or measure, default all). Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
-# pages, then runs "browse --start" (desktop paints, two local tabs) and
-# "browse --pauses" (desktop frozen twice while the first frame is due).
+# pages, then runs "browse --start" (desktop paints, two local tabs),
+# "browse --pauses" (desktop frozen twice while the first frame is due) and
+# image-measure.sh (mounted image, start time, memory).
 # The guest comes from study/guest.sh and the private rig it names; this
 # script reads nothing of the rig's cards. Logs and the screen shot go to
 # $LUMO_GUEST_OUT when set. No network in the guest, no sound, no window.
 set -euo pipefail
 umask 022
-[[ $# == 1 ]] || { echo "usage: image-guest.sh IMAGE" >&2; exit 2; }
+[[ $# -ge 1 ]] || { echo "usage: image-guest.sh IMAGE [CHECK...]" >&2; exit 2; }
 image=$(realpath -e -- "$1")
+shift
+checks=("$@")
+((${#checks[@]})) || checks=(start pauses measure)
 S=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 E=${S%/study}
 export S E
@@ -56,6 +60,8 @@ install -m755 target/armv7-alpine-linux-musleabihf/release/examples/browse bench
 patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
     --set-rpath /data/desktop/lib:/data/desktop/usr/lib bench-add/browse
 
+cp "$image" bench-add/desktop.squashfs
+
 guest=
 finish() {
     touch stop
@@ -74,7 +80,12 @@ done
 echo "guest ready after $((i / 2)) s"
 bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
 failed=0
-for mode in start pauses; do
+for mode in "${checks[@]}"; do
+    if [[ $mode == measure ]]; then
+        bash "$S/ask.sh" '/data/busybox sh -s' <"$S/image-measure.sh" >log.measure 2>&1 || failed=1
+        cat log.measure
+        continue
+    fi
     rc=0
     bash "$S/ask.sh" "/data/browse /data/browser-root /data/desktop --$mode" </dev/null >"log.$mode" 2>&1 || rc=$?
     bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser-check' </dev/null >>"log.$mode" 2>&1 || :
@@ -85,10 +96,12 @@ for mode in start pauses; do
     echo "paint lines: $(grep -c '^paint=' "log.$mode" || :)"
     [[ $rc == 0 ]] || { failed=1; tail -15 "log.$mode"; }
 done
-bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser.ppm' </dev/null >browser.ppm || :
+rm -f browser.ppm
+[[ " ${checks[*]} " != *' start '* ]] ||
+    bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser.ppm' </dev/null >browser.ppm || :
 if [[ -n ${LUMO_GUEST_OUT:-} ]]; then
     mkdir -p "$LUMO_GUEST_OUT"
-    cp log.start log.pauses "$LUMO_GUEST_OUT/"
+    for mode in "${checks[@]}"; do cp "log.$mode" "$LUMO_GUEST_OUT/"; done
     [[ ! -s browser.ppm ]] || magick browser.ppm "$LUMO_GUEST_OUT/browser.png"
 fi
 exit $failed

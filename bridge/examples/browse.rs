@@ -36,6 +36,13 @@ for ((i=0;i<600;i++)); do
     sleep .05
 done
 [[ -f /run/user/lumo-ready && -S /run/user/wayland-0 ]]
+# The desktop alone for 20 s, then one browser tab for 30 s. Sampled outside.
+if [[ $1 == measure ]]; then
+    sleep 20
+    /usr/local/bin/browser-ui 2>"$HOME/browser-log" &
+    sleep 30
+    exit 0
+fi
 if [[ $1 == interactive ]]; then
     exec /usr/local/bin/browser-ui 2>"$HOME/browser-log"
 fi
@@ -530,6 +537,8 @@ enum Run {
     Start,
     /// `Start`, with the desktop paused twice while the first frame is due.
     Pauses,
+    /// The desktop alone, then one tab, held still for memory samples.
+    Measure,
     Loss,
 }
 
@@ -997,6 +1006,7 @@ fn main() -> Result<()> {
         Some("--https") => Run::Https,
         Some("--start") => Run::Start,
         Some("--pauses") => Run::Pauses,
+        Some("--measure") => Run::Measure,
         Some("--loss") => Run::Loss,
         _ => return Err(ErrorKind::InvalidInput.into()),
     };
@@ -1019,6 +1029,7 @@ fn main() -> Result<()> {
         Run::NetLoss(case) => case,
         Run::Https => "https",
         Run::Start | Run::Pauses => "start",
+        Run::Measure => "measure",
         Run::Loss => "loss",
     };
     let mut owner = Session::spawn(
