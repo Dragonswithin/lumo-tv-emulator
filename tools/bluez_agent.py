@@ -58,6 +58,9 @@ class Agent(dbus.service.Object):
         if self.keyboard:
             raise Reject()
         self.check(sender, device)
+        if self.app.sleep and self.app.claimed:
+            self.app.stop(True, 'new-pairing')
+            raise Reject()
 
     @dbus.service.method(AGENT, in_signature='os', out_signature='', sender_keyword='sender')
     def AuthorizeService(self, device, uuid, sender=None):

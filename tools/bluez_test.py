@@ -23,6 +23,7 @@ from gi.repository import GLib, GLibUnix
 from bluez_guard import DEVICE, snapshot, require_ready, cleanup_allowed
 from bluez_layouts import layout, steady_report
 from bluez_agent import Agent
+from bluez_sleep import SleepRounds
 
 BLUEZ = 'org.bluez'
 MANAGER = 'org.freedesktop.DBus.ObjectManager'
@@ -40,6 +41,7 @@ KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered'
          'no-code', 'alternate', 'no-name', 'long-name', 'scan-name',
          'battery', 'sleep', 'vanish', 'heart-rate', 'speaker')
 START = time.monotonic()
+INTERVAL_MS = 30
 
 
 def log(message):
@@ -153,11 +155,15 @@ class Value(Node):
         if self.app.dry or 'notify' not in self.props['Flags']:
             raise Denied()
         self.subscribed = True
+        if self.app.sleep and self is self.app.reports[1]:
+            self.app.sleep.subscription(time.monotonic())
 
     @dbus.service.method(CHAR, in_signature='', out_signature='', sender_keyword='sender')
     def StopNotify(self, sender=None):
         self.check(sender)
         self.subscribed = False
+        if self.app.sleep and self is self.app.reports[1]:
+            self.app.sleep.subscription(None)
 
     @dbus.service.signal(PROPS, signature='sa{sv}as')
     def PropertiesChanged(self, iface, changes, invalidated):
@@ -176,6 +182,7 @@ class Application(dbus.service.Object):
         self.bus, self.guard, self.before = bus, guard, before
         self.owner = bus.get_name_owner(BLUEZ)
         self.kind, self.dry = kind, dry
+        self.sleep = SleepRounds(self, log) if kind == 'sleep' and not dry else None
         self.seconds = 5 if dry else seconds
         self.loop = GLib.MainLoop()
         self.on_air = self.registered = self.suspended = self.claimed = False
@@ -243,7 +250,7 @@ class Application(dbus.service.Object):
         props = dict(Type='broadcast' if self.dry else 'peripheral',
                      ServiceUUIDs=strings([BASE.format(u) for u in uuids]),
                      Appearance=dbus.UInt16(appearance), Timeout=dbus.UInt16(self.seconds),
-                     MinInterval=dbus.UInt32(100), MaxInterval=dbus.UInt32(100))
+                     MinInterval=dbus.UInt32(INTERVAL_MS), MaxInterval=dbus.UInt32(INTERVAL_MS))
         if kind == 'long-name':
             label = 'Lumo test été à la côte · clavier et souris de démonstration'
         if kind != 'no-name':
@@ -258,7 +265,7 @@ class Application(dbus.service.Object):
 
     def accept(self, options, protected):
         path = options.get('device')
-        if self.dry or self.began is None or not path or str(path) in self.before.devices:
+        if self.dry or self.reason or self.began is None or not path or str(path) in self.before.devices:
             raise Denied()
         path = str(path)
         # Initial authorization always checks live state. During timed motion
@@ -274,7 +281,11 @@ class Application(dbus.service.Object):
             raise Denied()
         self.claim(path)
         values = now.devices[path]
+        if self.sleep and self.claimed and not self.sleep.check(now):
+            raise Denied()
         if protected and values.get('Paired') and values.get('Bonded') and not self.claimed:
+            if self.sleep and not self.sleep.identify(now):
+                raise Denied()
             self.guard.send(str(path).encode('ascii'))
             self.claimed = True
             self.next_report = time.monotonic() + 1
@@ -297,9 +308,34 @@ class Application(dbus.service.Object):
                     self.stop(True, 'withdraw')
         return False
 
+    def advertise(self, accepted, seconds):
+        self.ad.props['Timeout'] = dbus.UInt16(seconds)
+        self.adman.RegisterAdvertisement(self.ad.path, dbus.Dictionary({}, signature='sv'),
+            reply_handler=accepted, error_handler=self.rejected, timeout=6)
+
+    def disconnect(self, current):
+        # Only sleep can request this, on the exact encrypted-read claim.
+        if (not self.sleep or not self.claimed or current.connected != {self.peer}
+                or not cleanup_allowed(self.before, current, self.peer)):
+            return self.stop(True, 'unsafe-disconnect')
+        device = self.bus.get_object(self.owner, self.peer, introspect=False)
+
+        def failed(exc):
+            if exc.get_dbus_name() != 'org.bluez.Error.NotConnected':
+                log(error_text(exc))
+                self.stop(True, 'disconnect-error')
+
+        dbus.Interface(device, DEVICE).Disconnect(reply_handler=lambda: None,
+                                                 error_handler=failed, timeout=5)
+        return True
+
     def stop(self, failed=False, reason='error'):
         if self.reason is not None:
             return False
+        if self.sleep:
+            self.sleep.finish(reason)
+            if reason == 'deadline':
+                failed = True
         if self.kind == 'steady' and not self.dry:
             if reason == 'deadline' and self.sent < 5500:
                 failed = True
@@ -321,7 +357,7 @@ class Application(dbus.service.Object):
         self.on_air = True
         self.began = time.monotonic()
         self.failed = False
-        log(f'{self.kind} advertising for up to {self.seconds}s interval_requested_ms=100' +
+        log(f'{self.kind} advertising for up to {self.seconds}s interval_requested_ms={INTERVAL_MS}' +
             (' without connections or reports' if self.dry else ''))
         GLib.timeout_add(self.seconds * 1000, self.stop, False, 'deadline')
         if not self.dry:
@@ -336,8 +372,7 @@ class Application(dbus.service.Object):
             current = state(self.bus)
             if current.connected or current.devices != self.before.devices:
                 raise ValueError('Device state changed before advertising')
-            self.adman.RegisterAdvertisement(self.ad.path, dbus.Dictionary({}, signature='sv'),
-                reply_handler=self.ready, error_handler=self.rejected, timeout=6)
+            self.advertise(self.ready, self.seconds)
         except Exception as e:
             self.rejected(e)
 
@@ -348,10 +383,12 @@ class Application(dbus.service.Object):
                                          (self.peer and path != self.peer)):
             self.stop(True, 'foreign')
         elif path == self.peer and self.peer is not None:
-            if 'Connected' in changes and not changes['Connected']:
-                self.stop(self.started is not None, 'link-gone')
-            elif self.claimed and any(k in changes and not changes[k] for k in ('Paired', 'Bonded')):
+            if self.claimed and any(k in changes and not changes[k] for k in ('Paired', 'Bonded')):
                 self.stop(True, 'bond-lost')
+            elif self.sleep and self.claimed and 'Connected' in changes:
+                self.sleep.link(bool(changes['Connected']), time.monotonic())
+            elif 'Connected' in changes and not changes['Connected']:
+                self.stop(self.started is not None, 'link-gone')
             elif set(invalidated).intersection(('Connected', 'Paired', 'Bonded')):
                 self.valid_until = 0
 
@@ -393,6 +430,8 @@ class Application(dbus.service.Object):
     def advance(self, current, checked_at):
         now = time.monotonic()
         self.latest = current
+        if self.sleep:
+            return self.sleep.advance(current, checked_at, now)
         if not current.connected:
             return self.stop(self.started is not None, 'link-gone') if self.peer else True
         if (len(current.connected) != 1 or current.connected.intersection(self.before.devices)
@@ -422,20 +461,15 @@ class Application(dbus.service.Object):
         if not self.hid or self.kind == 'no-code':
             return True
         if not self.pending:
-            if self.cycles and self.kind != 'sleep':
+            if self.cycles:
                 return True
-            if self.kind == 'sleep':
-                if now < self.connected_at + (self.cycles + 1) * 20:
-                    return True
-                self.pending = [(1, bytes((0, dx, 0, 0))) for dx in [1, 255] * 10]
-            else:
-                self.pending = list(self.layout.events)
+            self.pending = list(self.layout.events)
         if self.pending:
             rid, data = self.pending[0]
             if self.reports[rid].send(data):
                 self.pending.pop(0)
                 self.sent += 1
-                self.next_report = now + (0.04 if self.kind == 'sleep' else 0.32)
+                self.next_report = now + 0.32
                 if not self.pending:
                     self.cycles += 1
                     log(f'sent {self.sent} input reports')
@@ -651,8 +685,10 @@ def main():
     parser.add_argument('role', choices=KINDS)
     parser.add_argument('--dry-run', action='store_true',
                         help='nonconnectable GATT registration and advertisement for five seconds')
-    parser.add_argument('--seconds', type=int, default=90, metavar='1..300')
+    parser.add_argument('--seconds', type=int, metavar='1..300')
     args = parser.parse_args()
+    if args.seconds is None:
+        args.seconds = 240 if args.role == 'sleep' else 90
     if not 1 <= args.seconds <= 300:
         parser.error('duration must be between 1 and 300 seconds')
     if os.geteuid() == 0:

@@ -37,11 +37,36 @@ returns to the next registered default. The public
 default-agent query. The tool checks that KDE's daemon has the same bus
 owner after the visit. This cannot prove that it answers a new pairing.
 
-Each temporary advertisement requests a 100 ms interval using the two
+Each temporary advertisement requests a 30 ms interval using the two
 uint32 millisecond properties in [BlueZ 5.88](https://github.com/bluez/bluez/blob/5.88/src/advertising.c#L1045-L1050).
 The adapter configuration stays untouched. Registration does not measure
 the air interval. Allow 15 seconds per scan count if the request has no
 observable effect.
+
+## Measuring reconnection
+
+The TV session runs `python3 -B tools/bluez_test.py sleep --seconds 240`.
+Pair once. Keep the pointer near the centre. The first 20 movements
+go ten pixels right and ten left. After a second to drain the reports the
+fixture asks BlueZ to disconnect only the sole newly claimed peer. It
+waits for observed link loss, stays off air for 5, 5 and 45 seconds in turn
+and reuses the same advertisement, GATT service and bond each time.
+Each return needs the same path and identity, Paired and Bonded still
+true and a fresh StartNotify for the mouse. A cached subscription flag
+alone never counts. Expect 80 submissions in an uninterrupted test.
+
+A TV-initiated drop while connected adds a five-second round. For standby
+press Power while connected, then wake the TV during that silence. The
+limit is six rounds in total. No registration extends the visit. A new
+pairing request, lost bond, changed existing device or foreign connection
+stops the run. An incomplete burst is marked interrupted.
+
+Each round logs the requested silence and three monotonic times in ms
+from BlueZ accepting the new advertisement to the observed connection,
+subscription and first submission. A dash means the event was absent.
+No first submission in 20 seconds ends the visit with `return-timeout`.
+Compare these times with the receiver's first report and its own interval
+from Power to listening. A D-Bus callback can lag the radio event.
 
 ## Measuring motion
 
@@ -92,7 +117,7 @@ are predictions for a live visit. Only the registration test ran here.
 | no-name | No local-name field requested. Expect one generic mouse, six reports, no address on screen. |
 | long-name | One UTF-8 name, possibly shortened by BlueZ, no broken character. Six mouse reports if advertising succeeds. |
 | battery | Read 100%, then 5%. One battery notification when subscribed plus six mouse reports. |
-| sleep | Link stays up. Twenty seconds of quiet then twenty alternating one-pixel movements per cycle. Zero net movement and no button. |
+| sleep | One bond, three returns without pairing, 20 mouse reports initially and after every return. Zero net movement per complete burst. |
 | vanish | Six reports then the application ends. No stuck button. The OS still owns the link and may send a normal disconnect. |
 | heart-rate | Heart Rate and Battery services only. Zero input listings and zero input reports. |
 | speaker | Speaker appearance and Battery only. Zero input listings and zero audio. This checks filtering, not a classic audio connection. |

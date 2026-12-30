@@ -39,7 +39,7 @@ class PeripheralTests(unittest.TestCase):
                 for ad in (app.ad, self.app(role).ad):
                     for key in ('MinInterval', 'MaxInterval'):
                         self.assertIsInstance(ad.props[key], lab.dbus.UInt32)
-                        self.assertEqual(ad.props[key], 100)
+                        self.assertEqual(ad.props[key], 30)
                     self.assertNotIn('Discoverable', ad.props)
                 self.assertEqual(app.ad.props['Type'], 'broadcast')
                 for c in [app.battery, *app.reports.values()]:

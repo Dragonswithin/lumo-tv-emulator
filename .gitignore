@@ -89,6 +89,7 @@
 !/tools/shortcut.py
 !/tools/preview.py
 !/tools/bluez_test.py
+!/tools/bluez_sleep.py
 !/tools/bluez_agent.py
 !/tools/bluez_guard.py
 !/tools/bluez_layouts.py
