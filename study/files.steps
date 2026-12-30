@@ -17,7 +17,7 @@ settle
 type dd if=/dev/urandom of=probe/src/ziel.txt bs=1M count=1; cp probe/src/ziel.txt /tmp/q/
 key enter
 settle
-type clear; md5sum probe/*/* /tmp/q/*
+type clear; md5sum probe/dest/ziel.txt probe/move/ziel.txt probe/src/ziel.txt /tmp/q/ziel.txt
 key enter
 settle
 shot before
@@ -71,7 +71,7 @@ key enter
 settle
 key alt+f4
 settle
-type clear; md5sum probe/*/* /tmp/q/*; ls -A probe/dest probe/move; df -k .
+type clear; md5sum probe/dest/ziel.txt probe/move/ziel.txt probe/src/ziel.txt /tmp/q/ziel.txt; ls -A probe/dest probe/move; df -k .
 key enter
 settle
 shot failed
@@ -115,7 +115,7 @@ settle
 shot room-done
 key alt+f4
 settle
-type clear; md5sum probe/*/* /tmp/q/*; ls -A probe/dest probe/move /tmp/q
+type clear; md5sum probe/dest/ziel.txt probe/move/ziel.txt probe/src/ziel.txt /tmp/q/ziel.txt; ls -A probe/dest probe/move /tmp/q
 key enter
 settle
 shot after
