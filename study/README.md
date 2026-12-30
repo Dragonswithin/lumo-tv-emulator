@@ -76,10 +76,15 @@ a new file and renames it over the old one. If that fails it keeps the old file,
 says so and leaves the tab marked as changed. Ctrl+S now saves and
 Ctrl+Shift+S is "Save As"; upstream had Ctrl+S open "Save As".
 
-Files is Alpine's. Copying over an existing file on a full Home loses that
-file: it is left empty or with part of the new content, and the box says "No
-space left on device". Renaming works there. The settings window says that it
-could not save.
+The file manager's library, libfm-qt, is rebuilt the same way with
+[libfm-qt.patch](libfm-qt.patch) ([libfm-qt.sh](libfm-qt.sh),
+[libfm-qt.lock](libfm-qt.lock)). Alpine's copy onto an existing file left it
+empty or half written on a full Home. The patched one copies into a hidden
+`.copy-*.part` file beside it and renames that over the old file once it is
+complete and synced; so does a move from another file system, which removes
+its source only after that. A failed copy leaves the old file and shows the
+reason. A power cut can leave the hidden file behind. Renaming works on a full
+Home, and the settings window says that it could not save there.
 
 Below 20 MB free on Home, the desktop says so once when it opens and at the top
 of the Start menu. Nothing watches in between. A new browser tab shows

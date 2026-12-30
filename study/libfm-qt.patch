@@ -1,0 +1,113 @@
+--- a/src/core/filetransferjob.cpp
++++ b/src/core/filetransferjob.cpp
+@@ -1,6 +1,14 @@
+ #include "filetransferjob.h"
+ #include "totalsizejob.h"
+ #include "fileinfo_p.h"
++#include "cstrptr.h"
++#include "gobjectptr.h"
++
++#include <cerrno>
++#include <cstdio>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace Fm {
+ 
+@@ -86,8 +94,63 @@
+     _this->setCurrentFileProgress(total_num_bytes, current_num_bytes);
+ }
+ 
++// Copies like g_file_copy, but into a new file beside the destination, which
++// takes the old one's place only once it is complete and on the disk. GLib
++// writes a replacement for an existing destination and keeps the half of it
++// that fit, so a full disk lost the old file. The destination is local.
++static gboolean copyIntoPlace(GFile* src, GFile* dest, GFileCopyFlags flags, GCancellable* cancellable,
++                              GFileProgressCallback progress, gpointer data, GError** error) {
++    const char* target = g_file_peek_path(dest);
++    if(!target) {
++        return g_file_copy(src, dest, flags, cancellable, progress, data, error);
++    }
++    struct stat st;
++    if(!(flags & G_FILE_COPY_OVERWRITE) && lstat(target, &st) == 0) {
++        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_EXISTS, g_strerror(EEXIST));
++        return FALSE;
++    }
++    CStrPtr folder{g_path_get_dirname(target)};
++    CStrPtr id{g_uuid_string_random()};
++    CStrPtr part{g_strconcat(folder.get(), "/.copy-", id.get(), ".part", nullptr)};
++    GObjectPtr<GFile> partFile{g_file_new_for_path(part.get()), false};
++    if(!g_file_copy(src, partFile.get(), GFileCopyFlags(flags & ~G_FILE_COPY_OVERWRITE), cancellable,
++                    progress, data, error)) {
++        unlink(part.get());
++        return FALSE;
++    }
++    int failed = 0;
++    if(lstat(part.get(), &st) != 0) {
++        failed = errno;
++    }
++    else if(S_ISREG(st.st_mode)) {
++        const int fd = open(part.get(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++        if(fd < 0 || fsync(fd) != 0) {
++            failed = errno;
++        }
++        if(fd >= 0) {
++            close(fd);
++        }
++    }
++    if(!failed && rename(part.get(), target) != 0) {
++        failed = errno;
++    }
++    if(failed) {
++        unlink(part.get());
++        g_set_error_literal(error, G_IO_ERROR, g_io_error_from_errno(failed), g_strerror(failed));
++        return FALSE;
++    }
++    // The new name too, before a move removes its source.
++    const int dir = open(folder.get(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if(dir >= 0) {
++        fsync(dir);
++        close(dir);
++    }
++    return TRUE;
++}
++
+ bool FileTransferJob::moveFileSameFs(const FilePath& srcPath, const GFileInfoPtr& srcInfo, FilePath& destPath) {
+-    int flags = G_FILE_COPY_ALL_METADATA | G_FILE_COPY_NOFOLLOW_SYMLINKS;
++    // No copying inside g_file_move: it would write into the destination.
++    int flags = G_FILE_COPY_ALL_METADATA | G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_NO_FALLBACK_FOR_MOVE;
+     GErrorPtr err;
+     bool retry;
+     do {
+@@ -98,7 +161,7 @@
+                        nullptr, this, &err)) {
+             // Specially with mounts bound to /mnt, g_file_move() may give the recursive error
+             // and fail, in which case, we ignore the error and try copying and deleting.
+-            if(err.code() == G_IO_ERROR_WOULD_RECURSE) {
++            if(err.code() == G_IO_ERROR_WOULD_RECURSE || err.code() == G_IO_ERROR_NOT_SUPPORTED) {
+               if(auto parent = destPath.parent()) {
+                   return copyFile(srcPath, srcInfo, parent, destPath.baseName().get());
+               }
+@@ -125,7 +188,7 @@
+         setCurrentFileProgress(size, 0);
+ 
+         // do the file operation
+-        if(!g_file_copy(srcPath.gfile().get(), destPath.gfile().get(), GFileCopyFlags(flags), cancellable().get(),
++        if(!copyIntoPlace(srcPath.gfile().get(), destPath.gfile().get(), GFileCopyFlags(flags), cancellable().get(),
+                        (GFileProgressCallback)&gfileCopyProgressCallback, this, &err)) {
+             retry = handleError(err, srcPath, srcInfo, destPath, flags);
+         }
+@@ -372,12 +435,6 @@
+             // the user wants retry the operation again
+             retry = true;
+         }
+-        const bool is_no_space = (err.domain() == G_IO_ERROR && err.code() == G_IO_ERROR_NO_SPACE);
+-        /* FIXME: ask to leave partial content? */
+-        if(is_no_space) {
+-            // run out of disk space. delete the partial content we copied.
+-            g_file_delete(destPath.gfile().get(), cancellable().get(), nullptr);
+-        }
+     }
+     return retry;
+ }

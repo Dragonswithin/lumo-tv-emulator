@@ -16,7 +16,7 @@ mkdir corepad-src corepad-gen
 tar -xzf "source/$(basename "$(rows source)")" -C corepad-src --strip-components=1
 patch -d corepad-src -p1 -s -i "$S/corepad.patch"
 # Headers only; the libraries are the image's own.
-tar -xzf "alpine/$(rows corepad)" -C asys --no-same-owner --warning=no-unknown-keyword usr/include
+tar -xzf "alpine/$(rows rebuild)" -C asys --no-same-owner --warning=no-unknown-keyword usr/include
 
 # Qt's generators come from the host and have to be the image's Qt.
 version=$(awk -F'\t' '$2=="qt6-qtbase" {sub(/-r.*/, "", $3); print $3}' "$S/desktop.lock")

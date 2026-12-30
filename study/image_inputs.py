@@ -53,9 +53,9 @@ def place(kind, name, version, path):
     if kind == 'alpine' and path.startswith('releases/'):
         # extra.py looks for a release signature next to the release itself.
         return Path('alpine') / Path(path).name, ALPINE + path
-    # 'mesa' rows are mesa.lock's, 'corepad' rows corepad.lock's; both lock
-    # their sources as 'source'.
-    if kind in ('alpine', 'mesa', 'corepad'):
+    # 'mesa' rows are mesa.lock's, 'rebuild' rows those of the rebuilt programs
+    # (rebuild_lock.py); both lock their sources as 'source'.
+    if kind in ('alpine', 'mesa', 'rebuild'):
         return Path('alpine') / path, ALPINE + path
     if kind == 'source':
         return Path('source') / Path(path).name, path
@@ -69,7 +69,7 @@ def rows():
     """Every locked file as (store path, url, size or None, sha256)."""
     out = []
     lines = []
-    for lock_file in (LOCK, STUDY / 'mesa.lock', STUDY / 'corepad.lock'):
+    for lock_file in (LOCK, STUDY / 'mesa.lock', STUDY / 'corepad.lock', STUDY / 'libfm-qt.lock'):
         if lock_file.exists():
             head, *rest = lock_file.read_text().splitlines()
             assert head == HEADER, f'Unknown {lock_file.name} format'

@@ -114,6 +114,7 @@ join
 toolbar() {
     bash "$S/cross.sh" wrapper
     bash "$S/corepad.sh"
+    bash "$S/libfm-qt.sh"
     bash "$S/qtbuild.sh" browser-ui
     bash "$S/qtbuild.sh" desktop-settings
 }
@@ -154,6 +155,9 @@ install -m755 helper-out/bridge-guest "$root/usr/local/bin/bridge-guest"
 install -Dm644 "$S/start.html" "$root/usr/share/lumo-browser/start/assets/index.html"
 # CorePad with a save that keeps the old file when the disk is full.
 install -m755 corepad "$root/usr/bin/corepad"
+# The file manager's library with a copy that keeps the old file, under its name.
+[[ -f $root/usr/lib/libfm-qt6.so.17.0.0 ]] || { echo "Alpine's libfm-qt has another version" >&2; exit 1; }
+install -m755 libfm-qt6.so "$root/usr/lib/libfm-qt6.so.17.0.0"
 # The one sentence that has to say more: deleting is for good, there is no trash.
 mkdir -p "$root/usr/share/libfm-qt6/translations"
 lrelease6 -silent "$S/delete.ts" -qm "$root/usr/share/libfm-qt6/translations/libfm-qt_C.qm"
@@ -195,6 +199,7 @@ mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-
     echo "tv_view_revision $(sed -n 's/^rev=//p' "$S/wpe-build.sh")"
     echo "mesa_lock_sha256 $(sha256sum "$S/mesa.lock" | cut -d' ' -f1)"
     echo "corepad_lock_sha256 $(sha256sum "$S/corepad.lock" | cut -d' ' -f1)"
+    echo "libfm_qt_lock_sha256 $(sha256sum "$S/libfm-qt.lock" | cut -d' ' -f1)"
     echo "desktop_lock_sha256 $(sha256sum "$S/desktop.lock" | cut -d' ' -f1)"
     echo "build_lock_sha256 $(sha256sum "$S/build.lock" | cut -d' ' -f1)"
     echo "cargo_lock_sha256 $(sha256sum "$E/bridge/Cargo.lock" | cut -d' ' -f1)"

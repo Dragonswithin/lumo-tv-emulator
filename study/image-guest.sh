@@ -115,6 +115,7 @@ apps() {
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
         [[ -z $disk ]] || bash "$S/ask.sh" '/data/busybox sh -c "cd /data/desktop/home/Home
             /data/busybox md5sum *.txt probe/*/* 2>/dev/null
+            /data/busybox ls -A probe/* 2>/dev/null
             /data/busybox head -c 40 .config/lumo-desktop.conf 2>/dev/null
             /data/busybox find .config -type f -size 0; /data/busybox ls -A"' </dev/null 2>&1 | tee -a log.apps
         # Out at once, so that a run cut short keeps what it saw.

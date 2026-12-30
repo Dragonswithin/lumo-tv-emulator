@@ -1,0 +1,7 @@
+kind	name	version	bytes	sha256	path
+rebuild	gettext-dev	1.0-r0	712642	9ba00a20ad3679633ec52aead2c226967858c26a8c35dcd99e4af698fe4062d3	main/armv7/gettext-dev-1.0-r0.apk
+rebuild	glib-dev	2.90.2-r0	1882920	355fbdf3f5c3129a50ebe84364320f3d5004524460dcfbf9a562506da0b0510c	main/armv7/glib-dev-2.90.2-r0.apk
+rebuild	libexif-dev	0.6.26-r0	15204	337da6fb62c3e56ed9dc5714b16167a9b5f2e5486093f2449590147039042d24	community/armv7/libexif-dev-0.6.26-r0.apk
+rebuild	menu-cache-dev	1.1.0-r1	3879	c890e8d1d5d19ef9b61e60c40c912a9c5b09d83a6202f7bdf755472fb6cb77dc	community/armv7/menu-cache-dev-1.1.0-r1.apk
+rebuild	qt6-qtbase-private-dev	6.12.1-r0	1310439	1720a505a079954d357c2000aa39db2a85dc5ee6ecd452c9f640c75241e30ab2	community/armv7/qt6-qtbase-private-dev-6.12.1-r0.apk
+source	libfm-qt-2.4.0.tar.xz	2.4.0-r3	439504	72766d7b41fd1aa06c0a7ef8be015205506ff75963b977e5307994555dcc023b	https://distfiles.alpinelinux.org/distfiles/v3.25/libfm-qt-2.4.0.tar.xz

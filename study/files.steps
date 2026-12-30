@@ -1,0 +1,121 @@
+# Steps for image-guest.sh apps: Files copies and moves onto existing files on a
+# full Home, then with room. The source on the other file system is in /tmp.
+session files disk
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type mkdir -p probe/src probe/dest probe/move probe/new /tmp/q
+key enter
+settle
+type echo KLEIN >probe/dest/ziel.txt; echo ALT >probe/move/ziel.txt
+key enter
+settle
+type dd if=/dev/urandom of=probe/src/ziel.txt bs=1M count=1; cp probe/src/ziel.txt /tmp/q/
+key enter
+settle
+type clear; md5sum probe/*/* /tmp/q/*
+key enter
+settle
+shot before
+type dd if=/dev/zero of=gross bs=1M; echo voll
+key enter
+sleep 45
+type dd if=/dev/zero of=rest bs=1k
+key enter
+sleep 10
+type clear; df -k .
+key enter
+settle
+shot full
+type pcmanfm-qt probe/src &
+key enter
+sleep 6
+settle
+key ctrl+a
+key ctrl+c
+settle
+key ctrl+l
+type /home/Home/probe/dest
+key enter
+settle
+key ctrl+v
+settle
+shot copy-ask
+key enter
+settle
+shot copy-error
+key enter
+settle
+shot copy-after
+key ctrl+l
+type /tmp/q
+key enter
+settle
+key ctrl+a
+key ctrl+x
+settle
+key ctrl+l
+type /home/Home/probe/move
+key enter
+settle
+key ctrl+v
+settle
+key enter
+settle
+shot move-error
+key enter
+settle
+key alt+f4
+settle
+type clear; md5sum probe/*/* /tmp/q/*; ls -A probe/dest probe/move; df -k .
+key enter
+settle
+shot failed
+# With room: copy over it, copy to a new name, move over it.
+type clear; rm gross rest; pcmanfm-qt probe/src &
+key enter
+sleep 6
+settle
+key ctrl+a
+key ctrl+c
+settle
+key ctrl+l
+type /home/Home/probe/dest
+key enter
+settle
+key ctrl+v
+settle
+key enter
+settle
+key ctrl+l
+type /home/Home/probe/new
+key enter
+settle
+key ctrl+v
+settle
+key ctrl+l
+type /tmp/q
+key enter
+settle
+key ctrl+a
+key ctrl+x
+settle
+key ctrl+l
+type /home/Home/probe/move
+key enter
+settle
+key ctrl+v
+settle
+key enter
+settle
+shot room-done
+key alt+f4
+settle
+type clear; md5sum probe/*/* /tmp/q/*; ls -A probe/dest probe/move /tmp/q
+key enter
+settle
+shot after
