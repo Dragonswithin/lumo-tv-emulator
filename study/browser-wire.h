@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QString>
 #include <QByteArray>
+#include "browser-sites.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -153,6 +154,7 @@ bool validPacket(const Packet &packet, ssize_t n, bool hasFd) {
         return false;
     const auto &h = packet.header;
     return h.len <= Limit && n == ssize_t(sizeof h + h.len) && hasFd == h.is("FILE") &&
-           (!h.len || h.is("COPY") || (h.is("ADDR") && h.len <= 100));
+           (!h.len || h.is("COPY") || (h.is("ADDR") && h.len <= AddressMax) ||
+            (h.is("TITL") && h.len <= TitleMax) || (h.is("ERRO") && h.len <= HostMax));
 }
 } // namespace

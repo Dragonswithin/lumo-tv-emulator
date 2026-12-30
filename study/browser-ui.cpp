@@ -50,6 +50,7 @@ struct Tab {
     bool frameReceived = false;
     bool saving = false;
     QString result;
+    Site web;
 
     bool live() const { return state == Loading || state == Ready; }
     void disconnect(const char *reason) {
@@ -66,6 +67,7 @@ struct Tab {
         host = -1;
         saving = false;
         result.clear();
+        web.gone();
         total = 0;
         ++document;
     }
@@ -118,6 +120,37 @@ class Browser final : public QWidget {
             if (text == names[i] || text == url(i))
                 return i;
         return -1;
+    }
+    // The tab that began with the start page goes on to websites.
+    bool onStart(const Tab &tab) const {
+        return tab.pos >= 0 && names[tab.history[tab.pos]] == "start";
+    }
+    int tabAt(int id) const {
+        for (int i = 0; i < strip->count(); ++i)
+            if (strip->tabData(i).toInt() == id)
+                return i;
+        return -1;
+    }
+    // Sends a command of desktop-sites.h to a tab that shows a page.
+    bool command(int id, const char (&name)[5], const QString &text = {}) {
+        auto &tab = tabs[id];
+        return tab.state == Ready && onStart(tab) && post(id, Header(name), text.toUtf8());
+    }
+    // Return in the address field.
+    void go(const QString &text) {
+        auto &tab = tabs[slot()];
+        const QString typed = text.trimmed();
+        if (typed.isEmpty() || typed.toUtf8().size() > AddressMax || !onStart(tab))
+            return;
+        tab.result.clear();
+        if (tab.live() && tab.state == Ready) {
+            command(slot(), "OPEN", typed);
+            page->setFocus();
+        } else if (!tab.live()) {
+            tab.web.address = typed;
+            showCurrent(true);
+        } else
+            tab.web.wanted = typed;
     }
     bool focused(int id) const {
         return isActiveWindow() && page->hasFocus() && strip->count() && id == slot() &&
@@ -176,13 +209,24 @@ class Browser final : public QWidget {
 
     void toolbar() {
         auto &tab = tabs[slot()];
-        origin->setText(tab.host < 0 || names[tab.host] == "start" ? "Offline" : url(tab.host));
-        status->setText(tab.result.isEmpty() ? QString::number(tab.zoom) + "%" : tab.result);
+        const bool web = onStart(tab);
+        const bool loading = tab.state == Loading || (web && (tab.web.flags & PageLoading));
+        if (!web)
+            origin->setText(tab.host < 0 ? "Offline" : url(tab.host));
+        else
+            origin->setText(tab.web.address.isEmpty() ? "" : tab.web.secure ? "Secure" : "Not secure");
+        status->setText(!tab.result.isEmpty() ? tab.result
+                        : web && loading     ? QString("Loading…")
+                                             : QString::number(tab.zoom) + "%");
         save->setEnabled(tab.state == Ready && tab.host >= 0 && !tab.saving);
-        back->setEnabled(tab.pos > 0);
-        forward->setEnabled(tab.pos + 1 < tab.history.size());
-        stop->setEnabled(tab.state == Loading);
-        cancelLoad->setEnabled(tab.state == Loading);
+        back->setEnabled(web ? bool(tab.web.flags & HasBack) : tab.pos > 0);
+        forward->setEnabled(web ? bool(tab.web.flags & HasForward)
+                                : tab.pos + 1 < tab.history.size());
+        stop->setEnabled(loading);
+        cancelLoad->setEnabled(loading);
+        // Never under somebody's fingers.
+        if (web && !address->lineEdit()->hasFocus())
+            address->setEditText(tab.web.address);
         add->setEnabled(strip->count() < 3);
     }
 
@@ -235,6 +279,7 @@ class Browser final : public QWidget {
         int index = tab.history[tab.pos];
         if (opened || tab.state == Sleeping) {
             tab.disconnect(opened ? "navigate" : "reopen");
+            tab.web.wanted = tab.web.address;
             ++tab.generation;
             tab.frameReceived = false;
             tab.state = Loading;
@@ -244,9 +289,15 @@ class Browser final : public QWidget {
             if (tab.live())
                 requestSize(id);
         }
-        strip->setTabText(strip->currentIndex(), title(index));
-        address->setCurrentIndex(index);
-        address->setEditText(url(index));
+        if (!onStart(tab)) {
+            strip->setTabText(strip->currentIndex(), title(index));
+            address->setCurrentIndex(index);
+            address->setEditText(url(index));
+        } else {
+            if (opened)
+                strip->setTabText(strip->currentIndex(), title(index));
+            address->lineEdit()->clearFocus(); // so that toolbar() fills it
+        }
         toolbar();
         page->setFocus();
         page->update();
@@ -260,6 +311,7 @@ class Browser final : public QWidget {
             // A new tab shows the start page; the guest's tests start on a long one.
             const int home = testing ? 1 : 5;
             tab.history = {home};
+            tab.web = {};
             tab.pos = 0;
             tab.zoom = 100;
             QSignalBlocker block(strip);
@@ -500,6 +552,11 @@ class Browser final : public QWidget {
             }
             bool first = tab.state != Ready;
             tab.state = Ready;
+            if (first && onStart(tab)) {
+                const QString wanted = std::exchange(tab.web.wanted, {});
+                if (!command(id, wanted.isEmpty() ? "STOP" : "OPEN", wanted))
+                    return;
+            }
             if (id == slot()) {
                 if (first) {
                     if (tab.zoom != 100)
@@ -509,6 +566,44 @@ class Browser final : public QWidget {
                 } else
                     page->update(h.x, h.y, h.w, h.h);
             }
+        } else if (h.is("ADDR") && onStart(tab)) {
+            const QString value = QString::fromUtf8(packet.data, h.len);
+            const bool start = value == url(tab.history[tab.pos]);
+            if (!start && !value.startsWith("https://", Qt::CaseInsensitive) &&
+                !value.startsWith("http://", Qt::CaseInsensitive))
+                return end(id, Failed, "wrong-origin");
+            tab.web.address = start ? QString() : value;
+            tab.web.secure = h.arg & Secure;
+            if (!(h.arg & SamePage)) {
+                ++tab.document;
+                if (copy.tab == id)
+                    copy.tab = -1;
+                tab.result.clear();
+                tab.saving = false;
+            }
+            // The view sends only what changed, so the old picture stays.
+            if (tab.host < 0) {
+                tab.host = tab.history[tab.pos];
+                tab.state = Loading;
+            }
+            if (id == slot())
+                toolbar();
+        } else if (h.is("STAT") && onStart(tab)) {
+            tab.web.flags = h.arg;
+            if (id == slot())
+                toolbar();
+        } else if (h.is("TITL") && onStart(tab)) {
+            const QString text = QString::fromUtf8(packet.data, h.len).simplified();
+            const int index = tabAt(id);
+            if (index >= 0)
+                strip->setTabText(index, text.isEmpty() || tab.web.address.isEmpty()
+                                             ? title(tab.history[tab.pos])
+                                         : text.size() > 24 ? text.left(23) + QChar(0x2026)
+                                                            : text);
+        } else if (h.is("ERRO") && onStart(tab)) {
+            tab.result = siteError(h.arg, QString::fromUtf8(packet.data, h.len));
+            if (id == slot())
+                toolbar();
         } else if (h.is("ADDR")) {
             QString value = QString::fromLatin1(packet.data, h.len);
             int host = site(value);
@@ -915,13 +1010,15 @@ class Browser final : public QWidget {
             names << "secure";
         else
             names << "start"; // lumo-tv numbers it 5 (desktop/src/browser.rs)
-        address->addItems(names);
-        // The other names are pages of the guest's tests; a TV image has none.
-        address->setVisible(testing);
+        // The names are pages of the guest's tests. A TV image has none of them:
+        // there the field takes a web address.
+        if (testing)
+            address->addItems(names);
         address->setEditable(true);
         address->setInsertPolicy(QComboBox::NoInsert);
         address->setCompleter(nullptr);
-        address->lineEdit()->setMaxLength(100);
+        address->lineEdit()->setMaxLength(testing ? 100 : AddressMax);
+        address->lineEdit()->setPlaceholderText("Address");
         page->setMouseTracking(true);
         page->setFocusPolicy(Qt::StrongFocus);
         settled.setSingleShot(true);
@@ -949,19 +1046,35 @@ class Browser final : public QWidget {
         connect(strip, &QTabBar::tabCloseRequested, this, &Browser::closeTab);
         connect(add, &QPushButton::clicked, this, &Browser::openTab);
         connect(address, &QComboBox::activated, this, &Browser::navigate);
-        connect(address->lineEdit(), &QLineEdit::returnPressed, this,
-                [this] { navigate(site(address->currentText())); });
+        connect(address->lineEdit(), &QLineEdit::returnPressed, this, [this] {
+            if (testing)
+                navigate(site(address->currentText()));
+            else
+                go(address->currentText());
+        });
+        // On websites the view has the history, and it reloads and stops.
         connect(back, &QPushButton::clicked, this, [this] {
+            if (onStart(tabs[slot()])) {
+                command(slot(), "BACK");
+                return;
+            }
             --tabs[slot()].pos;
             showCurrent(true);
         });
         connect(forward, &QPushButton::clicked, this, [this] {
+            if (onStart(tabs[slot()])) {
+                command(slot(), "FWRD");
+                return;
+            }
             ++tabs[slot()].pos;
             showCurrent(true);
         });
-        connect(reload, &QPushButton::clicked, this, [this] { showCurrent(true); });
+        connect(reload, &QPushButton::clicked, this, [this] {
+            if (!command(slot(), "RELD"))
+                showCurrent(true);
+        });
         connect(stop, &QPushButton::clicked, this, [this] {
-            if (tabs[slot()].state != Loading)
+            if (command(slot(), "STOP") || tabs[slot()].state != Loading)
                 return;
             request('S', slot());
             end(slot(), Stopped, "stop");

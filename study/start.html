@@ -2,8 +2,9 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later
 What a new tab of the desktop's browser shows: one address field. The page is
 in the desktop image (usr/share/lumo-browser/start/assets/index.html), loads
-nothing and keeps nothing, so there is no list of visited pages. No version
-of the browser reaches the Internet yet, and the page says so. -->
+nothing and keeps nothing, so there is no list of visited pages. Return goes
+to the address in this tab, by the same rules as the window's address field
+(desktop-sites.h, address_for). The view decides whether it can be reached. -->
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
@@ -22,11 +23,27 @@ of the browser reaches the Internet yet, and the page says so. -->
     <input type="text" aria-label="Address" placeholder="Address" autofocus
       spellcheck="false" maxlength="100">
   </form>
-  <p role="status">Websites can't be opened yet.</p>
+  <p role="status"></p>
 </main>
 <script>
-  // Enter does nothing until the browser has a way out.
+  // A word alone is no address: no search service hears what somebody types.
+  // Devices at home rarely have a certificate.
+  function addressFor(text) {
+    if (!text || /[\s\x00-\x1f]/.test(text)) return null;
+    const complete = text.includes("://");
+    if (complete && !/^https?:\/\//i.test(text)) return null;
+    let url;
+    try { url = new URL(complete ? text : "https://" + text); } catch (e) { return null; }
+    if (!url.hostname || url.username || url.password) return null;
+    if (complete) return url.href;
+    const home = /^[0-9.]+$|^\[|\.(local|lan|home\.arpa)$/.test(url.hostname);
+    if (home) return "http://" + text;
+    return url.hostname.includes(".") ? url.href : null;
+  }
   document.querySelector("form").addEventListener("submit", function (event) {
     event.preventDefault();
+    const url = addressFor(this.elements[0].value.trim());
+    document.querySelector("p").textContent = url ? "" : "That isn't a web address.";
+    if (url) location.assign(url);
   });
 </script>

@@ -92,7 +92,8 @@ of the Start menu. Nothing watches in between. A new browser tab shows
 list of visited pages. From there the same tab goes on to websites
 ([desktop-sites.h](desktop-sites.h)), but only through the relay of `lumo-desktop`.
 Without it, or without the person's permission, every site is refused. The
-browser's window can't send an address yet. The other pages stay offline.
+window ([browser-sites.h](browser-sites.h)) has the address field, Back,
+Forward, Reload and Stop for that tab. The other pages stay offline.
 
 Those two parts have to provide this:
 
