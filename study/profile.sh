@@ -143,7 +143,7 @@ cat >.config/labwc/rc.xml <<EOF
  <mouse><doubleClickTime>$double_ms</doubleClickTime></mouse>
  <theme><name>Lumo</name><titlebar><layout>:iconify,max,close</layout></titlebar><font><name>DejaVu Sans</name><size>14</size></font></theme>
  <windowRules>
-   <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="400"/></windowRule>
+   <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="356"/></windowRule>
    <windowRule type="normal" identifier="pcmanfm-qt"><action name="ResizeTo" width="500" height="420"/><action name="MoveTo" x="140" y="45"/></windowRule>
    <windowRule type="normal" identifier="cc.cubocore.CorePad"><action name="ResizeTo" width="565" height="510"/><action name="MoveTo" x="654" y="63"/></windowRule>
    <windowRule type="normal" identifier="qterminal"><action name="ResizeTo" width="440" height="190"/><action name="MoveTo" x="250" y="394"/></windowRule>
@@ -221,7 +221,7 @@ cat >.config/menus/lumo.menu <<'EOF'
 <Separator/><Filename>return.desktop</Filename></Layout></Menu>
 EOF
 if [[ $desktop_width == 1920 ]]; then
-    sed -i -e 's/y="400"/y="600"/' -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="440" height="190"/width="652" height="244"/' -e 's/x="250" y="394"/x="340" y="690"/' .config/labwc/rc.xml
+    sed -i -e 's/y="356"/y="534"/' -e 's/size>14/size>20/' -e 's/width="500" height="420"/width="760" height="622"/' -e 's/x="140" y="45"/x="232" y="71"/' -e 's/width="565" height="510"/width="852" height="817"/' -e 's/x="654" y="63"/x="1016" y="90"/' -e 's/width="440" height="190"/width="652" height="244"/' -e 's/x="250" y="394"/x="340" y="690"/' .config/labwc/rc.xml
 fi
 
 if [[ ${4:-24} == 12 ]]; then
