@@ -3,19 +3,20 @@
 //!
 //! Stands in for the TV's owner program: starts the real desktop session,
 //! sends keys and pointer moves through the bridge and reads the frames that
-//! come back. It reads one command per line from STEPS, also lines appended
-//! later, prints one result line each and writes screen shots to OUT.
-//! Positions are 1280x720 desktop pixels. Times are guest milliseconds from
-//! the last input to the last frame change before two quiet seconds; changes
-//! under 4,500 pixels at 1920x1080 (text carets) do not count. Keys follow the German
-//! layout, so that umlauts can be typed. No program is started directly.
+//! come back. Runs the commands of STEPS, one per line, prints one result line
+//! each, writes 1280x720 screen shots to OUT and ends. Positions are 1280x720
+//! desktop pixels. `settle` waits for two quiet seconds and reports guest wall
+//! and busy CPU milliseconds (all four cores) from the last input to the last
+//! frame change; changes under 4,500 pixels at 1920x1080 (text carets) do not
+//! count. Keys follow the German layout, so that umlauts can be typed. No
+//! program is started directly.
 use lumo_desktop::{
     HEIGHT, Input, WIDTH,
     channel::{Control, Receiver, Sender},
     session::{self, Session},
 };
 use std::fs;
-use std::io::{BufWriter, Error, ErrorKind, Read, Result, Seek, Write};
+use std::io::{BufWriter, Error, ErrorKind, Result, Write};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -84,6 +85,22 @@ struct Desk<'s> {
     session: &'s Session,
     acted: Instant,
     changed: Instant,
+    busy_acted: u64,
+    busy_changed: u64,
+}
+
+/// Non-idle time of all cores since boot, in milliseconds (100 Hz ticks).
+fn busy() -> u64 {
+    let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let ticks: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let idle = ticks.get(3).unwrap_or(&0) + ticks.get(4).unwrap_or(&0);
+    (ticks.iter().sum::<u64>() - idle) * 10
 }
 
 impl Desk<'_> {
@@ -98,6 +115,7 @@ impl Desk<'_> {
                     .sum();
                 if area >= 4500 {
                     self.changed = Instant::now();
+                    self.busy_changed = busy();
                 }
             }
         }
@@ -112,6 +130,7 @@ impl Desk<'_> {
             self.send(Input::Key { code, value: 1 })?;
         }
         self.acted = Instant::now();
+        self.busy_acted = busy();
         for &code in codes.iter().rev() {
             self.send(Input::Key { code, value: 0 })?;
         }
@@ -139,11 +158,13 @@ impl Desk<'_> {
             .poll(Duration::from_secs(3))?
             .ok_or(ErrorKind::TimedOut)?;
         let mut out = BufWriter::new(fs::File::create(path)?);
-        writeln!(out, "P6\n{WIDTH} {HEIGHT}\n255")?;
+        writeln!(out, "P6\n1280 720\n255")?;
         let mut row = [0u32; WIDTH as usize];
-        for y in 0..HEIGHT {
-            update.row(0, y, &mut row)?;
-            for p in row {
+        // The bridge's 3:2 scale: every third row and column repeats.
+        for y in 0..720 {
+            update.row(0, y * HEIGHT / 720, &mut row)?;
+            for x in 0..1280 {
+                let p = row[x * 3 / 2];
                 out.write_all(&[(p >> 16) as u8, (p >> 8) as u8, p as u8])?;
             }
         }
@@ -210,8 +231,9 @@ impl Desk<'_> {
                     self.wait(Duration::from_millis(100))?;
                 }
                 return Ok(format!(
-                    "ms={}",
-                    self.changed.saturating_duration_since(self.acted).as_millis()
+                    "ms={} cpu_ms={}",
+                    self.changed.saturating_duration_since(self.acted).as_millis(),
+                    self.busy_changed.saturating_sub(self.busy_acted)
                 ));
             }
             ("shot", _) => self.shot(&out.join(format!("{rest}.ppm")))?,
@@ -254,26 +276,16 @@ fn main() -> Result<()> {
             session: &session,
             acted: started,
             changed: Instant::now(),
+            busy_acted: busy(),
+            busy_changed: busy(),
         };
-        let mut file = fs::File::open(steps)?;
-        let mut read = 0;
-        let mut text = String::new();
-        'steps: loop {
-            file.seek(std::io::SeekFrom::Start(read))?;
-            read += file.read_to_string(&mut text)? as u64;
-            while let Some(at) = text.find('\n') {
-                let line: String = text.drain(..=at).collect();
-                let line = line.trim_end_matches('\n');
-                if line == "end" {
-                    break 'steps;
-                }
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                match desk.run(line, Path::new(out)) {
-                    Ok(result) => println!("ok {line} {result}"),
-                    Err(error) => println!("failed {line}: {error}"),
-                }
+        for line in fs::read_to_string(steps)?.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match desk.run(line, Path::new(out)) {
+                Ok(result) => println!("ok {line} {result}"),
+                Err(error) => println!("failed {line}: {error}"),
             }
             // A closed desktop (Return to Hub) stops the frames.
             if desk.wait(Duration::from_millis(200)).is_err() {

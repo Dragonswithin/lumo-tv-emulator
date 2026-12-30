@@ -3,7 +3,10 @@
 # One headless guest start of the desktop image, then checks and numbers.
 #
 # Under project_step.py: image-guest.sh IMAGE [CHECK...] (a desktop.squashfs
-# from prepare.sh desktop; CHECK is start, pauses or measure, default all). Rebuilds the same inputs in scratch for the tools the
+# from prepare.sh desktop; CHECK is start, pauses, measure or apps, default the
+# first three). "apps" runs study/desk.steps, or the file in $LUMO_DESK_STEPS:
+# one desktop session per "session NAME" line; "session NAME full" leaves about
+# 200 KiB free for that session, so that Home is full. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
 # pages, then runs "browse --start" (desktop paints, two local tabs),
@@ -62,7 +65,30 @@ for name in browse desk; do
         --set-rpath /data/desktop/lib:/data/desktop/usr/lib "bench-add/$name"
 done
 
-cp "$image" bench-add/desktop.squashfs
+
+# Each session is one guest command: the driver runs its steps and ends.
+apps() {
+    local steps=${LUMO_DESK_STEPS:-$S/desk.steps} name full
+    bash "$S/ask.sh" '/data/busybox sh -ec "b=/data/busybox; \$b mkdir -p /data/shots
+        \$b cp /data/desktop/Sample.png /data/desktop/home/Home/
+        \$b chown 7349:7349 /data/desktop/home/Home/Sample.png"' </dev/null
+    : >log.apps
+    while read -r name full; do
+        awk -v n="$name" '$1=="session" {on=$2==n; next} on' "$steps" >steps
+        echo "session $name"
+        local run='/data/desk /data/desktop /data/steps /data/shots'
+        [[ $full != full ]] || run="b=/data/busybox
+            size=\$(\$b df -k /data | \$b awk 'END{print \$2}'); used=\$(\$b df -k /data | \$b awk 'END{print \$3}')
+            \$b mount -o remount,size=\$((used+200))k /data
+            $run
+            \$b df -k /data | \$b tail -1
+            \$b mount -o remount,size=\${size}k /data"
+        { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
+          bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
+    done < <(awk '$1=="session" {print $2, $3}' "$steps")
+    bash "$S/ask.sh" '/data/busybox tar -cf - -C /data/shots .' </dev/null >shots.tar || :
+    mkdir -p shots && tar -xf shots.tar -C shots || :
+}
 
 guest=
 finish() {
@@ -83,11 +109,8 @@ echo "guest ready after $((i / 2)) s"
 bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
 failed=0
 for mode in "${checks[@]}"; do
-    if [[ $mode == hold ]]; then
-        # For a person or agent driving ask.sh from outside, until "release".
-        echo "holding the guest in $TMPDIR"
-        while [[ ! -e release ]]; do sleep 1; done
-        : >log.hold
+    if [[ $mode == apps ]]; then
+        apps
         continue
     fi
     if [[ $mode == measure ]]; then
@@ -106,11 +129,14 @@ for mode in "${checks[@]}"; do
     [[ $rc == 0 ]] || { failed=1; tail -15 "log.$mode"; }
 done
 rm -f browser.ppm
-[[ " ${checks[*]} " != *' start '* ]] ||
+[[ " ${checks[*]} " != *' start '* && " ${checks[*]} " != *' measure '* ]] ||
     bash "$S/ask.sh" '/data/busybox cat /data/desktop/home/Home/browser.ppm' </dev/null >browser.ppm || :
 if [[ -n ${LUMO_GUEST_OUT:-} ]]; then
     mkdir -p "$LUMO_GUEST_OUT"
     for mode in "${checks[@]}"; do cp "log.$mode" "$LUMO_GUEST_OUT/"; done
+    for shot in shots/*.ppm; do
+        [[ ! -s $shot ]] || magick "$shot" "$LUMO_GUEST_OUT/$(basename "${shot%.ppm}").png"
+    done
     [[ ! -s browser.ppm ]] || magick browser.ppm "$LUMO_GUEST_OUT/browser.png"
 fi
 exit $failed

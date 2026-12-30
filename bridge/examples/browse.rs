@@ -39,7 +39,10 @@ done
 # The desktop alone for 20 s, then one browser tab for 30 s. Sampled outside.
 if [[ $1 == measure ]]; then
     sleep 20
-    /usr/local/bin/browser-ui 2>"$HOME/browser-log" &
+    # A background job loses stdin, which is the owner's broker channel.
+    exec 3<&0
+    /usr/local/bin/browser-ui <&3 3<&- 2>"$HOME/browser-log" &
+    exec 3<&-
     sleep 30
     wayprobe shot "$HOME/browser.ppm"
     exit 0

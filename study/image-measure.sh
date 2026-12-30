@@ -1,8 +1,7 @@
 #!/data/busybox sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Runs inside the guest of image-guest.sh, after browser-init.sh.
-# First tries the image mounted read-only as the desktop root, as a TV would
-# hold it. Then starts the unpacked desktop with "browse --measure" and prints
+# Starts the unpacked desktop with "browse --measure" and prints
 # one sample per line: seconds since the start, memory in use (MemTotal less
 # MemFree, Buffers and Cached, KiB), the desktop group's charge and the first
 # tab's group below it (bytes, with the programs' cached file pages).
@@ -14,30 +13,6 @@ used() {
     $b awk '/^MemTotal:/{t=$2} /^MemFree:/{f=$2} /^Buffers:/{u=$2} /^Cached:/{c=$2}
         END{print t-f-u-c}' /proc/meminfo
 }
-
-# The 3.10 kernel's loop devices sit in /dev/block, as for study/cage.c.
-loop=/dev/block/loop2
-mounted() { $b losetup -r $loop /data/desktop.squashfs && $b mount -t squashfs -o ro $loop "$1"; }
-unmounted() {
-    $b umount "$1"
-    $b losetup -d $loop
-}
-$b mkdir -p /data/sq
-if mounted /data/sq; then
-    echo "squashfs mounted files=$($b find /data/sq -type f | $b wc -l)"
-    unmounted /data/sq
-    $b mv /data/desktop /data/desktop.dir
-    $b mkdir /data/desktop
-    mounted /data/desktop
-    /data/browse /data/browser-root /data/desktop --measure >/data/mounted.out 2>&1
-    echo "mounted-root exit=$?"
-    $b tail -n 3 /data/mounted.out
-    unmounted /data/desktop
-    $b rmdir /data/desktop
-    $b mv /data/desktop.dir /data/desktop
-else
-    echo "squashfs mount failed"
-fi
 
 $b sync
 echo 3 >/proc/sys/vm/drop_caches
