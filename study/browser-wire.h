@@ -155,6 +155,6 @@ bool validPacket(const Packet &packet, ssize_t n, bool hasFd) {
     const auto &h = packet.header;
     return h.len <= Limit && n == ssize_t(sizeof h + h.len) && hasFd == h.is("FILE") &&
            (!h.len || h.is("COPY") || (h.is("ADDR") && h.len <= AddressMax) ||
-            ((h.is("TITL") || h.is("DNLD")) && h.len <= TitleMax) || (h.is("ERRO") && h.len <= HostMax));
+            (h.is("TITL") && h.len <= TitleMax) || (h.is("ERRO") && h.len <= HostMax));
 }
 } // namespace

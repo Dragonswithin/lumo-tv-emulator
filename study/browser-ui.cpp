@@ -600,15 +600,6 @@ class Browser final : public QWidget {
                                              ? title(tab.history[tab.pos])
                                          : text.size() > 24 ? text.left(23) + QChar(0x2026)
                                                             : text);
-        } else if (h.is("DNLD") && onStart(tab)) {
-            // A website's download: arg 1 finished, 2 failed; the text is the file's name.
-            QString name = QString::fromUtf8(packet.data, h.len).simplified();
-            if (name.size() > 32)
-                name = name.left(31) + QChar(0x2026);
-            tab.result = h.arg == 1 ? "Saved " + name + " to Downloads"
-                                    : "Couldn't download " + name;
-            if (id == slot())
-                toolbar();
         } else if (h.is("ERRO") && onStart(tab)) {
             tab.result = siteError(h.arg, QString::fromUtf8(packet.data, h.len));
             if (id == slot())
