@@ -49,6 +49,7 @@ fn code(c: char) -> Option<(u16, bool)> {
     match low {
         '1'..='9' => Some((low as u16 - '1' as u16 + 2, false)),
         '0' => Some((11, false)),
+        '=' => Some((11, true)),
         ' ' => Some((57, false)),
         '/' => Some((8, true)),
         '_' => Some((53, true)),

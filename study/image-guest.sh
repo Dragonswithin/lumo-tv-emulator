@@ -6,7 +6,7 @@
 # from prepare.sh desktop; CHECK is start, pauses, measure or apps, default the
 # first three). "apps" runs study/desk.steps, or the file in $LUMO_DESK_STEPS:
 # one desktop session per "session NAME" line; "session NAME full" leaves about
-# 200 KiB free for that session, so that Home is full. Rebuilds the same inputs in scratch for the tools the
+# 4 MiB free for that session, so that Home is full. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
 # pages, then runs "browse --start" (desktop paints, two local tabs),
@@ -89,10 +89,10 @@ apps() {
         local run='/data/desk /data/desktop /data/steps /data/shots'
         [[ $full != full ]] || run="b=/data/busybox
             size=\$(\$b df -k /data | \$b awk 'END{print \$2}'); used=\$(\$b df -k /data | \$b awk 'END{print \$3}')
-            \$b mount -o remount,size=\$((used+200))k /data
+            \$b mount -t tmpfs -o remount,size=\$((used+4096))k tmpfs /data
             $run
             \$b df -k /data | \$b tail -1
-            \$b mount -o remount,size=\${size}k /data"
+            \$b mount -t tmpfs -o remount,size=\${size}k tmpfs /data"
         { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
         # Out at once, so that a run cut short keeps what it saw.

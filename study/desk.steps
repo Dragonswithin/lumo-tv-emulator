@@ -97,13 +97,28 @@ settle
 session manage
 click 33 696
 settle
+key down
 key enter
 settle
-shot manage-home
-type ein
+click 830 413
+settle
+type notizen
+key ctrl+s
+settle
+type ein langer name mit ü
+key enter
+settle
+key alt+f4
+settle
+click 33 696
+settle
+key enter
+settle
+click 658 232
 settle
 key f2
 settle
+shot manage-rename-box
 type notiz
 key enter
 settle
@@ -121,6 +136,12 @@ shot manage-delete
 key enter
 settle
 shot manage-deleted
+type ein
+sleep 3
+settle
+shot manage-filter
+key esc
+settle
 key alt+f4
 settle
 click 33 696
@@ -144,11 +165,29 @@ settle
 mem
 type tail /dev/zero
 key enter
-sleep 3
+sleep 90
 settle
 shot memory-stop
 mem
+type echo noch da
+key enter
+settle
+shot memory-after
 session fullhome full
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type dd if=/dev/zero of=gross
+key enter
+sleep 20
+settle
+shot full-fill
+key alt+f4
+settle
 click 33 696
 settle
 key down
@@ -159,10 +198,12 @@ settle
 type voll
 key ctrl+s
 settle
-type voll.txt
+type voll
 key enter
 settle
 shot full-save
+key esc
+settle
 key esc
 settle
 click 33 696
@@ -189,12 +230,11 @@ key down
 key enter
 settle
 shot return-question
-key esc
+click 962 428
+sleep 8
 settle
-key alt+f4
-settle
-key tab
 shot return-after
+session return-clean
 click 33 696
 settle
 key down
@@ -204,4 +244,5 @@ key down
 key down
 key enter
 settle
-sleep 5
+sleep 8
+shot return-clean
