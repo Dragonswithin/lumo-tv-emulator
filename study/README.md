@@ -67,6 +67,9 @@ Those two parts have to provide this:
 * Start `/usr/local/bin/lumo-session WIDTH LAYOUT VARIANT 12|24 [TZ]` as 7349
   in its own memory and freezer groups, and watch `/run/user/lumo-ready`.
 * Show the headless Wayland output, pass input and serve `bridge-guest --return`.
+* Answer `bridge-guest --browser`, which the Start menu's Browser entry runs.
+  The helper in this tree refuses it, so the entry does nothing until the
+  image takes the helper from a lumo-tv revision that answers.
 * Place `/usr/lib/lumo-web` at `/data/lumo-extras/web` under `/data/browser-root`,
   on that folder's own filesystem (a bind mount there is not followed yet),
   and run its `launch` as `bridge/src/browser.rs` does, with users 26189 to
