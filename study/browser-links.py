@@ -3,14 +3,16 @@
 """Generate a two-site WPE check only in the disposable guest build.
 
 From the private project_step run this script with no arguments for the
-full check or --one for the single-WEB negative control. Build links/study
-and links/bridge with the test hosts mount and OpenSSL -HTTP. Then stage
-browser-links.sh and invoke the scratch browse example with --https.
+full check or --one for the single-WEB negative control. --many and
+--many-old use the same ten-name fixture with the current or previous
+relay. Stage via build-links.sh and run the scratch browse with --https.
 """
 import os
 from pathlib import Path
+import struct
 import sys
 from tempfile import TemporaryDirectory
+import zlib
 
 
 study = Path(__file__).resolve().parent
@@ -28,9 +30,21 @@ back = trail + "back.html"
 redirect = trail + "redirect.html"
 early = lake + "early.html"
 original = "https://127.0.0.1:8443/plain/index.html"
+many_modes = (["--many"], ["--many-old"])
 
 
-def pages(root):
+def tiny_png(host, part):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    row = bytes((0, host * 25, part * 80, 128))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(row)) + chunk(b"IEND", b""))
+
+
+def pages(root, many):
     if root.resolve() != root or not root.is_relative_to(scratch) or any(root.iterdir()):
         raise SystemExit("Expected empty private document directory")
     base = scratch / "web-data/lumo-extras/web-apps/heavy/assets"
@@ -57,6 +71,30 @@ def pages(root):
 
     def page(colour):
         return f'<!doctype html><meta charset="utf-8"><body style="background:#{colour}">'
+
+    if many:
+        # Interleave the two unanswered names with the others in the first
+        # batch. Serve all 40 paths so a wrong resolution can actually load.
+        images = []
+        for part in range(4):
+            for host in (8, 0, 1, 2, 3, 9, 4, 5, 6, 7):
+                name = f"r{host}-{part}.png"
+                response(name, tiny_png(host, part), "image/png")
+                count = "loaded" if host < 8 else "unexpected"
+                images.append(f'<img loading="eager" width="1" height="1" '
+                              f'onload="{count}++" onerror="failed++" '
+                              f'src="https://r{host}.test:8443/plain/{name}">')
+        # Publish only a final result. Green counts expected successes,
+        # blue counts unexpected successes and red distinguishes completion.
+        script = """<script>
+let loaded = 0, unexpected = 0, failed = 0;
+window.onload = () => {
+    if (loaded + unexpected + failed === 40)
+        document.body.style.background = `rgb(173, ${loaded}, ${unexpected})`;
+};
+</script>"""
+        response("index.html", (page("233343") + script + "".join(images)).encode())
+        return
 
     heavy = asset("index.html")
     images = []
@@ -167,8 +205,21 @@ static gboolean policy(''')
     _exit(20);''')
 
 
-def toolbar():
+def toolbar(many):
     src = change((study / "browser-ui.cpp").read_text(), original, first)
+    if many:
+        src = change(src, "const char *s = states[tab.state];", "QByteArray s = states[tab.state];")
+        start = src.index("            if (tab.host == 5) {")
+        end = src.index("            if (tab.host == 3 &&", start)
+        return src[:start] + r'''            if (tab.host == 5) {
+                auto result = pixel(40, 40);
+                if ((result >> 16) != 173)
+                    s = "painting";
+                else
+                    s = QByteArray("many loaded=") + QByteArray::number((result >> 8) & 255u)
+                        + " unexpected=" + QByteArray::number(result & 255u);
+            }
+''' + src[end:]
     src = change(src, "        if (i == 5)", f'''        if (i == 6) return "{other}";
         if (i == 7) return "{back}";
         if (i == 8) return "{early}";
@@ -197,12 +248,45 @@ def toolbar():
 
 def broker(mode):
     src = (study.parent / "bridge/examples/browse.rs").read_text()
+    if mode in many_modes:
+        # Report the actual final counts, including failures of the old
+        # relay, without waiting for a marker that can no longer change.
+        guard = '        [[ -f /run/user/browser.phase && $(</run/user/browser.phase) == "$1" ]] && return 0'
+        src = change(src, guard, '''        if [[ $1 == '0 2 many' && -s /run/user/browser.phase ]]; then
+            local phase
+            phase=$(</run/user/browser.phase)
+            if [[ $phase == '0 2 many '* ]]; then
+                echo "MANY ${phase#0 2 many }"
+                if [[ $phase != '0 2 many loaded=32 unexpected=0' ]]; then
+                    # Record a failed comparison only after normal teardown.
+                    # Dropping the driver here would kill Qt with a live page.
+                    key ctrl+w
+                    wait "$ui"
+                    exit 1
+                fi
+                return 0
+            fi
+        fi
+''' + guard)
     start = src.index("    check '0 2 ready'", src.index("    for k in s e c u r e;"))
     end = src.index("    key ctrl+w", start)
     replay = """    check '0 2 trail'
     wayprobe click 430 380
 """
-    if mode == ["--isolate"]:
+    if mode in many_modes:
+        replay = """    check '0 2 many'
+"""
+    elif mode == ["--deny"]:
+        src = change(src, "!clock_set(std::time::SystemTime::now())",
+                     "!clock_set(if self.generation == 2 {std::time::UNIX_EPOCH} else "
+                     "{std::time::SystemTime::now()})")
+        replay = """    check '0 2 clock'
+    key ctrl+r
+    check '0 3 certificate'
+    ! grep -q '^origin-verified slot=0' <(sed -n '/^request=O slot=0 generation=2/,$p' "$HOME/browser-log") || exit 1
+    echo 'Clock and certificate stopped HTTPS before any site paint'
+"""
+    elif mode == ["--isolate"]:
         replay += """    check '0 2 lake'
     sleep 3
     echo 'Holding one active and one prewarmed WEB'
@@ -237,6 +321,10 @@ def broker(mode):
     echo 'Ten links, a redirect, a click before finish and Reload passed'
 """
     src = src[:start] + replay + src[end:]
+    # Only the process-swap replay measures memory. In particular, the
+    # certificate control deliberately exits before its first frame.
+    if mode in many_modes or mode == ["--deny"]:
+        return src
     marker = "        queued = 0;"
     return change(src, marker, marker + r'''
         if let Some(tab) = &tabs[0].live {
@@ -273,7 +361,7 @@ def hosts(work):
                  '    if (role) CHECK(dup2(sink, STDERR_FILENO));')
     if sys.argv[3:] == ["--relay"]:
         # The isolated tab cannot reach the server directly or resolve the
-        # two names. Only the supervised relay has a fixture resolver.
+        # test names. Only the supervised relay has a fixture resolver.
         path.write_text(src)
         return
     dns = "            // Copy a bounded resolver snapshot"
@@ -292,12 +380,12 @@ def hosts(work):
 
 if sys.argv[1:2] == ["--hosts"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], ["--one"], ["--relay"]):
     hosts(Path(sys.argv[2]))
-elif sys.argv[1:2] == ["--pages"] and len(sys.argv) == 3:
-    pages(Path(sys.argv[2]))
-elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"]):
+elif sys.argv[1:2] == ["--pages"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], *many_modes):
+    pages(Path(sys.argv[2]), sys.argv[3:] in many_modes)
+elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *many_modes):
     files = {
         "study/desktop-view.c": view(),
-        "study/browser-ui.cpp": toolbar(),
+        "study/browser-ui.cpp": toolbar(sys.argv[1:] in many_modes),
         "study/browser-wire.h": (study / "browser-wire.h").read_text(),
         "bridge/examples/browse.rs": broker(sys.argv[1:]),
     }
@@ -311,4 +399,4 @@ elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"]):
             staged.write_text(source)
             staged.replace(dest)
 else:
-    raise SystemExit("Usage: browser-links.py [--one|--isolate]")
+    raise SystemExit("Usage: browser-links.py [--one|--isolate|--relay|--deny|--many|--many-old]")

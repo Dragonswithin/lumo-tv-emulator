@@ -11,8 +11,14 @@ Keep the desktop and each tab in separate namespaces without external
 routes. A supervised, unprivileged relay outside receives one private
 channel per client, bound to its permissions by the supervisor. It owns
 the outward sockets and forwards bytes. No connected socket passes to
-the client. Revocation closes active streams, cancels DNS and clears
-cached answers.
+the client. Every grant has one unnamed Unix control socket pair.
+Only the guard holds the writer, marked close-on-exec. The relay gets
+the other end across exec and reads its class and home bit once. The
+listener, queue, resolver wait, numeric connects and data transfers all
+poll it without consuming EOF. Closing the writer or losing the guard
+wakes them and ends that relay process. A home permission change revokes
+only that client's grants. Internet off or a new route snapshot revokes
+both clients. Never reuse answers after a change.
 
 Only the tab's network worker reaches its private loopback SOCKS5
 adapter. Use [WPE 2.54.6](https://deb.debian.org/debian/pool/main/w/wpewebkit/wpewebkit_2.54.6.orig.tar.xz)
@@ -43,12 +49,25 @@ and home addresses to the first. Keep resolution with the trusted resolver.
 Require both firewalls before enabling access. Registration alone does
 not prove enforcement.
 
-**Initial limits per tab.** Allow 12 TCP connections including up to
-4 connecting, 2 pending lookups, 3 s for DNS, 10 s for connect and 60 s
-without progress. Use 16 KiB per direction and pause reads when full.
-Give each tab and SSH separate queues, budgets and scheduling turns.
-Measure 5, 15 and 30 Mbit/s in the guest. Review the design if the bare
-relay takes half a core or more at 15 Mbit/s or cannot sustain it.
+**Limits per tab.** In the pinned WPE source,
+`Source/WebCore/platform/network/soup/SoupNetworkSession.cpp` lines
+103–119 set 256 connections per session, six per host and 115 seconds
+for the library's own idle pool. The public API has no matching
+connection limit. Keep a separate FIFO for each tab and for SSH.
+
+* Admit 12 TCP streams including four opening. Queue up to 48 more in
+  accept order. Give the SOCKS greeting and request three seconds.
+  Send a SOCKS failure for a full queue. Drop a waiter on client close.
+* Allow two concurrent DNS queries. Both admission and waiting for DNS
+  share a 15 s deadline from acceptance. Each lookup has three seconds
+  once admitted. Validate every answer before excluding families without
+  a default route. Preserve order, remove duplicates and divide one 10 s
+  connect budget among up to three candidates without resolving again.
+* Use 16 KiB per direction and pause reads when full. Browser transfers
+  have a five-minute idle limit. SSH waits indefinitely with TCP keepalive
+  after 60 s, four probes 15 s apart. A half-close starts a fixed 60 s
+  drain on either client, even with blocked writes or reverse traffic.
+  The third poll entry is the control socket. There is no periodic check.
 
 **Proof in an isolated guest.** With synthetic DNS and endpoints,
 require zero queries when off, a public success when on, and a home
@@ -81,3 +100,67 @@ This measures one-way copy cost. It omits connection handling, DNS,
 policy, TLS and real network I/O. The 15 Mbit/s result passes the guest
 gate. Repeat on the TV before drawing conclusions about its 800 MHz
 Cortex-A9.
+
+## Waiting and revocation in the ARM guest
+
+Use one disposable guest from this study. Stage the signed packet filter
+tools in `/data/relay-tools`. Each test builds a separate network with
+only private loopback aliases. Its simulated route snapshot describes
+which families the relay may try. There is no external route, host DNS
+lookup or public page.
+
+* Run the ARM examples `relay_guest` and `relay_lifetime` without
+  arguments. Both owner filters rejected the TV aliases, and only the
+  home identity reached the home aliases. With 12 active streams, a
+  waiter cancelled on close and another advanced on release. A second
+  tab exchanged bytes in 2.57–6.11 ms. The desktop connector took
+  2.60–19.69 ms. After changing the SSH home permission all 13 browser
+  streams still exchanged bytes.
+  A silently dropped first destination cost 5.01 s on each identity.
+  The second answered from the same lookup.
+* The separate guard sent one grant across exec to UID 26200. The
+  listener exited normally in 2.08 ms on revoke and in 1.06 ms on
+  guard SIGKILL. A subreaper verified the exact worker and exit status.
+  This check deliberately omits the additional parent-death signal used
+  in the page fixture.
+* `bash "$S/idle-build.sh"` compiles the pump at `d8b1c33` and the
+  current one. Stage and run `relay-idle-old` then `relay-idle-new`.
+  Sixty quiet browser paths use 120 pumps. Each path passed a round trip
+  before and after ten idle seconds. Process CPU fell from 459.17 ms to
+  0.296 ms, or 4.591% to 0.003% of one guest core. These are guest CPU
+  clocks. They do not predict absolute cost on the TV.
+* The focused Rust tests check deadline arithmetic at the five-minute
+  and one-minute boundaries. Shortened real timers exercise expiry and
+  blocked writes. They also check all four TCP keepalive options, strict
+  queue order, overflow reply bytes, waiting for a DNS slot and dropping
+  unroutable families after validating the whole answer set.
+
+For a browser replay, run `bash "$S/build-links.sh" --many-old` then
+`bash "$S/ask.sh" '/data/browse /data/browser-root /data/desktop --https'`
+with empty stdin. Read `/data/desktop/home/Home/browser-check` in the
+guest even when the run fails. Repeat with `--many`. Both builds use
+the same local certificate, four PNGs on each of ten names and the
+same resolver. Eight names answer after 140 ms and two never answer.
+The page publishes a colour containing both counts after all 40 load
+or error events. Qt reads it from the delivered frame. The old control
+uses the original relay at `d8b1c33` and adapter at `b105613`, changing
+only fixture name resolution. The two old runs failed with 3 and 4
+of the 32 reachable images. Both replays of the queued relay reported
+`MANY loaded=32 unexpected=0`. The final replay went from document
+commit to load completion in 14.35 guest seconds, including the eight
+timeouts. This measures a page designed to saturate DNS.
+
+The same procedure with `--deny` simulates an unset clock for one
+navigation. That request produced `TIME` before any network worker
+started for it. Reload used the guest clock and an unrelated private
+CA. The view exited with 30 and the window reported `CERT` before
+the site committed. There is no certificate override. The study's
+clock check rejects dates before 2026. A TV integration must also
+check the TV's synchronization state.
+
+The earlier intermittent WPE network worker loss occurred once in
+the initial local page of the first image replay and once before
+the certificate check. Both recovered on the single allowed restart
+before painting. The traces recorded NET relay EOF and code 82.
+The initial trigger remains unknown. No public site, live resolver or
+physical network was involved. Internet stays out of Start.
