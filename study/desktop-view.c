@@ -289,6 +289,48 @@ static const char selection[] =
     "if(id===ticket&&e===document.activeElement&&unchanged())document.execCommand('delete')};"
     "return text.includes('\\0')?'':text};";
 
+// Media is off, and WebKit then turns every video and audio element into an unknown one. A page
+// that asks it something without looking first would stop with an error. WebKit leaves the real
+// Audio() in place, though, and the page process aborts as soon as a page gives that one a source.
+// This runs in the page's own world, before its scripts and in every frame, takes the place of
+// these names and only says no. canPlayType() gives "", play() rejects, pause() and load() do nothing. There
+// is no MediaSource, so a page with its own player sees that too. The setters are for pages that
+// put their own function on an element. It is a help for ordinary pages and no wall: the first
+// empty document of a frame does not get it.
+static const char no_media[] =
+    "(()=>{'use strict';"
+    "const make=tag=>document.createElementNS('http://www.w3.org/1999/xhtml',tag);"
+    "if(!(make('video') instanceof HTMLUnknownElement))return;"
+    "for(const name of ['MediaSource','ManagedMediaSource','WebKitMediaSource','SourceBuffer'])"
+    "delete globalThis[name];"
+    "const define=(on,name,value)=>"
+    "Object.defineProperty(on,name,{value,writable:true,configurable:true});"
+    "class HTMLMediaElement extends HTMLElement{"
+    "constructor(){throw new TypeError('Illegal constructor')}"
+    "canPlayType(){return ''}"
+    "play(){return Promise.reject("
+    "new DOMException('Desktop plays no video or sound.','NotSupportedError'))}"
+    "pause(){}load(){}}"
+    "class HTMLVideoElement extends HTMLMediaElement{}"
+    "class HTMLAudioElement extends HTMLMediaElement{}"
+    "function Audio(source){if(!new.target)throw new TypeError('Use new Audio()');"
+    "const element=make('audio');"
+    "if(source!==undefined)element.setAttribute('src',source);return element}"
+    "Audio.prototype=HTMLAudioElement.prototype;"
+    "const is=(element,...tags)=>"
+    "element instanceof HTMLUnknownElement&&tags.includes(element.localName);"
+    "for(const [type,...tags] of [[HTMLMediaElement,'video','audio'],"
+    "[HTMLVideoElement,'video'],[HTMLAudioElement,'audio'],[Audio,'audio']]){"
+    "define(type,Symbol.hasInstance,element=>is(element,...tags));"
+    "define(globalThis,type.name,type)}"
+    "for(const name of ['canPlayType','play','pause','load'])"
+    "Object.defineProperty(HTMLUnknownElement.prototype,name,{configurable:true,"
+    "get(){return is(this,'video')?HTMLVideoElement.prototype[name]:"
+    "is(this,'audio')?HTMLAudioElement.prototype[name]:undefined},"
+    "set(value){Object.defineProperty(this,name,"
+    "{value,writable:true,enumerable:true,configurable:true})}});"
+    "})();";
+
 static void selection_command(const Header *h, gboolean remove) {
     char *script = g_strdup_printf(remove ? "globalThis.finishCut?.(%u)" : "readSelection(%u)",
                                    remove || h->arg ? h->seq : 0);
@@ -563,7 +605,7 @@ int main(int argc, char **argv) {
     const char *host = argv[1];
     waiting = !strcmp(host, "secure");
     if (!waiting && strcmp(host, "plain") && strcmp(host, "medium") && strcmp(host, "heavy") &&
-        strcmp(host, "desk") && strcmp(host, "pressure"))
+        strcmp(host, "desk") && strcmp(host, "pressure") && strcmp(host, "start"))
         return 2;
     if (waiting)
         g_strlcpy(location, "https://127.0.0.1:8443/plain/index.html", sizeof location);
@@ -622,6 +664,11 @@ int main(int argc, char **argv) {
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, world, NULL, NULL);
     webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(web), edit);
     webkit_user_script_unref(edit);
+    WebKitUserScript *silent =
+        webkit_user_script_new(no_media, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                               WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(web), silent);
+    webkit_user_script_unref(silent);
     WebKitSettings *s = webkit_web_view_get_settings(web);
     // DOCUMENT_VIEWER excludes process caching. Disable the back-forward
     // page cache too, leaving cross-site process swapping enabled.

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>No media</title>
+<!-- Test page for the script no_media in desktop-view.c. It calls each function without looking
+     first, like many web pages do, and draws every answer and every error itself. The same checks
+     run in an embedded frame. The first empty document of a frame gets no script, so it shows what
+     WebKit has without it. Never call its Audio(), the page process would abort. The mark in the corner is green (43d584) only if both passed. -->
+<style>
+body { margin:0; padding:24px 24px 0 88px; color:#f0f7fb; background:#172938; font:18px/1.35 sans-serif }
+#mark { position:absolute; left:24px; top:24px; width:40px; height:40px; background:#e1aa37 }
+h1 { margin:0 0 8px; font-size:28px; font-weight:500 }
+div.list { float:left; width:48%; margin-right:2% }
+.bad { color:#ff9aa8 }
+iframe { position:absolute; left:-9px; top:0; width:4px; height:4px; border:0 }
+</style>
+<div id="mark"></div>
+<h1>Video and sound say no</h1>
+<div class="list" id="main"></div>
+<div class="list" id="frame"></div>
+<div class="list" id="blank"></div>
+<video id="parsed" src="film.mp4" hidden></video>
+<script id="checks">
+"use strict";
+async function checks(document) {
+    const lines = [];
+    const check = async (name, work) => {
+        let answer;
+        try { answer = await work(); } catch (error) { answer = `${error.name}: ${error.message}`; }
+        lines.push({ name, answer: String(answer), good: answer === true });
+    };
+    const make = name => document.createElement(name);
+    const type = 'video/mp4; codecs="avc1.42E01E"';
+    const refused = async promise => {
+        try { await promise; } catch (error) {
+            return error instanceof DOMException && error.name === "NotSupportedError" || error;
+        }
+        return "it played";
+    };
+    await check("video.canPlayType", () => make("video").canPlayType(type) === "");
+    await check("audio.canPlayType", () => make("audio").canPlayType("audio/mpeg") === "");
+    await check("video in the page", () =>
+        document.querySelector("#parsed").canPlayType("video/webm") === "");
+    await check("video from innerHTML", () => {
+        const box = make("div");
+        box.innerHTML = "<p><video></video></p>";
+        return box.querySelector("video").canPlayType(type) === "";
+    });
+    await check("new Audio", () => {
+        const sound = new Audio("beep.mp3");
+        return sound.getAttribute("src") === "beep.mp3" && sound.canPlayType("audio/ogg") === "";
+    });
+    await check("video.play", () => refused(make("video").play()));
+    await check("audio.play", () => refused(new Audio().play()));
+    await check("pause and load", () => {
+        const film = make("video");
+        return film.pause() === undefined && film.load() === undefined;
+    });
+    await check("instanceof", () => {
+        const film = make("video"), sound = new Audio(), box = make("div"), other = make("lamp");
+        return film instanceof HTMLVideoElement && film instanceof HTMLMediaElement &&
+            sound instanceof HTMLAudioElement && sound instanceof Audio &&
+            !(film instanceof HTMLAudioElement) && !(sound instanceof HTMLVideoElement) &&
+            !(box instanceof HTMLMediaElement) && !(other instanceof HTMLMediaElement);
+    });
+    await check("prototype.call", () =>
+        HTMLMediaElement.prototype.canPlayType.call(make("video"), type) === "");
+    await check("a page's own play", () => {
+        const real = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = () => 7;
+        const found = make("video").play();
+        HTMLMediaElement.prototype.play = real;
+        const film = make("video");
+        film.play = () => 8;
+        return found === 7 && film.play() === 8;
+    });
+    await check("other unknown elements", () => {
+        const lamp = make("lamp"), before = lamp.play;
+        lamp.load = 9;
+        return before === undefined && lamp.load === 9;
+    });
+    await check("no constructor", () => {
+        try { new HTMLVideoElement(); } catch (error) { return error instanceof TypeError; }
+        return false;
+    });
+    await check("no MediaSource", () =>
+        ["MediaSource", "ManagedMediaSource", "WebKitMediaSource"].every(name => !(name in window)));
+    return lines;
+}
+</script>
+<script>
+"use strict";
+function draw(place, title, lines) {
+    const list = document.querySelector(place);
+    list.append(Object.assign(document.createElement("b"), { textContent: title }));
+    for (const { name, answer, good } of lines) {
+        const line = document.createElement("div");
+        line.textContent = good ? `${name}: yes` : `${name}: ${answer}`;
+        if (!good) line.className = "bad";
+        list.append(line);
+    }
+    return lines.length > 0 && lines.every(line => line.good);
+}
+const embedded = new Promise(answer => {
+    addEventListener("message", event => answer(event.data));
+    setTimeout(answer, 5000, [{ name: "frame", answer: "no answer", good: false }]);
+});
+const inner = document.createElement("iframe");
+inner.srcdoc = "<!doctype html><video id=parsed></video><script>" +
+    document.querySelector("#checks").textContent +
+    "checks(document).then(lines => parent.postMessage(lines, '*'));<\/script>";
+document.body.append(inner);
+const empty = document.createElement("iframe");
+document.body.append(empty);
+const bare = ["HTMLMediaElement", "Audio"].map(name => `${name} ${typeof empty.contentWindow[name]}`);
+const film = empty.contentDocument.createElement("video");
+bare.push(`canPlayType ${typeof film.canPlayType}`, `video is ${film.constructor.name}`);
+(async () => {
+    const here = draw("#main", "This page", await checks(document));
+    const there = draw("#frame", "Embedded frame", await embedded);
+    draw("#blank", `Without the script: ${bare.join(", ")}`, []);
+    document.querySelector("#mark").style.background = here && there ? "#43d584" : "#d03457";
+})();
+</script>

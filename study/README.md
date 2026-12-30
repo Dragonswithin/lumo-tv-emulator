@@ -133,6 +133,17 @@ processes. The private test CA proves local certificate validation with
 a clock inside its validity window. Real certificate maintenance, time
 synchronization and the open web are untested.
 
+Pages play no video and no sound. WebKit's own switch for that leaves a trap:
+`<video>` becomes an unknown element without `canPlayType()` or `play()`, but
+the real `Audio()` stays, and `new Audio("beep.mp3")` aborts the page process
+(code 134 in the guest). The script `no_media` in
+[desktop-view.c](desktop-view.c) runs before the scripts of a page in every
+frame and answers no instead. The first empty document of a frame does not get
+it, so a page that uses `Audio()` from there still stops its own tab. Test page:
+[media.html](media.html), opened in the guest in place of `desk`. The view
+refuses frames with `srcdoc`, so its second half needs a view that allows
+`about:srcdoc`.
+
 ### Replaying in scratch
 
 Use a single private `project_step.py` with `E` set to this checkout,
