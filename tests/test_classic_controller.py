@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack
 from importlib.util import find_spec
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 AVAILABLE = find_spec("bumble") is not None
 if AVAILABLE:
@@ -142,13 +143,21 @@ class ClassicTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.numbers), 4)
         await conn.disconnect()
 
+    async def test_buffers(self):
+        for command, answer in ((hci.HCI_Read_Buffer_Size_Command(), "fd034008000100"),
+                                (hci.HCI_LE_Read_Buffer_Size_Command(), "1b000f"),
+                                (hci.HCI_LE_Read_Local_Supported_Features_Command(), "1f00000000000000")):
+            self.assertEqual(bytes(await self.tv.send_sync_command(command)), bytes.fromhex("00" + answer))
+        classic, le = self.tv.host.acl_packet_queue, self.tv.host.le_acl_packet_queue
+        self.assertEqual((classic.max_packet_size, classic.max_in_flight), (1021, 8))
+        self.assertEqual((le.max_packet_size, le.max_in_flight), (27, 15))
+
     async def test_acl_and_le(self):
-        # An LE device remains connected while a classic PDU larger than
-        # the TV's 508-byte USB payload is reassembled at the host.
+        # Two links share one HCI transport. Verify their individual
+        # packet sizes and boundary flags before host reassembly.
         le, _ = await self.make_device(3)
         await le.start_advertising()
         wireless = await asyncio.wait_for(self.tv.connect(le.random_address), 2)
-        self.controller.acl_data_packet_length = 508
         incoming = asyncio.Queue()
         spec = l2cap.ClassicChannelSpec(psm=0x1001, mtu=1024)
         self.peer.create_l2cap_server(spec, incoming.put_nowait)
@@ -157,14 +166,25 @@ class ClassicTest(unittest.IsolatedAsyncioTestCase):
         conn = await self.connect()
         self.assertEqual(requests[0][:2], (self.tv.public_address, 0x0540))
         self.assertEqual(len(self.tv.connections), 2)
-        channel = await asyncio.wait_for(conn.create_l2cap_channel(spec), 2)
-        received = asyncio.Queue()
-        channel.sink = received.put_nowait
-        payload = bytes(range(256)) * 4
-        sender = await asyncio.wait_for(incoming.get(), 2)
-        sender.write(payload)
-        self.assertEqual(await asyncio.wait_for(received.get(), 2), payload)
-        await channel.disconnect()
+        credit = l2cap.LeCreditBasedChannelSpec(psm=0x80, mtu=1024, mps=1024)
+        le.create_l2cap_server(credit, incoming.put_nowait)
+        # Four bytes for the L2CAP header, two more for the LE SDU length.
+        for connection, params, data, parts in (
+                (conn, spec, bytes(range(256)) * 4, [1021, 7]),
+                (wireless, credit, bytes(range(256)) * 2, [27] * 19 + [5])):
+            channel = await asyncio.wait_for(connection.create_l2cap_channel(params), 2)
+            received = asyncio.Queue()
+            channel.sink = received.put_nowait
+            sender = await asyncio.wait_for(incoming.get(), 2)
+            with patch.object(self.controller, "send_hci_packet", wraps=self.controller.send_hci_packet) as send:
+                sender.write(data)
+                self.assertEqual(await asyncio.wait_for(received.get(), 2), data)
+            fragments = [call.args[0] for call in send.call_args_list
+                         if isinstance(call.args[0], hci.HCI_AclDataPacket)]
+            self.assertEqual([p.data_total_length for p in fragments], parts)
+            self.assertEqual([p.pb_flag for p in fragments], [2] + [1] * (len(parts) - 1))
+            self.assertEqual({p.connection_handle for p in fragments}, {connection.handle})
+            await channel.disconnect()
         await conn.disconnect()
         self.assertIn(wireless, self.tv.connections.values())
         await wireless.disconnect()

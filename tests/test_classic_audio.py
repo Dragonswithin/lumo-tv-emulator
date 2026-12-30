@@ -33,8 +33,8 @@ async def stream_clip(connection, *, encoded=None):
     """Send a generated clip via any paired test host, including the ARM USB transport."""
     if encoded is None:
         encoded = await asyncio.to_thread(_clip)
-    # Stereo, loudness, 16 blocks, 8 subbands. Five frames per packet
-    # exceed the TV controller's 508-byte ACL limit and require reassembly.
+    # Stereo, loudness, 16 blocks, 8 subbands. Ten frames in each
+    # RTP packet cross the TV controller's 1,021-byte Classic ACL limit.
     assert len(encoded) % 30 == 0
     size = len(encoded) // 30
     assert all(encoded[i:i + 2] == b"\x9c\xf9" for i in range(0, len(encoded), size))
@@ -51,15 +51,15 @@ async def stream_clip(connection, *, encoded=None):
     source = protocol.add_source(codec, None)
     stream = await protocol.create_stream(source, sink)
     await stream.start()
-    for i in range(6):
-        payload = b"\x05" + encoded[5 * i * size:5 * (i + 1) * size]
-        packet = rtp.MediaPacket(2, 0, 0, 0, 0xfffd + i, i * 640, 1, [], 96, payload)
-        assert 508 < len(bytes(packet)) <= stream.rtp_channel.peer_mtu
+    for i in range(3):
+        payload = b"\x0a" + encoded[10 * i * size:10 * (i + 1) * size]
+        packet = rtp.MediaPacket(2, 0, 0, 0, 0xfffe + i, i * 1280, 1, [], 96, payload)
+        assert 1021 < len(bytes(packet)) <= stream.rtp_channel.peer_mtu
         stream.send_media_packet(packet)
     await stream.stop()
     await stream.close()
     await protocol.l2cap_channel.disconnect()
-    return dict(packets=6, frames=30, samples=3840, rate=48000, bytes=len(encoded), errors=0, gaps=0)
+    return dict(packets=3, frames=30, samples=3840, rate=48000, bytes=len(encoded), errors=0, gaps=0)
 
 
 @unittest.skipUnless(AVAILABLE, "Opt in with Lumo TV's locked Bumble")
@@ -77,7 +77,6 @@ class Audio(unittest.IsolatedAsyncioTestCase):
 
         headphones.listener.on(headphones.listener.EVENT_CONNECTION, observe)
         radio = ClassicController("TV", link=air, public_address="02:57:07:21:05:03")
-        radio.acl_data_packet_length = 508
         stack.callback(air.remove_controller, radio)
         config = device.DeviceConfiguration(name="TV", classic_enabled=True,
                                             classic_sc_enabled=False, le_enabled=False)

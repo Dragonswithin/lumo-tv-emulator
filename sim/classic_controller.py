@@ -21,11 +21,21 @@ STATUS = hci.HCI_StatusReturnParameters
 
 
 class ClassicController(controller.Controller):
+    # The M60-D1 reported separate Classic and LE pools in 1005 and 2002.
+    # Use the same limits on our in-memory peers, including on the return
+    # path. The TV's controller-to-host fragment boundaries are unmeasured.
+    acl_data_packet_length = 1021
+    total_num_acl_data_packets = 8
+    le_acl_data_packet_length = 27
+    total_num_le_acl_data_packets = 15
+    le_features = hci.LeFeatureMask(0x1f)  # 2003, LE through 4.1
     lmp_features = (FEATURE.LE_SUPPORTED_CONTROLLER | FEATURE.EXTENDED_FEATURES | FEATURE.ENCRYPTION |
                     FEATURE.RSSI_WITH_INQUIRY_RESULTS | FEATURE.EXTENDED_INQUIRY_RESPONSE |
                     FEATURE.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT | FEATURE.ENCAPSULATED_PDU)
     lmp_features_max_page_number = 1
-    supported_commands = controller.Controller.supported_commands | {
+    # Skip Bumble's later LE commands, including the v2 buffer query.
+    supported_commands = {op for op in controller.Controller.supported_commands
+                          if op < hci.HCI_LE_SET_DATA_LENGTH_COMMAND} | {
         hci.HCI_INQUIRY_COMMAND, hci.HCI_INQUIRY_CANCEL_COMMAND, hci.HCI_CREATE_CONNECTION_COMMAND,
         hci.HCI_ACCEPT_CONNECTION_REQUEST_COMMAND, hci.HCI_REJECT_CONNECTION_REQUEST_COMMAND,
         hci.HCI_LINK_KEY_REQUEST_REPLY_COMMAND, hci.HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY_COMMAND,
@@ -50,6 +60,12 @@ class ClassicController(controller.Controller):
         self.inquiry = None
         self.encrypted = set()
         self.key_requests = {}
+
+    def on_hci_read_buffer_size_command(self, command):
+        # The reported synchronous pool is one 64-byte packet. No SCO audio.
+        return dataclasses.replace(super().on_hci_read_buffer_size_command(command),
+                                   hc_synchronous_data_packet_length=64,
+                                   hc_total_num_synchronous_data_packets=1)
 
     def on_hci_write_class_of_device_command(self, command):
         self.class_of_device = command.class_of_device
@@ -192,12 +208,16 @@ class ClassicController(controller.Controller):
         super().on_classic_disconnected(peer_address, reason)
 
     def on_link_acl_data(self, sender_address, transport, data):
-        # Bumble supplies a complete L2CAP PDU. The guest can accept only
-        # one advertised ACL payload at a time on the USB bulk endpoint.
-        if transport != core.PhysicalTransport.BR_EDR or sender_address not in self.classic_connections:
+        # LocalLink delivers a complete L2CAP PDU. Keep HCI packet boundaries
+        # independent of the USB bulk endpoint's 512-byte transfers.
+        if transport == core.PhysicalTransport.LE:
+            conn = self.le_connections.get(sender_address)
+            size = self.le_acl_data_packet_length
+        else:
+            conn = self.classic_connections.get(sender_address)
+            size = self.acl_data_packet_length
+        if conn is None:
             return super().on_link_acl_data(sender_address, transport, data)
-        conn = self.classic_connections[sender_address]
-        size = self.acl_data_packet_length
         for start in range(0, len(data), size):
             part = data[start:start + size]
             self.send_hci_packet(hci.HCI_AclDataPacket(conn.handle, 1 if start else 2, 0, len(part), part))
