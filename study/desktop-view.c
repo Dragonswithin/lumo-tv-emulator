@@ -225,6 +225,11 @@ static void died(WebKitWebView *v, WebKitWebProcessTerminationReason why, gpoint
     _exit(19);
 }
 
+static gboolean bad_certificate(WebKitWebView *v, const char *uri, GTlsCertificate *cert,
+                                GTlsCertificateFlags flags, gpointer unused) {
+    _exit(30);
+}
+
 static gboolean failed(WebKitWebView *v, WebKitLoadEvent event, const char *uri, GError *error,
                        gpointer unused) {
     _exit(20);
@@ -585,6 +590,7 @@ int main(int argc, char **argv) {
     g_signal_connect(web, "load-changed", G_CALLBACK(load), NULL);
     g_signal_connect(web, "notify::uri", G_CALLBACK(uri), NULL);
     g_signal_connect(web, "load-failed", G_CALLBACK(failed), NULL);
+    g_signal_connect(web, "load-failed-with-tls-errors", G_CALLBACK(bad_certificate), NULL);
     g_signal_connect(web, "web-process-terminated", G_CALLBACK(died), NULL);
     g_signal_connect(view, "buffer-rendered", G_CALLBACK(paint), NULL);
     symbols = g_hash_table_new(g_direct_hash, g_direct_equal);

@@ -283,9 +283,19 @@ wait "$ui"
 const PAGES: [&str; 6] = ["plain", "medium", "heavy", "pressure", "desk", "secure"];
 const NET_LOST: i32 = 82;
 const WEB_LOST: i32 = 83;
+const BAD_CERTIFICATE: i32 = 30;
+
+// Reject an unset clock before any HTTPS worker or name lookup. The
+// integration must also consult the TV's last time synchronization state.
+fn clock_set(time: std::time::SystemTime) -> bool {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|t| t.as_secs() >= 1_767_225_600) // 2026-01-01 UTC
+}
 
 enum Notice {
     Dead,
+    Clock,
+    Certificate,
     NetLost,
     Full,
     Sleep,
@@ -295,6 +305,8 @@ enum Notice {
 fn notify(mut ui: &UnixStream, id: usize, generation: u8, event: Notice) -> Result<()> {
     let (tag, socket) = match event {
         Notice::Dead => (b"DEAD", None),
+        Notice::Clock => (b"TIME", None),
+        Notice::Certificate => (b"CERT", None),
         Notice::NetLost => (b"NLOS", None),
         Notice::Full => (b"FULL", None),
         Notice::Sleep => (b"SLEP", None),
@@ -388,6 +400,9 @@ impl<'a> Tab<'a> {
         if pressure || final_pressure {
             return Ok(Notice::Full);
         }
+        if code == Some(BAD_CERTIFICATE) {
+            return Ok(Notice::Certificate);
+        }
         if let (Some(NET_LOST), Retry::Fresh(name)) = (code, retry) {
             self.retry = Retry::Offered(name);
             return Ok(Notice::NetLost);
@@ -408,6 +423,10 @@ impl<'a> Tab<'a> {
     }
 
     fn launch(&mut self, owner: &'a Session, root: &Path, run: Run, name: &str) -> Result<Notice> {
+        if name == "secure" && !clock_set(std::time::SystemTime::now()) {
+            self.retry = Retry::None;
+            return Ok(Notice::Clock);
+        }
         // Lower only this guest control's hard limit below the 96 MiB
         // sampled threshold. The sampler cannot produce a false pass.
         let child = if run == Run::Burst && name == "pressure" && self.generation == 2 {
@@ -742,7 +761,10 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
 
 fn main() -> Result<()> {
     #[cfg(feature = "relay-fixture")]
-    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--local-relay-fixture")]) {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--local-relay-fixture")])
+    {
         return tls::adapter::run();
     }
     browser::supervise()?;
@@ -818,6 +840,17 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unset_clock_blocks_https() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert!(!super::clock_set(UNIX_EPOCH));
+        assert!(!super::clock_set(
+            UNIX_EPOCH + Duration::from_secs(1_767_225_599)
+        ));
+        assert!(super::clock_set(
+            UNIX_EPOCH + Duration::from_secs(1_767_225_600)
+        ));
+    }
     use super::*;
 
     fn fresh() -> Tab<'static> {

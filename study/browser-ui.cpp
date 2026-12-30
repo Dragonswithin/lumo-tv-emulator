@@ -33,7 +33,7 @@
 #include <utility>
 
 namespace {
-enum State { Loading, Ready, Failed, Full, Sleeping, Stopped };
+enum State { Loading, Ready, Failed, Full, Sleeping, Stopped, Clock, Certificate };
 struct Tab {
     QList<int> history;
     int pos = -1, host = -1, zoom = 100;
@@ -356,6 +356,10 @@ class Browser final : public QWidget {
             networkLost(id);
         else if (is("DEAD"))
             end(id, Failed, "supervisor-exit");
+        else if (is("TIME"))
+            end(id, Clock, "clock");
+        else if (is("CERT"))
+            end(id, Certificate, "certificate");
         else if (is("FULL"))
             end(id, Full, "memory");
         else if (is("SLEP"))
@@ -658,6 +662,10 @@ class Browser final : public QWidget {
             QString text = "Loading…";
             if (tab.state == Failed)
                 text = "This tab stopped.";
+            if (tab.state == Clock)
+                text = "Set the TV clock before browsing.";
+            if (tab.state == Certificate)
+                text = "The TV could not verify this site's certificate.";
             if (tab.state == Stopped)
                 text = "Page stopped.";
             if (tab.state == Full)
@@ -669,7 +677,8 @@ class Browser final : public QWidget {
         }
         if (!testing)
             return;
-        const char *states[] = {"loading", "ready", "failed", "full", "sleep", "stopped"};
+        const char *states[] = {"loading", "ready", "failed", "full", "sleep", "stopped",
+                                "clock", "certificate"};
         const char *s = states[tab.state];
         if (tab.state == Ready) {
             auto pixel = [&](int x, int y) { return tab.image.pixel(x, y) & 0xffffff; };
