@@ -121,6 +121,15 @@ helper() {
         bash "$S/bridgebuild.sh" --locked --example guest
 }
 
+# The -dev link files point at runtime libraries that only the desktop has.
+for name in asys/usr/lib/*.so; do
+    [[ -e $name ]] || {
+        real=$(readlink "$name")
+        [[ ! -e desktop-extra/root/usr/lib/$real ]] ||
+            cp -L "desktop-extra/root/usr/lib/$real" "asys/usr/lib/$real"
+    }
+done
+
 step "build"
 job toolbar toolbar
 job view view
