@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Disposable ARM guest only. Install this same fixture as the view and both
-// worker executables. The cbc13e6 launcher, its filter and ipc.h stay intact.
+// worker executables. This also works with the extra desktop WEB slot.
 #include "ipc.h"
 #include <stdbool.h>
 
@@ -112,7 +112,7 @@ static bool receive(int fd, char expect) {
 }
 
 // Use the launcher's normal private rendezvous and one sequence-packet pair
-// per worker. The supervisor tears down all processes on the first exit.
+// per worker. The UI exits after both reports and the supervisor reaps them.
 static bool child(int role) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))

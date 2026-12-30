@@ -21,7 +21,7 @@ run() {
     test "$(count '^retry tab=0 generation=1 reason=net-before-frame$')" = "$3"
     test "$(count '^tab=0 generation=1 DEAD$')" = "$4"
     test "$(count '^tab=0 generation=1 NLOS$')" = 1
-    test "$(count 'role=net event=refused code=82$')" -ge "$3"
+    test "$(count 'role=net event=refused code=82 ')" -ge "$3"
     echo "$1 passed"
 }
 set -C

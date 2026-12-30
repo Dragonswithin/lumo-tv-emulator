@@ -20,7 +20,17 @@
 +#endif
      if (role) {
          int null = open("/dev/null", O_RDWR | O_CLOEXEC);
-@@ -429,4 +439,7 @@
+@@ -419,5 +429,9 @@
+     return 87;
+ }
++#ifdef LUMO_DESKTOP
++static pid_t pids[SLOTS];
++#else
+ static pid_t pids[ROLES];
++#endif
+ static int run(void) {
+     pid_t parent = getpid();
+@@ -429,4 +443,7 @@
          return 85;
      close(id);
 +#ifdef LUMO_DESKTOP
@@ -28,7 +38,7 @@
 +#endif
      for (int role = NET; role >= UI; role--) {
          if (stopping)
-@@ -460,4 +473,7 @@
+@@ -460,4 +477,7 @@
          }
      }
 +#ifdef LUMO_DESKTOP
@@ -36,12 +46,19 @@
 +#else
      // A single visit owns these workers. No restart or unsandboxed launch.
      int st;
-@@ -472,4 +488,5 @@
+@@ -472,4 +492,5 @@
              pids[role] = 0;
      return done > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 86;
 +#endif
  }
  int main(int argc, char **argv) {
+@@ -597,5 +618,5 @@
+         CHECK(chdir("/"));
+         int result = run();
+-        for (int k = 0; k < ROLES; k++)
++        for (int k = 0; k < (int)(sizeof pids / sizeof pids[0]); k++)
+             if (pids[k] > 0) {
+                 kill(pids[k], SIGKILL);
 --- a/web/runtime/relay.c
 +++ b/web/runtime/relay.c
 @@ -1,4 +1,8 @@
@@ -53,15 +70,19 @@
 +#endif
 
  /* One IPC pair for one preconfined WebKit process. No file, command or environment inputs. */
-@@ -22,4 +26,7 @@
+@@ -22,5 +26,11 @@
      int fd = num;
      check_ipc(fd);
 +#ifdef LUMO_DESKTOP
-+    int watch = ask_slot(role);
-+#endif
++    const char *path = paths[role];
++    int watch = ask_slot(role, &path);
++    struct sockaddr_un a = where(path);
++#else
      struct sockaddr_un a = where(paths[role]);
++#endif
      int ch = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-@@ -37,8 +44,17 @@
+     CHECK(ch);
+@@ -37,8 +47,21 @@
      if (res != 1 || ok != 'Y')
          return 37;
 +#ifdef LUMO_DESKTOP
@@ -70,10 +91,14 @@
 +#endif
      // Remain as the WebKit child until the worker closes its lifetime socket.
      // The supervisor reaps all roles on the first exit.
++#ifndef LUMO_DESKTOP
      while (recv(ch, &ok, 1, 0) < 0 && errno == EINTR) {
      }
-+#ifdef LUMO_DESKTOP
-+    if (send(watch, "E", 1, MSG_NOSIGNAL) != 1)
++#else
++    do
++        res = recv(ch, &ok, 1, 0);
++    while (res < 0 && errno == EINTR);
++    if (send(watch, res == 0 ? "E" : "X", 1, MSG_NOSIGNAL) != 1)
 +        return 35;
 +    close(watch);
 +#endif

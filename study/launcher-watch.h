@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// LUMO_DESKTOP only. A relay asks for its single slot before handing the
-// WebKit connection to the existing worker. No commands, paths or descriptor
-// transfers on the observer sockets. Their only authority is ending this tab.
+// The view and network worker have one slot each. Two isolated WEB slots
+// support a provisional page or a spare. Only the launcher owns child PIDs.
 #pragma once
 #include "ipc.h"
 
-static const char *const watch_path[ROLES] = {NULL, "/run/web-watch", "/run/net-watch"};
+static const char *const watch_path[ROLES] = {"/run/commit", "/run/web-watch", "/run/net-watch"};
+#define SECOND_WEB "/run/web-next"
 
 #ifdef LUMO_RELAY
-static int ask_slot(int role) {
+static int ask_slot(int role, const char **path) {
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     CHECK(fd);
     struct sockaddr_un a = where(watch_path[role]);
     CHECK(connect(fd, (struct sockaddr *)&a, sizeof a));
     if (peer_uid(fd) != 0)
         _exit(36);
-    // A duplicate never receives a grant. The supervisor ends the tab.
     char grant;
     ssize_t n;
     do
         n = recv(fd, &grant, 1, 0);
     while (n < 0 && errno == EINTR);
-    if (n != 1 || grant != 'Y')
+    if (n != 1)
+        _exit(35);
+    if (grant == 'Z' && role == WEB)
+        *path = SECOND_WEB;
+    else if (grant != 'Y')
         _exit(35);
     return fd;
 }
@@ -30,117 +33,293 @@ static int ask_slot(int role) {
 #include <time.h>
 
 enum { NET_LOST = 82, WEB_LOST = 83, MONITOR_ERROR = 86 };
-static int gates[ROLES] = {-1, -1, -1};
-static struct timespec epoch;
+enum { NEXT = ROLES, SLOTS, OTHER = SLOTS };
+enum { SIGNALS = ROLES, OBSERVER, READY = OBSERVER + SLOTS, NFDS };
+static struct pollfd fds[NFDS];
+static long long epoch;
+static int sandbox(int role, int listener, int signal_fd, pid_t parent);
 
-static void event(int role, const char *side, int code) {
+static long long now_ms(void) {
+    struct timespec t;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t));
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void event(int slot, const char *what, int code) {
     static unsigned order;
-    static const char *const names[] = {"view", "web", "net", "other"};
-    struct timespec now;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &now));
-    long long age = (now.tv_sec - (long long)epoch.tv_sec) * 1000000000 +
-                    now.tv_nsec - epoch.tv_nsec;
-    dprintf(2, "worker order=%u ms=%lld role=%s event=%s code=%d\n",
-            ++order, age / 1000000, names[role], side, code);
+    static const char *const names[] = {"view", "web", "net", "web", "other"};
+    dprintf(2, "worker order=%u ms=%lld role=%s event=%s code=%d launch=%lld slot=%d\n",
+            ++order, now_ms() - epoch, names[slot], what, code, epoch, slot);
+}
+
+static void watch(int index, int fd) {
+    if (fds[index].fd >= 0)
+        close(fds[index].fd);
+    fds[index] = (struct pollfd){fd, POLLIN, 0};
+}
+
+static int endpoint(const char *path, int type) {
+    struct sockaddr_un a = where(path);
+    int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+    CHECK(fd);
+    CHECK(bind(fd, (struct sockaddr *)&a, sizeof a));
+    CHECK(chown(path, UI_UID, UI_UID));
+    CHECK(chmod(path, 0600));
+    if ((type & ~SOCK_NONBLOCK) == SOCK_SEQPACKET)
+        CHECK(listen(fd, 1));
+    return fd;
 }
 
 static void prepare_gates(void) {
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &epoch));
-    for (int r = WEB; r <= NET; ++r) {
-        struct sockaddr_un a = where(watch_path[r]);
-        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        CHECK(fd);
-        CHECK(bind(fd, (struct sockaddr *)&a, sizeof a));
-        CHECK(chown(watch_path[r], UI_UID, UI_UID));
-        CHECK(chmod(watch_path[r], 0600));
-        CHECK(listen(fd, 1));
-        gates[r] = fd;
+    epoch = now_ms();
+    for (int i = 0; i < NFDS; ++i)
+        fds[i].fd = -1;
+    for (int r = UI; r <= NET; ++r)
+        watch(r, endpoint(watch_path[r], (r == UI ? SOCK_DGRAM : SOCK_SEQPACKET) | SOCK_NONBLOCK));
+}
+
+struct pool {
+    pid_t *pid;
+    sigset_t original;
+    int active, starting, retired, waiting, used[SLOTS];
+    long long ready_by, retire_by, wait_by, commit_by;
+};
+
+// Reuse precisely the original sandbox. Inherit the same cgroup, restore
+// the original signal mask and wait for confinement before granting IPC.
+static int spawn_web(struct pool *p, int slot) {
+    const char *path = slot == WEB ? paths[WEB] : SECOND_WEB;
+    if (unlink(path) < 0 && errno != ENOENT)
+        return WEB_LOST;
+    int listener = endpoint(path, SOCK_SEQPACKET);
+    int ready[2];
+    CHECK(pipe2(ready, O_CLOEXEC));
+    pid_t parent = getpid();
+    pid_t child = fork();
+    CHECK(child);
+    if (!child) {
+        CHECK(sigprocmask(SIG_SETMASK, &p->original, NULL));
+        _exit(sandbox(WEB, listener, ready[1], parent));
+    }
+    close(listener);
+    close(ready[1]);
+    p->pid[slot] = child;
+    p->starting = slot;
+    p->ready_by = now_ms() + 6000;
+    watch(READY, ready[0]);
+    event(slot, "spawn", 0);
+    return 0;
+}
+
+static int grant(struct pool *p, int slot) {
+    int fd = fds[OBSERVER + slot].fd;
+    if (fd < 0 || send(fd, slot == NEXT ? "Z" : "Y", 1, MSG_NOSIGNAL) != 1)
+        return slot == NET ? NET_LOST : WEB_LOST;
+    p->used[slot] = 1;
+    event(slot, "grant", 0);
+    // The initial WebPage exists before the first load. Allow a second
+    // process for a provisional navigation even before the first commit.
+    if (slot == WEB && !p->active) {
+        p->active = WEB;
+        event(WEB, "initial", 0);
+    }
+    return 0;
+}
+
+static int offer(struct pool *p) {
+    if (p->waiting < 0 || p->starting)
+        return 0;
+    int slot = p->active == WEB ? NEXT : WEB;
+    if (p->retired == slot || (p->pid[slot] && p->used[slot]))
+        return 0;
+    watch(OBSERVER + slot, p->waiting);
+    p->waiting = -1;
+    p->wait_by = 0;
+    return p->pid[slot] ? grant(p, slot) : spawn_web(p, slot);
+}
+
+static int request(struct pool *p, int role) {
+    int fd = accept4(fds[role].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    CHECK(fd);
+    if (peer_uid(fd) != UI_UID)
+        return MONITOR_ERROR;
+    if (role == NET) {
+        if (p->used[NET]) {
+            event(NET, "refused", NET_LOST);
+            return NET_LOST;
+        }
+        watch(OBSERVER + NET, fd);
+        return grant(p, NET);
+    }
+    if (p->waiting >= 0) {
+        event(WEB, "queue-full", WEB_LOST);
+        return WEB_LOST;
+    }
+    p->waiting = fd;
+    p->wait_by = now_ms() + 2000;
+    int err = offer(p);
+    if (p->waiting >= 0)
+        event(WEB, "wait", 0);
+    return err;
+}
+
+// Only a commit can switch slots. A prewarm alone cannot replace the
+// active page. The two web processes never see this socket. Their PIDs
+// and the identity of the victim are never supplied by the view.
+static int commit(struct pool *p) {
+    char change;
+    if (recv(fds[UI].fd, &change, 1, MSG_TRUNC) != 1)
+        return MONITOR_ERROR;
+    if (p->active && change == 'S') {
+        int next = p->active == WEB ? NEXT : WEB;
+        if (!p->used[next] || !p->pid[next] || p->retired)
+            return WEB_LOST;
+        int old = p->active;
+        p->active = next;
+        p->commit_by = 0;
+        event(next, "commit", 0);
+        if (p->pid[old]) {
+            p->retired = old;
+            p->retire_by = now_ms() + 2000;
+            event(old, "retire", 0);
+        }
+    } else if (p->active && change == 'C' && p->pid[p->active])
+        event(p->active, "same", 0);
+    else
+        return WEB_LOST;
+    return 0;
+}
+
+static void observe(struct pool *p, int slot) {
+    char byte;
+    ssize_t len = recv(fds[OBSERVER + slot].fd, &byte, 1, MSG_TRUNC | MSG_DONTWAIT);
+    if (len == 1 && byte == 'A' && p->used[slot] == 1) {
+        p->used[slot] = 2;
+        event(slot, "connected", 0);
+    } else {
+        event(slot, len <= 0 ? "relay-eof" : byte == 'E' ? "worker-eof" : "lifetime-error", 0);
+        watch(OBSERVER + slot, -1);
     }
 }
 
-static int lost(int role) {
-    return role == NET ? NET_LOST : WEB_LOST;
+static int reap(struct pool *p, pid_t child, int status) {
+    int slot = 0;
+    while (slot < SLOTS && p->pid[slot] != child)
+        ++slot;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    event(slot, WIFEXITED(status) ? "exit" : "signal", code);
+    if (slot == OTHER)
+        return -1; // A descendant adopted by the launcher's subreaper.
+    p->pid[slot] = 0;
+    watch(OBSERVER + slot, -1);
+    p->used[slot] = 0;
+    if (slot == UI)
+        return code == WEB_LOST || code == NET_LOST ? MONITOR_ERROR : code;
+    if (slot == NET)
+        return NET_LOST;
+    if (!p->active || slot == p->starting)
+        return WEB_LOST;
+    if (slot == p->retired) {
+        p->retired = 0;
+        p->retire_by = 0;
+    } else if (slot == p->active) {
+        // WebKit may release the old page just before sending the commit.
+        // Keep this slot reserved until the view confirms the change.
+        p->commit_by = now_ms() + 2000;
+    }
+    return -1;
 }
 
-static int supervise_roles(pid_t pids[ROLES], const volatile sig_atomic_t *stop_requested) {
-    // Block only in the parent after fork. Check waitpid before sleeping
-    // in case a child exited before signals were blocked.
+// Evaluate timers in the same loop that reaps the children. A retired
+// child cannot be assigned again until waitpid has observed its exit.
+static int deadlines(struct pool *p, long long now, int *timeout) {
+    if (p->retire_by && now >= p->retire_by) {
+        if ((p->retired != WEB && p->retired != NEXT) || p->retired == p->active ||
+            p->pid[p->retired] <= 0)
+            return MONITOR_ERROR;
+        event(p->retired, "retire-timeout", SIGKILL);
+        if (kill(p->pid[p->retired], SIGKILL) < 0 && errno != ESRCH)
+            return WEB_LOST;
+        p->retire_by = 0;
+    }
+    long long timers[] = {p->retire_by, p->wait_by, p->ready_by, p->commit_by};
+    *timeout = -1;
+    for (size_t i = 0; i < sizeof timers / sizeof *timers; ++i) {
+        if (!timers[i])
+            continue;
+        if (timers[i] <= now) {
+            event(WEB, "timeout", WEB_LOST);
+            return WEB_LOST;
+        }
+        if (*timeout < 0 || timers[i] - now < *timeout)
+            *timeout = timers[i] - now;
+    }
+    return 0;
+}
+
+static int supervise_roles(pid_t pids[SLOTS], const volatile sig_atomic_t *stop_requested) {
+    struct pool p = {.pid = pids, .waiting = -1};
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
     sigaddset(&mask, SIGTERM);
-    CHECK(sigprocmask(SIG_BLOCK, &mask, NULL));
+    CHECK(sigprocmask(SIG_BLOCK, &mask, &p.original));
     int signals = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
     CHECK(signals);
-    struct pollfd fds[2 * ROLES] = {
-        [UI] = {signals, POLLIN, 0},
-        [WEB] = {gates[WEB], POLLIN, 0},
-        [NET] = {gates[NET], POLLIN, 0},
-        [ROLES] = {-1, 0, 0},
-        [ROLES + WEB] = {-1, POLLIN, 0},
-        [ROLES + NET] = {-1, POLLIN, 0},
-    };
-    int used[ROLES] = {0};
+    watch(SIGNALS, signals);
     while (!*stop_requested) {
-        int status = 0;
+        int status, err, timeout = 0;
         pid_t child = waitpid(-1, &status, WNOHANG);
         if (child < 0 && errno == EINTR)
             continue;
         CHECK(child);
-        if (child) {
-            int r = UI;
-            while (r < ROLES && pids[r] != child)
-                ++r;
-            int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-            event(r, WIFEXITED(status) ? "exit" : "signal", code);
-            if (r == ROLES)
-                continue;
-            pids[r] = 0;
-            if (r == UI)
-                return code == WEB_LOST || code == NET_LOST ? MONITOR_ERROR : code;
-            return lost(r);
-        }
-        int n = poll(fds, 2 * ROLES, -1);
-        if (n < 0 && errno == EINTR)
+        // If the scheduler woke us late, collect an already-exited
+        // worker before timing out the request for its slot. Never add
+        // a grace period to either of the two-second deadlines.
+        if (!child && (err = deadlines(&p, now_ms(), &timeout)))
+            return err;
+        // Drain a queued NET request before interpreting a simultaneous
+        // WEB exit. A dead worker must never be mistaken for a live slot.
+        int n = poll(fds, NFDS, timeout);
+        if (n < 0 && errno == EINTR && !child)
             continue;
         CHECK(n);
-        if (fds[UI].revents) {
-            struct signalfd_siginfo sig;
-            if (read(signals, &sig, sizeof sig) != sizeof sig)
+        if (child) {
+            int result = reap(&p, child, status);
+            if (result >= 0) {
+                if (fds[NET].revents && p.used[NET])
+                    return request(&p, NET);
+                return result;
+            }
+        }
+        if (fds[SIGNALS].revents) {
+            struct signalfd_siginfo info;
+            if (read(signals, &info, sizeof info) != sizeof info)
                 return MONITOR_ERROR;
-            if (sig.ssi_signo == SIGTERM)
+            if (info.ssi_signo == SIGTERM)
                 break;
         }
-        for (int r = WEB; r <= NET; ++r) {
-            struct pollfd *peer = &fds[ROLES + r];
-            if (peer->revents) {
-                char byte;
-                ssize_t len = recv(peer->fd, &byte, 1, MSG_TRUNC | MSG_DONTWAIT);
-                if (len == 1 && byte == 'A' && used[r] == 1) {
-                    used[r] = 2;
-                    event(r, "connected", 0);
-                } else {
-                    event(r, len == 1 && byte == 'E' ? "worker-eof" : "relay-eof", 0);
-                    close(peer->fd);
-                    peer->fd = -1;
-                }
-            }
-            if (!fds[r].revents)
-                continue;
-            int fd = accept4(gates[r], NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            CHECK(fd);
-            if (peer_uid(fd) != UI_UID)
-                return MONITOR_ERROR;
-            if (used[r]) {
-                event(r, "refused", lost(r));
-                return lost(r);
-            }
-            event(r, "request", 0);
-            used[r] = 1;
-            peer->fd = fd;
-            if (send(fd, "Y", 1, MSG_NOSIGNAL) != 1)
-                return lost(r);
+        for (int slot = WEB; slot < SLOTS; ++slot)
+            if (fds[OBSERVER + slot].revents)
+                observe(&p, slot);
+        if (fds[NET].revents && (err = request(&p, NET)))
+            return err;
+        if (fds[READY].revents) {
+            char ok;
+            if (read(fds[READY].fd, &ok, 1) != 1 || ok != 'R')
+                return WEB_LOST;
+            watch(READY, -1);
+            if ((err = grant(&p, p.starting)))
+                return err;
+            p.starting = 0;
+            p.ready_by = 0;
         }
+        if (fds[UI].revents && (err = commit(&p)))
+            return err;
+        if ((err = offer(&p)))
+            return err;
+        if (fds[WEB].revents && (err = request(&p, WEB)))
+            return err;
     }
     event(UI, "owner-stop", 0);
     return 0;

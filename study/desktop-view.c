@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 enum { WIDTH = 1280, HEIGHT = 600, LIMIT = 64 * 1024 };
@@ -184,6 +185,22 @@ static void uri(WebKitWebView *v, GParamSpec *spec, gpointer unused) {
         _exit(17);
 }
 
+// Exactly one main view, no page cache. In this WPE build the public page
+// ID changes when a provisional main frame replaces the old process. Never
+// send a page identifier, address or page content to the supervisor.
+static guint64 current_page;
+static void commit_page(WebKitWebView *v) {
+    guint64 id = webkit_web_view_get_page_id(v);
+    char change = current_page == id ? 'C' : 'S';
+    struct sockaddr_un dest = {.sun_family = AF_UNIX, .sun_path = "/run/commit"};
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (!id || fd < 0 || sendto(fd, &change, 1, MSG_NOSIGNAL,
+                                (struct sockaddr *)&dest, sizeof dest) != 1)
+        _exit(26);
+    close(fd);
+    current_page = id;
+}
+
 static void load(WebKitWebView *v, WebKitLoadEvent event, gpointer unused) {
     if (event != WEBKIT_LOAD_COMMITTED)
         return;
@@ -191,6 +208,7 @@ static void load(WebKitWebView *v, WebKitLoadEvent event, gpointer unused) {
     if (committed || g_strcmp0(actual, location))
         _exit(18);
     committed = TRUE;
+    commit_page(v);
     post((Header){.tag = {'A', 'D', 'D', 'R'}, .length = strlen(actual)}, actual, -1);
 }
 
@@ -449,6 +467,10 @@ int main(int argc, char **argv) {
         webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
     web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
                        "website-policies", policy_set, NULL);
+    // A redirect may change process before even the first commit.
+    current_page = webkit_web_view_get_page_id(web);
+    if (!current_page)
+        return 26;
     // Keep the named world alive across the read and its acknowledgement.
     WebKitUserScript *edit = webkit_user_script_new_for_world(
         selection, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
@@ -456,6 +478,11 @@ int main(int argc, char **argv) {
     webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(web), edit);
     webkit_user_script_unref(edit);
     WebKitSettings *s = webkit_web_view_get_settings(web);
+    // DOCUMENT_VIEWER excludes process caching. Disable the back-forward
+    // page cache too, leaving cross-site process swapping enabled.
+    webkit_settings_set_enable_page_cache(s, FALSE);
+    if (webkit_settings_get_enable_page_cache(s))
+        return 27;
     webkit_settings_set_javascript_can_access_clipboard(s, FALSE);
     webkit_settings_set_enable_webrtc(s, FALSE);
     webkit_settings_set_enable_media(s, FALSE);

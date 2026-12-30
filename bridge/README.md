@@ -157,12 +157,16 @@ guarantee that much free memory at all times.
   the view writes again. WPE still compares whole image rows. A 160-byte
   cursor transfer measures the copy across this boundary only.
 * A missing page socket retires input. The last picture remains until FULL,
-  DEAD or SLEP identifies the outcome. An explicit Stop or Reload still works.
+  DEAD, NLOS or SLEP identifies the outcome. An explicit Stop or Reload still works.
   If the broker goes away, the window displays a message and exits. The other
   open tabs retain independent workers when just one page fails.
-* The launcher can return zero when interrupted during startup or when its
-  first exiting worker returns zero. The view now reports 76 for toolbar EOF.
-  Worker return codes alone cannot identify the cause of earlier stalls.
+* A lost NET worker stops the tab. A single retry is available only for an
+  unpainted fixture GET. The broker reaps the old group first. Replay carries
+  the saved initial address only. The view reports 76 for toolbar EOF.
+* A tab keeps one view and one network worker through a site change. The
+  launcher grants at most two WEB workers, including any prewarmed spare.
+  Both share the existing tab memory limit. Only a commit that changes the
+  WPE page ID can retire the previous worker.
 
 See the [guest replay and limits](../study/README.md) for the checks,
 synthetic workloads and which parts still need work before public browsing.
