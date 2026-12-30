@@ -48,6 +48,7 @@
 !/tests/test_*.py
 !/tests/desktop_check.py
 !/tests/ethernet_check.py
+!/tests/le_guest.py
 !/tests/hdmi_check.py
 !/tests/preview_check.py
 !/tests/stress_check.py
@@ -73,6 +74,7 @@
 !/tools/
 !/tools/build-engines.sh
 !/tools/check-models.sh
+!/tools/check-le.sh
 !/tools/engines.sha256
 !/tools/fetch-engines.sh
 !/tools/make-bursts.py

@@ -689,8 +689,58 @@ establish SuperSpeed operation or physical connector order.
 On each boot the same guest configures the internal radio on EHCI1 and
 reads its device descriptor and full configuration through the controller.
 The check compares Bluetooth, voice alternate settings and Wi-Fi
-endpoints with the modeled device. It never enables an uplink or sends
-radio traffic.
+endpoints with the modeled device and reads the [seven HCI replies](HARDWARE.md#assumed-hci-answers)
+over USB. It keeps the uplink off.
+
+### Offline LE accessories
+
+Build the M60 CPU engines and bench, then run this from the emulator checkout.
+It uses the sibling Lumo TV project's `home/hid_lab.py` and locked Bumble
+dependencies under `sources/phone`. Set `LUMO_TV` or `LUMO_SOURCES` to
+override those roots. The ordinary emulator needs neither dependency.
+
+```sh
+~/AIControl/scripts/project_step.py nice -n 12 tools/check-le.sh
+```
+
+The [headless test](../tests/le_guest.py) runs a Bluetooth host in Python.
+The [test ARM program](../demo/sx7a_boot_usb.S) carries all of its commands,
+events and ACL packets through EHCI1. A normal Lumo card supplies its own
+Bluetooth host. No host Bluetooth device, internet uplink or real phone
+participates. The test checks four simultaneous HID links alongside the
+discovery phone, battery changes, both pairing modes, sleep, a lost key
+press, resubscription and an incomplete HID report map.
+
+For an offline Lumo guest, use those same Python paths, import
+`Radio` from `sim.le_radio` and pass `radio=Radio()` to `sim.machine.Machine`.
+Keep the radio object for the test. The first four devices below advertise
+by default. Pass a tuple of names to select any subset. Use
+`Radio(secure=False)` to exercise legacy pairing. The controller uses
+Bumble's LocalLink and keeps bonds in memory for one ARM boot.
+
+| Name | Input sent by `radio.press(name)` |
+| --- | --- |
+| `keyboard` | Left Shift and A |
+| `mouse` | Left button, motion +12 and −7, wheel −1 |
+| `gamepad` | Four axes, two triggers, hat and button 1 |
+| `remote` | Consumer Play/Pause, usage `00cd` |
+| `broken` | Keyboard data with a report map truncated during its Report ID |
+| `phone` | Discovery only, no HID or application data |
+
+Wait for `radio.status(name)["subscribed"]` before pressing or releasing.
+Report Reference is `01 01`. The value itself omits the ID.
+`radio.release(name)` sends the neutral report. Use
+`radio.set_battery(name, 17)` to change the percentage. Sleep with
+`radio.withdraw(name)` and wake with `radio.advertise(name)`.
+`radio.withdraw(name, lost=True)` ends the link without sending key-up.
+The guest must clear its held inputs on disconnect. Reconnect starts
+neutral and requires a fresh subscription.
+
+Wrap each test after USB enumeration in
+`with sim.network.unchanged_usb(board.wifi):` to fail on any whole-device
+reset, even if Wi-Fi immediately rejoins. `sim.network.usb_resets(board.wifi)`
+reads the current count. HCI Reset and USB reset both discard
+pending HCI packets from the previous generation.
 
 ### Starting a card
 

@@ -19,7 +19,47 @@ from the synthetic driver is insufficient evidence of physical TV support.
 | Panel backlight | [Overall brightness](#panel-backlight) from the level, picture mode, light sensor, HDR state and Clear Action, and the panel's off state. [Local dimming](#panel-backlight) in 64 zones. The viewer dims with both | How the hardware measures the picture is not known. No extra current for HDR peaks. |
 | Other connectors | Component, composite, line audio and optical cable state. A card's [optical sound](#optical-output) can be recorded | No analog waveforms. |
 | USB | Two external ports with read-only FAT32 sample and update drives in CPU mode | Provisional socket order. The stock player [plays files from a drive](STARTUP.md#usb-media). The updater was not tried. |
-| Networking and Bluetooth | Ethernet and WLAN device logic, internal USB radio, synthetic Bluetooth controller fixtures and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
+| Networking and Bluetooth | Ethernet and WLAN device logic, [internal USB radio](#internal-usb-radio), synthetic LE devices and an optional per-session [IPv4 uplink](BUILD.md#network-uplink) | Offline by default. The uplink reaches only public IPv4 through user-mode NAT. No physical Bluetooth. A phone cannot [pair or cast](STARTUP.md#phones-cast-and-bluetooth) through it. |
+
+## Internal USB radio
+
+The M60-D1 has a single BCM43569 for Wi-Fi and Bluetooth 4.1. See the
+[TV evidence](https://github.com/Dragonswithin/lumo-tv/blob/main/docs/bluetooth.md#what-the-m60-d1-evidence-shows).
+The [USB model](../hardware/lumo-wifi.c) starts with Wi-Fi firmware loaded
+as `0a5c:0bdc`. On interface 0, the host sends commands by control request
+`20 00` with zero value and index and receives events on interrupt IN
+`81` in fragments of up to 16 bytes. ACL uses bulk `02` and `82`. Interface 1
+offers the voice alternate settings. Interface 2 carries Wi-Fi.
+
+### Assumed HCI answers
+
+The seven controller replies await measurements on this TV. The version
+comes from the chip documentation. The remaining values are emulator
+assumptions. The [native controller](../hardware/lumo-bluetooth.h) and
+[optional LE lab](../hardware/lumo-hci.h) use the following parameters.
+
+| Opcode | Field | Model |
+| --- | --- | --- |
+| 1001 | Local version | HCI and LMP 7, manufacturer 15, zero revision and subversion |
+| 1002 | Commands | 64 bytes built from the command table. The lab adds connection cancellation, start encryption and both long-term key replies |
+| 1003 | Local features | `04 00 00 00 40 00 18 80` |
+| 1005 | Buffers | One ACL credit for 508 bytes, no voice buffers |
+| 2002 | LE buffers | Zero separate buffers. LE shares the ACL credit |
+| 2003 | LE features | Zero by default. The lab sets bit 0 for encryption |
+| 201c | LE states | `77 00 c0 03 00 00 00 00` |
+
+HCI Reset (`0c03`) clears the Bluetooth controller. A whole-device USB
+reset also drops Wi-Fi association, queued replies, events and incoming
+frames. The reset counter lasts until the next board power cut. Start
+the [reset check](BUILD.md#offline-le-accessories) after enumeration,
+which itself resets the USB device.
+
+The lab exercises host pairing and encrypted-link permissions in memory.
+It models loss by delivering a disconnect with reason `08` immediately.
+It cannot measure RF timing, over-the-air ciphertext, the physical link
+limit, interference or Wi-Fi throughput. Classic connections and audio
+are outside this test. The default standalone phone fixture remains
+available without the optional Python dependencies.
 
 ## Speed of the ARM cores
 
