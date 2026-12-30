@@ -8,6 +8,8 @@
 # one desktop session per "session NAME" line; "session NAME full" removes the
 # file "gross" that its steps fill Home with. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
+# "open", alone, times how lumo-tv's owner opens the images named in
+# $LUMO_OPEN from $LUMO_OPEN_DIR (from image-variants.sh); two fit a guest.
 # Unpacks IMAGE as the guest's desktop, adds only test programs and synthetic
 # pages, then runs "browse --start" (desktop paints, two local tabs),
 # "browse --pauses" (desktop frozen twice while the first frame is due) and
@@ -42,6 +44,16 @@ b=bench-add/browser-root
 mkdir -p $b/desktop/{profile,cookies,Downloads} $b/lumo-extras
 chmod 755 $b $b/desktop $b/lumo-extras
 chmod 700 $b/desktop/{profile,cookies,Downloads}
+if [[ ${checks[*]} == open ]]; then
+    # Only the packed images: the unpacked tree would not fit beside them.
+    mkdir -p bench-add/images
+    for name in ${LUMO_OPEN:?}; do cp "${LUMO_OPEN_DIR:?}/$name" bench-add/images/; done
+    cp "$LUMO_OPEN_DIR"/{lumo-desktop,visit} bench-add/
+    chmod 755 bench-add/{lumo-desktop,visit}
+    rm -rf desktop-extra/root/*
+    mkdir -p desktop-extra/root/usr/local/bin
+fi
+[[ ! -d desktop-extra/root/usr/lib/lumo-web ]] ||
 mv desktop-extra/root/usr/lib/lumo-web $b/lumo-extras/web
 python3 -B "$S/browser.py" "$TMPDIR/web-data" >log.pages
 cp -a web-data/lumo-extras/web-apps $b/lumo-extras/
@@ -117,11 +129,21 @@ for ((i = 0; i < 4800; i++)); do
 done
 [[ -f ready ]]
 echo "guest ready after $((i / 2)) s"
-bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
+[[ ${checks[*]} == open ]] || bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
 failed=0
 for mode in "${checks[@]}"; do
     if [[ $mode == apps ]]; then
         apps
+        continue
+    fi
+    if [[ $mode == open ]]; then
+        # The first open makes Home, so it runs once before the timed ones.
+        read -r first _ <<<"$LUMO_OPEN"
+        bash "$S/ask.sh" "/data/busybox sh -s $first" <"$S/image-open.sh" 2>&1 | tee log.first || failed=1
+        for name in $LUMO_OPEN; do
+            bash "$S/ask.sh" "/data/busybox sh -s $name" <"$S/image-open.sh" 2>&1 | tee "log.open-$name" ||
+                failed=1
+        done
         continue
     fi
     if [[ $mode == measure ]]; then

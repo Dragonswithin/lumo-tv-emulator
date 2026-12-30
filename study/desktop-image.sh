@@ -166,7 +166,7 @@ chmod 700 "$root/home/Home"
 
 step "pack"
 mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-xattrs \
-    -comp xz -b 128K -processors 4 -mkfs-time 0 -all-time 0 >log.pack
+    -comp gzip -b 128K -processors 4 -mkfs-time 0 -all-time 0 >log.pack
 
 # Per-file checksums let two builds be compared without unpacking either image.
 (cd "$root" && find . -type f ! -path ./home/Home -print0 | sort -z | xargs -0 sha256sum) >"$out/desktop.files"

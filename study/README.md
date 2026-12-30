@@ -53,7 +53,10 @@ can lose unsaved work.
 ([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
 program and no TV startup. It includes `e2fsck` to repair the Home image.
-It is 193 MiB packed and 608 MB unpacked. 146 MB of that (48 MB packed) is
+It is 236 MiB packed (gzip) and 608 MB unpacked. xz made it 43 MiB smaller,
+but the desktop then took 24 s instead of 7.5 s to its first picture in a
+guest, from a mounted image with an empty file cache (the guest's /data is in
+RAM, so flash reading is not in it). 146 MB of that (48 MB packed) is
 LLVM, which Mesa's libraries load into every program even though the desktop
 draws without the GPU. Leaving it out needs a Mesa build without LLVM.
 
