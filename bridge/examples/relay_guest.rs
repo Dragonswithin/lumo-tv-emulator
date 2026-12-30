@@ -144,7 +144,7 @@ impl Lab {
         // handshakes before the relay UID becomes subject to its filter.
         let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut adapters = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..40 {
             let client = TcpStream::connect_timeout(&local.local_addr()?, WAIT)?;
             client.set_read_timeout(Some(WAIT))?;
             client.set_write_timeout(Some(WAIT))?;
@@ -350,7 +350,7 @@ fn actor(home: bool) -> io::Result<()> {
     )?;
 
     // Hold the entire per-tab stream budget open through both timings.
-    while tabs.len() < 12 {
+    while tabs.len() < 32 {
         lab.tab(&tab, &PUBLIC.to_string(), Some(PUBLIC), &mut tabs)?;
     }
     let mut cancelled = lab.request(&tab, &PUBLIC.to_string())?;
@@ -379,7 +379,7 @@ fn actor(home: bool) -> io::Result<()> {
     peer.shutdown(Shutdown::Write)?;
     finish(job)?;
     lab.reply(waiting, Some(PUBLIC), &mut tabs)?;
-    require(tabs.len() == 13)?;
+    require(tabs.len() == 33)?;
 
     let queries = dns.queries.load(Ordering::SeqCst);
     require(queries == 7)?;
@@ -402,7 +402,7 @@ fn actor(home: bool) -> io::Result<()> {
     require(dns.queries.load(Ordering::SeqCst) == queries)?;
     lab.quiet()?;
     println!(
-        "relay uid={uid} off_queries=0 dns={queries} forbidden=0 negative_control=passed revoked=yes slots=12 other_tab_us={tab_us} desktop_us={desktop_us} queue_cancelled=yes queue_served=yes ssh_only_revoked=yes retry_ms={}",
+        "relay uid={uid} off_queries=0 dns={queries} forbidden=0 negative_control=passed revoked=yes slots=32 other_tab_us={tab_us} desktop_us={desktop_us} queue_cancelled=yes queue_served=yes ssh_only_revoked=yes retry_ms={}",
         retry.as_millis()
     );
     io::stdout().flush()

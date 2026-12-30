@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Private ARM guest only. Both browser hops use anonymous Unix streams.
+#[allow(dead_code)]
 #[path = "../src/network/pump.rs"]
 mod pump;
 

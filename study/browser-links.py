@@ -4,8 +4,9 @@
 
 From the private project_step run this script with no arguments for the
 full check or --one for the single-WEB negative control. --many and
---many-old use the same ten-name fixture with the current or previous
-relay. Stage via build-links.sh and run the scratch browse with --https.
+--many-old exercise unanswered names. --keep and --keep-old exercise
+persistent HTTPS across a click. Stage via build-links.sh and run the
+scratch browse with --https.
 """
 import os
 from pathlib import Path
@@ -31,28 +32,32 @@ redirect = trail + "redirect.html"
 early = lake + "early.html"
 original = "https://127.0.0.1:8443/plain/index.html"
 many_modes = (["--many"], ["--many-old"])
+keep_modes = (["--keep"], ["--keep-old"])
+count_modes = many_modes + keep_modes
 
 
-def tiny_png(host, part):
+def tiny_png(host, part, blue):
     def chunk(kind, data):
         return (struct.pack(">I", len(data)) + kind + data
                 + struct.pack(">I", zlib.crc32(kind + data)))
 
     header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    row = bytes((0, host * 25, part * 80, 128))
+    row = bytes((0, host * 25, part * 80, blue))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
             + chunk(b"IDAT", zlib.compress(row)) + chunk(b"IEND", b""))
 
 
-def pages(root, many):
+def pages(root, mode):
     if root.resolve() != root or not root.is_relative_to(scratch) or any(root.iterdir()):
         raise SystemExit("Expected empty private document directory")
     base = scratch / "web-data/lumo-extras/web-apps/heavy/assets"
+    keep = mode in keep_modes
+    protocol, connection = ("HTTP/1.1", "keep-alive") if keep else ("HTTP/1.0", "close")
 
     def response(name, body, mime="text/html; charset=utf-8", target=None):
         status = "302 Found" if target else "200 OK"
-        headers = (f"HTTP/1.0 {status}\r\nContent-Type: {mime}\r\n"
-                   f"Content-Length: {len(body)}\r\nConnection: close\r\n")
+        headers = (f"{protocol} {status}\r\nContent-Type: {mime}\r\n"
+                   f"Content-Length: {len(body)}\r\nConnection: {connection}\r\n")
         if target:
             headers += f"Location: {target}\r\n"
         path = root / name
@@ -72,28 +77,38 @@ def pages(root, many):
     def page(colour):
         return f'<!doctype html><meta charset="utf-8"><body style="background:#{colour}">'
 
-    if many:
-        # Interleave the two unanswered names with the others in the first
-        # batch. Serve all 40 paths so a wrong resolution can actually load.
+    def batch(prefix, parts, marker):
+        # Issue a round across all ten names before repeating any name.
+        # For --many, interleave unanswered names and serve even those
+        # paths so a wrong resolution can actually load.
+        order = range(10) if keep else (8, 0, 1, 2, 3, 9, 4, 5, 6, 7)
         images = []
-        for part in range(4):
-            for host in (8, 0, 1, 2, 3, 9, 4, 5, 6, 7):
-                name = f"r{host}-{part}.png"
-                response(name, tiny_png(host, part), "image/png")
-                count = "loaded" if host < 8 else "unexpected"
+        for part in range(parts):
+            for host in order:
+                site = f"{prefix}{host}"
+                name = f"{site}-{part}.png"
+                response(name, tiny_png(host, part, marker if keep else 128), "image/png")
+                count = "loaded" if keep or host < 8 else "unexpected"
                 images.append(f'<img loading="eager" width="1" height="1" '
                               f'onload="{count}++" onerror="failed++" '
-                              f'src="https://r{host}.test:8443/plain/{name}">')
-        # Publish only a final result. Green counts expected successes,
-        # blue counts unexpected successes and red distinguishes completion.
+                              f'src="https://{site}.test:8443/plain/{name}">')
+        # Red identifies the finished page. Green and blue encode the
+        # two counters sampled by Qt, independent of the browser log.
         script = """<script>
 let loaded = 0, unexpected = 0, failed = 0;
 window.onload = () => {
-    if (loaded + unexpected + failed === 40)
-        document.body.style.background = `rgb(173, ${loaded}, ${unexpected})`;
+    if (loaded + unexpected + failed === %d)
+        document.body.style.background = `rgb(%d, ${loaded}, ${%s})`;
 };
-</script>"""
-        response("index.html", (page("233343") + script + "".join(images)).encode())
+</script>""" % (len(images), marker, "failed" if keep else "unexpected")
+        return page("233343") + script + "".join(images)
+
+    if keep:
+        response("index.html", (batch("k", 4, 174) + link(other)).encode())
+        response("other.html", batch("n", 1, 175).encode())
+        return
+    if mode in many_modes:
+        response("index.html", batch("r", 4, 173).encode())
         return
 
     heavy = asset("index.html")
@@ -205,36 +220,47 @@ static gboolean policy(''')
     _exit(20);''')
 
 
-def toolbar(many):
-    src = change((study / "browser-ui.cpp").read_text(), original, first)
-    if many:
-        src = change(src, "const char *s = states[tab.state];", "QByteArray s = states[tab.state];")
-        start = src.index("            if (tab.host == 5) {")
-        end = src.index("            if (tab.host == 3 &&", start)
-        return src[:start] + r'''            if (tab.host == 5) {
-                auto result = pixel(40, 40);
-                if ((result >> 16) != 173)
-                    s = "painting";
-                else
-                    s = QByteArray("many loaded=") + QByteArray::number((result >> 8) & 255u)
-                        + " unexpected=" + QByteArray::number(result & 255u);
-            }
-''' + src[end:]
+def linked_sites(src):
     src = change(src, "        if (i == 5)", f'''        if (i == 6) return "{other}";
         if (i == 7) return "{back}";
         if (i == 8) return "{early}";
         if (i == 5)''')
     src = change(src, 'names << "secure";', 'names << "secure" << "lake" << "back" << "early";')
     guard = "            if (host < 0 || value != url(host) || host != tab.history[tab.pos])"
-    src = change(src, guard, r'''            if (testing && ((tab.host == 5 && host == 6) ||
+    return change(src, guard, r'''            if (testing && ((tab.host == 5 && host == 6) ||
                 (tab.host == 6 && host == 7) || (tab.host == 7 && (host == 6 || host == 8)) ||
                 (tab.host == 8 && host == 5)) && value == url(host)) {
                 tab.history[tab.pos] = host;
                 address->setEditText(value);
             }
 ''' + guard)
+
+
+def toolbar(mode):
+    src = change((study / "browser-ui.cpp").read_text(), original, first)
+    if mode not in many_modes:
+        src = linked_sites(src)
+    if mode in count_modes:
+        src = change(src, "const char *s = states[tab.state];", "QByteArray s = states[tab.state];")
     start = src.index("            if (tab.host == 5) {")
     end = src.index("            if (tab.host == 3 &&", start)
+
+    def counter(host, marker, label, second):
+        return f'''            if (tab.host == {host}) {{
+                auto result = pixel(40, 40);
+                if ((result >> 16) != {marker})
+                    s = "painting";
+                else
+                    s = QByteArray("{label} loaded=") + QByteArray::number((result >> 8) & 255u)
+                        + " {second}=" + QByteArray::number(result & 255u);
+            }}
+'''
+
+    if mode in keep_modes:
+        return (src[:start] + counter(5, 174, "keep page=1", "failed")
+                + counter(6, 175, "keep page=2", "failed") + src[end:])
+    if mode in many_modes:
+        return src[:start] + counter(5, 173, "many", "unexpected") + src[end:]
     return src[:start] + r'''            if (tab.host == 5)
                 s = pixel(40, 40) == 0x43d584 && pixel(8, 32) == 0x9e460c ? "trail" : "painting";
             if (tab.host == 6)
@@ -248,16 +274,24 @@ def toolbar(many):
 
 def broker(mode):
     src = (study.parent / "bridge/examples/browse.rs").read_text()
-    if mode in many_modes:
+    if mode in keep_modes:
+        # The failing control can spend several full queue deadlines on
+        # different batches. Cover those plus one pre-paint NET restart.
+        src = change(src, "for ((i=0;i<450;i++)); do", "for ((i=0;i<1450;i++)); do")
+    if mode in count_modes:
         # Report the actual final counts, including failures of the old
         # relay, without waiting for a marker that can no longer change.
         guard = '        [[ -f /run/user/browser.phase && $(</run/user/browser.phase) == "$1" ]] && return 0'
-        src = change(src, guard, '''        if [[ $1 == '0 2 many' && -s /run/user/browser.phase ]]; then
+        src = change(src, guard, '''        if [[ $# == 2 && -s /run/user/browser.phase ]]; then
             local phase
             phase=$(</run/user/browser.phase)
-            if [[ $phase == '0 2 many '* ]]; then
-                echo "MANY ${phase#0 2 many }"
-                if [[ $phase != '0 2 many loaded=32 unexpected=0' ]]; then
+            if [[ $phase == "$1 "* ]]; then
+                if [[ $phase == '0 2 many '* ]]; then
+                    echo "MANY ${phase#0 2 many }"
+                else
+                    echo "KEEP ${phase#0 2 keep }"
+                fi
+                if [[ $phase != "$1 $2" ]]; then
                     # Record a failed comparison only after normal teardown.
                     # Dropping the driver here would kill Qt with a live page.
                     key ctrl+w
@@ -266,15 +300,22 @@ def broker(mode):
                 fi
                 return 0
             fi
+            [[ $phase != '0 2 failed' ]] || break
         fi
-''' + guard)
+''' + guard.replace("[[ -f", "[[ $# == 1 && -f"))
     start = src.index("    check '0 2 ready'", src.index("    for k in s e c u r e;"))
     end = src.index("    key ctrl+w", start)
     replay = """    check '0 2 trail'
     wayprobe click 430 380
 """
-    if mode in many_modes:
-        replay = """    check '0 2 many'
+    if mode in keep_modes:
+        replay = """    check '0 2 keep page=1' 'loaded=40 failed=0'
+    wayprobe click 430 380
+    check '0 2 keep page=2' 'loaded=10 failed=0'
+    [[ $(grep -c '^live slot=0 generation=2$' "$HOME/browser-log") == 1 ]]
+"""
+    elif mode in many_modes:
+        replay = """    check '0 2 many' 'loaded=32 unexpected=0'
 """
     elif mode == ["--deny"]:
         src = change(src, "!clock_set(std::time::SystemTime::now())",
@@ -323,7 +364,7 @@ def broker(mode):
     src = src[:start] + replay + src[end:]
     # Only the process-swap replay measures memory. In particular, the
     # certificate control deliberately exits before its first frame.
-    if mode in many_modes or mode == ["--deny"]:
+    if mode in count_modes or mode == ["--deny"]:
         return src
     marker = "        queued = 0;"
     return change(src, marker, marker + r'''
@@ -380,12 +421,12 @@ def hosts(work):
 
 if sys.argv[1:2] == ["--hosts"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], ["--one"], ["--relay"]):
     hosts(Path(sys.argv[2]))
-elif sys.argv[1:2] == ["--pages"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], *many_modes):
-    pages(Path(sys.argv[2]), sys.argv[3:] in many_modes)
-elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *many_modes):
+elif sys.argv[1:2] == ["--pages"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], *count_modes):
+    pages(Path(sys.argv[2]), sys.argv[3:])
+elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *count_modes):
     files = {
         "study/desktop-view.c": view(),
-        "study/browser-ui.cpp": toolbar(sys.argv[1:] in many_modes),
+        "study/browser-ui.cpp": toolbar(sys.argv[1:]),
         "study/browser-wire.h": (study / "browser-wire.h").read_text(),
         "bridge/examples/browse.rs": broker(sys.argv[1:]),
     }
@@ -399,4 +440,4 @@ elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"], ["--deny"], *ma
             staged.write_text(source)
             staged.replace(dest)
 else:
-    raise SystemExit("Usage: browser-links.py [--one|--isolate|--relay|--deny|--many|--many-old]")
+    raise SystemExit("Usage: browser-links.py [--one|--isolate|--relay|--deny|--many|--many-old|--keep|--keep-old]")

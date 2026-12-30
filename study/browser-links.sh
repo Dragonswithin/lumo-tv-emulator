@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Stage only the disposable browser-links.py fixtures with openssl s_server
-# -HTTP. Names come from the scratch launcher's hosts file or private relay.
+# Stage only disposable browser-links.py fixtures. Both TLS servers send
+# complete staged responses from the same private document tree.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$TMPDIR"
@@ -17,6 +17,10 @@ pages=()
 if [[ ${1:-} == --many || ${1:-} == --many-old ]]; then
     ca=https-many
     hosts+=(r{0..9}.test)
+    pages=("$1")
+elif [[ ${1:-} == --keep || ${1:-} == --keep-old ]]; then
+    ca=https-keep
+    hosts+=({k,n}{0..9}.test)
     pages=("$1")
 fi
 if [[ ! -e $ca ]]; then
@@ -37,6 +41,11 @@ d=$stage/root/tls
 web=$stage/root/browser-root/lumo-extras
 install -d -m755 "$d"/{dev,lib,usr/bin,usr/lib,www/plain} "$web"/{web/foreground,web-apps/secure/assets}
 install -m755 tls-extra/usr/bin/openssl "$d/usr/bin/"
+if [[ $ca == https-keep ]]; then
+    bash "$here/keep-build.sh"
+    install -m755 keep-server "$d/usr/bin/keep-server"
+    install -m755 desktop-extra/root/usr/lib/libgcc_s.so.1 "$d/usr/lib/libgcc_s.so.1"
+fi
 cp -a desktop-extra/root/lib/{ld-musl-armhf.so.1,libc.musl-armv7.so.1} "$d/lib/"
 cp desktop-extra/root/usr/lib/{libcrypto,libssl}.so.3 "$d/usr/lib/"
 install -m600 "$ca/leaf.key" "$d/"

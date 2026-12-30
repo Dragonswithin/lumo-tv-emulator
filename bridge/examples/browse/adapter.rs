@@ -21,6 +21,14 @@ impl Resolver for Names {
         require(grant.valid() && Instant::now() < until)?;
         match name {
             "trail.test" | "lake.test" => Ok(vec![netlab::PUBLIC]),
+            _ if option_env!("LUMO_KEEP_FIXTURE").is_some()
+                && name.len() == 7
+                && name.ends_with(".test")
+                && matches!(name.as_bytes()[0], b'k' | b'n')
+                && name.as_bytes()[1].is_ascii_digit() =>
+            {
+                Ok(vec![netlab::PUBLIC])
+            }
             "r0.test" | "r1.test" | "r2.test" | "r3.test" | "r4.test" | "r5.test" | "r6.test"
             | "r7.test" => {
                 std::thread::sleep(Duration::from_millis(140));
@@ -72,7 +80,11 @@ pub(super) fn start(net: &File) -> Result<Server> {
 }
 
 fn server() -> Result<Server> {
-    let mut cmd = Command::new("/usr/bin/openssl");
+    let mut cmd = Command::new(if option_env!("LUMO_KEEP_FIXTURE").is_some() {
+        "/usr/bin/keep-server"
+    } else {
+        "/usr/bin/openssl"
+    });
     let namespace = File::open("/proc/self/ns/net")?;
     let fd = namespace.as_raw_fd();
     let parent = process::id() as libc::pid_t;

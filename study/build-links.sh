@@ -9,36 +9,53 @@ study=$E/study
 python3 -B "$study/browser-links.py" "$@"
 mkdir -p links/bridge/examples/browse
 target=$PWD/links-target
+extra=()
+case ${1:-} in
+    --relay|--deny|--many|--many-old|--keep|--keep-old) extra=(--features relay-fixture) ;;
+esac
 # A replay can switch relay generations in the same private scratch step.
 # Replace the generated network module as a unit, including removed files.
 [[ ! -L links/bridge/src ]]
 rm -rf -- links/bridge/src/network
-if [[ ${1:-} == --many-old ]]; then
-    target=$PWD/links-old-target
+if [[ ${1:-} == --many-old || ${1:-} == --keep-old ]]; then
+    if [[ $1 == --many-old ]]; then
+        target=$PWD/links-old-target
+        revision=d8b1c33
+    else
+        # The earlier queued relay already accepts the current grant API.
+        target=$PWD/links-keep-old-target
+        revision=574cf4d
+    fi
     tar -C "$E" --exclude=bridge/src/network -cf - bridge/{Cargo.toml,Cargo.lock,src} |
         tar -xf - -C links
-    git --no-replace-objects -C "$E" archive d8b1c33 -- bridge/src/network | tar -xmf - -C links
+    git --no-replace-objects -C "$E" archive "$revision" -- bridge/src/network | tar -xmf - -C links
+else
+    cp -R "$E"/bridge/{Cargo.toml,Cargo.lock,src} links/bridge/
+fi
+if [[ ${1:-} == --many-old ]]; then
     git --no-replace-objects -C "$E" archive b105613 -- bridge/examples/browse/{adapter,netlab,tls}.rs |
         tar -xmf - -C links
     python3 -B "$study/old-many.py" "$TMPDIR/links/bridge/examples/browse/adapter.rs"
 else
-    cp -R "$E"/bridge/{Cargo.toml,Cargo.lock,src} links/bridge/
     cp "$E"/bridge/examples/browse/tls.rs links/bridge/examples/browse/
-    if [[ ${1:-} == --relay || ${1:-} == --deny || ${1:-} == --many ]]; then
+    if ((${#extra[@]})); then
         cp "$E"/bridge/examples/browse/{netlab,adapter}.rs links/bridge/examples/browse/
     fi
 fi
 sed -i 's/"-WWW"/"-HTTP"/' links/bridge/examples/browse/tls.rs
-extra=()
-if [[ ${1:-} == --relay || ${1:-} == --deny || ${1:-} == --many || ${1:-} == --many-old ]]; then
-    extra=(--features relay-fixture)
+if ((${#extra[@]})); then
     bash "$study/wpe-build.sh" --links-fixture --relay
 elif [[ ${1:-} == --one ]]; then
     bash "$study/wpe-build.sh" --links-fixture --one
 else
     bash "$study/wpe-build.sh" --links-fixture
 fi
+unset LUMO_KEEP_FIXTURE
+if [[ ${1:-} == --keep || ${1:-} == --keep-old ]]; then
+    export LUMO_KEEP_FIXTURE=1
+fi
 E=$PWD/links CARGO_TARGET_DIR=$target bash "$study/bridgebuild.sh" --example browse "${extra[@]}"
+unset LUMO_KEEP_FIXTURE
 E=$PWD/links bash "$study/qtbuild.sh" browser-ui
 
 stage=$(mktemp -d "$PWD/links-stage.XXXXXXXX")

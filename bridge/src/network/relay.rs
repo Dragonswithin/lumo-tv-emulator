@@ -6,7 +6,7 @@ use super::{
     Client, Grant,
     address::{Routes, valid_name},
     connect,
-    pump::pump,
+    pump::{BrowserStream, pump},
     queue::{Queue, Ticket},
     request::{self, Host, Request},
 };
@@ -34,11 +34,15 @@ struct Budget {
     sockets: Arc<Queue>,
     dns: Arc<Queue>,
 }
-impl Default for Budget {
-    fn default() -> Self {
+impl Budget {
+    fn new(client: Client) -> Self {
+        let (streams, opening) = match client {
+            Client::Browser => (32, 6),
+            Client::Desktop => (12, 4),
+        };
         Self {
-            sockets: Queue::new(12, 4, 48),
-            dns: Queue::new(2, 2, 4),
+            sockets: Queue::new(streams, opening, 48),
+            dns: Queue::new(2, 2, opening),
         }
     }
 }
@@ -79,9 +83,9 @@ impl Relay {
         check(grant.valid())?;
         Ok(Arc::new(Self {
             routes,
+            budget: Budget::new(grant.client),
             grant,
             service,
-            budget: Budget::default(),
         }))
     }
 
@@ -161,12 +165,18 @@ impl Relay {
                 out.is_ok(),
             )?;
             let out = out?;
-            ticket.connected();
             let (a, b) = UnixStream::pair()?;
+            let stream = Arc::new(BrowserStream::new([
+                tab.into(),
+                a.into(),
+                b.into(),
+                out.into(),
+            ]));
+            ticket.browser_connected(stream.clone());
             let inner = relay.clone();
-            let adapter =
-                task(move || pump(tab, a, inner.grant.cancellation(), Some(BROWSER_IDLE)))?;
-            let result = pump(b, out, relay.grant.cancellation(), Some(BROWSER_IDLE));
+            let frontend = stream.clone();
+            let adapter = task(move || frontend.run(0, inner.grant.cancellation(), BROWSER_IDLE))?;
+            let result = stream.run(1, relay.grant.cancellation(), BROWSER_IDLE);
             adapter.join().map_err(|_| ErrorKind::BrokenPipe)??;
             result
         })
@@ -248,7 +258,7 @@ mod tests {
             service: Arc::new(Names(service)),
             budget: Budget {
                 sockets: Queue::new(1, 1, 1),
-                ..Budget::default()
+                ..Budget::new(Client::Browser)
             },
         };
         (consent, Arc::new(relay), started)
@@ -327,11 +337,7 @@ mod tests {
             assert!(Instant::now() < until);
             thread::yield_now();
         }
-        let pending = [
-            dns.enter().unwrap(),
-            dns.enter().unwrap(),
-            dns.enter().unwrap(),
-        ];
+        let pending = std::array::from_fn::<_, 5, _>(|_| dns.enter().unwrap());
         assert!(matches!(dns.enter(), Err(e) if e.kind() == ErrorKind::WouldBlock));
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(pending);
