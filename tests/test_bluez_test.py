@@ -65,6 +65,71 @@ class PeripheralTests(unittest.TestCase):
                                  'link down utc_ms=1023 reason=org.bluez.Reason.Remote'])
         self.assertFalse(app.guard.send.called)
 
+    def retries(self, count):
+        app = lab.Application(self.bus, MagicMock(), self.before, 'steady60', False, 90,
+                              early_drops=count)
+        app.began, app.on_air, app.loop = 1, True, MagicMock()
+        app.agent = MagicMock()
+        self.enterContext(patch.object(lab, 'log'))
+        self.enterContext(patch.object(lab.GLib, 'idle_add', side_effect=lambda f: f()))
+        self.enterContext(patch.object(lab.GLib, 'timeout_add'))
+        return app
+
+    def test_retries_same_peer_one_trace_per_drop_and_original_deadline(self):
+        app = self.retries(3)
+        peer = '/test'
+        now = MagicMock(connected={peer}, devices={peer: {}}, paired=set())
+        lines = []
+        with patch.object(lab, 'trace', lines.append):
+            for first in ('Connected', 'Disconnected', 'removed'):
+                app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+                app.advance(now, lab.time.monotonic())
+                self.assertTrue(app.on_air)
+                if first == 'Connected':
+                    app.changed(lab.DEVICE, {'Connected': False}, [], peer)
+                elif first == 'removed':
+                    app.removed(peer, [lab.DEVICE])
+                app.disconnected('org.bluez.Reason.Remote', '', peer, app.owner)
+                app.changed(lab.DEVICE, {'Connected': False}, [], peer)
+                app.removed(peer, [lab.DEVICE])
+                app.advance(now, 0)  # stale snapshot from the previous link
+                self.assertIsNone(app.peer)
+                self.assertIsNone(app.reason)
+                self.assertEqual((app.began, app.seconds), (1, 90))
+                self.assertTrue(app.on_air)
+            self.assertEqual(app.early_drops, 0)
+            app.changed(lab.DEVICE, {'Connected': True}, [], peer)
+            app.changed(lab.DEVICE, {'Connected': False}, [], peer)
+        self.assertEqual(app.reason, 'link-gone')
+        self.assertEqual([s.split()[1] for s in lines], ['up', 'down'] * 3 + ['up'])
+        app.guard.send.assert_not_called()
+
+    def test_retry_before_pairing_only_and_late_timer(self):
+        app = self.retries(2)
+        with patch.object(lab, 'trace') as trace:
+            app.changed(lab.DEVICE, {'Connected': True}, [], '/test')
+            app.changed(lab.DEVICE, {'Connected': False}, [], '/test')
+            token = app.pending_down
+            app.changed(lab.DEVICE, {'Connected': True}, [], '/test')
+            app.finish_down(token)
+            self.assertTrue(app.trace_up)
+            self.assertEqual(trace.call_count, 3)
+            app.claim('/test')
+            app.changed(lab.DEVICE, {'Paired': True}, [], '/test')
+            self.assertFalse(app.on_air)
+            app.changed(lab.DEVICE, {'Connected': False}, [], '/test')
+            self.assertEqual(app.reason, 'link-gone')
+
+    def test_retry_rejects_every_other_peer(self):
+        self.before.devices['/known'] = {}
+        for other in ('/known', '/new'):
+            app = self.retries(2)
+            with patch.object(lab, 'trace'):
+                app.changed(lab.DEVICE, {'Connected': True}, [], '/test')
+                app.changed(lab.DEVICE, {'Connected': False}, [], '/test')
+                app.changed(lab.DEVICE, {'Connected': True}, [], other)
+            self.assertEqual(app.reason, 'foreign')
+
     def test_trace_pair_and_secure_once_known_forbidden(self):
         app = self.app('steady60')
         peer = '/org/bluez/hci0/dev_fixture'

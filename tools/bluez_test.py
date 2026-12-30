@@ -189,7 +189,7 @@ class Value(Node):
 
 
 class Application(dbus.service.Object):
-    def __init__(self, bus, guard, before, kind, dry, seconds, name_bytes=16):
+    def __init__(self, bus, guard, before, kind, dry, seconds, name_bytes=16, early_drops=0):
         self.bus, self.guard, self.before = bus, guard, before
         self.owner = bus.get_name_owner(BLUEZ)
         self.kind, self.dry = kind, dry
@@ -199,6 +199,8 @@ class Application(dbus.service.Object):
         self.on_air = self.registered = self.suspended = self.claimed = False
         self.peer = None
         self.name_bytes = name_bytes
+        self.early_drops = 0 if dry else early_drops
+        self.retry_at = self.pending_down = None
         # A timing observation cannot authorize GATT or bond cleanup.
         self.trace_peer = self.down_stamp = None
         self.trace_up = self.trace_pair = self.trace_secure = False
@@ -290,12 +292,16 @@ class Application(dbus.service.Object):
               f'name_location={"unknown" if name else "absent"}')
 
     def link_notice(self, path):
+        if self.pending_down is not None and path == self.trace_peer:
+            self.finish_down(self.pending_down)
         if (not self.on_air or self.dry or self.reason or self.began is None or
                 not path or path in self.before.devices or self.trace_up or
                 self.trace_peer not in (None, path) or self.peer not in (None, path)):
             return
         self.trace_peer = path
         self.trace_up = True
+        if self.early_drops or self.retry_at is not None:
+            self.retry_at = time.monotonic()
         self.trace_pair = self.trace_secure = False
         self.down_stamp = None
         trace(f'link up utc_ms={utc_ms()}')
@@ -307,10 +313,47 @@ class Application(dbus.service.Object):
 
     def link_gone(self, path, reason):
         if self.trace_up and path == self.trace_peer:
+            self.pending_down = None
             self.trace_up = False
             stamp = self.down_stamp if self.down_stamp is not None else utc_ms()
             trace(f'link down utc_ms={stamp} reason={reason}')
         return False
+
+    def finish_down(self, token):
+        if self.pending_down is token:
+            self.link_gone(self.trace_peer, 'no-signal')
+        return False
+
+    def early_down(self, path):
+        # Keep the first Device1 path pinned even if BlueZ removes the
+        # unpaired object. Count all notices for one link as a single drop.
+        if self.reason or self.claimed or path != self.trace_peer or self.retry_at is None:
+            return False
+        if self.pending_down is not None or not self.trace_up:
+            return True
+        if not self.early_drops or self.trace_secure or not self.on_air:
+            return False
+        self.early_drops -= 1
+        self.retry_at = time.monotonic()
+        self.down_stamp = utc_ms()
+        self.pending_down = object()
+        GLib.timeout_add(200, self.finish_down, self.pending_down)
+        self.peer = self.connected_at = self.connected_notice = None
+        self.suspended = False
+        for value in [*self.reports.values(), self.battery]:
+            value.subscribed = False
+        if hasattr(self, 'agent'):
+            self.agent.cancel()
+        return True
+
+    def paired(self, values):
+        if self.early_drops and (values.get('Paired') or values.get('Bonded')):
+            self.early_drops = 0
+            GLib.idle_add(self.withdraw)
+
+    def removed(self, path, ifaces):
+        if DEVICE in ifaces and path in (self.peer, self.trace_peer) and not self.early_down(path):
+            self.stop(True, 'link-gone')
 
     @dbus.service.method(MANAGER, in_signature='', out_signature='a{oa{sa{sv}}}', sender_keyword='sender')
     def GetManagedObjects(self, sender=None):
@@ -337,6 +380,7 @@ class Application(dbus.service.Object):
             raise Denied()
         self.claim(path)
         values = now.devices[path]
+        self.paired(values)
         if protected and self.trace_up and self.trace_peer == path and not self.trace_secure:
             self.trace_secure = True
             trace(f'encrypted utc_ms={utc_ms()}')
@@ -356,14 +400,18 @@ class Application(dbus.service.Object):
             self.peer = path
             self.connected_at = (self.connected_notice[1] if self.connected_notice and
                                  self.connected_notice[0] == path else time.monotonic())
-            GLib.idle_add(self.withdraw)
+            if not self.early_drops:
+                GLib.idle_add(self.withdraw)
 
     def disconnected(self, reason, message, path, sender):
         if self.dry or sender != self.owner or path in self.before.devices:
             return
         if not re.fullmatch(r'org\.bluez\.Reason\.[A-Za-z]+', reason):
             reason = 'unrecognized'
+        retry = self.early_down(path)
         self.link_gone(path, reason)
+        if not retry and self.retry_at is not None and path == self.trace_peer and not self.claimed:
+            self.stop(False, 'link-gone')
         if not self.claimed or self.disconnect_seen or not self.peer or path != self.peer:
             return
         self.disconnect_seen = True
@@ -489,8 +537,12 @@ class Application(dbus.service.Object):
                 self.connected_at = self.connected_notice[1]
                 self.disconnect_seen = False
                 self.last_send_ns.clear()
-        elif ('Connected' in changes and self.trace_up and path == self.trace_peer
+        if path == self.trace_peer:
+            self.paired(changes)
+        if ('Connected' in changes and not changes['Connected'] and self.trace_up and path == self.trace_peer
               and self.down_stamp is None):
+            if self.early_down(path):
+                return
             self.down_stamp = utc_ms()
             if self.sleep and self.claimed:
                 GLib.timeout_add(200, self.link_gone, path, 'no-signal')
@@ -544,6 +596,20 @@ class Application(dbus.service.Object):
 
     def advance(self, current, checked_at):
         now = time.monotonic()
+        if self.early_drops or self.retry_at is not None:
+            if (current.connected & self.before.devices.keys() or len(current.connected) > 1
+                    or (self.trace_peer and current.connected - {self.trace_peer})):
+                return self.stop(True, 'foreign')
+            if self.retry_at is not None and checked_at < self.retry_at:
+                return True
+            if self.trace_peer:
+                self.paired(current.devices.get(self.trace_peer, {}))
+                if not current.connected and self.early_down(self.trace_peer):
+                    return True
+            if current.connected and not self.trace_peer:
+                path = next(iter(current.connected))
+                self.link_notice(path)
+                self.paired(current.devices[path])
         self.latest = current
         if self.sleep:
             return self.sleep.advance(current, checked_at, now)
@@ -675,8 +741,7 @@ class Application(dbus.service.Object):
             if DEVICE in ifaces else None,
             signal_name='InterfacesAdded', dbus_interface=MANAGER, bus_name=self.owner)
         self.bus.add_signal_receiver(
-            lambda path, ifaces: self.stop(True, 'link-gone')
-            if path in (self.peer, self.trace_peer) and DEVICE in ifaces else None,
+            self.removed,
             signal_name='InterfacesRemoved', dbus_interface=MANAGER, bus_name=self.owner)
         self.bus.add_signal_receiver(lambda name, old, new: self.stop(True, 'owner-lost')
             if new != self.owner else None, dbus_interface='org.freedesktop.DBus',
@@ -708,7 +773,8 @@ def worker(guard, before, daemon, args):
         if (bus.get_name_owner(BLUEZ) != daemon or current.settings != before.settings
                 or current.devices != before.devices):
             raise ValueError('Bluetooth state changed before registration')
-        app = Application(bus, guard, current, args.role, args.dry_run, args.seconds, args.name_bytes)
+        app = Application(bus, guard, current, args.role, args.dry_run, args.seconds,
+                          args.name_bytes, args.early_drops)
         guard.setblocking(False)
 
         def lost(*_):
@@ -831,6 +897,8 @@ def main():
     parser.add_argument('--seconds', type=int, metavar='1..300')
     parser.add_argument('--name-bytes', type=int, choices=(14, 16), default=16,
                         help='14 selects a short ASCII name. 16 keeps the normal role name.')
+    parser.add_argument('--early-drops', type=int, choices=range(4), default=0,
+                        help='Keep advertising for this many pre-pairing drops of the same peer.')
     args = parser.parse_args()
     if args.seconds is None:
         args.seconds = 240 if args.role == 'sleep' else 90

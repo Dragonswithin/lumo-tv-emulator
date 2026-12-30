@@ -30,6 +30,11 @@ device. A refused or incomplete pairing can leave an unpaired cache entry.
 The program prints elapsed times, counts and errors only. It counts D-Bus
 notifications submitted. Compare actual arrivals at the receiver.
 
+Use `--early-drops 3` to keep the same advertisement through up to three
+disconnects before pairing. The accepted range is 0 to 3, default 0.
+Only the same BlueZ device path may return. The original deadline remains
+in force and pairing ends the allowance.
+
 For the timed mouse, `--name-bytes 14` changes only the local name to
 14 ASCII bytes. The default 16 preserves the usual role names. The
 `trace ad` line counts requested advertising structures with their two
