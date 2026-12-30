@@ -70,7 +70,6 @@ static uint16_t lduw_le_p(const void *src)
     return le16toh(value);
 }
 
-#include "../hardware/lumo-wifi.h"
 #include "../hardware/lumo-gmac.h"
 
 static bool fail_entropy;
@@ -81,7 +80,7 @@ static int qemu_guest_getrandom(void *buffer, size_t len, void *error)
     return fail_entropy ? -1 : 0;
 }
 
-#include "../hardware/lumo-bluetooth.h"
+#include "../hardware/lumo-wifi.h"
 
 static void queues(void)
 {
@@ -455,6 +454,67 @@ static void bluetooth(void)
     }
     assert(failed == 1 && reset == 1);
     assert(link_state.scans == 2 && !link_state.associated); /* independent of Wi-Fi */
+}
+
+/* Perform just the seven passive reads on an associated combo module.
+ * Each read must leave WLAN traffic working, even the 70-byte event
+ * that needs five interrupt packets. No reset belongs to this sequence. */
+static void radio_questions(void)
+{
+    assert(offsetof(SX7Net, resets) == 28);
+    assert(sx7_bt_usb_request(0x2000, 0, 0));
+    assert(sx7_bt_usb_request(0x2100, 0, 0));
+    assert(!sx7_bt_usb_request(0x2001, 0, 0));
+    assert(!sx7_bt_usb_request(0x2000, 1, 0));
+    assert(!sx7_bt_usb_request(0x2000, 0, 2));
+    assert(!sx7_bt_usb_request(0x2100, 0, 1));
+    assert(!sx7_bt_usb_request(0x2100, 0, 2));
+
+    memset(&link_state, 0, sizeof(link_state));
+    SX7Wifi w = {.link = &link_state};
+    SX7Bluetooth bt;
+    SX7BluetoothStatus *s = &link_state.bluetooth;
+    link_state.active = 1;
+    sx7_radio_reset(&w, &bt); /* USB enumeration */
+    assert(link_state.resets == 1);
+    s->configured = 1;
+    uint8_t ssid[36] = {0};
+    stl_le_p(ssid, sizeof(wifi_ssid) - 1);
+    memcpy(ssid + 4, wifi_ssid, sizeof(wifi_ssid) - 1);
+    assert(!sx7_wifi_set(&w, 2, NULL, 0));
+    assert(!sx7_wifi_set(&w, 26, ssid, sizeof(ssid)));
+    for (unsigned i = 0; i < 45; i++) {
+        sx7_wifi_tick(&w);
+    }
+    assert(w.associated && w.count == 2);
+    SX7Packet sent = sample(), received;
+    static const uint16_t reads[] = {0x1001, 0x1002, 0x1003, 0x1005, 0x2002, 0x2003, 0x201c};
+    static const unsigned sizes[] = {14, 70, 14, 13, 9, 14, 14};
+    for (unsigned i = 0; i < 7; i++) {
+        assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
+        assert(hci(&bt, reads[i], 0, NULL, 0) == sizes[i]);
+        assert(s->requests[i] == reads[i] && s->configured == 1);
+        assert(!s->errors && !s->state && !s->history);
+        assert(w.up && w.associated && link_state.associated && link_state.resets == 1);
+        assert(sx7_wifi_receive(&w, &received) && received.size == sent.size);
+        assert(!memcmp(received.bytes, sent.bytes, sent.size));
+    }
+    assert(s->commands == 7 && s->events == 7 && !s->requests[7]);
+
+    /* HCI Reset is local to Bluetooth. A USB reset also discards the
+     * in-flight WLAN reply, input queue and unfinished HCI event. */
+    sx7_wifi_command(&w, (uint8_t[16]){0}, 16);
+    assert(sx7_enqueue(&link_state.to_device, sent.bytes, sent.size));
+    hci(&bt, 0x0c03, 0, NULL, 0);
+    assert(w.associated && w.count == 2 && w.reply_size == 16 && link_state.resets == 1);
+    assert(sx7_bt_command(&bt, s, (uint8_t[]){2, 16, 0}, 3));
+    assert(sx7_bt_read(&bt, s, event, 16) == 16);
+    sx7_radio_reset(&w, &bt);
+    assert(link_state.resets == 2 && link_state.active && !link_state.associated);
+    assert(!w.up && !w.associated && !w.joining && !w.count && !w.reply_size);
+    assert(!sx7_dequeue(&link_state.to_device, &received));
+    assert(!s->configured && !sx7_bt_read(&bt, s, event, sizeof(event)));
+    assert(s->commands == 9 && s->events == 8 && s->requests[7] == 0x0c03);
 }
 
 static void controller_setup(void)
@@ -837,5 +897,6 @@ int main(void)
     mobile_full_table(BT_PHONE_WIDE);
     mobile_full_table(BT_PHONE_V80);
     mobile_scan_policy();
+    radio_questions();
     return 0;
 }

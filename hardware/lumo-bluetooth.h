@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Controller side of the internal BCM43569's USB HCI. The optional test
- * beacon is local to this virtual adapter. There is no host radio access. */
+ * beacon is local to this virtual adapter. There is no host radio access.
+ *
+ * The chip documentation says dual-mode Bluetooth 4.1. No HCI response
+ * bytes have been measured on the M60-D1 yet. The revision fields and
+ * manufacturer code (1001), command bitmap (1002), feature masks (1003,
+ * 2003), buffer sizes and counts (1005, 2002), and concurrent LE states
+ * (201c) below are assumptions for the virtual controller. In particular,
+ * one shared ACL credit says nothing about the TV's LE connection limit. */
 #ifndef SX7_BLUETOOTH_H
 #define SX7_BLUETOOTH_H
 #include "lumo-net.h"
@@ -37,6 +44,14 @@ typedef struct {
     bool beacon_seen, awaiting_reply;
     bool random_set, advertising, scanning, duplicates;
 } SX7Bluetooth;
+
+/* USB HCI class request, without an H4 packet type. The device form
+ * (0x20) and the interface form (0x21) both select Bluetooth on index
+ * zero. The WLAN firmware uses 0x21 on interface two. */
+static inline bool sx7_bt_usb_request(int request, int value, int index)
+{
+    return (request == 0x2000 || request == 0x2100) && !value && !index;
+}
 
 static void sx7_bt_reset(SX7Bluetooth *bt, SX7BluetoothStatus *stats)
 {
@@ -376,7 +391,7 @@ static bool sx7_bt_command(SX7Bluetooth *bt, SX7BluetoothStatus *stats,
      * Use a lab address, a synthetic revision and no product serial. */
     static const uint8_t version[] = { 7, 0, 0, 7, 0x0f, 0, 0, 0 };
     static const uint8_t address[] = { 3, 5, 0x21, 7, 0x57, 2 };
-    /* BCM43569 controller capabilities exposed at boot. Report the
+    /* Assumed controller capabilities at boot. Report the
      * BR/EDR prerequisites for SSP, LE support and extended features.
      * Host support lives on page 1. One virtual central link, no bonding. */
     static const uint8_t features[] = { 4, 0, 0, 0, 0x40, 0, 0x18, 0x80 };

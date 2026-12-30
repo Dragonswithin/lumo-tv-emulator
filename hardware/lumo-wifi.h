@@ -3,6 +3,7 @@
 #ifndef SX7_WIFI_H
 #define SX7_WIFI_H
 #include "lumo-net.h"
+#include "lumo-bluetooth.h"
 
 #define SX7_WIFI_EVENTS 8
 
@@ -16,6 +17,22 @@ typedef struct {
     unsigned reply_size;
     uint8_t reply[8208];
 } SX7Wifi;
+
+/* A USB reset reaches both functions of the same module. Unlike HCI
+ * Reset (0x0c03), it loses the WLAN association, queued control replies,
+ * events and received frames. The virtual access point and the counters
+ * outlive it. Publish the count last so a lab can detect even a reset
+ * followed by a new association between two observations. */
+static inline void sx7_radio_reset(SX7Wifi *w, SX7Bluetooth *bt)
+{
+    SX7Net *link = w->link;
+    *w = (SX7Wifi){ .link = link };
+    sx7_drain(&link->to_device);
+    link->associated = 0;
+    link->bluetooth.configured = 0;
+    sx7_bt_reset(bt, &link->bluetooth);
+    qatomic_store_release(&link->resets, link->resets + 1);
+}
 
 static const uint8_t wifi_address[6] = { 0x02, 0x57, 0x07, 0x21, 0x05, 0x01 };
 

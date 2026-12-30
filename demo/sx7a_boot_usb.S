@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Only compiled by tests.boot_check --usb. Read the synthetic FAT32 test
  * sticks through EHCI0 and xHCI. Read the internal radio descriptors
- * through EHCI1. Only one transaction at a time.
+ * and seven HCI replies through EHCI1. Only one transaction at a time.
  */
 .equ USB_QH,   0x30000
 .equ USB_QTD,  USB_QH + 0x40
@@ -29,11 +29,11 @@
 
 usb_test:
     ldr     r10, =USB_QH
-    ldr     r7, =USB_DATA
     ldr     r8, =0xfb008140
     ldr     r9, =RADIO
     b       usb_ehci
 usb_external:
+    ldr     r7, =USB_DATA
     ldr     r8, =0xf502f140
     ldr     r9, =RESULTS + 224
     ldr     r2, [r9, #-12]       /* EHCI0 port status saved at RESULTS + 212 */
@@ -109,8 +109,7 @@ usb_stop:
     beq     usb_done
     b       usb_xtest
 
-/* Standard device requests only. Read the configuration header before
- * the whole tree. No class requests, radio transmissions or addresses. */
+/* Read the configuration header before the whole tree. */
 usb_radio:
     ldr     r0, =0x01000680       /* GET_DESCRIPTOR, device */
     str     r0, [r10, #0x100]
@@ -141,7 +140,49 @@ usb_radio:
     adr     lr, 1f
     b       usb_transfer
 1:  usb_packet 0x0040e001, 0x80000c80, USB_CMD
-    b       usb_pass
+
+    /* Read-only HCI commands on endpoint zero. USB provides the type,
+     * so the entire body is the opcode and a zero parameter length.
+     * Store each Command Complete in its own 80-byte slot beyond the
+     * descriptor tree. No address read, scan, link or HCI reset. */
+    adr     r11, radio_reads
+    mov     r12, #0               /* next interrupt data toggle */
+    add     r5, r9, #640
+radio_next:
+    ldr     r0, [r11], #4
+    cmp     r0, #0
+    beq     usb_pass
+    lsr     r6, r0, #16           /* expected event size */
+    uxth    r0, r0
+    str     r0, [r10, #0x108]
+    mov     r0, #0x20             /* device-directed class request */
+    str     r0, [r10, #0x100]
+    mov     r0, #(3 << 16)
+    str     r0, [r10, #0x104]
+    usb_packet 0x0040e001, 0x00080e80, USB_CMD
+    usb_packet 0x0040e001, 0x80030c80, (USB_CMD + 8)
+    usb_packet 0x0040e001, 0x80000d80, USB_CMD
+    mov     r7, r5
+radio_event:
+    ldr     r0, =0x0010e101       /* high-speed endpoint 1, 16 bytes */
+    cmp     r6, #16
+    movhi   r1, #16
+    movls   r1, r6
+    sub     r6, r6, r1
+    mov     r2, r7
+    add     r7, r7, r1
+    orr     r1, r12, r1, lsl #16
+    orr     r1, r1, #0xd80
+    eor     r12, r12, #0x80000000
+    adr     lr, 1f
+    b       usb_transfer
+1:  cmp     r6, #0
+    bne     radio_event
+    add     r5, r5, #80
+    b       radio_next
+radio_reads:
+    .word   0x000e1001, 0x00461002, 0x000e1003, 0x000d1005
+    .word   0x00092002, 0x000e2003, 0x000e201c, 0
 
 /* Bulk-only transport. Endpoint 2 out, endpoint 1 in. A zero sector
  * count selects TEST UNIT READY, otherwise issue a READ(10). */
