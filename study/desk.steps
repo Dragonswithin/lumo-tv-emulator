@@ -47,6 +47,10 @@ key enter
 settle
 mem
 shot terminal
+type /sbin/e2fsck -V
+key enter
+settle
+shot terminal-e2fsck
 key alt+f4
 settle
 mem
