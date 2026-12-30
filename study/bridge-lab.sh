@@ -57,6 +57,7 @@ chmod 700 "$b"/desktop/{profile,cookies,Downloads}
 cp -a --reflink=auto web-data/lumo-extras "$b/"
 web=$b/lumo-extras/web
 install -m755 wpe-build/launch "$web/"
+install -m755 wpe-build/net-worker "$web/child-bin/WPENetworkProcess"
 install -m755 wpe-build/view "$web/foreground/view"
 install -m644 "$S/gestures.html" "$b/lumo-extras/web-apps/desk/assets/index.html"
 for name in WPEWebProcess WPENetworkProcess; do

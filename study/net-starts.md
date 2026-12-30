@@ -153,18 +153,152 @@ events appeared. `Platform/IPC/glib/ConnectionGLib.cpp` 248–282 and
 it. The balanced packet counts rule out a persistent socket backlog.
 They cannot identify packet ten or prove which messages reached dispatch.
 
-## Possible earlier recovery, design only
+## The two locks
 
-Time the first WEB connection request from the later of request and
-NET initialization. Clear the timer on confirmed handoff. A production
-implementation needs stable lifecycle notifications from WPE. Parsing
-diagnostic text or using the earlier launcher grant as the start would
-make the decision unreliable. At two seconds, recheck completion and
-the tab generation. If still pending, have the launcher return 82,
-close and reap the entire attempt and release its group. Let the existing
-broker repeat only its original, unpainted address once. A painted page,
-form submission or second failure always needs a user action. Test the
-deadline, a handoff crossing the deadline, cancellation and two losses
-in succession before enabling this. Saving roughly four seconds on a
-loss would still leave the duration of the retry and desktop startup to
-measure. Three seconds end to end is unproven.
+The next series used `--net-stack-control` to check collection, then
+`--net-stacks` until the next loss. Both deliberately keep the original
+initialization order. Only the offline NET test entry reads its own
+threads. At the first mark, record each thread's syscall and the current
+SP and PC. Check that SP lies in a writable anonymous stack mapping,
+read at most 16 KiB above SP, then check the syscall and SP again. Retain
+up to 48 candidate executable addresses and their module coordinates.
+Discard the rest. No raw stack leaves NET. Kinds 6, 7 and 8 carry thread
+state, candidate PCs and the count or error. `net-stacks.py` on stdin
+uses matching local GNU build IDs. Stack scanning can find stale values.
+Use the source and call instructions to check the candidate chain.
+
+The tenth fresh desktop stalled on its second tab. The two marks were
++3,001 and +5,503 ms. Collection inside NET began at +3,005 ms. Main
+and the GIO worker were sampled at +3,020 and +3,176 ms. All nine
+application threads had complete samples. The view watchdog fired at
++6,004 ms. NET was still alive at +6,514 ms. The normal retry succeeded.
+
+| NET thread | State and resolved calls, outermost first |
+| --- | --- |
+| 2, main | AddWebsiteDataStore → NetworkSessionSoup → SoupNetworkSession → soup_session_new_with_options → type_class_init_Wm → local-address property → g_inet_socket_address_get_type → g_once_init_enter → private futex wait A |
+| 11, GIO | g_task_thread_pool_thread → async_init_thread → GDBus connection init → g_dbus_address_connect → g_socket_client_connect → g_proxy_address_get_type → g_inet_socket_address_get_type_once → g_type_add_interface_static → pthread_mutex_lock → private futex wait B |
+| 5 | GLib pool spawner waiting in g_async_queue_pop_intern_unlocked on a third futex |
+| 4, 6–9, 10 | IPC and event loops still polling, including FD 3 on thread 4 |
+
+A and B differed. Both waits had operation 128. Matched Debian debug
+files resolved WPE, GLib, GIO and GObject. The libsoup debug file for
+the exact build was unavailable. The ARM instruction at libsoup offset
+`0x4fce2` calls `g_inet_socket_address_get_type` immediately before
+`g_param_spec_object`. The pinned libsoup 3.8.2 `soup-session.c`
+2701–2706 identifies `local-address`. The GIO getter calls the once gate
+at `0x63de2` and its initializer at `0x63dea`.
+
+In GLib 2.90.3, `gobject/gtype.c` 2749–2764 holds
+`class_init_rec_mutex` across class initialization. Lines 2228–2233
+release the type write lock around the callback. The recursive mutex
+remains held by thread 2. Thread 11 entered the address type's once
+section first. Adding its interface at `ginetsocketaddress.c` 57 calls
+`g_type_add_interface_static`, which needs the same recursive mutex at
+`gtype.c` 2654. Main waits for thread 11 to finish registration in
+`glib/gthread.c` 692–700. This completes the cycle. The once condition
+releases its own mutex while waiting.
+
+### Startup ordering in WPE 2.54.6
+
+The receiver is already listening at initialization. The allocator
+selection in `NetworkProcess.cpp` 319–329 and resolver setup in
+`NetworkProcessSoup.cpp` 126–134 precede the marker. The UI sends
+`AddWebsiteDataStore` before the first WEB connection request.
+`NetworkProcess.cpp` 713–744 and `NetworkSession.cpp` 91–97 construct
+the session. The base session schedules storage, cache and tracker work.
+SQLite initialization for the tracker can overlap construction of
+the cookie jar. Neither blocked stack contains SQLite, TLS module
+loading or a proxy lookup. The first Soup session at
+`WebCore/platform/network/soup/SoupNetworkSession.cpp` 99–149 overlaps
+GIO's asynchronous bus setup. Even a local bus connection tests
+`G_IS_PROXY_ADDRESS` in `gio/gsocketclient.c` 1187.
+
+### Controlled reproduction and cost
+
+Run `bash "$S/net-order.sh"` with the same disposable ARM guest.
+Each trial runs a fresh unprivileged process with the verified engine
+libraries, private network namespace and a five-second alarm. A test
+thread requests GProxyAddress. In the original order, hold it at the
+GInetSocketAddress interface call until SoupSession asks for its
+local-address property. Release the test barrier **before** observing
+either wait. Verify both live kernel wait channels, private wait arguments
+and different stable addresses at 100 and 300 ms. On this kernel the
+standalone helper can report syscall number zero. The test uses the
+kernel wait channels for classification. The sandbox capture above
+reported syscall 240 directly.
+
+| ARM class test | Blocked | Completed |
+| --- | ---: | ---: |
+| Original order | 20/20 | 0/20 |
+| Both classes initialized first | 0/20 | 20/20 |
+
+`net-main.c` takes process-lifetime references to GInetSocketAddress
+and SoupSession before calling WebKit. The latter registers its proxy
+resolver, TLS database, socket connectable, local address and TLS
+interaction property types together. No session instance is created.
+The matching test executable counted one thread on entry and one
+immediately after initialization in all 20 controls. No WebKit or GDBus
+worker was started by the test until then. This measures threads alive at
+those points and cannot detect a thread created and joined in a constructor.
+
+Median cost was **0.804 ms** (0.739–1.486 ms), **8 KiB private dirty**
+and **172 KiB resident** per fresh process. Both memory deltas came
+from `smaps`. Resident memory includes shared library pages. This is
+the up-front cost of work normally done later in the same process.
+It does not measure a permanent 172 KiB increase or physical TV time.
+
+The regular browser and `--net-observe` use the new entry. Only the
+explicit hop and stack diagnostics retain the original order for
+reproduction. The single unpainted-address retry remains unchanged.
+
+Repeat the two-tab sequence with fresh processes using
+`bash "$S/net-observe.sh" 1 75 >replay`. Require all 150 initial
+handoffs with `python3 -B "$S/net-results.py" --clean 75 <replay`.
+An interrupted series can be resumed with the next start number.
+
+**Cross-check.** All 75 two-tab desktop starts passed. There were 150
+fresh NET processes, 150 handoffs, zero watchdogs and zero retries. The
+same strict check rejected the original 30-start trace with one retry.
+After start 18 a comment edit to the running host script interrupted
+its final exit after it had reported success. The recorded guest checks
+and handoffs for starts 1–18 passed independently. The series resumed
+at 19. A TV visit pause separated starts 22 and 23 into two guests.
+
+| Interval, guest ms | Min | Median | p95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| NET marker to handoff | 9 | 20 | 48 | 294 |
+| Later of marker and view request to handoff | 4 | 18 | 42 | 81 |
+
+The two longest marker intervals were the first launch in each guest.
+The 294 ms interval included 255 ms until the view requested the
+connection. Each process ran once. The class test supplies the causal
+evidence. The ordinary run alone cannot exclude another rare failure.
+
+## Other processes
+
+| First use | Overlap and decision |
+| --- | --- |
+| WEB power profile monitor, GDBus, GSocketClient | `WebPage.cpp` 954 → `Page.cpp` 448 → `LowPowerModeNotifierGLib.cpp` 32 can start the same asynchronous GIO side. WEB does not create the first SoupSession here. Leave unchanged. |
+| GDBusProxy, GDBusConnection, GTask | `gdbusconnection.c` 8035 and 8198–8210 create the connection and task before asynchronous initialization. This worker cannot be their first registrar. |
+| WEB and view GSocket, GCancellable | Created before IPC dispatch in `ConnectionGLib.cpp` 97–108 and 351–374. `gsocket.c` 285–292 already initializes GSocketAddress. |
+| GUnixFDMessage, GUnixFDList | IPC can use these concurrently. GUnixFDList has no interface attachment at `gunixfdlist.c` 58. No matching class-lock wait was found. |
+| View inspector, bus and time zone | Inspector setup requires absent environment variables. The bus query in `WebProcessPoolGLib.cpp` 346 is synchronous. The date cache may start a timedate proxy, but its first-use timing remains unverified. No matching SoupSession initialization in the view. |
+
+### Upstream and TV handoff
+
+GLib 2.90.3 still takes the recursive lock during interface registration.
+[GLib 2.91.0 NEWS](https://github.com/GNOME/glib/blob/2.91.0/NEWS#L108)
+records change !5378. [The updated registration code](https://github.com/GNOME/glib/blob/2.91.0/gobject/gtype.c#L2508-L2525)
+uses the type write lock alone. [2.91.1](https://github.com/GNOME/glib/blob/2.91.1/gobject/gtype.c#L2508-L2525)
+retains this change. It breaks this specific cycle. No upgrade or test of
+a newer library was performed.
+
+The TV build pins the same GLib and uses the same start order. No
+failure on the TV has been traced to this cause.
+
+For the TV session, apply [net-wpe.patch](net-wpe.patch) with
+`patch --batch --fuzz=0 -p1` inside the prepared `webkit` tree after
+`web/gpu/tests/wpe-build/prepare.py` and before configuring. It moves
+the same two calls into the first lines of the library's NET entry.
+The patch applied in a dry run against the pinned source. The TV build,
+platform hash review and receipt update remain with the TV session.

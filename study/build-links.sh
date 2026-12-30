@@ -66,6 +66,7 @@ patchelf --set-interpreter /data/desktop/lib/ld-musl-armhf.so.1 \
     --set-rpath /data/desktop/lib:/data/desktop/usr/lib "$stage/browse"
 install -Dm755 browser-ui "$stage/desktop/usr/local/bin/browser-ui"
 install -Dm755 wpe-build/launch "$web/launch"
+install -Dm755 wpe-build/net-worker "$web/child-bin/WPENetworkProcess"
 install -Dm755 wpe-build/view "$web/foreground/view"
 for name in WPEWebProcess WPENetworkProcess; do
     install -Dm755 wpe-build/relay "$web/foreground/usr/lib/arm-linux-gnueabihf/wpe-webkit-2.0/$name"

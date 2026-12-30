@@ -12,6 +12,7 @@ bash "$here/bridgebuild.sh" --example browse
 bash "$here/qtbuild.sh" browser-ui
 web=bench-add/browser-root/lumo-extras/web
 install -m755 wpe-build/launch "$web/"
+install -m755 wpe-build/net-worker "$web/child-bin/WPENetworkProcess"
 install -m755 wpe-build/view "$web/foreground/view"
 install -m755 wpe-build/net-observe bench-add/
 install -m755 "$CARGO_TARGET_DIR/armv7-alpine-linux-musleabihf/release/examples/browse" bench-add/

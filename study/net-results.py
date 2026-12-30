@@ -37,7 +37,7 @@ def span(values):
     return f'{min(values)}/{statistics.median(values):g}/{max(values)}'
 
 
-def summarize(lines):
+def summarize(lines, expected=30, clean=False):
     runs, launches, tasks = {}, {}, collections.defaultdict(list)
     totals = collections.Counter()
     for line in lines:
@@ -118,11 +118,26 @@ def summarize(lines):
         'failed-attempt', 'retry')))
     print(f'cycle_ms={span(elapsed)} init_to_handoff_ms={span(connects)} '
           f'unchanged_ms={span(gaps)} runnable_ms={span(ready)} observer_late_ms={span(late)}')
-    return (list(runs) == list(range(1, 31)) and len(elapsed) == 30
-            and len(launches) == 60 + totals['retry']
+    if clean:
+        for _, events in launches.values():
+            names = [event['event'] for event in events]
+            if (names.count('init-before-reply') != 1 or names.count('create-handoff') != 1
+                    or names.index('init-before-reply') > names.index('create-handoff')
+                    or 'failed-attempt' in names or 'net-watchdog' in names):
+                return False
+        if totals['retry']:
+            return False
+    return (list(runs) == list(range(1, expected + 1)) and len(elapsed) == expected
+            and len(launches) == 2 * expected + totals['retry']
             and totals['failed-attempt'] == totals['retry']
             and all(tasks[i, pid] for (i, _), (pid, _) in launches.items()))
 
 
 if __name__ == '__main__':
-    sys.exit(0 if summarize(sys.stdin) else 1)
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('starts', nargs='?', type=int, default=30)
+    parser.add_argument('--clean', action='store_true',
+                        help='Require every tab to hand off on the first attempt')
+    args = parser.parse_args()
+    sys.exit(0 if 1 <= args.starts <= 150 and summarize(sys.stdin, args.starts, args.clean) else 1)

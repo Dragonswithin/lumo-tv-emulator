@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Run in project_step after browser-init.sh in the private guest.
-# Use 1 for all 30 starts, or pass a first and last number to resume.
+# Use 1 for the original 30 starts, or supply the first and last numbers.
 # A retry of the tab belongs to the same desktop start.
 # Build wpe-build.sh --net-observe and stage /data/net-observe first.
 # Each run gets a new desktop. The guest's filesystem cache can stay warm.
@@ -17,9 +17,9 @@ set -euo pipefail
 study=$(cd -- "$(dirname -- "$0")" && pwd -P)
 cd "${TMPDIR:?}"
 [[ $PWD == /var/tmp/project-step.* && -O . && -f ready && ! -e stop ]]
-[[ ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]?$ && ${2:-30} =~ ^[1-9][0-9]?$ ]]
+[[ ( $# == 1 || $# == 2 ) && $1 =~ ^[1-9][0-9]{0,2}$ && ${2:-30} =~ ^[1-9][0-9]{0,2}$ ]]
 end=${2:-30}
-(( $1 <= end && end <= 30 ))
+(( $1 <= end && end <= 150 ))
 result=0
 failure=0
 for ((i=$1; i<=end; ++i)); do

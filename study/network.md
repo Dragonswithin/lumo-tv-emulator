@@ -216,5 +216,7 @@ The earlier intermittent WPE network worker loss occurred once in
 the initial local page of the first image replay and once before
 the certificate check. Both recovered on the single allowed restart
 before painting. The traces recorded NET relay EOF and code 82.
-The initial trigger remains unknown. No public site, live resolver or
-physical network was involved. Internet stays out of Start.
+A later [offline startup investigation](net-starts.md) reproduced
+the same watchdog interval and found a GIO type registration deadlock.
+There were no stacks for these two earlier events. No public site, live
+resolver or physical network was involved. Internet stays out of Start.

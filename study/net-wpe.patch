@@ -1,0 +1,14 @@
+--- a/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
+@@ -32,2 +32,3 @@
+ #include "NetworkSession.h"
++#include <libsoup/soup.h>
+ #include <WebCore/NetworkStorageSession.h>
+@@ -65,2 +66,7 @@
+ {
++    // GLib 2.90.3 can deadlock GIO's first address type registration
++    // against SoupSession class initialization. Do both on this thread
++    // before WebKit starts its IPC and GDBus workers.
++    if (!g_type_class_ref(G_TYPE_INET_SOCKET_ADDRESS) || !g_type_class_ref(SOUP_TYPE_SESSION))
++        return 79;
+     return AuxiliaryProcessMain<NetworkProcessMainSoup>(argc, argv);

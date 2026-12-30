@@ -61,6 +61,15 @@ static void lab_open(int slot) {
 static void lab_label(int slot, const char *line) {
 #ifdef LUMO_NET_HOPS
     int role, mark, type, a, b, c, d, e, f, g, h;
+#ifdef LUMO_NET_STACKS
+    unsigned lo, hi, off;
+    char image[96];
+    if (slot == NET && sscanf(line, "KMAP %x %x %x %95[a-zA-Z0-9_+.-]", &lo, &hi,
+                              &off, image) == 4) {
+        dprintf(2, "KMAP launch=%lld %x %x %x %s\n", epoch, lo, hi, off, image);
+        return;
+    }
+#endif
     char kernel[49];
     if (sscanf(line, "KWAIT %d %d %d %48[a-zA-Z0-9_]", &role, &mark, &a, kernel) == 4 &&
         ((role == NET && slot == NET) || (role == 1 && slot == UI))) {
@@ -95,6 +104,9 @@ static void lab_label(int slot, const char *line) {
 #ifdef LUMO_NET_HOPS
             if (!initialized && !strcmp(labels[i].event, "init-before-reply"))
                 initialized = now_ms();
+#if defined(LUMO_NET_STACKS) && !defined(LUMO_FAST_CONTROL)
+            if (!strcmp(labels[i].event, "create-handoff")) snapshots = 2;
+#endif
 #endif
             event(slot, labels[i].event, 0);
             return;

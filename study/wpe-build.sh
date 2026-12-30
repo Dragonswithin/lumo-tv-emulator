@@ -28,8 +28,8 @@ git apply --whitespace=error -p3 "$study/launcher-watch.patch"
 view=$study/desktop-view.c
 observe=()
 case ${1:-} in
-    '') ;;
-    --net-observe|--net-hops|--net-control)
+    ''|--net-order) ;;
+    --net-observe|--net-hops|--net-control|--net-stacks|--net-stack-control)
         cp "$study/net-logging.h" .
         observe=(-DLUMO_NET_OBSERVE)
         python3 -B - <<'PY'
@@ -51,7 +51,8 @@ src.write_text(text)
 PY
         if [[ $1 != --net-observe ]]; then
             observe+=(-DLUMO_NET_HOPS)
-            if [[ $1 == --net-control ]]; then observe+=(-DLUMO_FAST_CONTROL); fi
+            if [[ $1 == *-control ]]; then observe+=(-DLUMO_FAST_CONTROL); fi
+            if [[ $1 == --net-stack* ]]; then observe+=(-DLUMO_NET_STACKS); fi
             python3 -B - <<'PY'
 from pathlib import Path
 p = Path("relay.c")
@@ -140,11 +141,22 @@ libs=(-L"$lib" -Wl,--allow-shlib-undefined \
     -l:libWPEWebKit-2.0.so.1 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0 \
     -l:libgio-2.0.so.0 -l:libsoup-3.0.so.0)
 hop=()
+if [[ ${1:-} == --net-order ]]; then
+    "${cc[@]}" "${headers[@]}" -pie "$study/net-order.c" -pthread -ldl \
+        -Wl,--export-dynamic,--no-as-needed "${libs[@]}" -o net-order
+    "${cc[@]}" -static "$study/net-order-run.c" -o net-order-run
+    install -m755 net-order net-order-run "$out/"
+fi
 if ((${#observe[@]} > 1)); then
     hop=("$study/net-hop.c" -Wl,--export-dynamic -pthread -ldl)
-    "${cc[@]}" "${headers[@]}" -pie -DHOP_ROLE=2 "${hop[@]}" -o net-worker "${libs[@]}"
+    "${cc[@]}" "${headers[@]}" -pie "${observe[@]}" -DHOP_ROLE=2 "${hop[@]}" -o net-worker "${libs[@]}"
     install -m755 net-worker "$out/net-worker"
     hop+=(-DHOP_ROLE=0 -Wl,--wrap=main)
+else
+    "${cc[@]}" "${headers[@]}" -pie "$study/net-main.c" -o net-worker "${libs[@]}"
+    readelf -Ws "$lib/libWPEWebKit-2.0.so.1" > exported
+    grep -qw _ZN6WebKit18NetworkProcessMainEiPPc exported
+    install -m755 net-worker "$out/net-worker"
 fi
 "${cc[@]}" "${headers[@]}" -pie "$view" "${hop[@]}" -o view "${libs[@]}"
 chmod 755 view

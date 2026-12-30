@@ -108,6 +108,8 @@
 !/study/launcher-return.patch
 !/study/launcher-watch.patch
 !/study/launcher-watch.h
+!/study/net-stacks.h
+!/study/net-wpe.patch
 !/study/browser-wire.h
 !/study/desktop.lock
 !/study/icons.txt

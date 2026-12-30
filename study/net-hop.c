@@ -236,6 +236,10 @@ static void tasks(void) {
     closedir(dir);
 }
 
+#if HOP_ROLE == 2 && defined(LUMO_NET_STACKS)
+#include "net-stacks.h"
+#endif
+
 static void snapshot(void) {
     report(0, handed, 0, 0, 0, 0, 0, 0, 0);
     for (int fd = 3; fd < PORTS; ++fd) {
@@ -249,6 +253,9 @@ static void snapshot(void) {
         report(2, fd, p->sent, p->last_out, p->out_control, p->got, p->last_in, p->in_control, 0);
     }
     if (HOP_ROLE != 0) tasks();
+#if HOP_ROLE == 2 && defined(LUMO_NET_STACKS)
+    net_stacks();
+#endif
     report(5, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
