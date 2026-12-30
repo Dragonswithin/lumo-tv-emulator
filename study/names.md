@@ -41,6 +41,12 @@ over TCP at the same resolver. Follow up to eight consistent aliases and
 require all record counts and boundaries to match. Reject malformed
 records, mixed scopes and totals over 64 addresses.
 
+Each unanswered UDP question is sent again 400 and 1200 ms after its
+first successful send. Reuse the socket, ID and bytes. A readable reply
+takes priority if its timer is also due. Stop on a matching response,
+including refusal or truncation. TCP has no application retries. A new
+alias question starts its own schedule within the original deadline.
+
 A complete family gives its sibling at most 500 ms within the original
 three-second deadline. A refusal or silence leaves the other family's
 good answer usable for that connection. Only complete, positive,
@@ -89,6 +95,14 @@ grants saw the changed answer and enforced the new permission.
 Cancelling one waiter preserved the other. Cancelling the last freed
 the slot. Revocation during a silent lookup returned and reaped the
 child in 2–6 ms. No children remained after the checks.
+
+In the guest loss replay one dropped question recovered in 407 ms and
+two in 1208 ms. The resolver verified identical bytes and source port
+for all retries. Dropping every datagram produced three sends per
+family and an error in 2907 ms. A duplicate A reply and a lost AAAA
+question still yielded both addresses in 408 ms. Losing the first two
+questions on each of two alias hops took 2413 ms. A delayed TCP answer
+had exactly one request on the stream.
 
 ## Browser replay
 

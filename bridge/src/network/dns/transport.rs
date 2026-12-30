@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 const GRACE: Duration = Duration::from_millis(500);
+const UDP_RETRY: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
 const MAX_ALIASES: usize = 8;
 const MAX_ADDRESSES: usize = 64;
 
@@ -108,6 +109,8 @@ struct Exchange {
     id: u16,
     out: Vec<u8>,
     sent: usize,
+    first_send: Option<Instant>,
+    retries: usize,
     input: Vec<u8>,
     used: usize,
 }
@@ -131,22 +134,37 @@ impl Exchange {
             id,
             out,
             sent: 0,
+            first_send: None,
+            retries: 0,
             // Allow any legal datagram. For TCP read just the length first.
             input: vec![0; if tcp { 2 } else { u16::MAX as usize }],
             used: 0,
         })
     }
 
-    fn watch(&self) -> libc::pollfd {
+    // Only a successful UDP send starts a schedule. Each new question
+    // (including an alias) gets a fresh Exchange, TCP never gets a timer.
+    fn retry_at(&self) -> Option<Instant> {
+        Some(self.first_send? + *UDP_RETRY.get(self.retries)?)
+    }
+
+    fn watch(&self, now: Instant, wake: &mut Instant) -> libc::pollfd {
         let fd = match &self.socket {
             Socket::Udp(s) => s.as_raw_fd(),
             Socket::Tcp(s) => s.as_raw_fd(),
         };
-        let events = if self.sent < self.out.len() {
+        let mut events = if self.sent < self.out.len() {
             libc::POLLOUT
         } else {
             libc::POLLIN
         };
+        if let Some(at) = self.retry_at() {
+            if at > now {
+                *wake = (*wake).min(at);
+            } else {
+                events |= libc::POLLOUT;
+            }
+        }
         libc::pollfd {
             fd,
             events,
@@ -156,15 +174,22 @@ impl Exchange {
 
     // At most one I/O operation per turn. A busy or unresponsive address
     // family cannot prevent the other one being serviced before its deadline.
-    fn step(&mut self, peer: SocketAddr) -> io::Result<Option<&[u8]>> {
-        if self.sent < self.out.len() {
+    fn step(&mut self, peer: SocketAddr, events: i16) -> io::Result<Option<&[u8]>> {
+        // Read a queued reply first even if the retry timer also fired.
+        if self.sent < self.out.len() || events == libc::POLLOUT {
             let n = match &mut self.socket {
                 Socket::Udp(s) => {
                     let n = s.send(&self.out)?;
                     if n != self.out.len() {
                         return Err(ErrorKind::WriteZero.into());
                     }
-                    n
+                    if self.first_send.is_some() {
+                        self.retries += 1;
+                    } else {
+                        self.first_send = Some(Instant::now());
+                    }
+                    self.sent = n;
+                    return Ok(None);
                 }
                 Socket::Tcp(s) => {
                     if self.sent == 0
@@ -270,11 +295,11 @@ impl Family {
         Ok(())
     }
 
-    fn advance(&mut self, server: SocketAddr, random: &mut File) -> io::Result<()> {
+    fn advance(&mut self, server: SocketAddr, random: &mut File, events: i16) -> io::Result<()> {
         let query = self.exchange.as_mut().unwrap();
         let id = query.id;
         let tcp = matches!(query.socket, Socket::Tcp(_));
-        let reply = match query.step(server) {
+        let reply = match query.step(server, events) {
             Ok(Some(bytes)) => packet::parse(bytes, self.chain.last().unwrap(), self.v6, id)?,
             Ok(None) => return Ok(()),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
@@ -367,10 +392,11 @@ pub(super) fn resolve(
         }
     }
     while queries.iter().any(|q| q.exchange.is_some()) {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let now = Instant::now();
+        if now >= until {
             break;
         }
+        let mut wake = until;
         let mut fds = queries.each_ref().map(|q| {
             q.exchange.as_ref().map_or(
                 libc::pollfd {
@@ -378,9 +404,10 @@ pub(super) fn resolve(
                     events: 0,
                     revents: 0,
                 },
-                Exchange::watch,
+                |e| e.watch(now, &mut wake),
             )
         });
+        let left = wake.saturating_duration_since(Instant::now());
         let timeout = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         // SAFETY: both entries remain initialized and all active descriptors
         // belong to queries for the entire call. poll ignores negative fds.
@@ -396,7 +423,7 @@ pub(super) fn resolve(
             if p.revents == 0 || Instant::now() >= until {
                 continue;
             }
-            q.advance(peer, random)?;
+            q.advance(peer, random, p.revents)?;
             if q.complete {
                 until = deadline(until, Instant::now());
             }

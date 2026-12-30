@@ -197,6 +197,18 @@ fn direct(user: &mut Consent, fixture: &Fixture) -> io::Result<()> {
     }
     answers(&service, &grant, "refused.test", &[PUBLIC])?;
     require(fixture.count("refused.test", false) == 2 && fixture.count("refused.test", true) == 2)?;
+    for v6 in [false, true] {
+        let silent = if v6 { "silent.test" } else { "silent4.test" };
+        require(fixture.count(silent, v6) == 2 && fixture.count(silent, !v6) == 1)?;
+    }
+
+    // A answers immediately and repeats its answer at 80 ms. AAAA loses
+    // the first question. Its retry must beat the 500 ms sibling deadline.
+    let elapsed = answers(&service, &grant, "retrydual.test", both)?;
+    require(
+        fixture.count("retrydual.test", false) == 1 && fixture.count("retrydual.test", true) == 2,
+    )?;
+    eprintln!("retry_dual_ms={} late_duplicate=ok", elapsed.as_millis());
 
     let barrier = Barrier::new(2);
     let before = guard.launched();
@@ -215,10 +227,14 @@ fn direct(user: &mut Consent, fixture: &Fixture) -> io::Result<()> {
     cancel(&service, &grant, &guard, fixture)?;
 
     // Give the service its own full deadline with neither family replying.
-    // The earlier cancelled name must start afresh. Both channels remain usable.
+    // Cancellation above must also have stopped retransmissions.
     let before = guard.launched();
     let start = Instant::now();
-    let silent = service.lookup("cancel.test", &grant, start + WAIT + Duration::from_secs(1));
+    let silent = service.lookup(
+        "retryall.test",
+        &grant,
+        start + WAIT + Duration::from_secs(1),
+    );
     let elapsed = start.elapsed();
     require(
         silent.is_err()
@@ -226,7 +242,9 @@ fn direct(user: &mut Consent, fixture: &Fixture) -> io::Result<()> {
             && elapsed < WAIT + Duration::from_millis(200),
     )?;
     require(guard.launched() == before + 1)?;
-    require(fixture.count("cancel.test", false) == 2 && fixture.count("cancel.test", true) == 2)?;
+    for v6 in [false, true] {
+        require(fixture.count("retryall.test", v6) == 3 && fixture.count("cancel.test", v6) == 1)?;
+    }
     answers(&service, &grant, "dual.test", both)?;
     eprintln!("both_silent_ms={}", elapsed.as_millis());
 
@@ -262,6 +280,20 @@ fn ipv4(user: &Consent, fixture: &Fixture) -> io::Result<()> {
     let service = dns::Endpoint::new(channels);
     answers(&service, &grant, "dual.test", &[PUBLIC])?;
     require(fixture.count("dual.test", false) == 2 && fixture.count("dual.test", true) == 1)?;
+    for (name, attempts) in [
+        ("retry1.test", 2),
+        ("retry2.test", 3),
+        ("retryalias.test", 3),
+        ("retrytcp.test", 2), // One truncated UDP reply and one delayed TCP reply.
+    ] {
+        let elapsed = answers(&service, &grant, name, &[PUBLIC])?;
+        require(fixture.count(name, false) == attempts && fixture.count(name, true) == 0)?;
+        eprintln!(
+            "loss_case={name} requests={attempts} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+    require(fixture.count("retryend.test", false) == 3 && fixture.tcp() == 3)?;
     drop(guard);
     require(
         service

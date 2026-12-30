@@ -8,6 +8,8 @@
 //! and refused give AAAA no data, silence or refusal. silent4 drops A.
 //! slow drops both, mixed returns private AAAA, trunc forces TCP, misid
 //! precedes the valid reply with a wrong ID, and share waits 80 ms.
+//! retry* names have one lookup each. Check source, bytes and schedule
+//! at the synthetic resolver, independently of the client's counters.
 use crate::netlab::{HOME, HOME6, PUBLIC, PUBLIC6, TV, require};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -155,7 +157,7 @@ fn many(name: &str) -> bool {
 
 enum Response {
     Now(Vec<u8>),
-    Delayed(Vec<u8>),
+    Delayed { data: Vec<u8>, duplicate: bool },
     MismatchThenGood(Vec<u8>, Vec<u8>),
 }
 
@@ -164,15 +166,15 @@ fn respond(q: &[u8], tcp: bool, counts: &Mutex<Counts>) -> Option<Response> {
     let (name, v6) = question(q)?;
     // Commit the new answer here, before serve can send the first reply.
     // The relay cannot have received that reply or started its dial yet.
-    let first = {
+    let attempt = {
         let mut counts = counts.lock().unwrap();
         let n = &mut counts.by_name.entry(name.clone()).or_default()[usize::from(v6)];
         *n += 1;
-        *n == 1
+        *n
     };
     let good = || answer(q, 0x8180, Some(if v6 { PUBLIC6 } else { PUBLIC }));
     match (name.as_str(), v6) {
-        ("change.test", false) if first => Some(Response::Now(good())),
+        ("change.test", false) if attempt == 1 => Some(Response::Now(good())),
         ("change.test" | "home.test", false) => Some(Response::Now(answer(q, 0x8180, Some(HOME)))),
         ("tv.test", false) => Some(Response::Now(answer(q, 0x8180, Some(TV)))),
         ("slow.test", _) | ("silent.test", true) | ("silent4.test", false) => None,
@@ -180,8 +182,28 @@ fn respond(q: &[u8], tcp: bool, counts: &Mutex<Counts>) -> Option<Response> {
         ("empty.test", false) | ("cancel.test", _) => None,
         ("refused.test", true) => Some(Response::Now(answer(q, 0x8185, None))),
         ("mixed.test", true) => Some(Response::Now(answer(q, 0x8180, Some(HOME6)))),
-        ("trunc.test", _) if !tcp => Some(Response::Now(answer(q, 0x8380, None))),
-        ("share.test" | "remain.test", _) => Some(Response::Delayed(good())),
+        ("trunc.test" | "retrytcp.test", _) if !tcp => Some(Response::Now(answer(q, 0x8380, None))),
+        ("retryall.test", _) => None,
+        ("retrydual.test", false) => Some(Response::Delayed {
+            data: good(),
+            duplicate: true,
+        }),
+        ("retry1.test" | "retrydual.test", _) if attempt == 1 => None,
+        ("retry2.test" | "retryalias.test" | "retryend.test", _) if attempt < 3 => None,
+        ("retryalias.test", _) => {
+            let mut reply = answer(q, 0x8180, None);
+            reply[7] = 1;
+            reply.extend(b"\xc0\x0c\0\x05\0\x01\0\0\0\x0c\0\x0f\x08retryend\x04test\0");
+            Some(Response::Now(reply))
+        }
+        (
+            "retry1.test" | "retry2.test" | "retrydual.test" | "retryend.test" | "retrytcp.test",
+            _,
+        ) => Some(Response::Now(good())),
+        ("share.test" | "remain.test", _) => Some(Response::Delayed {
+            data: good(),
+            duplicate: false,
+        }),
         ("misid.test", _) => {
             // The same fixture socket gives its own client a mismatched
             // private answer followed by the correct public one.
@@ -211,6 +233,13 @@ fn tcp_reply(listener: &TcpListener, counts: &Mutex<Counts>) -> io::Result<()> {
     let len = usize::from(u16::from_be_bytes(size));
     require(len <= packet.len())?;
     conn.read_exact(&mut packet[..len])?;
+    if question(&packet[..len]).is_some_and(|(name, _)| name == "retrytcp.test") {
+        // Hold the TCP response across the first UDP retry time.
+        conn.set_read_timeout(Some(Duration::from_millis(500)))?;
+        require(
+            matches!(conn.peek(&mut [0]), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+        )?;
+    }
     if let Some(Response::Now(reply)) = respond(&packet[..len], true, counts) {
         conn.write_all(&(reply.len() as u16).to_be_bytes())?;
         conn.write_all(&reply)?;
@@ -242,6 +271,7 @@ fn serve(
         read_event(other_tcp.as_raw_fd()),
     ];
     let mut delayed: VecDeque<(Instant, SocketAddr, Vec<u8>)> = VecDeque::new();
+    let mut probes = HashMap::new();
     let mut buf = [0; 512];
     loop {
         while delayed.front().is_some_and(|e| e.0 <= Instant::now()) {
@@ -266,11 +296,25 @@ fn serve(
         }
         if sockets[1].revents != 0 {
             let (n, peer) = udp.recv_from(&mut buf)?;
+            if let Some(key) = question(&buf[..n])
+                && key.0.starts_with("retry")
+            {
+                let (first, source, wire, sent) = probes
+                    .entry(key)
+                    .or_insert_with(|| (Instant::now(), peer, buf[..n].to_vec(), 0_usize));
+                require(*source == peer && wire.as_slice() == &buf[..n] && *sent < 3)?;
+                let target = [0, 400, 1200][*sent];
+                require(first.elapsed().as_millis().abs_diff(target) < 150)?;
+                *sent += 1;
+            }
             match respond(&buf[..n], false, counts) {
                 Some(Response::Now(data)) => {
                     udp.send_to(&data, peer)?;
                 }
-                Some(Response::Delayed(data)) => {
+                Some(Response::Delayed { data, duplicate }) => {
+                    if duplicate {
+                        udp.send_to(&data, peer)?;
+                    }
                     require(delayed.len() < 128)?;
                     delayed.push_back((Instant::now() + Duration::from_millis(80), peer, data));
                 }
