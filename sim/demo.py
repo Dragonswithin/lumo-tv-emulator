@@ -18,7 +18,8 @@ COUNTER_OFFSET = sum(size for _, size in profile.M60_D1.regions[:-1]) + 512 * CO
 COUNTER = struct.Struct("<8sII")
 
 
-def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False, storage_test=False):
+def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False, storage_test=False,
+                hci_test=False):
     """Keep only .text. The programs run at fixed addresses and need no linker."""
     env = dict(os.environ, LC_ALL="C", TMPDIR=str(work))
 
@@ -44,7 +45,9 @@ def create_card(work, *, usb_test=False, mixer_test=False, ethernet_test=False, 
     build("display", "mipsel-none-elf", "sx7a_boot_media.S", *display)
     build("audio", "mipsel-none-elf", "sx7a_boot_media.S")
     address = f"-DDEMO_ADDRESS={ADDRESS}"
-    options = ["-DDEMO_USB_READ"] if usb_test else []
+    options = ["-DDEMO_USB_READ"] if usb_test or hci_test else []
+    if hci_test:
+        options.append("-DDEMO_HCI")
     if mixer_test:
         options.append("-DDEMO_MIXER")
     if ethernet_test:

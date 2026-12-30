@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Only compiled by tests.boot_check --usb. Read the synthetic FAT32 test
+ * Only compiled for USB and HCI tests. Read the synthetic FAT32 test
  * sticks through EHCI0 and xHCI. Read the internal radio descriptors
- * and seven HCI replies through EHCI1. Only one transaction at a time.
+ * and seven HCI replies through EHCI1. The HCI test stays on EHCI1
+ * with a command, event and ACL queue instead of reading the sticks.
  */
 .equ USB_QH,   0x30000
 .equ USB_QTD,  USB_QH + 0x40
@@ -101,6 +102,13 @@ usb_pass:
     movw    r0, #0x600d
     str     r0, [r9]
 usb_stop:
+#ifdef DEMO_HCI
+    /* Enumeration failed before the HCI loop. Keep the transfer number
+     * in RADIO and publish the failure instead of starting the demo. */
+    ldr     r0, [r9]
+    ldr     r9, =0x13000
+    b       hci_failed
+#else
     mov     r0, #0
     str     r0, [r8]
     cmp     r9, #RADIO
@@ -108,6 +116,7 @@ usb_stop:
     cmp     r9, #X_REPORT
     beq     usb_done
     b       usb_xtest
+#endif
 
 /* Read the configuration header before the whole tree. */
 usb_radio:
@@ -151,7 +160,11 @@ usb_radio:
 radio_next:
     ldr     r0, [r11], #4
     cmp     r0, #0
+#ifdef DEMO_HCI
+    beq     hci_start
+#else
     beq     usb_pass
+#endif
     lsr     r6, r0, #16           /* expected event size */
     uxth    r0, r0
     str     r0, [r10, #0x108]
@@ -302,6 +315,173 @@ usb_transfer:
     bne     3b
     b       usb_stop
 .ltorg
+
+#ifdef DEMO_HCI
+/* The in-memory test host owns one outgoing USB packet at a time.
+ * 0x13000 holds (H4 type << 16 | byte count), then the lengths of the
+ * two incoming fragments and a nonzero error word on failure. Payloads
+ * begin at +0x100, +0x300 and +0x400 respectively, without H4 prefixes.
+ * Each producer publishes length last. Each consumer clears it last.
+ *
+ * EHCI follows three independent queue heads on the async schedule.
+ * An empty IN endpoint stays armed through any number of NAKs while
+ * the other queues continue. Each qTD lives beside its queue head and
+ * only the ARM re-arms it, after the previous transfer was retired.
+ * Nothing else in the demo runs after this point. */
+.equ HCI_QH, 0x34000
+.equ HCI_RAM, 0x13000
+.equ HCI_SETUP, HCI_RAM + 0x40
+
+.macro hci_head offset, next, endpoint
+    ldr     r0, =(HCI_QH + \next + 2)
+    str     r0, [r10, #\offset]
+    ldr     r0, =\endpoint
+    str     r0, [r10, #(\offset + 4)]
+    mov     r0, #0x40000000
+    str     r0, [r10, #(\offset + 8)]
+    mov     r0, #1
+    str     r0, [r10, #(\offset + 16)]
+    str     r0, [r10, #(\offset + 20)]
+    str     r0, [r10, #(\offset + 0x40)]
+    str     r0, [r10, #(\offset + 0x44)]
+.endm
+
+/* Toggle the next qTD explicitly. The preceding seven reads leave r12
+ * holding EP1's next data toggle. EP2 starts at DATA0 on both pipes. */
+.macro hci_in offset, length, buffer, capacity, toggle
+    ldr     r0, [r10, #(\offset + 0x48)]
+    tst     r0, #0x80
+    bne     9f
+    tst     r0, #0x7c
+    bne     hci_failed
+    cmp     r0, #0
+    beq     8f
+    ubfx    r0, r0, #16, #15
+    rsbs    r0, r0, #\capacity
+    ble     hci_failed
+    mov     r1, #0
+    str     r1, [r10, #(\offset + 0x48)]
+    dsb     sy
+    str     r0, [r9, #\length]
+    b       9f
+8:  ldr     r0, [r9, #\length]
+    cmp     r0, #0
+    bne     9f
+    /* EHCI writes the advanced buffer pointer back into the qTD. */
+    add     r0, r9, #\buffer
+    str     r0, [r10, #(\offset + 0x4c)]
+    ldr     r0, =((\capacity << 16) | 0xd80)
+    orr     r0, r0, \toggle
+    eor     \toggle, \toggle, #0x80000000
+    str     r0, [r10, #(\offset + 0x48)]
+    ldr     r0, =(HCI_QH + \offset + 0x40)
+    dsb     sy
+    str     r0, [r10, #(\offset + 16)]
+9:
+.endm
+
+hci_start:
+    ldr     r9, =HCI_RAM
+    ldr     r10, =HCI_QH
+    hci_head 0, 0x100, 0x0040e001
+    hci_head 0x100, 0x200, 0x00106101
+    hci_head 0x200, 0, 0x02006201
+    /* EP0 has two extra descriptors before the status stage.
+     * SETUP -> command data -> status. Bulk OUT only uses the last. */
+    mov     r0, #0x20
+    str     r0, [r9, #0x40]
+    ldr     r0, =(HCI_QH + 0x80)
+    str     r0, [r10, #0x60]
+    ldr     r0, =(HCI_QH + 0x40)
+    str     r0, [r10, #0x80]
+    mov     r0, #1
+    str     r0, [r10, #0x64]
+    str     r0, [r10, #0x84]
+    mov     r6, #0                /* next ACL IN toggle */
+    mov     r7, #0                /* next ACL OUT toggle */
+    mov     r5, #0                /* OUT pending */
+    dsb     sy
+    str     r10, [r8, #0x18]
+    mov     r0, #0x21
+    str     r0, [r8]
+    movw    r0, #0x600d
+    ldr     r1, =RADIO
+    str     r0, [r1]
+hci_poll:
+    hci_in 0x100, 4, 0x300, 16, r12
+    hci_in 0x200, 8, 0x400, 512, r6
+    cmp     r5, #0
+    beq     hci_tx
+    ldr     r0, [r10, #24]        /* halted on SETUP, DATA or STATUS? */
+    tst     r0, #0x40
+    bne     hci_failed
+    ldr     r0, [r10, #0x48]
+    tst     r0, #0x80
+    bne     hci_poll
+    ldr     r1, =0x7fff007c
+    tst     r0, r1
+    bne     hci_failed
+    mov     r5, #0
+    dsb     sy
+    str     r5, [r9]
+hci_tx:
+    ldr     r0, [r9]
+    cmp     r0, #0
+    beq     hci_poll
+    dsb     sy
+    uxth    r1, r0
+    cmp     r1, #3
+    blo     hci_failed
+    lsr     r2, r0, #16
+    cmp     r2, #2
+    beq     hci_bulk
+    cmp     r2, #1
+    bne     hci_failed
+    movw    r2, #258
+    cmp     r1, r2
+    bhi     hci_failed
+    lsl     r1, r1, #16
+    str     r1, [r9, #0x44]
+    ldr     r0, =HCI_SETUP
+    str     r0, [r10, #0x6c]
+    add     r0, r9, #0x100
+    str     r0, [r10, #0x8c]
+    ldr     r0, =0x0040e001
+    str     r0, [r10, #4]
+    ldr     r0, =0x00080e80
+    str     r0, [r10, #0x68]
+    ldr     r0, =0x80000c80
+    orr     r1, r1, r0
+    str     r1, [r10, #0x88]
+    ldr     r0, =0x80000d80
+    ldr     r1, =(HCI_QH + 0x60)
+    b       hci_post
+hci_bulk:
+    cmp     r1, #4
+    blo     hci_failed
+    cmp     r1, #512
+    bhi     hci_failed
+    ldr     r0, =0x0200e201
+    str     r0, [r10, #4]
+    orr     r0, r7, r1, lsl #16
+    orr     r0, r0, #0xc80
+    eor     r7, r7, #0x80000000
+    ldr     r1, =(HCI_QH + 0x40)
+hci_post:
+    add     r2, r9, #0x100
+    str     r2, [r10, #0x4c]
+    str     r0, [r10, #0x48]
+    mov     r5, #1
+    dsb     sy
+    str     r1, [r10, #16]
+    b       hci_poll
+hci_failed:
+    orr     r0, r0, #0x80000000
+    str     r0, [r9, #12]
+1:  wfi
+    b       1b
+.ltorg
+#endif
 
 /* xHCI uses the USB 2 root of the controller for the high-speed test
  * drive. Each ring gets a fresh zeroed page and runs for less than one
