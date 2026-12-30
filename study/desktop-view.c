@@ -30,7 +30,6 @@ static WebKitWebView *web;
 static WPEView *view;
 static char location[64], profile[80];
 static gboolean committed, painted, pressed, waiting;
-static guint press_count;
 static GHashTable *symbols;
 static Image *shared, *latest;
 static uint32_t flight, serial;
@@ -346,6 +345,7 @@ static void input(const Header *h, const char *text) {
     } else if (h->x < WIDTH && h->y < HEIGHT) {
         WPEModifiers m = pressed ? WPE_MODIFIER_POINTER_BUTTON1 : 0;
         if (down || !memcmp(h->tag, "UP  ", 4)) {
+            guint press_count = 0; // WPE requires zero for every release.
             if (down)
                 press_count =
                     wpe_view_compute_press_count(view, h->x, h->y, WPE_BUTTON_PRIMARY, now);

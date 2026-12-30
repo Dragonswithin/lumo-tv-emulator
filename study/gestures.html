@@ -60,9 +60,13 @@ addEventListener("keydown", event => {
         word.textContent = "Weekend";
         document.body.append(word);
         mark.style.background = "#6a31b9";
-        document.addEventListener("selectionchange", () => {
-            if (getSelection().toString() === word.textContent) mark.style.background = "#1864b3";
-        });
+        let released = 0;
+        function checkWord() {
+            if (released === 3 && getSelection().toString() === word.textContent)
+                mark.style.background = "#1864b3";
+        }
+        document.addEventListener("mouseup", () => { ++released; checkWord(); });
+        document.addEventListener("selectionchange", checkWord);
         return;
     }
     if (event.key === "3" || event.key === "4") {
