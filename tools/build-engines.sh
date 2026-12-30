@@ -71,7 +71,7 @@ patch --silent -p1 -F0 -f < /board/sx7-veic.patch
 cp /board/lumo.mak configs/devices/arm-softmmu/sx7.mak
 cp /board/lumo-sx7.c hw/arm/
 cp /board/lumo-media.c hw/mips/
-cp /board/lumo-wifi.c hw/usb/
+cp /board/lumo-wifi.c /board/lumo-bolt.c hw/usb/
 cp /board/lumo-*.h include/hw/misc/
 sed -i '1i#define LUMO_SX7B_DRAW 1' include/hw/misc/lumo-{2d,utgard}.h
 if [[ $BOARD == m60 ]]; then
@@ -92,7 +92,7 @@ for name in sx7-speed sx7-tlbi sx7-locks sx7-asid sx7-lookup sx7-memory sx7-core
 done
 # The WLAN control endpoint needs room for an 8 KiB BCDC response.
 sed -i 's/uint8_t data_buf\[4096\]/uint8_t data_buf[8208]/' include/hw/usb/usb.h
-sed -i "s/files('dev-hid.c')/files('dev-hid.c', 'lumo-wifi.c')/" hw/usb/meson.build
+sed -i "s/files('dev-hid.c')/files('dev-hid.c', 'lumo-wifi.c', 'lumo-bolt.c')/" hw/usb/meson.build
 echo "arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('lumo-sx7.c'))" >> hw/arm/meson.build
 sed -i "/^hw_arch/i mips_ss.add(files('lumo-media.c'))" hw/mips/meson.build
 cd ../obj

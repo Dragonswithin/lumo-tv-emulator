@@ -76,6 +76,7 @@ def connections(window):
             found[port]["cec"] = commands.CEC_DEVICES[board.cables.cec[i]]
     if not board.driver:
         names = {choice: name for name, choice in commands.DRIVES.items()}
+        names["bolt"] = "bolt"
         found.update({f"usb{i + 1}": {"device": names[choice]} for i, choice in enumerate(board.usb.selected)})
     return found
 

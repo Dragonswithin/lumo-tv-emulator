@@ -16,7 +16,7 @@ from . import usb
 
 OFFSET = 0xd2000
 MAGIC = 0x424f4c54
-HEADER = struct.Struct("<8I")
+HEADER = struct.Struct("<12I")
 SLOT = struct.Struct("<BB14s")
 SLOTS = 256
 MASK = 0xffffffff
@@ -27,16 +27,19 @@ SHIFT, CTRL = 2, 1
 class _Header(NamedTuple):
     magic: int
     configured: int
-    head: int
-    tail: int
     mouse_multiplier: int
     leds: int
     reset_count: int
     reserved: int
+    heads: tuple
+    tails: tuple
+
+    def queued(self, interface):
+        return (self.heads[interface] - self.tails[interface]) & MASK
 
     @property
     def pending(self):
-        return (self.head - self.tail) & MASK
+        return sum(self.queued(i) for i in range(3))
 
 
 # US keyboard page usages. Each entry is a single physical key and its
@@ -121,9 +124,10 @@ class Bolt:
         if self.board.usb.selected[1] == usb.BOLT:
             raw = os.pread(self.board.video, HEADER.size, OFFSET)
             if len(raw) == HEADER.size:
-                state = _Header(*HEADER.unpack(raw))
+                words = HEADER.unpack(raw)
+                state = _Header(*words[:6], words[6:9], words[9:])
                 if state.magic == MAGIC:
-                    if state.pending > SLOTS:
+                    if any(state.queued(i) > SLOTS for i in range(3)):
                         raise RuntimeError("Invalid virtual USB input queue")
                     if not state.configured or self._generation != state.reset_count:
                         self._reset(state.reset_count)
@@ -145,13 +149,14 @@ class Bolt:
 
     def _send(self, state, interface, reports):
         """Reserve the entire action before publishing any part of it."""
-        if len(reports) > SLOTS - state.pending:
+        if len(reports) > SLOTS - state.queued(interface):
             raise BufferError("Insufficient space in the virtual USB input queue")
         if not reports:
             return
         data = b"".join(SLOT.pack(interface, len(report), report) for report in reports)
-        base = OFFSET + HEADER.size
-        start = state.head % SLOTS * SLOT.size
+        base = OFFSET + HEADER.size + interface * SLOTS * SLOT.size
+        head = state.heads[interface]
+        start = head % SLOTS * SLOT.size
         first = min(len(data), SLOTS * SLOT.size - start)
         _write(self.board.video, data[:first], base + start)
         if first < len(data):
@@ -159,9 +164,9 @@ class Bolt:
         # The consumer can advance tail during these writes. Only publish
         # head, and leave the other aligned words to QEMU.
         current = self._ready()
-        if (current.reset_count, current.head) != (state.reset_count, state.head):
+        if (current.reset_count, current.heads[interface]) != (state.reset_count, head):
             raise RuntimeError("The virtual USB receiver changed during input")
-        _write(self.board.video, struct.pack("<I", (state.head + len(reports)) & MASK), OFFSET + 8)
+        _write(self.board.video, struct.pack("<I", (head + len(reports)) & MASK), OFFSET + 24 + 4 * interface)
 
     def flush(self, timeout=1.0):
         """Wait until QEMU consumes the reports, with a host-time deadline."""
@@ -214,7 +219,7 @@ class Bolt:
         state = self._ready()
         if not isinstance(text, str) or not text.isascii():
             raise ValueError("Expected ASCII text")
-        if len(text) * 2 > SLOTS - state.pending:
+        if len(text) * 2 > SLOTS - state.queued(KEYBOARD):
             raise BufferError("Insufficient space in the virtual USB input queue")
         reports = []
         for char in text:

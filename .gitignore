@@ -83,6 +83,7 @@
 !/tools/sideways_guest.py
 !/tools/sideways_panel.py
 !/tools/check-sideways.sh
+!/tools/bolt_guest.py
 !/tools/shortcut.py
 !/tools/preview.py
 **/.*

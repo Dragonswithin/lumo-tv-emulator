@@ -692,6 +692,52 @@ The check compares Bluetooth, voice alternate settings and Wi-Fi
 endpoints with the modeled device and reads the [seven HCI replies](HARDWARE.md#measured-hci-answers)
 over USB. It keeps the uplink off.
 
+### Virtual Logi Bolt receiver
+
+Run the [Linux input check](../tools/bolt_guest.py) in a disposable ARM
+guest with the same installed, isolated rig as [the panel checks](SIDEWAYS.md).
+It uses the kit's local tree and requires no release package.
+
+```sh
+~/AIControl/scripts/project_step.py nice -n 14 tools/check-sideways.sh --bolt
+```
+
+The xHCI USB 2 socket must be free. Create one `sim.bolt.Bolt(board)` per
+guest on the host. After `bolt.plug()`, wait for `bolt.status()["configured"]`
+and for Linux to open its input handlers. These are ordinary USB interrupt
+reports. The three independent queues each hold 256 reports. An unopened
+handler can leave reports pending on its own endpoint. `bolt.flush()` waits
+for all three to drain.
+
+```python
+bolt.press("a")
+bolt.type("Hello!\n")               # US ASCII, up to 128 characters per call
+bolt.hold(0xe0)                    # left Control
+bolt.press("c")
+bolt.release()                     # or release one key by character or usage
+bolt.move(300, -257, buttons=24)   # two side buttons
+bolt.move(0, 0, buttons=0)
+bolt.scroll(60)                    # half a detent
+bolt.scroll(60)
+bolt.consumer(0xcd)                # Play/Pause
+bolt.hold("a")
+bolt.flush()
+bolt.unplug()                      # no synthetic key-up
+bolt.plug()                        # starts neutral
+```
+
+The receiver uses the reported 046d:c548 identity, 12 Mb/s and 98 mA.
+The guest's own usbhid binds four interfaces. Its keyboard and mouse
+appeared as event0 and event1/mouse0, with consumer keys on event2.
+The [original descriptors](../hardware/lumo-bolt-reports.h) give the
+fourth interface a lab feature byte. Linux exposed four hidraw nodes in
+this guest, one more than reported on the TV. The guest left the wheel
+multiplier off. In that mode the host accumulates 1/120-detent steps
+until a whole detent is available. A driver enabling the multiplier
+receives the fine steps directly. `bolt.scroll(n, raw=True)` sends the
+signed wheel field verbatim. There is no receiver firmware or wireless
+pairing protocol.
+
 ### Offline LE accessories
 
 Build the M60 CPU engines and bench, then run this from the emulator checkout.

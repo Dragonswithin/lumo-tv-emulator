@@ -694,6 +694,9 @@ def _storage(data, usb):
                           f"Host write time {io.write_ns / 1e9:,.3f} s"])
     lines.append("USB · read only · last sample")
     for i, (kind, reads) in enumerate(zip(usb, data["usb_reads"], strict=True), 1):
+        if kind == "bolt":
+            lines.append(f"USB {i}  Virtual Bolt receiver")
+            continue
         lines.append(f"USB {i}  " + ("Disconnected" if kind == "empty" else f"{kind} · {reads:,} reads"))
         if kind != "empty" and "usb_stats" in data:
             stats = data["usb_stats"][i - 1]
@@ -826,7 +829,9 @@ def describe(topic, data, usb, *, stopped_divisor=None):
             elif io.reads or io.writes:
                 lines.append(f"eMMC R/W    {io.reads:,} / {io.writes:,}")
         for i, count in enumerate(data["usb_reads"]):
-            if usb[i] != "empty":
+            if usb[i] == "bolt":
+                lines.append(f"USB {i+1}       Virtual Bolt receiver")
+            elif usb[i] != "empty":
                 lines.append(f"USB {i+1}       {count} reads")
         if gpu["rejected"]:
             lines.append(f'Rejected    {sum(gpu["rejected"].values())} · Graphics')

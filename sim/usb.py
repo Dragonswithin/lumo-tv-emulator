@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Connect fixed, read-only media to the emulated USB sockets."""
+"""Connect read-only media and an optional HID receiver to the guest."""
 
 from contextlib import contextmanager
 import os
@@ -9,6 +9,7 @@ from typing import NamedTuple
 from . import qmp, usb_media
 
 EMPTY, SAMPLE, UPDATE = "empty", "sample", "update"
+BOLT = "bolt"
 
 # Host-only USB observation page in lumo-usb.h. The ARM process advertises
 # support in the second word. Old engines leave the acknowledgment blank.
@@ -89,7 +90,7 @@ class Ports:
     def transfers(self):
         if self.video is None or os.pread(self.video, 4, REPORT + 4) != VERSION:
             return None
-        return tuple(_transfers(self.video, i) if choice != EMPTY else None
+        return tuple(_transfers(self.video, i) if choice not in (EMPTY, BOLT) else None
                      for i, choice in enumerate(self.selected))
 
     @staticmethod
@@ -97,6 +98,8 @@ class Ports:
         return f"sample{port}" if choice == SAMPLE else choice
 
     def _device(self, port, choice):
+        if choice == BOLT:
+            return dict(id=f"external{port}", driver="lumo-bolt", bus="usb-bus.2", port="1")
         return dict(id=f"external{port}", driver="usb-storage", drive=self._node(port, choice),
                     bus=f"usb-bus.{self.buses[port]}", port="1", serial=f"LUMO-USB-{port + 1}")
 
@@ -118,13 +121,15 @@ class Ports:
 
     def options(self, index):
         choices = {EMPTY: "Disconnected", SAMPLE: "Sample drive"}
+        if self.selected[index] == BOLT:
+            choices[BOLT] = "Virtual Bolt receiver"
         if UPDATE in self.drives and (self.selected[index] == UPDATE or UPDATE not in self.selected):
             choices[UPDATE] = "Firmware update"
         return choices
 
     def set_port(self, index, choice):
         if (type(index) is not int or not 0 <= index < len(self.buses)
-                or choice not in self.options(index)):
+                or (choice not in self.options(index) and not (choice == BOLT and self.buses[index] == 2))):
             raise ValueError("Select an available USB drive.")
         old = self.selected[index]
         if choice == old:
@@ -138,7 +143,7 @@ class Ports:
         if choice != EMPTY:
             if self.monitor.channel:
                 if self.video is not None:
-                    _publish(self.video, index, self.drives[self._node(index, choice)])
+                    _publish(self.video, index, self.drives.get(self._node(index, choice)))
                 self.monitor.request("device_add", **self._device(index, choice))
             self.selected[index] = choice
 

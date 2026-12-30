@@ -7,7 +7,13 @@ ulimit -c 0
 [[ $# -ge 1 ]] || { echo "Usage: $0 RELEASE_FOLDER [CLIP ...]" >&2; exit 2; }
 [[ ${TMPDIR:-} == /var/tmp/project-step.* && -O $TMPDIR && ! -L $TMPDIR && $(stat -c %a "$TMPDIR") == 700 ]]
 export E=$(realpath "$(dirname "$0")/..")
-release=$(realpath -e "$1")
+if [[ $1 == --bolt ]]; then
+    runner=bolt_guest.py
+    [[ $# == 1 ]]
+else
+    runner=sideways_guest.py
+    release=$(realpath -e "$1")
+fi
 shift
 export S=${LUMO_GUEST_RIG:-$HOME/.local/share/lumo-tv/handover-2026-12-28/scratch}
 export R=${LUMO_GUEST_ROOT:-/var/tmp/lumo-read.938251}
@@ -16,6 +22,7 @@ export REFERENCE=${LUMO_REFERENCE:-$R/71c74ec} B=$R/base
 cd "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SESSION_MANAGER LUMO_OTP_FUSES SSH_AUTH_SOCK
 export LUMO_SHOW=0 SX7A_DISPLAY=0 PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
+if [[ $runner == sideways_guest.py ]]; then
 (
     cd "$release"
     read -r _ version sum <release.txt
@@ -25,6 +32,9 @@ export LUMO_SHOW=0 SX7A_DISPLAY=0 PYTHONDONTWRITEBYTECODE=1 QT_QPA_PLATFORM=offs
     echo "Lumo Player guest $version"
 )
 read -r _ version _ <"$release/release.txt"
+else
+    version=aaaaaaaaaaaa
+fi
 mkdir -p one/snap/emulator/build
 cd one
 export W=$PWD CTL=$PWD/bench SNAP=$PWD/snap DIVISOR=${DIVISOR:-1}
@@ -47,7 +57,9 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=$W/rt/bus PULSE_SERVER=unix:$W/rt/audi
 mkdir -m700 rt bench bench/{orders,answers}
 touch bench/commands bench/lines.txt
 printf 'SNAP=%s\nDIVISOR=%s\n' "$SNAP" "$DIVISOR" > bench/emulator.env
-python3 -B "$SNAP/emulator/tools/sideways_guest.py" generate "$@"
+if [[ $runner == sideways_guest.py ]]; then
+    python3 -B "$SNAP/emulator/tools/$runner" generate "$@"
+fi
 if [[ -z ${GUEST_PLACES:-} ]]; then
     exec 21<"$S/guests/place.2"
     flock -w 120 21
@@ -73,8 +85,13 @@ ssh-keygen -q -t ed25519 -f ../guest -N '' -C disposable
 umask 022
 mkdir -p os/bin os/lumo data/lumo-extras
 install -m755 "$K/first" os/bin/partition_mount.sh
-tar -xf "$release/release.tar" --exclude=tree/owner/authorized_keys --no-same-owner --same-permissions
-[[ -x tree/bin/lumo-player && -d tree/owner && ! -L tree/owner && ! -L tree/owner/authorized_keys ]]
+if [[ $runner == sideways_guest.py ]]; then
+    tar -xf "$release/release.tar" --exclude=tree/owner/authorized_keys --no-same-owner --same-permissions
+    [[ -x tree/bin/lumo-player ]]
+else
+    cp -a --reflink=auto "$K/a/tree" tree
+fi
+[[ -d tree/owner && ! -L tree/owner && ! -L tree/owner/authorized_keys ]]
 install -m644 ../guest.pub tree/owner/authorized_keys
 install -m755 "$K/say" data/say
 : > data/lumo-extras/cast.img
@@ -83,8 +100,8 @@ ln -s "r-$version" os/lumo/current
 umask 077
 python3 -BI "$SNAP/rig/clean.py" card.img os data | cut -c1-55
 echo "cable on" > bench/world
-timeout --foreground -k 3s 420 python3 -B "$SNAP/emulator/tools/sideways_guest.py" session "$SNAP/emulator/build/engines/programs" "$W/card.img" "$CTL" 21>&- > bench/log 2>&1 </dev/null & g=$!
+timeout --foreground -k 3s 420 python3 -B "$SNAP/emulator/tools/$runner" session "$SNAP/emulator/build/engines/programs" "$W/card.img" "$CTL" 21>&- > bench/log 2>&1 </dev/null & g=$!
 for _ in {1..145}; do [[ -s bench/home && -s bench/leases ]] && break; kill -0 "$g" || exit 2; sleep .5; done
 pid=$(cat bench/home)
 [[ $(readlink /proc/"$pid"/ns/net) != $(readlink /proc/self/ns/net) ]]
-timeout --foreground -k 3s 360 nsenter --target "$pid" --user --net --preserve-credentials --keep-caps 21>&- -- python3 -Bu "$SNAP/emulator/tools/sideways_guest.py" run
+timeout --foreground -k 3s 360 nsenter --target "$pid" --user --net --preserve-credentials --keep-caps 21>&- -- python3 -Bu "$SNAP/emulator/tools/$runner" run
