@@ -127,12 +127,20 @@ runs Qt and connects to labwc. The [tab guard](src/browser.rs) starts a
 separate desktop build of Lumo's launcher. The view, web and network users
 are 26189, 26190 and 26191. Each instance has its own mounts and loopback.
 No role has a route to another machine or to services on the outer guest.
+The [network namespace check](src/offline.rs) requires a new namespace,
+an initially down loopback and no other usable interfaces. Only the
+synthetic HTTPS fixture brings up its own loopback. The `--test` replay
+checks four distinct namespaces with both tabs live.
 
 The 460 MiB session cap splits into 204 MiB for the workspace and 256 MiB
 for the browser. Each tab has a 128 MiB hard limit. A 50 ms watcher ends the
 affected tab at 96 MiB of RSS plus shared memory when the kernel reports it.
 Linux 3.10 can charge pages that are absent from this statistic. In one
 control the kernel reached the cap with only 112 MiB visible to the sampler.
+Each tab also registers an eventfd with `memory.oom_control` before any
+worker starts. The broker checks readiness on exit before releasing the
+group. This order matters because removing the group can also signal it.
+An explicit close or stop retires the tab without reporting a failure.
 File cache counts toward the hard cap. The partitioning would leave 150 MiB
 from 610 MiB initially free, before accounting for other activity. It cannot
 guarantee that much free memory at all times.

@@ -8,6 +8,7 @@ use lumo_desktop::{
 };
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -402,6 +403,55 @@ impl Burst {
     }
 }
 
+// Inspect only our live monitors in the private guest. Check the namespaces
+// while both pages are ready, before deliberately ending the second one.
+fn isolated(owner: &Session, tabs: &[Tab<'_>]) -> Result<()> {
+    let mut ids = vec![std::fs::metadata("/proc/self/ns/net")?.ino()];
+    let pids = std::iter::once(owner.monitor_id()).chain(
+        tabs.iter()
+            .filter_map(|tab| tab.live.as_ref().map(Browser::pid)),
+    );
+    for (index, pid) in pids.enumerate() {
+        let dir = format!("/proc/{pid}");
+        let id = std::fs::metadata(format!("{dir}/ns/net"))?.ino();
+        let routes = std::fs::read_to_string(format!("{dir}/net/route"))?;
+        if let Some(other) = ids.iter().position(|old| *old == id) {
+            return Err(Error::other(format!(
+                "namespace {} reused by {}",
+                other,
+                index + 1
+            )));
+        }
+        // The guest's inactive namespace can expose a zero-byte route
+        // table. Require a positive device inventory as a separate witness.
+        let devices = std::fs::read_to_string(format!("{dir}/net/dev"))?;
+        let mut loopback = false;
+        for line in devices.lines().skip(2) {
+            match line.split_once(':').map(|(name, _)| name.trim()) {
+                Some("lo") if !loopback => loopback = true,
+                Some("sit0") => (),
+                _ => return Err(Error::other("unexpected interface in private namespace")),
+            }
+        }
+        if !loopback
+            || !(routes.is_empty() || (routes.lines().count() == 1 && routes.starts_with("Iface")))
+        {
+            return Err(Error::other(format!(
+                "network {index} loopback={loopback} route lines={}",
+                routes.lines().count()
+            )));
+        }
+        ids.push(id);
+    }
+    if ids.len() != 4 {
+        return Err(Error::other("missing live tab for isolation check"));
+    }
+    println!(
+        "guest, desktop and two tabs have distinct network namespaces, no desktop or tab IPv4 route"
+    );
+    Ok(())
+}
+
 fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
     let mut ui = owner.channel();
     // A fixed-size command or acknowledgement must complete promptly,
@@ -508,6 +558,7 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
                     active = id;
                     if run == Run::Crash && id == 0 && stopped && !crashed && tabs[1].live.is_some()
                     {
+                        isolated(owner, &tabs)?;
                         tabs[1].stop()?;
                         notify(ui, 1, tabs[1].generation, Notice::Dead)?;
                         crashed = true;

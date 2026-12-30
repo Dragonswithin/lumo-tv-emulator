@@ -609,10 +609,8 @@ pub fn supervise() -> Result<()> {
         if !cfg!(target_arch = "arm") || libc::geteuid() != 0 || libc::getppid() < 2 {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        check(libc::unshare(
-            libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWIPC,
-        ))?;
     }
+    crate::offline::isolate(libc::CLONE_NEWNS | libc::CLONE_NEWIPC, name == "secure")?;
     mount(c"none", c"/", libc::MS_PRIVATE | libc::MS_REC, c"")?;
     trusted(ROOT, true)?;
     mount(c"/data/browser-root", c"/data", libc::MS_BIND, c"")?;
@@ -656,19 +654,8 @@ pub fn supervise() -> Result<()> {
         mount(at, at, libc::MS_BIND, c"")?;
         mount(c"none", at, libc::MS_BIND | libc::MS_REMOUNT | PRIVATE, c"")?;
     }
-    // In a new network namespace the only interface is a down loopback.
-    // SAFETY: the request touches only that interface in this namespace.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        check(fd)?;
-        let mut nic: libc::ifreq = std::mem::zeroed();
-        nic.ifr_name[0] = b'l' as _;
-        nic.ifr_name[1] = b'o' as _;
-        check(libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut nic))?;
-        nic.ifr_ifru.ifru_flags |= libc::IFF_UP as i16;
-        check(libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &nic))?;
-        libc::close(fd);
-    }
+    // The launcher permits only NET to create IP sockets. Even that role
+    // stays in this tab's checked namespace without any route to the TV.
     for entry in fs::read_dir("/proc/self/fd")? {
         if let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>()
             && fd > 2

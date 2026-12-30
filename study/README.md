@@ -64,9 +64,20 @@ installs a desktop, a browser or a certificate on the host or TV.
 bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-init.sh"
 bash "$S/ask.sh" '/data/busybox sh -s' <"$S/browser-load.sh" >load.log
 python3 -B "$S/browser-results.py" <load.log
-for mode in test loss gestures; do
+for mode in test loss gestures edit-escape edit-cut edit-limit burst edit-click edit-keys; do
     bash "$S/ask.sh" "/data/browse /data/browser-root /data/desktop --$mode" </dev/null
 done
+```
+
+The edit replays use a virtual keyboard and mouse and count colored pixels
+on the guest panel. A failed check leaves the last phase in `browser-check`
+in the disposable Home. The wire test needs no display or guest. Run it
+in the same private scratch with the host's Qt 6 development files.
+
+```sh
+c++ -std=c++17 -fPIC -Wall -Wextra -O1 "$S/browser-wire-test.cpp" \
+    $(pkg-config --cflags --libs Qt6Gui Qt6Core) -o "$TMPDIR/browser-wire-test"
+"$TMPDIR/browser-wire-test"
 ```
 
 For the HTTPS test stage Alpine's verified ARM OpenSSL in
@@ -83,13 +94,33 @@ No physical TV, host sound, host input or public network is used.
 | [Tab loss](visit/browser-dead.png) and [broker loss](visit/browser-lost.png) | A stopped tab leaves the other usable. A lost broker displays a message and closes the window. |
 | [Two tabs](visit/browser.png) and text input | A persistent virtual keyboard opened the second tab. Address typing stayed in the toolbar. Copy, Delete and Paste restored the sample. A 2 × 20 cursor transferred 160 bytes. |
 | [Local HTTPS](visit/browser-tls.png) | A generated site preference returned after a fresh process started. |
+| Offline isolation | The guest, desktop and two live tabs had four distinct network namespace IDs. In each restricted namespace there is no IPv4 route, only loopback exists as a usable interface. The kernel may list an inactive `sit0` tunnel. Startup rejects it if up and rejects any other extra interface. |
 
-The first stalled launches had no reason trace. The supervisor can return
-zero on startup cancellation or pass through the first worker's exit status.
-Two late counter reads returned `No such device` during teardown in the
-earlier run. No startup failure recurred in the instrumented series. The
-original cause is still unproven.
+The third exact Escape replay reproduced a stall on the second load.
+The relay logged 59 refusals. The web worker exited normally with 0
+and the view exited with 19 before commit or paint. The launcher reaped
+them at 1 and 9 ms respectively. No stop was pending. The network worker
+was still outstanding at 500 ms. The launcher returned the first status,
+masking the view failure. The [proposed launcher change](launcher-return.patch)
+waits up to 500 ms for the view when a helper exits first. It changes
+diagnostics only. The initial refusal still needs a role and a cause.
 
-The pressure replay covers the sampled guard only. A real TV reserve,
-a fixed writable disk budget, per-site storage limits, full tab restoration
+### Regression controls
+
+| Replay | Before | After |
+| --- | --- | --- |
+| Escape | A finished form became `stopped`. | The page handled Escape and kept its value. |
+| Cut | Select All and Undo worked. Desktop Paste could not restore the cut selection. | The desktop owned the text before deletion. Undo and Paste both restored it. |
+| Clipboard size | A selection of 32,768 accented characters failed to paste. | All 65,536 UTF-8 bytes returned. A 65,537-byte cut showed the warning and kept the field intact. The wire test also checks the paste boundary. |
+| Kernel memory stop | The web worker exited 137, followed by the view with 19 and NET with 0. The tab showed a generic failure. | The 3.10 memory event selected the memory message directly. The other tab scrolled and Reload worked. |
+| Double click | Two clicks left the word unselected. | One click left it unselected. Two selected the whole word. |
+| Keyboard | Shift+Tab left focus on the second field. | Focus moved backwards. Uppercase A received its matching release after Shift went up. Ctrl+L released a held B when focus moved to the address line. |
+
+The burst replay gives only the test tab an 80 MiB hard limit. The usual
+96 MiB sampled threshold cannot fire there. During the last 45,753 µs
+before observing the event, sampled RSS rose from 57,606,144 to 74,444,800
+bytes. The kernel charged 83,886,080 bytes at peak. These are guest timings.
+
+A real TV reserve, a fixed writable disk budget, per-site storage limits,
+full tab restoration
 and public browsing remain unverified. Internet stays out of Start.

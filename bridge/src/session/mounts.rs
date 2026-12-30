@@ -65,10 +65,11 @@ pub(super) fn prepare(root: &Path, limit: u32) -> Result<(Group, File)> {
     // SAFETY: early startup of the dedicated single-threaded monitor.
     unsafe {
         libc::umask(0);
-        check(libc::unshare(
-            libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID | libc::CLONE_NEWNET,
-        ))?;
     }
+    crate::offline::isolate(
+        libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID,
+        false,
+    )?;
     mount(c"/", c"none", libc::MS_PRIVATE | libc::MS_REC, c"")?;
     if fs::canonicalize(root)? != root {
         return Err(ErrorKind::InvalidInput.into());
