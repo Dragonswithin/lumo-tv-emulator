@@ -127,6 +127,9 @@ type notiz
 key enter
 settle
 shot manage-renamed
+# The file manager drops the selection when a file is renamed.
+click 798 220
+settle
 key ctrl+c
 key ctrl+v
 settle
