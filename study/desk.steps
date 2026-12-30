@@ -188,44 +188,6 @@ type echo noch da
 key enter
 settle
 shot memory-after
-session fullhome full
-click 33 696
-settle
-key down
-key down
-key down
-key enter
-settle
-type dd if=/dev/zero of=gross
-key enter
-sleep 20
-settle
-shot full-fill
-key alt+f4
-settle
-click 33 696
-settle
-key down
-key enter
-settle
-click 830 413
-settle
-type voll
-key ctrl+s
-settle
-type voll
-key enter
-settle
-shot full-save
-key esc
-settle
-key esc
-settle
-click 33 696
-settle
-key enter
-settle
-shot full-files
 session keys
 click 33 696
 settle
@@ -262,55 +224,6 @@ shot keys-delete
 key y
 settle
 shot keys-deleted
-session zero full
-click 33 696
-settle
-key down
-key down
-key down
-key enter
-settle
-type echo ALTER INHALT >brief.txt
-key enter
-type dd if=/dev/zero of=gross bs=1M; echo voll
-key enter
-sleep 90
-settle
-type df -k .
-key enter
-settle
-shot zero-filled
-type clear; dd if=/dev/zero of=rest bs=1k; df -k .
-key enter
-sleep 10
-settle
-shot zero-full
-type corepad brief.txt &
-key enter
-settle
-shot zero-open
-key end
-type  NEU
-key ctrl+s
-settle
-shot zero-save
-# CorePad asks for the name again; Enter, then "y" to replace the file.
-key enter
-settle
-shot zero-replace
-key y
-settle
-shot zero-result
-key esc
-settle
-key alt+f4
-settle
-key alt+tab
-settle
-type clear; wc -c brief.txt; cat brief.txt
-key enter
-settle
-shot zero-after
 session return
 click 33 696
 settle

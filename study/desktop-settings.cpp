@@ -21,6 +21,7 @@
 #include <QScreen>
 #include <QSocketNotifier>
 #include <QSpinBox>
+#include <QStorageInfo>
 #include <QVBoxLayout>
 #include <QTimer>
 #include <cerrno>
@@ -275,6 +276,16 @@ static int settings(const QString &path, Preferences p, Permissions &channel) {
     return 0;
 }
 
+// Below 20 MB free, Home gets a sentence: programs can't save much more. It is
+// read when the desktop opens and when the Start menu opens; nothing watches.
+static QString fullHome() {
+    const qint64 bytes = QStorageInfo(QDir::homePath()).bytesAvailable();
+    if (bytes < 0 || bytes >= 20 * 1000 * 1000)
+        return {};
+    return "Home is almost full: " + QString::number(bytes / 1000000) + " MB free. "
+           "Delete files to make room.";
+}
+
 // An ordinary Wayland window so labwc can position it against the usable
 // bottom-left corner, above the panel. A Qt popup is relative to its parent.
 class StartMenu final : public QDialog {
@@ -313,6 +324,15 @@ static int startMenu() {
     menu.setWindowTitle("Start");
     auto *layout = new QVBoxLayout(&menu);
     layout->setContentsMargins(4, 4, 4, 4);
+    int top = 0;
+    const QString full = fullHome();
+    if (!full.isEmpty()) {
+        auto *warning = new QLabel(full);
+        warning->setWordWrap(true);
+        warning->setContentsMargins(8, 4, 8, 4);
+        warning->setFixedHeight(top = 56);
+        layout->addWidget(warning);
+    }
     auto *list = new QListWidget;
     layout->addWidget(list);
     list->setFrameShape(QFrame::NoFrame);
@@ -324,7 +344,7 @@ static int startMenu() {
         auto *row = new QListWidgetItem(QIcon::fromTheme(entry.icon), entry.title, list);
         row->setSizeHint(QSize(292, 44));
     }
-    menu.setFixedSize(300, list->count() * 44 + 8);
+    menu.setFixedSize(300, list->count() * 44 + 8 + top + (top ? layout->spacing() : 0));
     list->setCurrentRow(0);
     list->setFocus();
     QObject::connect(list, &QListWidget::itemEntered, list,
@@ -371,6 +391,12 @@ int main(int argc, char **argv) {
         QMessageBox::information(nullptr, "SSH", "SSH cannot reach a home address.\n"
                                  "Open Desktop settings → Internet → Desktop and turn on "
                                  "Allow home addresses.");
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--space")) {
+        const QString full = fullHome();
+        if (!full.isEmpty())
+            QMessageBox::warning(nullptr, "Home", full);
         return 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--menu"))

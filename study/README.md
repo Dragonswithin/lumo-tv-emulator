@@ -50,7 +50,8 @@ can lose unsaved work.
 
 `study/prepare.sh desktop OUT`, run under `project_step.py`, writes
 `desktop.squashfs`, its receipt and a checksum list from locked inputs
-([build.lock](build.lock), [desktop.lock](desktop.lock), the private input
+([build.lock](build.lock), [desktop.lock](desktop.lock),
+[corepad.lock](corepad.lock), the private input
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
 program and no TV startup. It includes `e2fsck` to repair the Home image.
 It is 157 MiB packed (gzip) and 404 MB unpacked, and opened in 3.1 to 3.7 s in a
@@ -66,8 +67,19 @@ guest's /data is in RAM, so flash reading is not in it). Two choices made that:
   Alpine's Mesa changes.
 
 Terminal sessions use ssh and tmux. There is no trash: the file manager asks,
-says that deleting cannot be undone, and deletes. A save onto a full Home currently leaves
-CorePad's file empty without a message; this must be fixed before TV use.
+says that deleting cannot be undone, and deletes.
+
+CorePad is rebuilt from Alpine's source with [corepad.patch](corepad.patch)
+([corepad.sh](corepad.sh)). Alpine's program empties a file before it writes,
+so a save onto a full Home left it empty without a word. The patched one writes
+a new file and renames it over the old one. If that fails it keeps the old file,
+says so and leaves the tab marked as changed. Ctrl+S now saves and
+Ctrl+Shift+S is "Save As"; upstream had Ctrl+S open "Save As".
+
+Below 20 MB free on Home, the desktop says so once when it opens and at the top
+of the Start menu. Nothing watches in between. A new browser tab shows
+[start.html](start.html): an address field, nothing from the network and no
+list of visited pages. No version of the browser reaches the Internet yet.
 
 Those two parts have to provide this:
 
@@ -80,8 +92,8 @@ Those two parts have to provide this:
   in its own memory and freezer groups, and watch `/run/user/lumo-ready`.
 * Show the headless Wayland output, pass input and serve `bridge-guest --return`.
 * Answer `bridge-guest --browser`, which the Start menu's Browser entry runs.
-  The helper in the image is lumo-tv's, built by [helper.sh](helper.sh) at the
-  revision in desktop-image.sh.
+  The helper in the image is lumo-tv's, built by [helper.sh](helper.sh) with that
+  project's desktop/build.sh at the revision in desktop-image.sh.
 * Place `/usr/lib/lumo-web` at `/data/lumo-extras/web` under `/data/browser-root`,
   on that folder's own filesystem (a bind mount there is not followed yet),
   and run its `launch` as `bridge/src/browser.rs` does, with users 26189 to
@@ -97,7 +109,10 @@ the TV project's one WebKit build for its Web Engine and this desktop.
 `image-guest.sh IMAGE apps` opens every Start menu program and does a small
 file task with keys and pointer, from the list in [desk.steps](desk.steps).
 It saves screen shots to `$LUMO_GUEST_OUT`. It reports what happened and
-does not decide pass or fail: look at the shots.
+does not decide pass or fail: look at the shots. With
+`LUMO_DESK_STEPS=study/disk.steps` it moves the desktop onto ext4
+([disk-init.sh](disk-init.sh)), fills Home until a user has no byte left and
+tries saving, copying and the settings window there.
 
 ## Offline browser
 

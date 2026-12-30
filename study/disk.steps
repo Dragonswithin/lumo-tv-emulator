@@ -1,0 +1,206 @@
+# Steps for image-guest.sh apps with Home on ext4 and no byte free (sessions
+# marked "disk", see disk-init.sh). What is on screen is read in the shots; the
+# checksums that image-guest.sh lists after each session say what is on disk.
+session edit disk
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type mkdir -p probe/src probe/dest; echo ALTER INHALT >a.txt; echo ALTER INHALT >b.txt
+key enter
+settle
+type echo KLEIN >probe/dest/ziel.txt; dd if=/dev/urandom of=probe/src/ziel.txt bs=1M count=1
+key enter
+settle
+type dd if=/dev/zero of=gross bs=1M; echo voll
+key enter
+sleep 45
+type clear; dd if=/dev/zero of=rest bs=1k; df -k .
+key enter
+sleep 10
+settle
+shot c-full
+type clear; corepad a.txt b.txt &
+key enter
+settle
+sleep 5
+settle
+click 900 300
+settle
+key end
+type  NEU
+settle
+# 1 Save.
+key ctrl+s
+settle
+shot c-save
+key enter
+settle
+# 2 Save As, onto the same file.
+key ctrl+shift+s
+settle
+key enter
+settle
+key y
+settle
+shot c-saveas
+key enter
+settle
+shot c-saveas-after
+# 3 A new file.
+key ctrl+n
+settle
+type neu
+key ctrl+s
+settle
+type neu.txt
+key enter
+settle
+shot c-new
+key enter
+settle
+# 4 Closing the window with Yes to save every tab.
+key ctrl+tab
+settle
+key end
+type  A
+settle
+key alt+f4
+settle
+shot c-close-question
+key enter
+settle
+shot c-close-error
+key enter
+settle
+shot c-close-stays
+key alt+tab
+settle
+type clear; cat a.txt b.txt; ls -A; df -k .
+key enter
+settle
+shot c-disk-full
+# Free space, then save the same tabs.
+type clear; rm gross rest; sync; df -k .
+key enter
+settle
+key alt+tab
+settle
+key ctrl+s
+settle
+shot c-freed-save
+key alt+f4
+settle
+key enter
+settle
+shot c-freed-close
+type neu.txt
+key enter
+settle
+shot c-freed-closed
+type clear; cat a.txt b.txt neu.txt
+key enter
+settle
+shot c-after
+session fill disk
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type dd if=/dev/zero of=gross bs=1M; echo voll
+key enter
+sleep 45
+type clear; dd if=/dev/zero of=rest bs=1k; df -k .
+key enter
+sleep 10
+settle
+shot f-full
+session fullstart disk
+sleep 3
+settle
+shot s-warning
+key enter
+settle
+click 33 696
+settle
+shot s-menu
+key esc
+settle
+# Files: copy 1 MiB over a small file of the same name, then rename.
+click 33 696
+settle
+key enter
+settle
+key ctrl+l
+type /home/Home/probe/src
+key enter
+settle
+key ctrl+a
+key ctrl+c
+settle
+key ctrl+l
+type /home/Home/probe/dest
+key enter
+settle
+key ctrl+v
+settle
+shot files-ask
+key enter
+settle
+shot files-over
+key esc
+settle
+shot files-over-after
+key ctrl+a
+key f2
+settle
+type umbenannt.txt
+key enter
+settle
+shot files-renamed
+key alt+f4
+settle
+# The settings window on a full Home.
+click 33 696
+settle
+key down
+key down
+key down
+key down
+key down
+key enter
+settle
+type  
+settle
+key enter
+settle
+shot settings-save
+key enter
+settle
+key esc
+settle
+session newtab disk
+click 33 696
+settle
+key down
+key down
+key down
+key enter
+settle
+type rm gross rest; mkfifo p; browser-ui <>p >req.bin &
+key enter
+sleep 5
+settle
+shot n-window
+key alt+f4
+settle
+type clear; od -c req.bin
+key enter
+settle
+shot n-requests

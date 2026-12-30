@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later
+What a new tab of the desktop's browser shows: one address field. The page is
+in the desktop image (usr/share/lumo-browser/start/assets/index.html), loads
+nothing and keeps nothing, so there is no list of visited pages. No version
+of the browser reaches the Internet yet, and the page says so. -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>New tab</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0e1d2d; color: #ebf5ff;
+    font: 22px "DejaVu Sans", sans-serif }
+  main { max-width: 640px; margin: 0 auto; padding: 18vh 24px 0 }
+  input { box-sizing: border-box; width: 100%; padding: 14px 18px; font: inherit;
+    color: inherit; background: #132537; border: 2px solid #38526b; border-radius: 10px }
+  input:focus { outline: none; border-color: #7be6c3 }
+  p { color: #7be6c3; font-size: 18px }
+</style>
+<main>
+  <form autocomplete="off">
+    <input type="text" aria-label="Address" placeholder="Address" autofocus
+      spellcheck="false" maxlength="100">
+  </form>
+  <p role="status">Websites can't be opened yet.</p>
+</main>
+<script>
+  // Enter does nothing until the browser has a way out.
+  document.querySelector("form").addEventListener("submit", function (event) {
+    event.preventDefault();
+  });
+</script>

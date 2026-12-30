@@ -4,7 +4,7 @@
 `lock LUMO_TV` writes study/build.lock once: it verifies the signed Alpine
 releases and indexes (through alpine.py) and Debian's signed InRelease,
 resolves the build tools and records every file with its size and sha256.
-`fetch` fills a private store with every file of build.lock and desktop.lock.
+`fetch` fills a private store with every file of the lock files.
 A file already in the store is used first, because mirrors drop old versions.
 Nothing is used before its checksum matches. `link` lays the store out the way
 extra.py, wpe-build.sh and desktop-image.sh expect it under TMPDIR.
@@ -53,8 +53,9 @@ def place(kind, name, version, path):
     if kind == 'alpine' and path.startswith('releases/'):
         # extra.py looks for a release signature next to the release itself.
         return Path('alpine') / Path(path).name, ALPINE + path
-    # 'mesa' and 'source' rows are mesa.lock's (mesa_lock.py).
-    if kind in ('alpine', 'mesa'):
+    # 'mesa' rows are mesa.lock's, 'corepad' rows corepad.lock's; both lock
+    # their sources as 'source'.
+    if kind in ('alpine', 'mesa', 'corepad'):
         return Path('alpine') / path, ALPINE + path
     if kind == 'source':
         return Path('source') / Path(path).name, path
@@ -68,7 +69,7 @@ def rows():
     """Every locked file as (store path, url, size or None, sha256)."""
     out = []
     lines = []
-    for lock_file in (LOCK, STUDY / 'mesa.lock'):
+    for lock_file in (LOCK, STUDY / 'mesa.lock', STUDY / 'corepad.lock'):
         if lock_file.exists():
             head, *rest = lock_file.read_text().splitlines()
             assert head == HEADER, f'Unknown {lock_file.name} format'

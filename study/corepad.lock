@@ -1,0 +1,3 @@
+kind	name	version	bytes	sha256	path
+corepad	libcprime-dev	5.0.0-r0	11242	0da771810b3b6b63375957647e7f587938bd45701efaf90a94dfb688b5b43165	community/armv7/libcprime-dev-5.0.0-r0.apk
+source	corepad-5.0.0.tar.gz	5.0.0-r0	144426	47ffc6e165ed6bc8617cd85d43b44d9e0d90d8b181bb2f8ccb06166508b33791	https://distfiles.alpinelinux.org/distfiles/v3.25/corepad-5.0.0.tar.gz

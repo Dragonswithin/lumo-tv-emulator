@@ -6,7 +6,9 @@
 # from prepare.sh desktop; CHECK is start, pauses, measure or apps, default the
 # first three). "apps" runs study/desk.steps, or the file in $LUMO_DESK_STEPS:
 # one desktop session per "session NAME" line; "session NAME full" removes the
-# file "gross" that its steps fill Home with. Rebuilds the same inputs in scratch for the tools the
+# file "gross" that its steps fill Home with. "session NAME disk" and every
+# session after it have Home on ext4 (disk-init.sh), which stays as the session
+# left it; after each, the files at the top of Home are listed with a checksum. Rebuilds the same inputs in scratch for the tools the
 # test programs compile against and stops unless that build equals IMAGE.
 # "open", alone, times how lumo-tv's owner opens the images named in
 # $LUMO_OPEN from $LUMO_OPEN_DIR (see image-owner.sh); two fit a guest.
@@ -96,7 +98,12 @@ apps() {
         \$b chown 7349:7349 /data/desktop/home/Home/Sample.png
         \$b mount -t tmpfs -o size=200m tmpfs /data/shots"' </dev/null
     : >log.apps
+    local disk=
     while read -r name full; do
+        if [[ $full == disk && -z $disk ]]; then
+            bash "$S/ask.sh" '/data/busybox sh -s' <"$S/disk-init.sh" 2>&1 | tee -a log.apps
+            disk=1
+        fi
         awk -v n="$name" '$1=="session" {on=$2==n; next} on' "$steps" >steps
         echo "session $name"
         local run='/data/desk /data/desktop /data/steps /data/shots'
@@ -106,6 +113,9 @@ apps() {
             /data/busybox rm -f /data/desktop/home/Home/gross"
         { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
+        [[ -z $disk ]] || bash "$S/ask.sh" '/data/busybox sh -c "cd /data/desktop/home/Home
+            /data/busybox md5sum *.txt probe/*/* 2>/dev/null
+            /data/busybox find .config -type f -size 0; /data/busybox ls -A"' </dev/null 2>&1 | tee -a log.apps
         # Out at once, so that a run cut short keeps what it saw.
         bash "$S/ask.sh" '/data/busybox tar -cf - -C /data/shots .' </dev/null >shots.tar || :
         mkdir -p shots && tar -xf shots.tar -C shots && bash "$S/ask.sh" '/data/busybox sh -c "/data/busybox rm /data/shots/*"' </dev/null || :

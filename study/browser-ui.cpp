@@ -106,9 +106,10 @@ class Browser final : public QWidget {
     FirstFrame firstFrame;
     bool retryPending = false, retried = false;
 
+    QString title(int i) const { return names[i] == "start" ? "New tab" : names[i]; }
     int slot() const { return strip->tabData(strip->currentIndex()).toInt(); }
     QString url(int i) const {
-        if (i == 5)
+        if (names[i] == "secure")
             return "https://127.0.0.1:8443/plain/index.html";
         return "desk://" + names[i] + "/index.html";
     }
@@ -175,7 +176,7 @@ class Browser final : public QWidget {
 
     void toolbar() {
         auto &tab = tabs[slot()];
-        origin->setText(tab.host < 0 ? "Offline" : url(tab.host));
+        origin->setText(tab.host < 0 || names[tab.host] == "start" ? "Offline" : url(tab.host));
         status->setText(tab.result.isEmpty() ? QString::number(tab.zoom) + "%" : tab.result);
         save->setEnabled(tab.state == Ready && tab.host >= 0 && !tab.saving);
         back->setEnabled(tab.pos > 0);
@@ -243,7 +244,7 @@ class Browser final : public QWidget {
             if (tab.live())
                 requestSize(id);
         }
-        strip->setTabText(strip->currentIndex(), names[index]);
+        strip->setTabText(strip->currentIndex(), title(index));
         address->setCurrentIndex(index);
         address->setEditText(url(index));
         toolbar();
@@ -256,11 +257,13 @@ class Browser final : public QWidget {
             auto &tab = tabs[id];
             if (tab.pos >= 0)
                 continue;
-            tab.history = {1};
+            // A new tab shows the start page; the guest's tests start on a long one.
+            const int home = testing ? 1 : 5;
+            tab.history = {home};
             tab.pos = 0;
             tab.zoom = 100;
             QSignalBlocker block(strip);
-            int i = strip->addTab(names[1]);
+            int i = strip->addTab(title(home));
             strip->setTabData(i, id);
             strip->setCurrentIndex(i);
             showCurrent(true);
@@ -910,7 +913,11 @@ class Browser final : public QWidget {
         });
         if (testing && qEnvironmentVariableIsSet("LUMO_BROWSER_TLS"))
             names << "secure";
+        else
+            names << "start"; // lumo-tv numbers it 5 (desktop/src/browser.rs)
         address->addItems(names);
+        // The other names are pages of the guest's tests; a TV image has none.
+        address->setVisible(testing);
         address->setEditable(true);
         address->setInsertPolicy(QComboBox::NoInsert);
         address->setCompleter(nullptr);

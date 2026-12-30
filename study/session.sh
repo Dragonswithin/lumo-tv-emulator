@@ -19,7 +19,9 @@ if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
 fi
 umask 077
 export XKB_DEFAULT_LAYOUT="$2" XKB_DEFAULT_VARIANT="$3"
-source /usr/local/bin/lumo-profile
+# A full Home must not keep the desktop shut: its own settings are written
+# again at every start, and a failed write ends nothing.
+source /usr/local/bin/lumo-profile || :
 labwc &
 export LABWC_PID=$!
 for ((i=0;i<120;i++)); do
@@ -31,6 +33,9 @@ done
 if [[ $desktop_width == 1920 ]]; then wlr-randr --output HEADLESS-1 --custom-mode 1920x1080@60Hz; fi
 pcmanfm-qt --profile=lxqt --desktop &
 lxqt-panel &
+# Says once that Home is almost full, and ends.
+[[ ! -x /usr/local/bin/desktop-settings ]] ||
+    /usr/local/bin/desktop-settings -stylesheet="$HOME/.config/lumo.qss" --space &
 sleep 1
 touch "$XDG_RUNTIME_DIR/lumo-ready"
 wait "$LABWC_PID"

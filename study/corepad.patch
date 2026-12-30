@@ -1,0 +1,108 @@
+--- a/src/ceditor.cpp
++++ b/src/ceditor.cpp
+@@ -29,6 +29,9 @@
+ 
+ #include <QFileInfo>
+ #include <QFileDialog>
++#include <QMessageBox>
++#include <QSaveFile>
++#include <cerrno>
+ #include <QDebug>
+ #include <QPainter>
+ #include <QTextBlock>
+@@ -136,47 +139,43 @@
+ 		}
+ 	}
+ 
+-	if (!m_filePath.startsWith("/") || newFile) {
+-		QString fileP = QFileDialog::getSaveFileName(this, tr("Save File"), m_filePath, tr("Text File (*)"));
++	QString path = m_filePath;
+ 
+-		if (fileP.isEmpty()) {
++	if (!path.startsWith("/") || newFile) {
++		path = QFileDialog::getSaveFileName(this, tr("Save File"), path, tr("Text File (*)"));
++
++		if (path.isEmpty()) {
+ 			return false;    //cancelled
+ 		}
+-
+-		m_filePath = fileP;
+-	}
+-
+-	QStringList contents = toPlainText().split("\n");
+-	bool overwrite = true;
+-	QFile file(m_filePath);
+-
+-	if (file.exists() && !overwrite) {
+-		return false;
+ 	}
+ 
+-	bool ok = false;
++	QString text = toPlainText();
+ 
+-	if (contents.isEmpty()) {
+-		contents << "\n";
++	if (!text.isEmpty() && !text.endsWith('\n')) {
++		text += '\n';    //always end with a new line
+ 	}
+ 
+-	if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+-		QTextStream out(&file);
+-		out << contents.join("\n");
++	const QByteArray data = text.toUtf8();
+ 
+-		if (!contents.last().isEmpty()) {
+-			out << "\n";    //always end with a new line
+-		}
+-
+-		file.close();
+-		m_modifiedTime = QFileInfo(m_filePath).lastModified();
+-		ok = true;
+-		this->document()->setModified(false);
++	// Write a new file beside the old one and rename it over the old one only
++	// when every byte is on the disk. The old file is never emptied.
++	QSaveFile file(path);
++	file.setDirectWriteFallback(false);
++
++	if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
++		const bool full = file.errorString() == qt_error_string(ENOSPC);
++		document()->setModified(true);
++		emit unsavedChanges(m_filePath);
++		QMessageBox::warning(this, "CorePad", full
++							 ? tr("There's no space left. Your file wasn't saved.")
++							 : tr("Your file wasn't saved."));
++		return false;
+ 	}
+ 
+-	if (ok) {
+-		emit fileLoaded(m_filePath);
+-	}
++	m_filePath = path;
++	m_modifiedTime = QFileInfo(m_filePath).lastModified();
++	document()->setModified(false);
++	emit fileLoaded(m_filePath);
+ 
+ 	// Check the suffix whether its changed or not (For optimization)
+ 	loadSyntax();
+--- a/src/corepad.cpp
++++ b/src/corepad.cpp
+@@ -198,6 +198,8 @@
+ 	connect(&watcher, &QFileSystemWatcher::fileChanged, [=](const QString &filepath) {
+ 		QFileInfo info(filepath);
+ 		if (info.exists()) {
++			// A save replaces the file, which ends the watch on it.
++			watcher.addPath(filepath);
+ 			for (int i = 0; i < ui->notes->count(); i++) {
+ 				CEditor *editor = static_cast<CEditor *>(ui->notes->widget(i));
+ 				if (editor && editor->workFilePath() == filepath) {
+@@ -292,8 +294,8 @@
+ 	shortcut = new QShortcut(QKeySequence(Qt::CTRL + Qt::Key_O), this);
+ 	connect(shortcut, &QShortcut::activated, this, &corepad::openFileDialog);
+ 	shortcut = new QShortcut(QKeySequence(Qt::CTRL + Qt::Key_S), ui->app);
+-    // connect(shortcut, &QShortcut::activated, this, &corepad::on_cSave_clicked);
+-    // shortcut = new QShortcut(QKeySequence(Qt::CTRL + Qt::SHIFT + Qt::Key_S), ui->app);
++	connect(shortcut, &QShortcut::activated, this, &corepad::on_cSave_clicked);
++	shortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), ui->app);
+ 	connect(shortcut, &QShortcut::activated, this, &corepad::on_cSaveAs_clicked);
+ 	shortcut = new QShortcut(QKeySequence(Qt::CTRL + Qt::Key_Z), ui->app);
+ 	connect(shortcut, &QShortcut::activated, this, &corepad::on_cUndo_clicked);

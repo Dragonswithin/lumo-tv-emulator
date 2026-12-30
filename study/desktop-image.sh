@@ -35,7 +35,7 @@ done
     exit 1
 }
 # The helper in the desktop is lumo-tv's bridge-guest, at this revision.
-helper_rev=f04b719f79921d898267208b5285113f86f64fed
+helper_rev=2d8c05352c5421c745646f2ff62281d091790b26
 mkdir -p "$out"
 [[ ! -e $out/desktop.squashfs ]] || { echo "$out already has an image" >&2; exit 1; }
 step() { echo "[$((SECONDS - started)) s] $*"; }
@@ -113,6 +113,7 @@ join
 
 toolbar() {
     bash "$S/cross.sh" wrapper
+    bash "$S/corepad.sh"
     bash "$S/qtbuild.sh" browser-ui
     bash "$S/qtbuild.sh" desktop-settings
 }
@@ -149,6 +150,10 @@ done
 rm "$root"/usr/lib/libLLVM* "$root"/usr/lib/libSPIRV-Tools* "$root"/usr/bin/spirv-*
 install -m755 browser-ui desktop-settings "$root/usr/local/bin/"
 install -m755 helper-out/bridge-guest "$root/usr/local/bin/bridge-guest"
+# What a new tab of the browser shows.
+install -Dm644 "$S/start.html" "$root/usr/share/lumo-browser/start/assets/index.html"
+# CorePad with a save that keeps the old file when the disk is full.
+install -m755 corepad "$root/usr/bin/corepad"
 # The one sentence that has to say more: deleting is for good, there is no trash.
 mkdir -p "$root/usr/share/libfm-qt6/translations"
 lrelease6 -silent "$S/delete.ts" -qm "$root/usr/share/libfm-qt6/translations/libfm-qt_C.qm"
@@ -189,6 +194,7 @@ mksquashfs "$root" "$out/desktop.squashfs" -noappend -no-progress -all-root -no-
     echo "tv_helper_revision $helper_rev"
     echo "tv_view_revision $(sed -n 's/^rev=//p' "$S/wpe-build.sh")"
     echo "mesa_lock_sha256 $(sha256sum "$S/mesa.lock" | cut -d' ' -f1)"
+    echo "corepad_lock_sha256 $(sha256sum "$S/corepad.lock" | cut -d' ' -f1)"
     echo "desktop_lock_sha256 $(sha256sum "$S/desktop.lock" | cut -d' ' -f1)"
     echo "build_lock_sha256 $(sha256sum "$S/build.lock" | cut -d' ' -f1)"
     echo "cargo_lock_sha256 $(sha256sum "$E/bridge/Cargo.lock" | cut -d' ' -f1)"
