@@ -10,6 +10,30 @@ sound data, memory groups and teardown on the TV kernel. The X11 and earlier
 Wayland scripts preserve the comparison trials. The Qt profile uses neither
 the experimental memfd shim nor an X server.
 
+### Calibration for a later comparison
+
+Build the static ARM binary with `bash "$S/guest-calibrate.sh"` inside
+the prepared WPE scratch. It uses one thread and cached memory without
+opening the display. A warm-up precedes three measured runs per test.
+The guest binary SHA-256 was
+`0bfef858fb49d210a50b58fd3d1be02e3bbc267d41bf224509bd4d5d3501a5eb`.
+
+| Fixed work | Digest | Guest median elapsed µs | Guest median CPU µs |
+| --- | --- | ---: | ---: |
+| 384×256 integer escape times | dbb511e3 | 82915 | 81793 |
+| Eight 1280×720 alpha composites with a 16 px scroll | c2f844d1 | 77138 | 72324 |
+
+Compare identical binaries and matching digests. Divide the TV median
+by the guest median separately for each workload. No TV measurement
+exists yet. These ratios cannot predict network delays or GPU work.
+
+The pinned WPE 2.54.6 armhf library uses the ARMv7 Thumb-2 assembly
+interpreter. Its opcode table jumps from `op_unsigned` straight to
+`llint_program_prologue`, omitting the C loop entry opcodes from
+`JavaScriptCore/bytecode/BytecodeList.rb`. It also includes the sampling
+profiler, which `Source/cmake/WebKitFeatures.cmake` excludes with the C
+loop. The ARMv7 assembly backend remains in this source.
+
 Home, Exit and Quick Start standby park the desktop. In Eco Mode the TV
 needs to turn off. If a window stays open, the proposed Hub asks for up
 to 30 seconds before closing anyway. A power cut, a crash or a forced close
