@@ -54,13 +54,16 @@ can lose unsaved work.
 store named in [desktop-image.sh](desktop-image.sh)). It holds no owner
 program and no TV startup. Those have to provide this:
 
-* Mount the image read-only and use it as the desktop root (`/data/desktop`),
-  with private `/dev`, `/proc`, `/tmp`, `/run` and a writable `/home/Home`
-  owned by user 7349.
+* Unpack the image as the desktop root (`/data/desktop`). The session mounts
+  its own `/dev`, `/proc`, `/tmp` and `/run` and makes `/home/Home` writable.
+  It cannot yet start from a mounted image: it binds the root without submounts
+  and needs `/home/Home` writable on the same filesystem
+  (`bridge/src/session/mounts.rs`).
 * Start `/usr/local/bin/lumo-session WIDTH LAYOUT VARIANT 12|24 [TZ]` as 7349
   in its own memory and freezer groups, and watch `/run/user/lumo-ready`.
 * Show the headless Wayland output, pass input and serve `bridge-guest --return`.
-* Bind `/usr/lib/lumo-web` to `/data/lumo-extras/web` under `/data/browser-root`
+* Place `/usr/lib/lumo-web` at `/data/lumo-extras/web` under `/data/browser-root`,
+  on that folder's own filesystem (a bind mount there is not followed yet),
   and run its `launch` as `bridge/src/browser.rs` does, with users 26189 to
   26191, an app folder in `web-apps`, and `desktop/{profile,cookies,Downloads}`.
 * Audio, network access and a firewall are not in the image.
