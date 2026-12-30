@@ -788,6 +788,57 @@ reset, even if Wi-Fi immediately rejoins. `sim.network.usb_resets(board.wifi)`
 reads the current count. HCI Reset and USB reset both discard
 pending HCI packets from the previous generation.
 
+### MX and Xbox LE fixtures
+
+Use the same dependencies. This [ARM USB trial](../tests/devices_guest.py)
+keeps the phone connected alongside the keyboard, mouse and both controller
+variants. It exercises only LE.
+
+```sh
+~/AIControl/scripts/project_step.py nice -n 15 tools/check-le.sh --devices
+```
+
+For the three-device setup use
+`Radio(("mx-keyboard", "mx-mouse", "xbox", "phone"))`. The Device
+Information service reports USB-IF PnP IDs with unknown version zero.
+All reports are synthetic. The controller firmware and the real report
+map are unknown.
+
+| Name | Bluetooth PnP ID | Behavior |
+| --- | --- | --- |
+| `mx-keyboard` | 046d:b366 | MX Mechanical with passkey entry |
+| `mx-mouse` | 046d:b034 | MX Master 3S with Just Works |
+| `xbox` | 045e:0b13 | Model 1914 style, retains its bond across absence |
+| `xbox-old-bond` | 045e:0b13 | Reordered fields and one lost controller bond |
+
+When `radio.status("mx-keyboard")["waiting_for_passkey"]` becomes true,
+send the guest's displayed six digits as a string with
+`radio.enter_passkey(digits)`. Each MX device takes a new resolvable
+private address on the next advertising session. Both keep their original
+identity. The test checks encrypted reconnection without another prompt.
+
+After subscription, try
+`radio.xbox_input("xbox", sticks=(111,65432,432,50123), triggers=(231,910), buttons=0x4001, hat=6, share=True)`.
+Stick values are LX, LY, RX, RY in 0…65535. Left and right triggers
+run from 0 to 1023. Bits 0…14 are Button usages 1…15. Hat zero means
+neutral, then 1…8 clockwise from up. Share uses Consumer Record in these
+maps. The [test reader](../tests/test_le_gamepad.py) interprets the
+field positions from the received HID report map. Both layouts have the
+same byte count. The test also checks battery reads and notifications.
+
+To reproduce a [rejected pairing](https://atar-axis.github.io/xpadneo/#gamepad-does-not-connect-at-all-runs-a-reconnect-loop-or-immediately-disconnects),
+pair the old-bond variant, call `radio.withdraw("xbox-old-bond")` and
+then `radio.advertise("xbox-old-bond")`. Only the virtual controller
+loses its bond. The [test central](../sim/le_reconnect.py) keeps the
+guest bond until explicit removal. It stops on the first missing-key
+response, shows one sentence ending in “Remove and pair again” and
+checks that a fresh pairing works. Its limit of three reconnect attempts
+in any 60 seconds is a lab choice. A simulated clock covers a week away
+within one boot. The guest application still has to implement and test
+its own messages, policy and persistent storage. Use `Audit` to count
+attempts from an external host, including failures before connection.
+`peak_links_per_minute` counts established links including manual pairing.
+
 ### Offline Classic accessories
 
 Use the same dependencies as the LE test, plus FFmpeg with SBC. This

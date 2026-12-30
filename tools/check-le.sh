@@ -17,6 +17,11 @@ unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY SESSION_MANAGER LUMO_OTP
 export HOME=$TMPDIR PYTHONPATH="$tv/home:$phone" PYTHONDONTWRITEBYTECODE=1
 export XDG_RUNTIME_DIR=$TMPDIR XDG_CONFIG_HOME=$TMPDIR/config XDG_CACHE_HOME=$TMPDIR/cache XDG_DATA_HOME=$TMPDIR/data
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$TMPDIR/bus" PULSE_SERVER="unix:$TMPDIR/audio" QT_QPA_PLATFORM=offscreen
+if [[ ${1:-} == --devices ]]; then
+    python3 -Bs -m unittest tests.test_le_gamepad tests.test_le_privacy tests.test_le_reconnect \
+        tests.test_le_accessories.AccessoryTest.test_reject_only_the_first_saved_bond
+    exec timeout --foreground -k 5s 90 python3 -Bsu -m tests.devices_guest
+fi
 tools/check-models.sh tests/sx7a_network.c tests/sx7a_hci.c
 python3 -Bs -m unittest tests.test_network.Radio tests.test_network.Status.test_usb_reset_after_enumeration_even_while_offline tests.test_le_accessories
 timeout --foreground -k 5s 90 python3 -Bsu -m tests.le_guest

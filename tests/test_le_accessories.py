@@ -100,6 +100,36 @@ class AccessoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.exception.error_code, smp.SMP_PAIRING_NOT_SUPPORTED_ERROR)
         self.assertFalse(self.lab.status("phone")["bonded"])
 
+    async def test_reject_only_the_first_saved_bond(self):
+        from bumble import hci
+
+        air = link.LocalLink()
+        self.addCleanup(self.assertFalse, air.controllers)
+        stack = await self.enterAsyncContext(AsyncExitStack())
+        tv = await hid_lab.virtual_device(air, 10, stack)
+        name = "xbox-old-bond"
+        lab = await Accessories.create(air, stack, models=(name,))
+        self.assertNotIn("xbox", lab.devices)
+        address = lab.devices[name].random_address
+        async with asyncio.timeout(5):
+            for step in ("pair", "reject", "pair", "resume"):
+                await lab.advertise(name)
+                self.assertEqual(lab.status(name)["bonded"], step == "resume")
+                connection = await tv.connect(address)
+                if step == "reject":
+                    with self.assertRaises(hci.HCI_Error) as error:
+                        await connection.encrypt()
+                    self.assertEqual(error.exception.error_code, hci.HCI_PIN_OR_KEY_MISSING_ERROR)
+                    self.assertIsNotNone(await tv.keystore.get(str(address)))
+                    await tv.keystore.delete(str(address))
+                elif step == "pair":
+                    await connection.pair()
+                else:
+                    await connection.encrypt()
+                self.assertEqual(connection.is_encrypted, step != "reject")
+                await lab.withdraw(name)
+        self.assertEqual(lab.status(name)["peak_links_per_minute"], 4)
+
     async def attach(self, name, *, secure=True, reconnect=False):
         await self.lab.advertise(name)
         connection = await self.tv.connect(self.lab.devices[name].random_address)

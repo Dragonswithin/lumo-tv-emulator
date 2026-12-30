@@ -7,17 +7,31 @@ directly. All report IDs live in the Report Reference descriptors.
 """
 
 import asyncio
+from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import replace
 import struct
+import time
 
 import hid_lab
 from bumble import att, controller, core, device, gatt, hci, keys, link, pairing
+
+from . import le_gamepad, le_privacy
 
 
 DEFAULT = ("keyboard", "mouse", "gamepad", "remote")
 NAMES = (*DEFAULT, "broken", "phone")
 APPEARANCE = (0x03C1, 0x03C2, 0x03C4, 0x0180, 0x03C1)
+# USB-IF PnP IDs reported for the Bluetooth transports. The two Xbox
+# fixtures simulate different firmware layouts at the same product ID.
+MODELS = {
+    "mx-keyboard": ("MX Mechanical", 0x046d, 0xb366, 0x03c1),
+    "mx-mouse": ("MX Master 3S", 0x046d, 0xb034, 0x03c2),
+    "xbox": ("Xbox Wireless Controller", 0x045e, 0x0b13, 0x03c4),
+    "xbox-old-bond": ("Xbox Wireless Controller", 0x045e, 0x0b13, 0x03c4),
+}
+MX = ("mx-keyboard", "mx-mouse")
+XBOX = ("xbox", "xbox-old-bond")
 REMOTE = hid_lab.Fixture(
     "Consumer remote", bytes.fromhex(
         "05 0c 09 01 a1 01 85 01 15 00 26 ff 03 19 00 2a ff 03 75 10 95 01 81 00 c0"),
@@ -108,14 +122,26 @@ def _setup(accessory, name, appearance, secure, battery):
                                     (gatt.GATT_HUMAN_INTERFACE_DEVICE_SERVICE, accessory.report)):
         cccd = server.get_descriptor_attribute(service, characteristic.uuid, CCCD)
         cccd.permissions |= PERM.READ_REQUIRES_ENCRYPTION | PERM.WRITE_REQUIRES_ENCRYPTION
-    _protect_values(server)
     label = f"Lab {name}".encode("ascii")
+    if name in MODELS:
+        title, vendor, product, _ = MODELS[name]
+        label = title.encode("ascii")
+        # USB-IF vendor ID source, unknown product version. No serial number.
+        dev.add_service(gatt.Service(gatt.GATT_DEVICE_INFORMATION_SERVICE, [
+            gatt.Characteristic(gatt.GATT_PNP_ID_CHARACTERISTIC, PROP.READ, PERM.READABLE,
+                                struct.pack("<BHHH", 2, vendor, product, 0)),
+            gatt.Characteristic(gatt.GATT_MANUFACTURER_NAME_STRING_CHARACTERISTIC, PROP.READ, PERM.READABLE,
+                                b"Logitech" if name in MX else b"Microsoft"),
+        ]))
+    _protect_values(server)
     gap = server.get_service_attribute(gatt.GATT_GENERIC_ACCESS_SERVICE)
     gap.device_name_characteristic.value = label
     gap.appearance_characteristic.value = struct.pack("<H", appearance)
     # Flags, complete list of service UUIDs, appearance, complete local name.
-    dev.advertising_data = (bytes.fromhex("02 01 06 05 03 12 18 0f 18 03 19") +
-                            struct.pack("<HBB", appearance, len(label) + 1, 9) + label)
+    prefix = bytes.fromhex("02 01 06 05 03 12 18 0f 18 03 19") + struct.pack("<H", appearance)
+    short = label[:31 - len(prefix) - 2]
+    dev.advertising_data = prefix + bytes([len(short) + 1, 9 if short == label else 8]) + short
+    dev.scan_response_data = (bytes([len(label) + 1, 9]) + label) if short != label else b""
 
     def connected(connection):
         def disconnected(_reason):
@@ -136,23 +162,50 @@ class Accessories:
         self.devices = {}
         self.hid = {}
         self.batteries = {}
+        self.attempts = {}
+        self.peaks = {}
+        self.rejected_variant_armed = True
 
     @classmethod
-    async def create(cls, air: link.LocalLink, stack: AsyncExitStack, *, secure: bool = True):
+    async def create(cls, air: link.LocalLink, stack: AsyncExitStack, *, secure: bool = True, models=()):
         if not isinstance(air, link.LocalLink) or type(secure) is not bool:
             raise ValueError("Expected LocalLink and a boolean Secure Connections setting")
         lab = cls(secure)
-        for i, (name, fixture) in enumerate(FIXTURES.items()):
-            accessory = await hid_lab.Accessory.create(air, stack, i, fixture)
+        fixtures = dict(FIXTURES)
+        for name in MODELS:
+            if name in models:
+                fixtures[name] = (hid_lab.FIXTURES[MX.index(name)] if name in MX else
+                                  le_gamepad.fixture(variant=name == "xbox-old-bond"))
+        for name, fixture in fixtures.items():
+            # Keep stable identities when other peripherals aren't requested.
+            i = (*FIXTURES, *MODELS).index(name)
+            # hid_lab uses public address suffix i + 11. The phone owns 0x10.
+            index = i + 1 if name in MODELS else i
+            accessory = await hid_lab.Accessory.create(air, stack, index, fixture)
             battery = gatt.Characteristic(gatt.GATT_BATTERY_LEVEL_CHARACTERISTIC, PROP.READ | PROP.NOTIFY,
                                           PERM.READABLE | PERM.READ_REQUIRES_ENCRYPTION, bytes([90 - i * 5]))
-            _setup(accessory, name, APPEARANCE[i], secure, battery)
+            appearance = MODELS[name][3] if name in MODELS else APPEARANCE[i]
+            _setup(accessory, name, appearance, secure, battery)
+            if name in MX:
+                await le_privacy.configure(accessory.peripheral, name, secure)
+            if name in MODELS:
+                lab.attempts[name] = deque()
+                lab.peaks[name] = 0
+                accessory.peripheral.on("connection", lambda _, n=name: lab._connected(n))
             lab.devices[name] = accessory.peripheral
             lab.hid[name] = accessory
             lab.batteries[name] = battery
         lab.devices["phone"] = await _phone(air, stack)
         stack.push_async_callback(lab.close)
         return lab
+
+    def _connected(self, name):
+        now = time.monotonic()
+        recent = self.attempts[name]
+        while recent and recent[0] <= now - 60:
+            recent.popleft()
+        recent.append(now)
+        self.peaks[name] = max(self.peaks[name], len(recent))
 
     def status(self, name: str):
         dev = self.devices[name]
@@ -161,15 +214,36 @@ class Accessories:
         subscribed = bool(connection and hid and dev.gatt_server.read_cccd(connection, hid.report)[0] & 1)
         return dict(name=name, address=str(dev.random_address), advertising=dev.is_advertising,
                     connected=bool(connection), encrypted=bool(connection and connection.encryption),
-                    subscribed=subscribed, held=bool(hid and hid.report.value == hid.fixture.held),
+                    subscribed=subscribed, held=bool(hid and hid.report.value != hid.fixture.neutral),
                     bonded=bool(dev.keystore.all_keys), battery=self.batteries[name].value[0] if hid else None,
+                    waiting_for_passkey=name == "mx-keyboard" and le_privacy.waiting(dev),
+                    peak_links_per_minute=self.peaks.get(name, 0),
                     secure=self.secure if hid else None)
 
     async def advertise(self, name: str) -> None:
         dev = self.devices[name]
         if not dev.connections and not dev.is_advertising:
-            await dev.start_advertising(scan_response_data=b"", advertising_interval_min=100,
+            if name in MX:
+                await le_privacy.rotate(dev)
+            if name == "xbox-old-bond" and self.rejected_variant_armed and dev.keystore.all_keys:
+                # One simulated loss on the controller side only. The next
+                # explicit pairing must be able to establish a lasting bond.
+                await dev.keystore.delete_all()
+                self.rejected_variant_armed = False
+            response = dev.scan_response_data if name in MODELS else b""
+            await dev.start_advertising(scan_response_data=response, advertising_interval_min=100,
                                         advertising_interval_max=100)
+
+    async def enter_passkey(self, name, digits):
+        if name != "mx-keyboard":
+            raise ValueError("Expected the MX keyboard")
+        await le_privacy.enter_passkey(self.devices[name], digits)
+
+    async def xbox_input(self, name, **fields):
+        if name not in XBOX:
+            raise ValueError("Expected an Xbox controller")
+        value = le_gamepad.encode(variant=name == "xbox-old-bond", **fields)
+        await self._notify(name, value)
 
     async def withdraw(self, name: str, *, lost: bool = False) -> None:
         """Sleep or model an expired supervision timer. Keep bonds for the next advertisement."""
@@ -188,11 +262,17 @@ class Accessories:
             await self.withdraw(name)
 
     async def _send(self, name, held):
+        if name not in self.hid:
+            raise ValueError("Expected an input accessory")
+        fixture = self.hid[name].fixture
+        await self._notify(name, fixture.held if held else fixture.neutral)
+
+    async def _notify(self, name, value):
         state = self.status(name)
         if not (state["encrypted"] and state["subscribed"]):
             raise ValueError(f"{name} needs an encrypted HID subscription")
         hid = self.hid[name]
-        hid.report.value = hid.fixture.held if held else hid.fixture.neutral
+        hid.report.value = value
         await hid.peripheral.notify_subscribers(hid.report)
 
     async def press(self, name: str) -> None:

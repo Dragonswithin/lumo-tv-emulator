@@ -17,7 +17,7 @@ from bumble import hci, link
 
 from . import media, profile
 from .classic_controller import ClassicController
-from .le_accessories import Accessories, DEFAULT, NAMES
+from .le_accessories import Accessories, DEFAULT, MODELS, NAMES
 
 CLASSIC = ("keyboard", "pad", "headphones")
 
@@ -114,7 +114,7 @@ class Radio:
     def __init__(self, devices=DEFAULT, *, secure=True, classic=()):
         self.devices = tuple(devices)
         self.classic = tuple(dict.fromkeys(classic))
-        if set(self.devices) - set(NAMES) or set(self.classic) - set(CLASSIC) or type(secure) is not bool:
+        if set(self.devices) - set(NAMES) - set(MODELS) or set(self.classic) - set(CLASSIC) or type(secure) is not bool:
             raise ValueError("Unknown virtual accessory or pairing mode")
         self.secure = secure
         self.thread = None
@@ -153,7 +153,7 @@ class Radio:
         self.stopping = asyncio.Event()
         air = link.LocalLink()
         async with AsyncExitStack() as stack:
-            self.lab = await Accessories.create(air, stack, secure=self.secure)
+            self.lab = await Accessories.create(air, stack, secure=self.secure, models=self.devices)
             self.peers = {}
             if self.classic:
                 from . import classic_audio, classic_hid
@@ -198,7 +198,7 @@ class Radio:
         if self.done.done():
             self.done.result()
             raise RuntimeError("Bluetooth radio stopped")
-        if name not in (self.classic if classic else NAMES):
+        if name not in (self.classic if classic else (*NAMES, *self.devices)):
             raise ValueError("Unknown virtual device")
 
         async def invoke():
@@ -252,3 +252,9 @@ class Radio:
 
     def set_battery(self, name, level):
         self._call("set_battery", name, level=level)
+
+    def enter_passkey(self, digits):
+        self._call("enter_passkey", "mx-keyboard", digits=digits)
+
+    def xbox_input(self, name="xbox", **fields):
+        self._call("xbox_input", name, **fields)

@@ -86,10 +86,10 @@ class Arm:
             await asyncio.sleep(.001)
 
 
-async def scan(tv, radio):
+async def scan(tv, radio, names=NAMES):
     found = set()
     ready = asyncio.Event()
-    expected = {radio.status(name)["address"] for name in NAMES}
+    expected = {radio.status(name)["address"] for name in names}
 
     def seen(ad):
         found.add(str(ad.address))
@@ -103,7 +103,7 @@ async def scan(tv, radio):
     finally:
         await tv.stop_scanning()
         tv.remove_listener("advertisement", seen)
-    print("PASS  All six virtual advertisements crossed USB")
+    print(f"PASS  Discovered {len(found)} virtual devices")
 
 
 async def attach(tv, radio, name, *, reconnect=False):
