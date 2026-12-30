@@ -9,6 +9,9 @@ description = "Private labwc session bridge for the Lumo ARM guest study"
 [dependencies]
 libc = "0.2"
 
+[features]
+relay-fixture = []
+
 [profile.release]
 lto = true
 codegen-units = 1

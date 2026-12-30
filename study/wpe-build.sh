@@ -77,6 +77,9 @@ for package in ("libwpewebkit-2.0-dev", "libwpe-1.0-dev", "libgio-2.0-dev",
     fetch.unpack(fetch.fetch(receipt))
 PY
 v=arm-linux-gnueabihf
+if [[ ${1:-} == --links-fixture && ${2:-} == --relay ]]; then
+    cc+=(-DLUMO_RELAY_FIXTURE)
+fi
 h=$deps/sysroot/usr/include
 p=$deps/sysroot/usr/lib/$v
 lib=$TMPDIR/web-data/lumo-extras/web/foreground/usr/lib/$v

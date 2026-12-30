@@ -14,6 +14,10 @@ const USER: u32 = 7351;
 const ROOT: &str = "/data/tls";
 const TICK: Duration = Duration::from_millis(20);
 
+#[cfg(feature = "relay-fixture")]
+#[path = "adapter.rs"]
+pub(super) mod adapter;
+
 pub(super) struct Server(Child);
 
 impl Drop for Server {
@@ -167,6 +171,16 @@ pub(super) fn launch(pid: u32) -> Result<Server> {
             }) || listening(pid)?
             {
                 return Err(ErrorKind::PermissionDenied.into());
+            }
+            #[cfg(feature = "relay-fixture")]
+            if cfg!(feature = "relay-fixture") {
+                match adapter::start(&net) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENETDOWN) => {
+                        std::thread::sleep(TICK);
+                        continue;
+                    }
+                    result => return result,
+                }
             }
             let mut cmd = Command::new("/usr/bin/openssl");
             cmd.env_clear()

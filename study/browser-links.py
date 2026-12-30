@@ -271,6 +271,11 @@ def hosts(work):
 ''' + queue))
     src = change(path.read_text(), '    CHECK(dup2(sink, STDERR_FILENO));',
                  '    if (role) CHECK(dup2(sink, STDERR_FILENO));')
+    if sys.argv[3:] == ["--relay"]:
+        # The isolated tab cannot reach the server directly or resolve the
+        # two names. Only the supervised relay has a fixture resolver.
+        path.write_text(src)
+        return
     dns = "            // Copy a bounded resolver snapshot"
     src = change(src, dns, r'''            int hosts = open("testhosts", O_WRONLY|O_CREAT|O_EXCL, 0644);
             CHECK(hosts);
@@ -285,11 +290,11 @@ def hosts(work):
         args[k++] = "/etc/hosts";'''))
 
 
-if sys.argv[1:2] == ["--hosts"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], ["--one"]):
+if sys.argv[1:2] == ["--hosts"] and len(sys.argv) >= 3 and sys.argv[3:] in ([], ["--one"], ["--relay"]):
     hosts(Path(sys.argv[2]))
 elif sys.argv[1:2] == ["--pages"] and len(sys.argv) == 3:
     pages(Path(sys.argv[2]))
-elif sys.argv[1:] in ([], ["--one"], ["--isolate"]):
+elif sys.argv[1:] in ([], ["--one"], ["--isolate"], ["--relay"]):
     files = {
         "study/desktop-view.c": view(),
         "study/browser-ui.cpp": toolbar(),

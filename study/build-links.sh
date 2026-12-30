@@ -10,13 +10,18 @@ python3 -B "$study/browser-links.py" "$@"
 mkdir -p links/bridge/examples/browse
 cp -R "$E"/bridge/{Cargo.toml,Cargo.lock,src} links/bridge/
 sed 's/"-WWW"/"-HTTP"/' "$E/bridge/examples/browse/tls.rs" >links/bridge/examples/browse/tls.rs
-if [[ ${1:-} == --one ]]; then
+extra=()
+if [[ ${1:-} == --relay ]]; then
+    cp "$E"/bridge/examples/browse/{netlab,adapter}.rs links/bridge/examples/browse/
+    extra=(--features relay-fixture)
+    bash "$study/wpe-build.sh" --links-fixture --relay
+elif [[ ${1:-} == --one ]]; then
     bash "$study/wpe-build.sh" --links-fixture --one
 else
     bash "$study/wpe-build.sh" --links-fixture
 fi
 target=$PWD/links-target
-E=$PWD/links CARGO_TARGET_DIR=$target bash "$study/bridgebuild.sh" --example browse
+E=$PWD/links CARGO_TARGET_DIR=$target bash "$study/bridgebuild.sh" --example browse "${extra[@]}"
 E=$PWD/links bash "$study/qtbuild.sh" browser-ui
 
 stage=$(mktemp -d "$PWD/links-stage.XXXXXXXX")

@@ -435,6 +435,68 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
     return TRUE;
 }
 
+#ifdef LUMO_RELAY_FIXTURE
+static void filter_ready(GObject *store, GAsyncResult *result, gpointer data) {
+    WebKitUserContentFilter **filter = data;
+    *filter = webkit_user_content_filter_store_save_finish(
+        WEBKIT_USER_CONTENT_FILTER_STORE(store), result, NULL);
+    if (!*filter)
+        _exit(29);
+}
+
+// The generated replay uses a private adapter in this tab's network namespace.
+// A numeric SOCKS5 endpoint avoids a proxy lookup and SOCKS4 fallback.
+static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
+                        WebKitUserContentManager *manager) {
+    g_autoptr(WebKitNetworkProxySettings) proxy =
+        webkit_network_proxy_settings_new("socks5://127.0.0.1:1080", NULL);
+    if (!net || !proxy || !settings || !manager)
+        _exit(28);
+    webkit_network_session_set_proxy_settings(net, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, proxy);
+    webkit_settings_set_enable_webrtc(settings, FALSE);
+    webkit_settings_set_enable_media_stream(settings, FALSE);
+    if (webkit_settings_get_enable_webrtc(settings) ||
+        webkit_settings_get_enable_media_stream(settings))
+        _exit(28);
+
+    static const char *const hints[] = {
+        "LinkPreconnect", "LinkPreconnectEarlyHints", "LinkPrefetch", "LinkPreload",
+        "SpeculationRulesPrefetch",
+    };
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    for (gsize i = 0; i < G_N_ELEMENTS(hints); ++i) {
+        gboolean disabled = FALSE;
+        for (gsize j = 0; j < webkit_feature_list_get_length(features); ++j) {
+            WebKitFeature *f = webkit_feature_list_get(features, j);
+            if (!g_strcmp0(webkit_feature_get_identifier(f), hints[i])) {
+                webkit_settings_set_feature_enabled(settings, f, FALSE);
+                disabled = !webkit_settings_get_feature_enabled(settings, f);
+                break;
+            }
+        }
+        if (!disabled)
+            _exit(28);
+    }
+    webkit_feature_list_unref(features);
+
+    // WPE 2.54.6 checks DNS hints as ping loads. Its deprecated DNS setting
+    // does nothing. Finish compiling the rule in the view's private tmpfs
+    // before creating the view or registering the toolbar's LOAD handler.
+    static const char rule[] = "[{\"trigger\":{\"url-filter\":\".*\",\"resource-type\":[\"ping\"]},"
+                               "\"action\":{\"type\":\"block\"}}]";
+    g_autoptr(WebKitUserContentFilterStore) store =
+        webkit_user_content_filter_store_new("/dev/shm/relay-filter");
+    if (!store)
+        _exit(29);
+    g_autoptr(GBytes) source = g_bytes_new_static(rule, sizeof rule - 1);
+    g_autoptr(WebKitUserContentFilter) filter = NULL;
+    webkit_user_content_filter_store_save(store, "no-ping", source, NULL, filter_ready, &filter);
+    while (!filter)
+        g_main_context_iteration(NULL, TRUE);
+    webkit_user_content_manager_add_filter(manager, filter);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 3 || getuid() != 26189 || getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))
         return 1;
@@ -459,6 +521,11 @@ int main(int argc, char **argv) {
     char *cache = g_strdup_printf("/cookies/%s/cache", host);
     char *cookies = g_strdup_printf("/cookies/%s.sqlite", host);
     WebKitNetworkSession *net = webkit_network_session_new(data, cache);
+#ifdef LUMO_RELAY_FIXTURE
+    g_autoptr(WebKitSettings) guarded_settings = webkit_settings_new();
+    g_autoptr(WebKitUserContentManager) guarded_content = webkit_user_content_manager_new();
+    relay_guard(net, guarded_settings, guarded_content);
+#endif
     webkit_network_session_set_tls_errors_policy(net, WEBKIT_TLS_ERRORS_POLICY_FAIL);
     webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(net),
                                                  cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
@@ -466,7 +533,16 @@ int main(int argc, char **argv) {
     WebKitWebsitePolicies *policy_set =
         webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
     web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
+#ifdef LUMO_RELAY_FIXTURE
+                       "settings", guarded_settings, "user-content-manager", guarded_content,
+#endif
                        "website-policies", policy_set, NULL);
+#ifdef LUMO_RELAY_FIXTURE
+    if (!web || webkit_web_view_get_network_session(web) != net ||
+        webkit_web_view_get_settings(web) != guarded_settings ||
+        webkit_web_view_get_user_content_manager(web) != guarded_content)
+        return 28;
+#endif
     // A redirect may change process before even the first commit.
     current_page = webkit_web_view_get_page_id(web);
     if (!current_page)

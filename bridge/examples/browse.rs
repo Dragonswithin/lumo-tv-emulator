@@ -741,6 +741,10 @@ fn drive(owner: &Session, root: &Path, run: Run) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "relay-fixture")]
+    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--local-relay-fixture")]) {
+        return tls::adapter::run();
+    }
     browser::supervise()?;
     session::supervise()?;
     let args: Vec<_> = std::env::args().collect();
