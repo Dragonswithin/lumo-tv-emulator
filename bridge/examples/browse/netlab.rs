@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 mod offline;
 
 pub const PUBLIC: IpAddr = IpAddr::V4(Ipv4Addr::new(11, 24, 36, 49));
+pub const SILENT: IpAddr = IpAddr::V4(Ipv4Addr::new(11, 24, 36, 50));
 pub const HOME: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 81, 20));
 pub const TV: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 81, 10));
 pub const PUBLIC6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2401, 0x7210, 3, 6, 0, 0, 0, 11));
@@ -26,7 +27,7 @@ pub fn require(ok: bool) -> io::Result<()> {
 }
 
 pub fn routes() -> io::Result<Routes> {
-    Routes::new(&[TV, TV6], &[(TV, 24), (TV6, 64)])
+    Routes::new(&[TV, TV6], &[(TV, 24), (TV6, 64)], [true, true])
 }
 
 fn install(routes: &Routes, ipv6: bool) -> io::Result<()> {
@@ -46,12 +47,16 @@ fn install(routes: &Routes, ipv6: bool) -> io::Result<()> {
             Ok(())
         });
     }
+    // Deliberately unanswered alias in the isolated lab only.
+    let mut rules = firewall::rules(routes, ipv6);
+    if !ipv6 {
+        rules = rules.replace(
+            "COMMIT\n",
+            &format!("-I OUTPUT 1 -d {SILENT}/32 -p 6 -j DROP\nCOMMIT\n"),
+        );
+    }
     let mut job = cmd.spawn()?;
-    let sent = job
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(firewall::rules(routes, ipv6).as_bytes());
+    let sent = job.stdin.take().unwrap().write_all(rules.as_bytes());
     let result = job.wait()?;
     sent?;
     require(result.success())?;
@@ -70,7 +75,7 @@ pub fn setup() -> io::Result<()> {
     require(root.uid() == 0 && root.is_dir() && root.mode() & 0o022 == 0)?;
     offline::isolate(0, true)?;
     require(fs::read_to_string("/proc/net/route")?.lines().count() <= 1)?;
-    for ip in CASES {
+    for ip in CASES.into_iter().chain([SILENT]) {
         let bits = if ip.is_ipv6() { 128 } else { 32 };
         require(
             Command::new("/data/busybox")

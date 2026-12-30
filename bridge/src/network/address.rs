@@ -80,6 +80,7 @@ fn special(addr: IpAddr) -> bool {
 pub struct Routes {
     forbidden: Vec<IpAddr>,
     connected: Vec<(IpAddr, u8)>,
+    defaults: [bool; 2],
 }
 
 #[derive(PartialEq)]
@@ -93,7 +94,13 @@ impl Routes {
     /// fresh snapshot. A prefix may accompany either a host or its network.
     /// The caller must withhold service on incomplete dumps, route changes
     /// or unaccounted translation prefixes specific to the local network.
-    pub fn new(own: &[IpAddr], connected: &[(IpAddr, u8)]) -> io::Result<Self> {
+    /// Supply default route availability as [IPv4, IPv6] from the same
+    /// snapshot. Suppress the whole family when the default is missing.
+    pub fn new(
+        own: &[IpAddr],
+        connected: &[(IpAddr, u8)],
+        defaults: [bool; 2],
+    ) -> io::Result<Self> {
         if own
             .iter()
             .chain(connected.iter().map(|(addr, _)| addr))
@@ -139,6 +146,7 @@ impl Routes {
         Ok(Self {
             forbidden,
             connected: connected.to_vec(),
+            defaults,
         })
     }
 
@@ -166,13 +174,18 @@ impl Routes {
         Ok(Scope::Public)
     }
 
+    fn reachable(&self, addr: IpAddr) -> bool {
+        self.defaults[usize::from(addr.is_ipv6())]
+    }
+
     pub fn check(&self, addr: IpAddr, home: bool) -> bool {
-        self.scope(addr, home).is_ok()
+        self.scope(addr, home).is_ok() && self.reachable(addr)
     }
 
     /// Require one permitted scope for the entire A and AAAA answer set.
-    /// Connect to the returned numeric address without another lookup.
-    pub fn choose(&self, answers: &[IpAddr], home: bool) -> io::Result<IpAddr> {
+    /// Only then filter by routes. Keep resolver order for numeric retries
+    /// without another lookup.
+    pub fn choose(&self, answers: &[IpAddr], home: bool) -> io::Result<Vec<IpAddr>> {
         let (&first, rest) = answers.split_first().ok_or(ErrorKind::InvalidInput)?;
         let scope = self.scope(first, home)?;
         for &addr in rest {
@@ -180,7 +193,16 @@ impl Routes {
                 return Err(ErrorKind::PermissionDenied.into());
             }
         }
-        Ok(first)
+        let mut choices = Vec::new();
+        for &addr in answers {
+            if self.reachable(addr) && !choices.contains(&addr) {
+                choices.push(addr);
+            }
+        }
+        if choices.is_empty() {
+            return Err(ErrorKind::NetworkUnreachable.into());
+        }
+        Ok(choices)
     }
 }
 
@@ -214,6 +236,10 @@ mod tests {
     }
 
     fn routes() -> Routes {
+        with_defaults([true, true])
+    }
+
+    fn with_defaults(defaults: [bool; 2]) -> Routes {
         Routes::new(
             &[
                 ip("10.2.3.4"),
@@ -226,6 +252,7 @@ mod tests {
                 (ip("8.9.10.83"), 26),
                 (ip("2606:4700:1234::"), 64),
             ],
+            defaults,
         )
         .unwrap()
     }
@@ -313,9 +340,12 @@ mod tests {
             routes
                 .choose(&[public, ip("2606:4700:4700::1111")], false)
                 .unwrap(),
-            public
+            [public, ip("2606:4700:4700::1111")]
         );
-        assert_eq!(routes.choose(&[home, ip("fd00::2")], true).unwrap(), home);
+        assert_eq!(
+            routes.choose(&[home, ip("fd00::2")], true).unwrap(),
+            [home, ip("fd00::2")]
+        );
         assert!(routes.choose(&[], true).is_err());
         assert!(routes.choose(&[home], false).is_err());
         for pair in [[public, home], [home, public], [public, tv], [home, tv]] {
@@ -324,11 +354,81 @@ mod tests {
     }
 
     #[test]
+    fn retain_resolver_order_across_families_without_repeating_candidates() {
+        let a = ip("1.1.1.1");
+        let b = ip("2606:4700:4700::1111");
+        let c = ip("8.8.8.8");
+        let d = ip("9.9.9.9");
+        let answers = [b, c, b, a, c, d, a];
+        assert_eq!(routes().choose(&answers, false).unwrap(), [b, c, a, d]);
+        let v4 = with_defaults([true, false]);
+        assert_eq!(v4.choose(&answers, false).unwrap(), [c, a, d]);
+        assert!(v4.check(c, false));
+        assert!(!v4.check(b, true));
+        assert_eq!(
+            v4.choose(&[b], false).unwrap_err().kind(),
+            ErrorKind::NetworkUnreachable
+        );
+        let v6 = with_defaults([false, true]);
+        assert_eq!(v6.choose(&answers, false).unwrap(), [b]);
+        assert!(v6.check(b, false));
+        assert!(!v6.check(a, false));
+    }
+
+    #[test]
+    fn unavailable_family_cannot_hide_a_forbidden_or_mixed_answer() {
+        let v4 = with_defaults([true, false]);
+        let public = ip("1.1.1.1");
+        for other in ["fd12::9", "2606:4700:1234::7", "::1", "::ffff:1.1.1.1"] {
+            let other = ip(other);
+            for answers in [[public, other], [other, public]] {
+                for home in [true, false] {
+                    assert_eq!(
+                        v4.choose(&answers, home).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                }
+            }
+        }
+        let home = ip("10.2.3.8");
+        let public6 = ip("2606:4700:4700::1111");
+        assert!(v4.choose(&[home, public6], true).is_err());
+    }
+
+    #[test]
+    fn no_default_excludes_the_family_even_with_home_consent() {
+        let routes = with_defaults([false, false]);
+        let a = ip("10.2.3.8");
+        let b = ip("2606:4700:1234::8");
+        for peer in [a, b] {
+            assert!(!routes.check(peer, false));
+            assert!(!routes.check(peer, true));
+        }
+        for other in [
+            "1.1.1.1",
+            "fd12::9",
+            "10.2.3.4",
+            "10.2.3.255",
+            "192.168.0.4",
+        ] {
+            assert!(!routes.check(ip(other), true));
+            assert!(routes.choose(&[ip(other)], true).is_err());
+        }
+        assert!(routes.choose(&[a, ip("fd12::9"), b], true).is_err());
+        assert_eq!(
+            with_defaults([true, false]).choose(&[b, a], true).unwrap(),
+            [a]
+        );
+        assert!(routes.choose(&[a, b], false).is_err());
+    }
+
+    #[test]
     fn incomplete_or_invalid_inventory_never_opens_the_relay() {
         let own = ip("10.1.1.2");
-        assert!(Routes::new(&[], &[(own, 24)]).is_err());
-        assert!(Routes::new(&[own], &[]).is_err());
-        assert!(Routes::new(&[own], &[(ip("192.168.1.0"), 24)]).is_err());
+        let defaults = [true, true];
+        assert!(Routes::new(&[], &[(own, 24)], defaults).is_err());
+        assert!(Routes::new(&[own], &[], defaults).is_err());
+        assert!(Routes::new(&[own], &[(ip("192.168.1.0"), 24)], defaults).is_err());
         for invalid in [
             (own, 0),
             (own, 33),
@@ -338,7 +438,7 @@ mod tests {
             (ip("ff02::1"), 64),
             (ip("::ffff:10.1.1.2"), 128),
         ] {
-            assert!(Routes::new(&[own], &[(own, 24), invalid]).is_err());
+            assert!(Routes::new(&[own], &[(own, 24), invalid], defaults).is_err());
         }
     }
 

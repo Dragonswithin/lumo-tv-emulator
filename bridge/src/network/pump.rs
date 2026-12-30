@@ -4,11 +4,10 @@
 use std::io::{self, Error, ErrorKind};
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 16 * 1024;
-const CHECK_INTERVAL: Duration = Duration::from_millis(50);
+const HALF_CLOSE: Duration = Duration::from_secs(60);
 
 struct Direction<'a> {
     source: BorrowedFd<'a>,
@@ -29,18 +28,22 @@ impl<'a> Direction<'a> {
         }
     }
 
-    fn watch(&self) -> libc::pollfd {
-        // Poll one operation per direction. An unwatched fd must be
-        // negative so that a persistent hangup cannot wake an idle loop.
-        let (fd, events) = if self.done {
-            (-1, 0)
-        } else if self.pending.is_empty() {
-            (self.source.as_raw_fd(), libc::POLLIN)
-        } else {
-            (self.target.as_raw_fd(), libc::POLLOUT)
-        };
+    fn watch(&self, reverse: &Self, draining: bool) -> libc::pollfd {
+        // Watch the read half for FIN even when downstream back-pressure
+        // prevents a read. Stop asking once the fixed drain period starts.
+        let mut events = if draining { 0 } else { libc::POLLRDHUP };
+        if !self.done && self.pending.is_empty() {
+            events |= libc::POLLIN;
+        }
+        if !reverse.pending.is_empty() {
+            events |= libc::POLLOUT;
+        }
         libc::pollfd {
-            fd,
+            fd: if events == 0 {
+                -1
+            } else {
+                self.source.as_raw_fd()
+            },
             events,
             revents: 0,
         }
@@ -109,32 +112,69 @@ impl<'a> Direction<'a> {
     }
 }
 
-/// Take both connected sockets. Drop them and any queued bytes on
-/// revocation, idle timeout or an I/O error. No background worker survives.
+// poll uses -1 for an indefinite wait. Round up sub-millisecond waits
+// and check the monotonic clock again before forwarding any data.
+fn timeout_ms(
+    idle: Option<Duration>,
+    inactive: Duration,
+    since_eof: Option<Duration>,
+    drain: Duration,
+) -> io::Result<libc::c_int> {
+    let idle_left = idle.map(|limit| limit.saturating_sub(inactive));
+    let drain_left = since_eof.map(|elapsed| drain.saturating_sub(elapsed));
+    let wait = match (idle_left, drain_left) {
+        (None, None) => return Ok(-1),
+        (Some(t), None) | (None, Some(t)) => t,
+        (Some(a), Some(b)) => a.min(b),
+    };
+    if wait.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32)
+}
+
+/// Take both connected sockets. SSH has no idle limit. Either direction's
+/// EOF starts one fixed drain period, even while the other stays active.
+/// Never consume the cancellation signal, which may wake several streams.
 pub(super) fn pump(
     left: impl AsFd,
     right: impl AsFd,
-    cancelled: &AtomicBool,
-    idle: Duration,
+    cancel: BorrowedFd<'_>,
+    idle: Option<Duration>,
+) -> io::Result<()> {
+    transfer(left, right, cancel, idle, HALF_CLOSE)
+}
+
+fn transfer(
+    left: impl AsFd,
+    right: impl AsFd,
+    cancel: BorrowedFd<'_>,
+    idle: Option<Duration>,
+    drain: Duration,
 ) -> io::Result<()> {
     let mut flows = [
         Direction::new(left.as_fd(), right.as_fd()),
         Direction::new(right.as_fd(), left.as_fd()),
     ];
-    let check = |last: Instant| {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(Error::from(ErrorKind::PermissionDenied));
-        }
-        idle.checked_sub(last.elapsed())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| Error::from(ErrorKind::TimedOut))
+    let revoke = libc::pollfd {
+        fd: cancel.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = |last: Instant, eof: Option<Instant>| {
+        let now = Instant::now();
+        timeout_ms(idle, now - last, eof.map(|start| now - start), drain)
     };
     let mut last = Instant::now();
+    let mut eof = None;
     while !flows.iter().all(|flow| flow.done) {
-        let mut fds = flows.each_ref().map(Direction::watch);
-        let wait = check(last)?.min(CHECK_INTERVAL);
-        let ms = wait.as_nanos().div_ceil(1_000_000) as i32;
-        // SAFETY: both entries are initialized and borrowed for this poll.
+        let mut fds = [
+            flows[0].watch(&flows[1], eof.is_some()),
+            flows[1].watch(&flows[0], eof.is_some()),
+            revoke,
+        ];
+        let ms = timeout(last, eof)?;
+        // SAFETY: all three entries are initialized and borrowed for this poll.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) } < 0 {
             let e = Error::last_os_error();
             if e.kind() == ErrorKind::Interrupted {
@@ -142,11 +182,31 @@ pub(super) fn pump(
             }
             return Err(e);
         }
-        for (flow, fd) in flows.iter_mut().zip(fds) {
-            if fd.revents != 0 {
-                check(last)?;
+        // Readability, hangup or failure takes priority over ready traffic.
+        if fds[2].revents != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if fds[..2]
+            .iter()
+            .any(|fd| fd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0)
+        {
+            eof.get_or_insert_with(Instant::now);
+        }
+        for (i, flow) in flows.iter_mut().enumerate() {
+            let (fd, event) = if flow.pending.is_empty() {
+                (fds[i], libc::POLLIN)
+            } else {
+                (fds[1 - i], libc::POLLOUT)
+            };
+            if !flow.done
+                && fd.revents & (event | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            {
+                timeout(last, eof)?;
                 if flow.advance(fd)? {
                     last = Instant::now();
+                    if flow.done {
+                        eof.get_or_insert(last);
+                    }
                 }
             }
         }
@@ -160,7 +220,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::thread;
 
     const LIMIT_TIME: Duration = Duration::from_secs(2);
@@ -173,10 +232,41 @@ mod tests {
     }
 
     #[test]
+    fn browser_idle_and_unlimited_ssh_wait() -> io::Result<()> {
+        let idle = Duration::from_secs(300);
+        let tick = Duration::from_nanos(1);
+        assert_eq!(timeout_ms(None, Duration::MAX, None, HALF_CLOSE)?, -1);
+        assert_eq!(
+            timeout_ms(Some(idle), Duration::ZERO, None, HALF_CLOSE)?,
+            300_000
+        );
+        assert_eq!(timeout_ms(Some(idle), idle - tick, None, HALF_CLOSE)?, 1);
+        let error = timeout_ms(Some(idle), idle, None, HALF_CLOSE).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn half_close_deadline_survives_reverse_traffic() -> io::Result<()> {
+        let minute = Duration::from_secs(60);
+        let tick = Duration::from_nanos(1);
+        for idle in [None, Some(Duration::from_secs(300))] {
+            // Even immediately after a successful transfer, only time
+            // left from the first EOF may be spent draining the reply.
+            let wait = |elapsed| timeout_ms(idle, Duration::ZERO, Some(elapsed), HALF_CLOSE);
+            assert_eq!(wait(Duration::ZERO)?, 60_000);
+            assert_eq!(wait(minute - tick)?, 1);
+            assert_eq!(wait(minute).unwrap_err().kind(), ErrorKind::TimedOut);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn drain_then_half_close_and_accept_reply() -> io::Result<()> {
         let (mut a, left) = pair()?;
         let (mut b, right) = pair()?;
-        let worker = thread::spawn(move || pump(left, right, &AtomicBool::new(false), LIMIT_TIME));
+        let (_grant, cancel) = pair()?;
+        let worker = thread::spawn(move || pump(left, right, cancel.as_fd(), Some(LIMIT_TIME)));
         let bytes: Vec<_> = (0..LIMIT + 13).map(|i| i as u8).collect();
         a.write_all(&bytes)?;
         a.shutdown(Shutdown::Write)?;
@@ -197,13 +287,32 @@ mod tests {
     fn idle_expires_and_closes_both_sockets() -> io::Result<()> {
         let (mut a, left) = pair()?;
         let (mut b, right) = pair()?;
+        let (_grant, cancel) = pair()?;
         let idle = Duration::from_millis(25);
         let start = Instant::now();
-        let error = pump(left, right, &AtomicBool::new(false), idle).unwrap_err();
+        let error = pump(left, right, cancel.as_fd(), Some(idle)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert!(start.elapsed() >= idle);
         assert_eq!(a.read(&mut [0])?, 0);
         assert_eq!(b.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn readable_revocation_stays_pending_for_the_whole_grant() -> io::Result<()> {
+        let (mut cancel, mut grant) = pair()?;
+        grant.write_all(b"x")?;
+        for _ in 0..2 {
+            let (mut a, left) = pair()?;
+            let (mut b, right) = pair()?;
+            a.write_all(b"discard")?;
+            let error = pump(left, right, cancel.as_fd(), Some(LIMIT_TIME)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(b.read(&mut [0])?, 0);
+        }
+        let mut signal = [0];
+        cancel.read_exact(&mut signal)?;
+        assert_eq!(&signal, b"x");
         Ok(())
     }
 
@@ -236,24 +345,46 @@ mod tests {
     }
 
     #[test]
-    fn blocked_output_allows_reverse_traffic_and_revocation() -> io::Result<()> {
+    fn fin_starts_drain_even_when_last_bytes_cannot_be_forwarded() -> io::Result<()> {
+        for idle in [None, Some(Duration::from_secs(300))] {
+            let (mut a, left) = pair()?;
+            let (_b, right) = pair()?;
+            fill(&right)?;
+            let (_grant, cancel) = pair()?;
+            a.write_all(b"last bytes")?;
+            a.shutdown(Shutdown::Write)?;
+            let drain = Duration::from_millis(25);
+            let start = Instant::now();
+            let worker = thread::spawn(move || transfer(left, right, cancel.as_fd(), idle, drain));
+            // Bound the test even if the worker misses the FIN.
+            let _ = a.read(&mut [0])?;
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+            assert!((drain..LIMIT_TIME).contains(&start.elapsed()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_ssh_output_allows_reverse_traffic_and_revocation_by_close() -> io::Result<()> {
         let (mut a, left) = pair()?;
         let (mut b, right) = pair()?;
         fill(&right)?;
         a.write_all(b"pending")?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let worker = thread::spawn(move || pump(left, right, &flag, LIMIT_TIME));
+        let (grant, cancel) = pair()?;
+        let worker = thread::spawn(move || pump(left, right, cancel.as_fd(), None));
         b.write_all(b"ping")?;
         let mut reply = [0; 4];
         a.read_exact(&mut reply)?;
         assert_eq!(&reply, b"ping");
-        cancelled.store(true, Ordering::Release);
-        let error = worker.join().unwrap().unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        drop(grant);
         let mut prefix = Vec::new();
         b.take((LIMIT + 1) as u64).read_to_end(&mut prefix)?;
         assert!(!prefix.is_empty() && prefix.iter().all(|&byte| byte == 0));
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         Ok(())
     }
 }

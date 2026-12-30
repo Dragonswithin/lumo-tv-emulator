@@ -5,24 +5,23 @@
 use super::{
     Client, Grant,
     address::{Routes, valid_name},
+    connect,
     pump::pump,
+    queue::{Queue, Ticket},
     request::{self, Host, Request},
 };
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, TcpStream};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const PRELUDE: Duration = Duration::from_secs(3);
 const DNS: Duration = Duration::from_secs(3);
-const CONNECT: Duration = Duration::from_secs(10);
-const IDLE: Duration = Duration::from_secs(60);
+const QUEUE: Duration = Duration::from_secs(15);
+const BROWSER_IDLE: Duration = Duration::from_secs(300);
 
 /// A private channel to the trusted name service. It must return the full
 /// A/AAAA set for this absolute name, observe cancellation, and fail closed
@@ -31,26 +30,16 @@ pub trait Resolver: Send + Sync + 'static {
     fn lookup(&self, name: &str, grant: &Grant, until: Instant) -> io::Result<Vec<IpAddr>>;
 }
 
-#[derive(Default)]
 struct Budget {
-    active: Arc<AtomicUsize>,
-    opening: Arc<AtomicUsize>,
-    dns: Arc<AtomicUsize>,
+    sockets: Arc<Queue>,
+    dns: Arc<Queue>,
 }
-struct Ticket(Arc<AtomicUsize>);
-impl Ticket {
-    fn take(count: &Arc<AtomicUsize>, max: usize) -> io::Result<Self> {
-        count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v < max).then_some(v + 1)
-            })
-            .map_err(|_| ErrorKind::WouldBlock)?;
-        Ok(Self(count.clone()))
-    }
-}
-impl Drop for Ticket {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            sockets: Queue::new(12, 4, 48),
+            dns: Queue::new(2, 2, 4),
+        }
     }
 }
 
@@ -96,93 +85,102 @@ impl Relay {
         }))
     }
 
-    fn lookup(&self, name: String) -> io::Result<IpAddr> {
+    fn lookup(
+        &self,
+        name: String,
+        peer: BorrowedFd<'_>,
+        queued_until: Instant,
+    ) -> io::Result<Vec<IpAddr>> {
         check(valid_name(&name) && self.grant.valid())?;
-        let ticket = Ticket::take(&self.budget.dns, 2)?;
+        let mut ticket = self.budget.dns.enter()?;
+        ticket.wait(&self.grant, peer, queued_until)?;
         let (tx, rx) = mpsc::sync_channel(1);
+        let (watch, wake) = UnixStream::pair()?;
         let service = self.service.clone();
         let grant = self.grant.clone();
         let until = Instant::now() + DNS;
-        // A stalled resolver keeps its own ticket until it actually stops.
+        // A stalled resolver keeps its ticket until it actually stops.
+        // The socket becomes readable on completion, including panic.
         task(move || {
             let _ticket = ticket;
             if grant.valid() && Instant::now() < until {
                 let _ = tx.send(service.lookup(&name, &grant, until));
             }
+            drop(wake);
         })?;
-        loop {
-            check(self.grant.valid())?;
-            let remaining = until
-                .checked_duration_since(Instant::now())
-                .ok_or(ErrorKind::TimedOut)?;
-            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-                Ok(set) => {
-                    let answers = set?;
-                    check(self.grant.valid() && answers.len() <= 64 && Instant::now() < until)?;
-                    return self.routes.choose(&answers, self.grant.home);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(_) => return Err(ErrorKind::BrokenPipe.into()),
-            }
-        }
+        connect::wait(watch.as_fd(), libc::POLLIN, &self.grant, Some(peer), until)?;
+        let answers = rx.try_recv().map_err(|_| ErrorKind::BrokenPipe)??;
+        check(self.grant.valid() && answers.len() <= 64)?;
+        self.routes.choose(&answers, self.grant.home)
     }
 
-    fn connect(&self, request: Request) -> io::Result<TcpStream> {
-        check(self.grant.valid() && request.port != 0)?;
-        let ip = match request.host {
-            Host::Name(s) => self.lookup(s)?,
-            Host::Address(a) => a,
+    fn connect(&self, req: Request, peer: BorrowedFd<'_>, until: Instant) -> io::Result<TcpStream> {
+        check(self.grant.valid() && req.port != 0)?;
+        let candidates = match req.host {
+            Host::Name(s) => self.lookup(s, peer, until)?,
+            Host::Address(a) => self.routes.choose(&[a], self.grant.home)?,
         };
-        check(self.routes.check(ip, self.grant.home) && self.grant.valid())?;
-        let endpoint = SocketAddr::new(ip, request.port);
-        let socket = TcpStream::connect_timeout(&endpoint, CONNECT)?;
-        check(self.grant.valid() && socket.peer_addr()? == endpoint)?;
-        Ok(socket)
+        connect::open(&candidates, req.port, &self.grant, peer)
     }
 
-    fn reserve(&self, client: Client) -> io::Result<(Ticket, Ticket)> {
+    fn reserve(&self, client: Client) -> io::Result<Ticket> {
         check(self.grant.client == client && self.grant.valid())?;
-        Ok((
-            Ticket::take(&self.budget.active, 12)?,
-            Ticket::take(&self.budget.opening, 4)?,
-        ))
+        self.budget.sockets.enter()
     }
 
-    /// Only a private per-tab adapter accepted by the supervisor. Limit
-    /// pending requests before creating a worker or reading any bytes.
+    /// The FIFO reserves in accept order before the client sends any bytes.
+    /// Only an exhausted waiting list takes the bounded refusal path here.
     pub fn browser(self: &Arc<Self>, mut tab: TcpStream) -> io::Result<JoinHandle<io::Result<()>>> {
         check(tab.local_addr()?.ip().is_loopback() && tab.peer_addr()?.ip().is_loopback())?;
-        let (active, opening) = self.reserve(Client::Browser)?;
+        let now = Instant::now();
+        let mut ticket = match self.reserve(Client::Browser) {
+            Ok(t) => t,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                // No extra waiter, thread or unbounded refusal queue.
+                let mut prelude = Deadline(&mut tab, now + PRELUDE, &self.grant);
+                request::read(&mut prelude)?;
+                request::reply(&mut prelude, false)?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let relay = self.clone();
         task(move || {
-            let _active = active;
-            // Bound the entire handshake, including fragmented requests.
-            let until = Instant::now() + PRELUDE;
-            let req = request::read(&mut Deadline(&mut tab, until, &relay.grant))?;
-            let out = relay.connect(req);
-            drop(opening);
+            let req = request::read(&mut Deadline(&mut tab, now + PRELUDE, &relay.grant))?;
+            let out = ticket
+                .wait(&relay.grant, tab.as_fd(), now + QUEUE)
+                .and_then(|()| relay.connect(req, tab.as_fd(), now + QUEUE));
             check(relay.grant.valid())?;
-            tab.set_write_timeout(Some(PRELUDE))?;
-            request::reply(&mut tab, out.is_ok())?;
+            if let Err(e) = &out
+                && e.kind() == ErrorKind::BrokenPipe
+            {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            request::reply(
+                &mut Deadline(&mut tab, Instant::now() + PRELUDE, &relay.grant),
+                out.is_ok(),
+            )?;
             let out = out?;
+            ticket.connected();
             let (a, b) = UnixStream::pair()?;
             let inner = relay.clone();
-            let adapter = task(move || pump(tab, a, &inner.grant.revoked, IDLE))?;
-            let result = pump(b, out, &relay.grant.revoked, IDLE);
+            let adapter =
+                task(move || pump(tab, a, inner.grant.cancellation(), Some(BROWSER_IDLE)))?;
+            let result = pump(b, out, relay.grant.cancellation(), Some(BROWSER_IDLE));
             adapter.join().map_err(|_| ErrorKind::BrokenPipe)??;
             result
         })
     }
 
-    /// A trusted SSH connector gets a private byte channel only. Home
-    /// denial is reported to the caller so it can offer Desktop Settings.
+    /// A trusted SSH connector gets only the private byte channel.
     pub fn desktop(
         self: &Arc<Self>,
         app: UnixStream,
         host: &str,
         port: u16,
     ) -> io::Result<JoinHandle<io::Result<()>>> {
-        let (active, opening) = self.reserve(Client::Desktop)?;
+        let until = Instant::now() + QUEUE;
+        let mut ticket = self.reserve(Client::Desktop)?;
         let host = if let Ok(ip) = host.parse::<IpAddr>() {
             Host::Address(ip)
         } else {
@@ -191,33 +189,25 @@ impl Relay {
         };
         let relay = self.clone();
         task(move || {
-            let _active = active;
-            let socket = relay.connect(Request { host, port })?;
-            drop(opening);
-            pump(app, socket, &relay.grant.revoked, IDLE)
+            ticket.wait(&relay.grant, app.as_fd(), until)?;
+            let socket = relay.connect(Request { host, port }, app.as_fd(), until)?;
+            connect::keepalive(&socket)?;
+            ticket.connected();
+            pump(app, socket, relay.grant.cancellation(), None)
         })
     }
 }
 
 struct Deadline<'a>(&'a mut TcpStream, Instant, &'a Grant);
-impl Deadline<'_> {
-    fn remaining(&self) -> io::Result<Duration> {
-        check(self.2.valid())?;
-        self.1
-            .checked_duration_since(Instant::now())
-            .filter(|x| !x.is_zero())
-            .ok_or_else(|| ErrorKind::TimedOut.into())
-    }
-}
 impl io::Read for Deadline<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.0.set_read_timeout(Some(self.remaining()?))?;
+        connect::wait(self.0.as_fd(), libc::POLLIN, self.2, None, self.1)?;
         self.0.read(out)
     }
 }
 impl io::Write for Deadline<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.set_write_timeout(Some(self.remaining()?))?;
+        connect::wait(self.0.as_fd(), libc::POLLOUT, self.2, None, self.1)?;
         self.0.write(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -229,45 +219,159 @@ impl io::Write for Deadline<'_> {
 mod tests {
     use super::*;
     use crate::network::{Consent, Dialog};
+    use std::io::{Read, Write};
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::fd::AsRawFd;
 
-    #[test]
-    fn pending_budgets_are_independent_and_released() {
-        struct NoDns;
-        impl Resolver for NoDns {
-            fn lookup(&self, _: &str, _: &Grant, _: Instant) -> io::Result<Vec<IpAddr>> {
-                panic!("a full DNS queue must not issue another query")
-            }
+    type Gate = mpsc::Sender<()>;
+    struct Names(mpsc::Sender<Gate>);
+
+    impl Resolver for Names {
+        fn lookup(&self, _: &str, _: &Grant, until: Instant) -> io::Result<Vec<IpAddr>> {
+            let (release, gate) = mpsc::channel();
+            self.0.send(release).unwrap();
+            gate.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|_| ErrorKind::TimedOut)?;
+            Ok(vec![IpAddr::from([11, 24, 36, 49])])
         }
+    }
+
+    fn fixture() -> (Consent, Arc<Relay>, mpsc::Receiver<Gate>) {
         let mut consent = Consent::default();
         consent.dialog(Dialog::FirstUse, b"A\0").unwrap();
-        let own = IpAddr::from([192, 168, 1, 1]);
+        let tv = IpAddr::from([192, 168, 81, 10]);
+        let (service, started) = mpsc::channel();
         let relay = Relay {
-            routes: Routes::new(&[own], &[(own, 24)]).unwrap(),
+            routes: Routes::new(&[tv], &[(tv, 24)], [true, false]).unwrap(),
             grant: consent.grant(Client::Browser).unwrap(),
-            service: Arc::new(NoDns),
-            budget: Budget::default(),
+            service: Arc::new(Names(service)),
+            budget: Budget {
+                sockets: Queue::new(1, 1, 1),
+                ..Budget::default()
+            },
         };
-        let mut opening = (0..4)
-            .map(|_| relay.reserve(Client::Browser).unwrap())
-            .collect::<Vec<_>>();
+        (consent, Arc::new(relay), started)
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tab, peer) = listener.accept().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        client.set_read_timeout(Some(PRELUDE)).unwrap();
+        (client, tab)
+    }
+
+    fn request_pair() -> (TcpStream, TcpStream) {
+        let (mut client, tab) = tcp_pair();
+        // Supply the entire prelude before the synchronous overflow path.
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        (client, tab)
+    }
+
+    #[test]
+    fn overflow_replies_to_both_socks_frames() {
+        let (_consent, relay, _started) = fixture();
+        let _active = relay.reserve(Client::Browser).unwrap();
+        let _queued = relay.reserve(Client::Browser).unwrap();
+        let (mut client, tab) = request_pair();
+        assert!(matches!(relay.browser(tab), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn disconnect_returns_queued_slot_while_active_is_busy() {
+        let (_consent, relay, _started) = fixture();
+        let _active = relay.reserve(Client::Browser).unwrap();
+        let (mut client, tab) = request_pair();
+        let worker = relay.browser(tab).unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).unwrap();
+        assert_eq!(method, [5, 0]);
         assert!(
-            matches!(relay.reserve(Client::Browser), Err(e) if e.kind()==ErrorKind::WouldBlock)
+            matches!(relay.reserve(Client::Browser), Err(e) if e.kind() == ErrorKind::WouldBlock)
         );
-        assert!(
-            matches!(relay.reserve(Client::Desktop), Err(e) if e.kind()==ErrorKind::PermissionDenied)
-        );
-        opening.pop();
-        assert!(relay.reserve(Client::Browser).is_ok());
-        let _dns1 = Ticket::take(&relay.budget.dns, 2).unwrap();
-        let _dns2 = Ticket::take(&relay.budget.dns, 2).unwrap();
+        drop(client);
         assert_eq!(
-            relay.lookup("example.test".into()).unwrap_err().kind(),
-            ErrorKind::WouldBlock
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::BrokenPipe
         );
-        consent.invalidate();
-        assert_eq!(
-            relay.lookup("example.test".into()).unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
+        let _replacement = relay.reserve(Client::Browser).unwrap();
+    }
+
+    #[test]
+    fn third_lookup_waits_then_succeeds() {
+        let (_consent, relay, started) = fixture();
+        let (peer, _client) = UnixStream::pair().unwrap();
+        let lookup = |name: &'static str| {
+            let relay = relay.clone();
+            let peer = peer.try_clone().unwrap();
+            thread::spawn(move || relay.lookup(name.into(), peer.as_fd(), Instant::now() + QUEUE))
+        };
+        let first = lookup("first.test");
+        let release_first = started.recv_timeout(DNS).unwrap();
+        let second = lookup("second.test");
+        let release_second = started.recv_timeout(DNS).unwrap();
+        let third = lookup("third.test");
+
+        // The budget owns one reference and each admitted ticket owns one.
+        // Wait for admission before checking the remaining FIFO capacity.
+        let dns = &relay.budget.dns;
+        let until = Instant::now() + DNS;
+        while Arc::strong_count(dns) < 4 {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        let pending = [
+            dns.enter().unwrap(),
+            dns.enter().unwrap(),
+            dns.enter().unwrap(),
+        ];
+        assert!(matches!(dns.enter(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(pending);
+
+        release_first.send(()).unwrap();
+        started.recv_timeout(DNS).unwrap().send(()).unwrap();
+        release_second.send(()).unwrap();
+        for worker in [first, second, third] {
+            assert_eq!(
+                worker.join().unwrap().unwrap(),
+                [IpAddr::from([11, 24, 36, 49])]
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_keepalive_options_reach_tcp() {
+        let (socket, _peer) = tcp_pair();
+        connect::keepalive(&socket).unwrap();
+        for (level, option, expected) in [
+            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
+        ] {
+            let mut value = 0i32;
+            let mut len = size_of::<i32>() as libc::socklen_t;
+            // SAFETY: the socket is live and each option returns one native integer.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    level,
+                    option,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(len as usize, size_of::<i32>());
+            assert_eq!(value, expected);
+        }
     }
 }

@@ -5,7 +5,7 @@ mod netlab;
 use lumo_desktop::network::{Client, Consent, Dialog, Grant, Relay, Resolver, firewall};
 use netlab::{CASES, HOME, HOME6, PUBLIC, PUBLIC6, TV, TV6, require};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc,
@@ -68,9 +68,11 @@ fn witness(home: bool) -> io::Result<()> {
     require(status == 0 && arrivals == [true, home, false, true, home, false])
 }
 
-const WAIT: Duration = Duration::from_secs(4);
+// The guest watchdog must outlast the relay's ten-second connect budget.
+const WAIT: Duration = Duration::from_secs(12);
 type Job = JoinHandle<io::Result<()>>;
 type Live<T> = (T, TcpStream, Job);
+type Pending = (TcpStream, Job);
 
 #[derive(Default)]
 struct Dns {
@@ -84,6 +86,7 @@ impl Resolver for Dns {
         require(grant.valid() && Instant::now() < until)?;
         Ok(match name {
             "public.test" => vec![PUBLIC6, PUBLIC],
+            "dual.test" => vec![netlab::SILENT, PUBLIC],
             "home.test" => vec![HOME6],
             "mixed.test" => vec![PUBLIC, HOME],
             "change.test" if self.rebound.fetch_add(1, Ordering::SeqCst) == 0 => vec![PUBLIC],
@@ -93,13 +96,30 @@ impl Resolver for Dns {
     }
 }
 
-fn denied(job: Job) -> io::Result<()> {
+fn finish(job: Job) -> io::Result<()> {
     let until = Instant::now() + WAIT;
     while !job.is_finished() {
-        require(Instant::now() < until)?;
+        if Instant::now() >= until {
+            return Err(ErrorKind::TimedOut.into());
+        }
         thread::sleep(Duration::from_millis(2));
     }
-    require(matches!(job.join(), Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied))
+    job.join()
+        .map_err(|_| io::Error::other("guest relay panicked"))?
+}
+
+fn denied(job: Job) -> io::Result<()> {
+    require(matches!(finish(job), Err(e) if e.kind() == ErrorKind::PermissionDenied))
+}
+
+fn exchange(app: &mut (impl Read + Write), peer: &mut TcpStream) -> io::Result<()> {
+    let mut byte = [0];
+    app.write_all(b"Q")?;
+    peer.read_exact(&mut byte)?;
+    require(byte == *b"Q")?;
+    peer.write_all(b"R")?;
+    app.read_exact(&mut byte)?;
+    require(byte == *b"R")
 }
 
 fn no_arrivals(counts: &[usize; 6]) -> io::Result<()> {
@@ -175,13 +195,7 @@ impl Lab {
             };
             peer.set_read_timeout(Some(WAIT))?;
             peer.set_write_timeout(Some(WAIT))?;
-            let mut byte = [0];
-            app.write_all(b"Q")?;
-            peer.read_exact(&mut byte)?;
-            require(byte == *b"Q")?;
-            peer.write_all(b"R")?;
-            app.read_exact(&mut byte)?;
-            require(byte == *b"R")?;
+            exchange(&mut app, &mut peer)?;
             live.push((app, peer, job));
         } else {
             denied(job)?;
@@ -189,13 +203,7 @@ impl Lab {
         self.quiet()
     }
 
-    fn tab(
-        &mut self,
-        relay: &Arc<Relay>,
-        name: &str,
-        expected: Option<IpAddr>,
-        live: &mut Vec<Live<TcpStream>>,
-    ) -> io::Result<()> {
+    fn request(&mut self, relay: &Arc<Relay>, name: &str) -> io::Result<Pending> {
         let (mut client, adapter) = self.adapters.pop().ok_or(ErrorKind::UnexpectedEof)?;
         let job = relay.browser(adapter)?;
         let mut request = vec![5, 1, 0, 5, 1, 0];
@@ -208,6 +216,33 @@ impl Lab {
         }
         request.extend(self.port.to_be_bytes());
         client.write_all(&request)?;
+        Ok((client, job))
+    }
+
+    fn queued(&self, (client, job): &Pending) -> io::Result<usize> {
+        // Leave both endpoints open across a scheduling interval. Only the
+        // two-byte method negotiation may precede admission to a slot.
+        thread::sleep(Duration::from_millis(100));
+        let mut bytes = [0; 12];
+        client.set_nonblocking(true)?;
+        let peek = client.peek(&mut bytes);
+        client.set_nonblocking(false)?;
+        let greeting = match peek {
+            Ok(n) if n > 0 && [5, 0].starts_with(&bytes[..n]) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+            _ => return Err(ErrorKind::InvalidData.into()),
+        };
+        require(!job.is_finished())?;
+        self.quiet()?;
+        Ok(greeting)
+    }
+
+    fn reply(
+        &self,
+        (mut client, job): Pending,
+        expected: Option<IpAddr>,
+        live: &mut Vec<Live<TcpStream>>,
+    ) -> io::Result<()> {
         let mut reply = [0; 12];
         client.read_exact(&mut reply)?;
         require(
@@ -228,6 +263,17 @@ impl Lab {
                 ],
         )?;
         self.check(client, job, expected, live)
+    }
+
+    fn tab(
+        &mut self,
+        relay: &Arc<Relay>,
+        name: &str,
+        expected: Option<IpAddr>,
+        live: &mut Vec<Live<TcpStream>>,
+    ) -> io::Result<()> {
+        let pending = self.request(relay, name)?;
+        self.reply(pending, expected, live)
     }
 
     fn desktop(
@@ -292,12 +338,32 @@ fn actor(home: bool) -> io::Result<()> {
     lab.tab(&tab, "change.test", None, &mut tabs)?;
     require(dns.rebound.load(Ordering::SeqCst) == 2)?;
 
+    // The first synthetic destination silently drops SYNs. Use the next
+    // address from that same lookup within the original connect budget.
+    let before = dns.queries.load(Ordering::SeqCst);
+    let timer = Instant::now();
+    lab.tab(&tab, "dual.test", Some(PUBLIC), &mut tabs)?;
+    let retry = timer.elapsed();
+    require(
+        (Duration::from_secs(4)..Duration::from_secs(10)).contains(&retry)
+            && dns.queries.load(Ordering::SeqCst) == before + 1,
+    )?;
+
     // Hold the entire per-tab stream budget open through both timings.
     while tabs.len() < 12 {
         lab.tab(&tab, &PUBLIC.to_string(), Some(PUBLIC), &mut tabs)?;
     }
-    let (_idle, extra) = lab.adapters.pop().ok_or(ErrorKind::UnexpectedEof)?;
-    require(matches!(tab.browser(extra), Err(e) if e.kind() == ErrorKind::WouldBlock))?;
+    let mut cancelled = lab.request(&tab, &PUBLIC.to_string())?;
+    let greeting = lab.queued(&cancelled)?;
+    // Consume an early method reply so an ordinary close sends a FIN.
+    cancelled.0.read_exact(&mut [0; 2][..greeting])?;
+    drop(cancelled.0);
+    require(matches!(finish(cancelled.1), Err(e) if matches!(
+        e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
+    )))?;
+    lab.quiet()?;
+    let waiting = lab.request(&tab, &PUBLIC.to_string())?;
+    lab.queued(&waiting)?;
     let timer = Instant::now();
     lab.tab(&other, "public.test", Some(PUBLIC6), &mut tabs)?;
     let tab_us = timer.elapsed().as_micros();
@@ -305,22 +371,39 @@ fn actor(home: bool) -> io::Result<()> {
     lab.desktop(&desktop, "public.test", Some(PUBLIC6), &mut apps)?;
     let desktop_us = timer.elapsed().as_micros();
     require(tabs.iter().all(|(_, _, job)| !job.is_finished()))?;
+    require(!waiting.1.is_finished())?;
+
+    // A normal half-close in each direction releases one original slot.
+    let (app, peer, job) = tabs.remove(0);
+    app.shutdown(Shutdown::Write)?;
+    peer.shutdown(Shutdown::Write)?;
+    finish(job)?;
+    lab.reply(waiting, Some(PUBLIC), &mut tabs)?;
+    require(tabs.len() == 13)?;
 
     let queries = dns.queries.load(Ordering::SeqCst);
-    require(queries == 6)?;
-    consent.dialog(Dialog::Settings, b"S\0")?;
-    closed(tabs)?;
+    require(queries == 7)?;
+    // Toggle only the SSH home bit. Both browser relays must still carry
+    // data after every previously granted desktop channel has closed.
+    consent.dialog(Dialog::Settings, &[b'S', if home { 3 } else { 5 }])?;
     closed(apps)?;
-    let (_idle, extra) = lab.adapters.pop().ok_or(ErrorKind::UnexpectedEof)?;
-    require(matches!(tab.browser(extra), Err(e) if e.kind() == ErrorKind::PermissionDenied))?;
     require(
         matches!(desktop.desktop(UnixStream::pair()?.1, "public.test", lab.port),
         Err(e) if e.kind() == ErrorKind::PermissionDenied),
     )?;
+    for (app, peer, job) in &mut tabs {
+        require(!job.is_finished())?;
+        exchange(app, peer)?;
+    }
+    consent.dialog(Dialog::Settings, b"S\0")?;
+    closed(tabs)?;
+    let (_idle, extra) = lab.adapters.pop().ok_or(ErrorKind::UnexpectedEof)?;
+    require(matches!(tab.browser(extra), Err(e) if e.kind() == ErrorKind::PermissionDenied))?;
     require(dns.queries.load(Ordering::SeqCst) == queries)?;
     lab.quiet()?;
     println!(
-        "relay uid={uid} off_queries=0 dns={queries} forbidden=0 negative_control=passed revoked=yes slots=12 other_tab_us={tab_us} desktop_us={desktop_us}"
+        "relay uid={uid} off_queries=0 dns={queries} forbidden=0 negative_control=passed revoked=yes slots=12 other_tab_us={tab_us} desktop_us={desktop_us} queue_cancelled=yes queue_served=yes ssh_only_revoked=yes retry_ms={}",
+        retry.as_millis()
     );
     io::stdout().flush()
 }

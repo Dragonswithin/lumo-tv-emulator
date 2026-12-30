@@ -88,8 +88,12 @@ mod tests {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let a = ip("8.9.10.83");
         let b = ip("2606:4700:1234:1::7");
-        let routes =
-            Routes::new(&[a, b, ip("1.2.3.4"), ip("fd00::9")], &[(a, 26), (b, 64)]).unwrap();
+        let routes = Routes::new(
+            &[a, b, ip("1.2.3.4"), ip("fd00::9")],
+            &[(a, 26), (b, 64)],
+            [true, true],
+        )
+        .unwrap();
         rules(&routes, ipv6)
     }
 
