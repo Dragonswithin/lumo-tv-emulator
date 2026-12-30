@@ -138,6 +138,21 @@ static int offer(struct pool *p) {
     return p->pid[slot] ? grant(p, slot) : spawn_web(p, slot);
 }
 
+static int request_web(struct pool *p, int fd, long long now) {
+    if (p->waiting >= 0) {
+        event(WEB, "queue-full", WEB_LOST);
+        return WEB_LOST;
+    }
+    p->waiting = fd;
+    // Allow time to reap the old process even if the spare was requested
+    // at commit and we have to kill the old process after two seconds.
+    p->wait_by = now + 4000;
+    int err = offer(p);
+    if (p->waiting >= 0)
+        event(WEB, "wait", 0);
+    return err;
+}
+
 static int request(struct pool *p, int role) {
     int fd = accept4(fds[role].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     CHECK(fd);
@@ -151,16 +166,7 @@ static int request(struct pool *p, int role) {
         watch(OBSERVER + NET, fd);
         return grant(p, NET);
     }
-    if (p->waiting >= 0) {
-        event(WEB, "queue-full", WEB_LOST);
-        return WEB_LOST;
-    }
-    p->waiting = fd;
-    p->wait_by = now_ms() + 2000;
-    int err = offer(p);
-    if (p->waiting >= 0)
-        event(WEB, "wait", 0);
-    return err;
+    return request_web(p, fd, now_ms());
 }
 
 // Only a commit can switch slots. A prewarm alone cannot replace the
@@ -275,7 +281,7 @@ static int supervise_roles(pid_t pids[SLOTS], const volatile sig_atomic_t *stop_
         CHECK(child);
         // If the scheduler woke us late, collect an already-exited
         // worker before timing out the request for its slot. Never add
-        // a grace period to either of the two-second deadlines.
+        // an extra grace period to a deadline.
         if (!child && (err = deadlines(&p, now_ms(), &timeout)))
             return err;
         // Drain a queued NET request before interpreting a simultaneous

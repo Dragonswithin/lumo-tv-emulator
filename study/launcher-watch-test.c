@@ -53,24 +53,28 @@ int main(void) {
     assert(publish(&p, pair[1], 'S') == 0);
     assert(p.active == NEXT && p.retired == WEB);
     assert(publish(&p, pair[1], 'S') == WEB_LOST); // Never reuse a retiring slot.
-    p.waiting = pair[1];
     const long long end = p.retire_by;
-    p.wait_by = end + 10;
+    int spare = dup(pair[1]);
+    assert(spare >= 0);
+    assert(!request_web(&p, spare, end - 2000));
+    assert(p.waiting == spare && p.wait_by == end + 2000);
     int timeout;
-    assert(!offer(&p) && p.waiting == pair[1]);
     assert(!deadlines(&p, end - 1, &timeout) && timeout == 1 && !kills);
-    assert(!deadlines(&p, end, &timeout) && timeout == 10 && kills == 1);
-    assert(!offer(&p) && p.waiting == pair[1]);
-    assert(deadlines(&p, end + 10, &timeout) == WEB_LOST && kills == 1);
-    // At the same deadline a pending exit frees the slot without waiting.
+    assert(!deadlines(&p, end, &timeout) && timeout == 2000 && kills == 1);
+    assert(!offer(&p) && p.waiting == spare);
+    // A separate stalled request must fail at 4 s if nobody exits.
+    struct pool stalled = p;
+    assert(!deadlines(&stalled, end + 1999, &timeout) && timeout == 1);
+    assert(deadlines(&stalled, end + 2000, &timeout) == WEB_LOST && kills == 1);
+    // Reap at commit + 2300 ms, then use a ready fake worker.
+    assert(!deadlines(&p, end + 300, &timeout) && timeout == 1700);
     assert(reap(&p, 41, SIGKILL) < 0 && p.retired == 0 && children[WEB] == 0);
     assert(children[NEXT] == 42 && p.active == NEXT);
 
     children[WEB] = 43;
-    p.waiting = dup(pair[1]);
     assert(!offer(&p) && !p.wait_by && p.waiting < 0);
     assert(read(pair[0], &grant, 1) == 1 && grant == 'Y');
-    assert(!deadlines(&p, end + 10, &timeout) && timeout == -1);
+    assert(!deadlines(&p, end + 300, &timeout) && timeout == -1);
     // The former process can exit immediately before the commit arrives.
     assert(reap(&p, 42, 0) < 0 && p.active == NEXT && p.commit_by);
     assert(!publish(&p, pair[1], 'S') && p.active == WEB && !p.retired && !p.commit_by);
@@ -78,5 +82,5 @@ int main(void) {
     watch(OBSERVER + WEB, -1);
     close(pair[0]);
     close(pair[1]);
-    puts("WEB watchdog, waiting slot, prewarm and early exit passed");
+    puts("WEB passed: wait at 0, kill at 2000, reap at 2300, stuck request times out at 4000 ms");
 }

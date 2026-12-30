@@ -148,8 +148,10 @@ for readiness and passes only that worker's rendezvous to the relay.
 NET and the view keep a single slot each. The view sends a one-byte
 same-page or replacement notice on commit. The launcher owns all PIDs.
 It kills a former worker that lingers two seconds after replacement.
-A third request can wait two seconds for a slot, then fails with 83.
-It takes a successful reap to free a slot.
+A third request can wait four seconds for a slot, then fails with 83.
+It takes a successful reap to free a slot. In the simulated clock test
+a request arrives at retirement, the kill fires at 2,000 ms and reaping
+at 2,300 ms releases the slot. If no exit arrives it fails at 4,000 ms.
 
 In WPE 2.54.6, `WebPageProxy.cpp` initializes the page ID at construction
 and replaces it when a provisional page takes over. This check assumes
@@ -185,10 +187,26 @@ the view, both WEB workers, network and file cache in one group.
 
 Overlap begins when the launcher starts the new worker. The two-second
 retirement timer starts later, at commit. The 128 MiB limit stayed
-unchanged. In a newly booted guest the first single-page start before
-the isolation test reached 127.4 MiB charged with only 26.8 MiB sampled
-RSS. File cache charges depend on the state of the guest. The warm
-handoffs do not establish a cold-start reserve for arbitrary sites.
+unchanged.
+
+The first single-page load in the new guest and two repeats used
+identical launcher, relay, view, engine and initial content. Here are the
+samples with the largest charge for that first tab, before any site change.
+
+| File cache | Charged MiB | RSS plus separately reported shmem MiB | Remaining charge MiB |
+| --- | ---: | ---: | ---: |
+| Cold | 127.39 | 26.81 | 100.58 |
+| Warm, isolation replay | 38.88 | 26.83 | 12.05 |
+| Warm, navigation replay | 38.84 | 26.85 | 11.99 |
+
+The cold excess was about 88.5 MiB. It disappeared on the next load
+while the program's own memory changed by less than 0.05 MiB. This is
+consistent with first reads of the engine libraries. The kernel can
+reclaim clean file pages under pressure. This peak alone gives no
+reason to increase the cap. Subtracting RSS is an estimate. The
+remaining charge also includes tmpfs pages when 3.10 omits shmem
+from `memory.stat`, plus accounting granularity. The guest test does
+not establish a cold-start reserve for arbitrary sites.
 
 ### Worker isolation
 

@@ -25,6 +25,7 @@ require("Ten links, a redirect, a click before finish and Reload passed" in data
 live = set()
 active = None
 pending = {}
+killed = set()
 retired = []
 waiting = None
 waits = []
@@ -61,9 +62,17 @@ for line in data.splitlines():
     elif event == "retire":
         require(slot != active and slot in live and slot not in pending, "Unmatched retirement")
         pending[slot] = when
+    elif event == "retire-timeout":
+        require(slot in pending and slot not in killed and row["code"] == "9",
+                "Unexpected WEB retirement signal")
+        require(when - pending[slot] >= 2000, "Premature WEB retirement signal")
+        killed.add(slot)
     elif event in ("exit", "signal"):
         if slot in pending:
-            retired.append(when - pending.pop(slot))
+            elapsed = when - pending.pop(slot)
+            require(0 <= elapsed <= 2000 or slot in killed, "Missing WEB retirement signal")
+            retired.append(elapsed)
+            killed.discard(slot)
         if slot in live:
             live.remove(slot)
             if overlap and not overlap[-1][1]:
@@ -77,8 +86,7 @@ for line in data.splitlines():
     elif event in ("timeout", "queue-full", "refused"):
         raise SystemExit("A WEB request failed")
 require(not pending and len(retired) == 12, "Missing former WEB exit")
-require(waiting is None and all(0 <= wait <= 2000 for wait in waits), "Delayed WEB grant")
-require(max(retired) <= 2000, "Former WEB exceeded two seconds")
+require(waiting is None and all(0 <= wait <= 4000 for wait in waits), "Delayed WEB grant")
 begin, end = overlap[0]
 samples = [size for ms, size in charges if begin <= ms <= end]
 require(samples and peak and rss, "No heavy-page overlap sample")
