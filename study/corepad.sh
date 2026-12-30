@@ -37,7 +37,9 @@ qt=$PWD/asys/usr/include/qt6
 lib=$PWD/desktop-extra/root/usr/lib
 # Upstream's build type is Release.
 # -w: upstream's code warns about its own old Qt calls.
-./cross -w -O3 -DNDEBUG -DQT_NO_DEBUG -DVERSION_TEXT="\"$release\"" -fPIC -std=c++17 -s \
+# Hidden: libcprime has to use its own copies of Qt's inline code. With the
+# compiler's copies exported from the program, CorePad crashed at its start.
+./cross -w -O3 -DNDEBUG -DQT_NO_DEBUG -fvisibility=hidden -fvisibility-inlines-hidden -DVERSION_TEXT="\"$release\"" -fPIC -std=c++17 -s \
     -ffile-prefix-map="$PWD=/build" -nostdinc++ -isystem "$cc" \
     -isystem "$cc/armv7-alpine-linux-musleabihf" -isystem "$qt" -isystem "$qt/QtCore" \
     -isystem "$qt/QtGui" -isystem "$qt/QtWidgets" -isystem "$qt/QtXml" -I"$src" -I"$gen" \

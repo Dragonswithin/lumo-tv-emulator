@@ -76,6 +76,10 @@ a new file and renames it over the old one. If that fails it keeps the old file,
 says so and leaves the tab marked as changed. Ctrl+S now saves and
 Ctrl+Shift+S is "Save As"; upstream had Ctrl+S open "Save As".
 
+Files is Alpine's. Copying over an existing file on a full Home leaves that
+file empty; the box says "No space left on device", but the old content is
+gone.
+
 Below 20 MB free on Home, the desktop says so once when it opens and at the top
 of the Start menu. Nothing watches in between. A new browser tab shows
 [start.html](start.html): an address field, nothing from the network and no

@@ -175,6 +175,7 @@ cat >.config/labwc/rc.xml <<EOF
  <theme><name>Lumo</name><titlebar><layout>:iconify,max,close</layout></titlebar><font><name>DejaVu Sans</name><size>14</size></font></theme>
  <windowRules>
    <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="356"/></windowRule>
+   <windowRule identifier="lumo-start-full" skipTaskbar="yes"><action name="MoveTo" x="0" y="300"/></windowRule>
    <windowRule type="normal" identifier="pcmanfm-qt"><action name="ResizeTo" width="500" height="420"/><action name="MoveTo" x="140" y="45"/></windowRule>
    <windowRule type="normal" identifier="cc.cubocore.CorePad"><action name="ResizeTo" width="565" height="510"/><action name="MoveTo" x="654" y="63"/></windowRule>
    <windowRule type="normal" identifier="qterminal"><action name="ResizeTo" width="1040" height="625"/><action name="MoveTo" x="120" y="5"/></windowRule>

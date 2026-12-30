@@ -282,8 +282,7 @@ static QString fullHome() {
     const qint64 bytes = QStorageInfo(QDir::homePath()).bytesAvailable();
     if (bytes < 0 || bytes >= 20 * 1000 * 1000)
         return {};
-    return "Home is almost full: " + QString::number(bytes / 1000000) + " MB free. "
-           "Delete files to make room.";
+    return "Home is almost full.\nDelete files to make room.";
 }
 
 // An ordinary Wayland window so labwc can position it against the usable
@@ -305,7 +304,9 @@ protected:
 };
 
 static int startMenu() {
-    QApplication::setDesktopFileName("lumo-start");
+    const QString full = fullHome();
+    // The window manager places the menu by this name; with the warning it is taller.
+    QApplication::setDesktopFileName(full.isEmpty() ? "lumo-start" : "lumo-start-full");
     struct Entry {
         QString title, icon, program;
         QStringList arguments;
@@ -325,8 +326,8 @@ static int startMenu() {
     auto *layout = new QVBoxLayout(&menu);
     layout->setContentsMargins(4, 4, 4, 4);
     int top = 0;
-    const QString full = fullHome();
     if (!full.isEmpty()) {
+        layout->setSpacing(0);
         auto *warning = new QLabel(full);
         warning->setWordWrap(true);
         warning->setContentsMargins(8, 4, 8, 4);
@@ -344,7 +345,7 @@ static int startMenu() {
         auto *row = new QListWidgetItem(QIcon::fromTheme(entry.icon), entry.title, list);
         row->setSizeHint(QSize(292, 44));
     }
-    menu.setFixedSize(300, list->count() * 44 + 8 + top + (top ? layout->spacing() : 0));
+    menu.setFixedSize(300, list->count() * 44 + 8 + top);
     list->setCurrentRow(0);
     list->setFocus();
     QObject::connect(list, &QListWidget::itemEntered, list,

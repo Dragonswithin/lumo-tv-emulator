@@ -157,6 +157,19 @@ shot files-over
 key esc
 settle
 shot files-over-after
+# Close the error, then rename in the same folder.
+key esc
+settle
+key alt+f4
+settle
+click 33 696
+settle
+key enter
+settle
+key ctrl+l
+type /home/Home/probe/dest
+key enter
+settle
 key ctrl+a
 key f2
 settle
