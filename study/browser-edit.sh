@@ -52,5 +52,18 @@ case "$1" in
         marker 1864b3 100
         echo 'Double click selected the complete word'
         ;;
+    keys)
+        key 6
+        marker 6a31b9 100
+        key shift+Tab
+        marker e1aa37 100
+        echo 'Shift+Tab focused the previous field'
+        key first:shift+a
+        marker 1864b3 100
+        echo 'Shift released first, uppercase A released'
+        key b+ctrl+l
+        marker 7c318a 100
+        echo 'Address focus released the letter still held by the page'
+        ;;
     *) exit 2 ;;
 esac

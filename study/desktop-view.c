@@ -31,6 +31,7 @@ static WPEView *view;
 static char location[64], profile[80];
 static gboolean committed, painted, pressed, waiting;
 static guint press_count;
+static GHashTable *symbols;
 static Image *shared, *latest;
 static uint32_t flight, serial;
 static int left = WIDTH, top = HEIGHT, right, bottom;
@@ -278,6 +279,7 @@ static uint32_t keyval(const Header *h, const char *text) {
     case 0x1000000:
         return XKB_KEY_Escape;
     case 0x1000001:
+    case 0x1000002: // Qt::Key_Backtab is Tab with Shift held.
         return XKB_KEY_Tab;
     case 0x1000003:
         return XKB_KEY_BackSpace;
@@ -322,14 +324,24 @@ static void input(const Header *h, const char *text) {
     WPEEvent *e = NULL;
     gboolean down = !memcmp(h->tag, "DOWN", 4);
     if (!memcmp(h->tag, "KEY", 3)) {
-        uint32_t sym = keyval(h, text);
+        // Pair by physical key. Focus loss can synthesize a release without
+        // text, and the live modifiers may already differ from key-down.
+        gpointer key = GUINT_TO_POINTER(h->seq);
+        uint32_t sym = GPOINTER_TO_UINT(g_hash_table_lookup(symbols, key));
+        gboolean key_down = h->tag[3] == 'D';
+        if (key_down && !sym) {
+            sym = keyval(h, text);
+            if (sym)
+                g_hash_table_insert(symbols, key, GUINT_TO_POINTER(sym));
+        } else if (!key_down)
+            g_hash_table_remove(symbols, key);
         if (!sym)
             return;
         unsigned mods = ((h->x & 1) ? WPE_MODIFIER_KEYBOARD_SHIFT : 0) |
                         ((h->x & 2) ? WPE_MODIFIER_KEYBOARD_CONTROL : 0) |
                         ((h->x & 4) ? WPE_MODIFIER_KEYBOARD_ALT : 0);
-        e = wpe_event_keyboard_new(h->tag[3] == 'D' ? WPE_EVENT_KEYBOARD_KEY_DOWN
-                                                    : WPE_EVENT_KEYBOARD_KEY_UP,
+        e = wpe_event_keyboard_new(key_down ? WPE_EVENT_KEYBOARD_KEY_DOWN
+                                            : WPE_EVENT_KEYBOARD_KEY_UP,
                                    view, WPE_INPUT_SOURCE_KEYBOARD, now, mods, 0, sym);
     } else if (h->x < WIDTH && h->y < HEIGHT) {
         WPEModifiers m = pressed ? WPE_MODIFIER_POINTER_BUTTON1 : 0;
@@ -472,6 +484,7 @@ int main(int argc, char **argv) {
     g_signal_connect(web, "load-failed", G_CALLBACK(failed), NULL);
     g_signal_connect(web, "web-process-terminated", G_CALLBACK(died), NULL);
     g_signal_connect(view, "buffer-rendered", G_CALLBACK(paint), NULL);
+    symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_unix_fd_add(0, G_IO_IN | G_IO_HUP | G_IO_ERR, commands, NULL);
     if (!waiting)
         webkit_web_view_load_uri(web, location);

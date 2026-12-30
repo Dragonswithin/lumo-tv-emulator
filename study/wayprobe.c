@@ -293,6 +293,8 @@ static void chord(Proxy *keyboard,struct xkb_keymap *map,char *name,int ms) {
     struct xkb_state *state=xkb_state_new(map);
     if (!state) errx(2,"xkb state");
     uint32_t codes[5];
+    int first=!strncmp(name,"first:",6);
+    if (first) name+=6;
     unsigned n=0;
     while (name) {
         if (n==5) errx(2,"Too many keys");
@@ -301,7 +303,11 @@ static void chord(Proxy *keyboard,struct xkb_keymap *map,char *name,int ms) {
     for (unsigned i=0;i<n;i++) edge(keyboard,state,codes[i],1);
     sync_display();
     usleep(ms*1000u);
-    while (n) edge(keyboard,state,codes[--n],0);
+    if (first) {
+        for (unsigned i=0;i<n;i++) edge(keyboard,state,codes[i],0);
+    } else {
+        while (n) edge(keyboard,state,codes[--n],0);
+    }
     sync_display();
     xkb_state_unref(state);
 }
@@ -498,7 +504,7 @@ static void benchmark(const char *mode,int x,int y,int ticks,int hz) {
 }
 
 int main(int argc,char **argv) {
-    if (argc<2) errx(2,"list | shot FILE | key KEY | hold KEY MS | copy-sample | echo/flood X Y W H COUNT | move/click X Y | drag/scroll X Y TICKS [HZ]");
+    if (argc<2) errx(2,"list | shot FILE | key [first:]KEY | hold KEY MS | copy-sample | echo/flood X Y W H COUNT | move/click/double-click X Y | drag/scroll X Y TICKS [HZ]");
     alarm(50);
     const char *op=argv[1];
     listing=!strcmp(op,"list");

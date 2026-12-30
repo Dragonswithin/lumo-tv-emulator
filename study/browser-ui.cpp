@@ -91,7 +91,7 @@ class Browser final : public QWidget {
         QDeadlineTimer deadline;
         bool cut = false;
     } copy;
-    QSet<int> pressed;
+    QSet<quint32> pressed;
     int inputTab = -1;
     bool dragging = false;
     QPoint last;
@@ -549,14 +549,14 @@ class Browser final : public QWidget {
     void releaseInput() {
         copy.tab = -1;
         int id = std::exchange(inputTab, -1);
-        QSet<int> held;
+        QSet<quint32> held;
         held.swap(pressed);
         bool button = std::exchange(dragging, false);
         if (id < 0 || tabs[id].state != Ready)
             return;
-        for (int key : held) {
+        for (quint32 key : held) {
             Header h("KEYU");
-            h.arg = quint32(key);
+            h.seq = key;
             if (!post(id, h))
                 return;
         }
@@ -575,24 +575,31 @@ class Browser final : public QWidget {
             return;
         int k = e->key();
         auto mods = e->modifiers();
-        if ((mods & Qt::ControlModifier) && (k == Qt::Key_C || k == Qt::Key_V || k == Qt::Key_X)) {
-            if (down && !e->isAutoRepeat() && mods == Qt::ControlModifier)
+        // Wayland keeps the scan code stable even when Shift or Ctrl goes up
+        // first. WPE keeps the symbol, so key-up carries no fresh text.
+        quint32 scan = e->nativeScanCode();
+        if (!scan)
+            scan = 0x80000000u | quint32(k == Qt::Key_Backtab ? Qt::Key_Tab : k);
+        if (down && (mods & Qt::ControlModifier) &&
+            (k == Qt::Key_C || k == Qt::Key_V || k == Qt::Key_X)) {
+            if (!e->isAutoRepeat() && mods == Qt::ControlModifier)
                 clipboard(k == Qt::Key_V, k == Qt::Key_X);
             return;
         }
         // A Return that opened a page, or a shortcut handled by the toolbar,
         // must not leak a stray release or its text into that page.
-        if (!down && !pressed.remove(k))
+        if (!down && (e->isAutoRepeat() || !pressed.remove(scan)))
             return;
-        Header h("KEYD");
-        if (!down)
-            h = Header("KEYU");
-        h.arg = quint32(k);
+        Header h = down ? Header("KEYD") : Header("KEYU");
+        h.seq = scan;
+        h.arg = down ? quint32(k) : 0;
+        if (k == Qt::Key_Backtab)
+            mods |= Qt::ShiftModifier;
         h.x = ((mods & Qt::ShiftModifier) ? 1 : 0) | ((mods & Qt::ControlModifier) ? 2 : 0) |
               ((mods & Qt::AltModifier) ? 4 : 0);
-        if (post(id, h, e->text().toUtf8()) && down) {
+        if (post(id, h, down ? e->text().toUtf8() : QByteArray{}) && down) {
             inputTab = id;
-            pressed.insert(k);
+            pressed.insert(scan);
         }
     }
 

@@ -27,7 +27,30 @@ async function blocked() {
     fail();
     return false;
 }
+let keys = false, held = "";
+addEventListener("keyup", event => {
+    if (!keys || !held || event.key === "Shift" || event.key === "Control") return;
+    if (event.key !== held || (held === "A" && event.shiftKey)) return fail();
+    if (!bad) mark.style.background = held === "A" ? "#1864b3" : "#7c318a";
+    held = "";
+});
 addEventListener("keydown", event => {
+    if (event.key === "6") {
+        event.preventDefault();
+        keys = true;
+        const before = document.createElement("input");
+        before.onfocus = () => mark.style.background = "#e1aa37";
+        field.before(before);
+        mark.style.background = "#6a31b9";
+        return;
+    }
+    if (keys) {
+        if (event.key === "A" || event.key === "b") {
+            event.preventDefault();
+            held = event.key;
+        }
+        return;
+    }
     if (event.key === "5") {
         event.preventDefault();
         field.blur();
