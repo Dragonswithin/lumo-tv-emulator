@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The view and network worker have one slot each. Two isolated WEB slots
 // support a provisional page or a spare. Only the launcher owns child PIDs.
+//
+// WebKit keeps the process of a page that never arrived, and asks for another
+// one when somebody goes on to the next address. It also asks for a spare while
+// a slow page is still on its way. Both look the same here, so the view says
+// when it lets a navigation begin (N) and when its load has started (L). A
+// request between the two is for that navigation: the page before it is given
+// up and its slot becomes free. Every other request is a spare and can wait.
 #pragma once
 #include "ipc.h"
 
@@ -98,6 +105,10 @@ struct pool {
     pid_t *pid;
     sigset_t original;
     int active, starting, retired, waiting, used[SLOTS];
+    // A navigation has begun and has no process that we know of. The waiting
+    // request is for a navigation and not for a spare. The retired process has
+    // never been the page.
+    int begun, needed, given_up;
     long long ready_by, retire_by, wait_by, commit_by;
 };
 
@@ -142,15 +153,27 @@ static int grant(struct pool *p, int slot) {
     return 0;
 }
 
-static int offer(struct pool *p) {
+static int offer(struct pool *p, long long now) {
     if (p->waiting < 0 || p->starting)
         return 0;
     int slot = p->active == WEB ? NEXT : WEB;
-    if (p->retired == slot || (p->pid[slot] && p->used[slot]))
+    if (p->pid[slot] && p->used[slot] && !p->retired && p->needed) {
+        // Not at once: on a redirect to another site the network process
+        // first takes the load over from this one.
+        p->retired = slot;
+        p->given_up = 1;
+        p->retire_by = now + 500;
+        event(slot, "given-up", 0);
+    }
+    if (p->retired == slot || (p->pid[slot] && p->used[slot])) {
+        // Only the end of a process has a limit. A page may take its time.
+        if (p->retired == slot && !p->wait_by)
+            p->wait_by = now + 4000;
         return 0;
+    }
     watch(OBSERVER + slot, p->waiting);
     p->waiting = -1;
-    p->wait_by = 0;
+    p->wait_by = p->needed = 0;
     return p->pid[slot] ? grant(p, slot) : spawn_web(p, slot);
 }
 
@@ -160,10 +183,10 @@ static int request_web(struct pool *p, int fd, long long now) {
         return WEB_LOST;
     }
     p->waiting = fd;
-    // Allow time to reap the old process even if the spare was requested
-    // at commit and we have to kill the old process after two seconds.
-    p->wait_by = now + 4000;
-    int err = offer(p);
+    p->needed = p->begun;
+    // The limit in there allows time to reap the old process even if the spare
+    // was requested at commit and we have to kill the old one after two seconds.
+    int err = offer(p, now);
     if (p->waiting >= 0)
         event(WEB, "wait", 0);
     return err;
@@ -188,15 +211,27 @@ static int request(struct pool *p, int role) {
     return request_web(p, fd, now_ms());
 }
 
-// Only a commit can switch slots. A prewarm alone cannot replace the
-// active page. The two web processes never see this socket. Their PIDs
+// One message of the view. Only a commit can switch slots. A prewarm alone
+// cannot replace the active page. The two web processes never see this socket. Their PIDs
 // and the identity of the victim are never supplied by the view.
 static int commit(struct pool *p) {
     char change;
     if (recv(fds[UI].fd, &change, 1, MSG_TRUNC) != 1)
         return MONITOR_ERROR;
+    if (change == 'N') {
+        // A spare that waits is the first that WebKit takes for it.
+        p->begun = 1;
+        p->needed = p->waiting >= 0;
+        return 0;
+    }
+    p->begun = 0;
+    if (change == 'L')
+        return 0;
     if (p->active && change == 'S') {
         int next = p->active == WEB ? NEXT : WEB;
+        // It arrives after all. A frame's navigation looks like the page's own.
+        if (p->given_up && p->retired == next)
+            p->retired = p->given_up = p->needed = p->retire_by = p->wait_by = 0;
         if (!p->used[next] || !p->pid[next] || p->retired)
             return WEB_LOST;
         int old = p->active;
@@ -249,7 +284,7 @@ static int reap(struct pool *p, pid_t child, int status) {
     if (!p->active || slot == p->starting)
         return WEB_LOST;
     if (slot == p->retired) {
-        p->retired = 0;
+        p->retired = p->given_up = 0;
         p->retire_by = 0;
     } else if (slot == p->active) {
         // WebKit may release the old page just before sending the commit.
@@ -364,9 +399,11 @@ static int supervise_roles(pid_t pids[SLOTS], const volatile sig_atomic_t *stop_
             p.starting = 0;
             p.ready_by = 0;
         }
-        if (fds[UI].revents && (err = commit(&p)))
-            return err;
-        if ((err = offer(&p)))
+        // All of them, so that a request is seen after what the view said before it.
+        while (poll(&fds[UI], 1, 0) > 0)
+            if ((err = commit(&p)))
+                return err;
+        if ((err = offer(&p, now_ms())))
             return err;
         if (fds[WEB].revents && (err = request(&p, WEB)))
             return err;

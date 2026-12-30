@@ -89,7 +89,10 @@ Home, and the settings window says that it could not save there.
 Below 20 MB free on Home, the desktop says so once when it opens and at the top
 of the Start menu. Nothing watches in between. A new browser tab shows
 [start.html](start.html): an address field, nothing from the network and no
-list of visited pages. No version of the browser reaches the Internet yet.
+list of visited pages. From there the same tab goes on to websites
+([desktop-sites.h](desktop-sites.h)), but only through the relay of `lumo-desktop`.
+Without it, or without the person's permission, every site is refused. The
+browser's window can't send an address yet. The other pages stay offline.
 
 Those two parts have to provide this:
 
@@ -280,7 +283,18 @@ for readiness and passes only that worker's rendezvous to the relay.
 NET and the view keep a single slot each. The view sends a one-byte
 same-page or replacement notice on commit. The launcher owns all PIDs.
 It kills a former worker that lingers two seconds after replacement.
-A third request can wait four seconds for a slot, then fails with 83.
+
+WebKit keeps the process of a page that never arrived. It also asks for a spare
+while a slow page is on its way. A third request is therefore either for the next
+address or for a spare, and the view's two other notices tell which: one before a
+navigation begins and one when its load has started. For the next address the
+launcher gives up the page before it and kills that worker after half a second.
+Without this rule the next address after a refused one ended the tab with 83. A
+spare waits as long as the slow page takes. Navigations of frames look the same as
+those of the page. In the worst case one ends a load that has just begun, never
+the tab. A request that waits for the end of a worker fails with 83 after four
+seconds.
+
 It takes a successful reap to free a slot. In the simulated clock test
 a request arrives at retirement, the kill fires at 2,000 ms and reaping
 at 2,300 ms releases the slot. If no exit arrives it fails at 4,000 ms.

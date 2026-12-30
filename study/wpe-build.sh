@@ -158,7 +158,7 @@ else
     grep -qw _ZN6WebKit18NetworkProcessMainEiPPc exported
     install -m755 net-worker "$out/net-worker"
 fi
-"${cc[@]}" "${headers[@]}" -pie "$view" "${hop[@]}" -o view "${libs[@]}"
+"${cc[@]}" "${headers[@]}" -I"$study" -pie "$view" "${hop[@]}" -o view "${libs[@]}"
 chmod 755 view
 sha256sum view
 mv -fT view "$out/view"

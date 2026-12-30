@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// One offline tab. This UI role has no Wayland display, browser broker,
-// network socket, desktop home or access to the system clipboard.
+// One tab. This UI role has no Wayland display, browser broker, network socket,
+// desktop home or access to the system clipboard. The tab of the start page goes
+// on to websites through its relay, see desktop-sites.h. All others are offline.
 #define _GNU_SOURCE
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
@@ -180,8 +181,30 @@ static void asset(WebKitURISchemeRequest *request, gpointer unused) {
     g_error_free(err);
 }
 
+// Exactly one main view, no page cache. In this WPE build the public page
+// ID changes when a provisional main frame replaces the old process. Never
+// send a page identifier, address or page content to the supervisor.
+static guint64 current_page;
+static gboolean announced;
+static void tell_launcher(char change) {
+    // One N is enough until the page's load has begun. A page can have many frames.
+    if (change == 'N' ? announced : change == 'L' && !announced)
+        return;
+    announced = change == 'N';
+    struct sockaddr_un dest = {.sun_family = AF_UNIX, .sun_path = "/run/commit"};
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0 ||
+        sendto(fd, &change, 1, MSG_NOSIGNAL, (struct sockaddr *)&dest, sizeof dest) != 1)
+        _exit(26);
+    close(fd);
+}
+
+#include "desktop-sites.h"
+
 static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *decision,
                        WebKitPolicyDecisionType type, gpointer unused) {
+    if (online)
+        return site_policy(decision, type);
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE &&
         webkit_response_policy_decision_is_mime_type_supported(
             WEBKIT_RESPONSE_POLICY_DECISION(decision)))
@@ -198,30 +221,33 @@ static gboolean policy(WebKitWebView *v, WebKitPolicyDecision *decision,
 }
 
 static void uri(WebKitWebView *v, GParamSpec *spec, gpointer unused) {
+    if (online)
+        return soon();
     if (committed && g_strcmp0(webkit_web_view_get_uri(v), location))
         _exit(17);
 }
 
-// Exactly one main view, no page cache. In this WPE build the public page
-// ID changes when a provisional main frame replaces the old process. Never
-// send a page identifier, address or page content to the supervisor.
-static guint64 current_page;
 static void commit_page(WebKitWebView *v) {
     guint64 id = webkit_web_view_get_page_id(v);
-    char change = current_page == id ? 'C' : 'S';
-    struct sockaddr_un dest = {.sun_family = AF_UNIX, .sun_path = "/run/commit"};
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (!id || fd < 0 || sendto(fd, &change, 1, MSG_NOSIGNAL,
-                                (struct sockaddr *)&dest, sizeof dest) != 1)
+    if (!id)
         _exit(26);
-    close(fd);
+    tell_launcher(current_page == id ? 'C' : 'S');
     current_page = id;
 }
 
 static void load(WebKitWebView *v, WebKitLoadEvent event, gpointer unused) {
+    soon();
+    // From here on it has its process. A redirect can bring it to another one.
+    if (event == WEBKIT_LOAD_STARTED || event == WEBKIT_LOAD_REDIRECTED)
+        tell_launcher('L');
     if (event != WEBKIT_LOAD_COMMITTED)
         return;
     const char *actual = webkit_web_view_get_uri(v);
+    if (online) {
+        committed = TRUE;
+        commit_page(v);
+        return arrived(actual ? actual : "");
+    }
     if (committed || g_strcmp0(actual, location))
         _exit(18);
     committed = TRUE;
@@ -244,11 +270,15 @@ static void died(WebKitWebView *v, WebKitWebProcessTerminationReason why, gpoint
 
 static gboolean bad_certificate(WebKitWebView *v, const char *uri, GTlsCertificate *cert,
                                 GTlsCertificateFlags flags, gpointer unused) {
+    if (online)
+        return site_certificate(uri, flags);
     _exit(30);
 }
 
 static gboolean failed(WebKitWebView *v, WebKitLoadEvent event, const char *uri, GError *error,
                        gpointer unused) {
+    if (online)
+        return site_failed(uri, error);
     _exit(20);
 }
 
@@ -463,7 +493,8 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
         _exit(76); // distinguish lost toolbar from a worker's successful exit
     Header *h = &msg.h;
     if (count < (ssize_t)sizeof *h || h->length > LIMIT ||
-        (h->length > 32 && memcmp(h->tag, "PSTE", 4)) ||
+        (h->length > 32 && memcmp(h->tag, "PSTE", 4) &&
+         (!online || memcmp(h->tag, "OPEN", 4) || h->length > ADDRESS_MAX)) ||
         count != (ssize_t)(sizeof *h + h->length) || !g_utf8_validate(msg.text, h->length, NULL))
         _exit(21);
     msg.text[h->length] = 0;
@@ -494,7 +525,7 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
     } else if (waiting && !memcmp(h->tag, "LOAD", 4)) {
         waiting = FALSE;
         webkit_web_view_load_uri(web, location);
-    } else if (!committed)
+    } else if (site_command(h, msg.text) || !committed)
         return TRUE;
     else if (!memcmp(h->tag, "COPY", 4)) {
         selection_command(h, FALSE);
@@ -518,7 +549,6 @@ static gboolean commands(gint fd, GIOCondition condition, gpointer unused) {
     return TRUE;
 }
 
-#ifdef LUMO_RELAY_FIXTURE
 static void filter_ready(GObject *store, GAsyncResult *result, gpointer data) {
     WebKitUserContentFilter **filter = data;
     *filter = webkit_user_content_filter_store_save_finish(
@@ -527,8 +557,9 @@ static void filter_ready(GObject *store, GAsyncResult *result, gpointer data) {
         _exit(29);
 }
 
-// The generated replay uses a private adapter in this tab's network namespace.
-// A numeric SOCKS5 endpoint avoids a proxy lookup and SOCKS4 fallback.
+// The relay is the only thing in this tab's network (desktop/src/browser/child.rs
+// in lumo-tv). Its numeric SOCKS5 address avoids a proxy lookup and SOCKS4. Without
+// exceptions also 127.0.0.1 goes there, and the relay refuses it.
 static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
                         WebKitUserContentManager *manager) {
     g_autoptr(WebKitNetworkProxySettings) proxy =
@@ -578,7 +609,6 @@ static void relay_guard(WebKitNetworkSession *net, WebKitSettings *settings,
         g_main_context_iteration(NULL, TRUE);
     webkit_user_content_manager_add_filter(manager, filter);
 }
-#endif
 
 // WPE 2.54 takes a copy at context creation and a separate one for NET.
 // This is a launch hint. The Rust owner enforces the current aggregate
@@ -604,6 +634,7 @@ int main(int argc, char **argv) {
         return 1;
     const char *host = argv[1];
     waiting = !strcmp(host, "secure");
+    online = !strcmp(host, "start");
     if (!waiting && strcmp(host, "plain") && strcmp(host, "medium") && strcmp(host, "heavy") &&
         strcmp(host, "desk") && strcmp(host, "pressure") && strcmp(host, "start"))
         return 2;
@@ -629,11 +660,14 @@ int main(int argc, char **argv) {
     char *cache = g_strdup_printf("/cookies/%s/cache", host);
     char *cookies = g_strdup_printf("/cookies/%s.sqlite", host);
     WebKitNetworkSession *net = webkit_network_session_new(data, cache);
+    gboolean guarded = online;
 #ifdef LUMO_RELAY_FIXTURE
+    guarded = TRUE;
+#endif
     g_autoptr(WebKitSettings) guarded_settings = webkit_settings_new();
     g_autoptr(WebKitUserContentManager) guarded_content = webkit_user_content_manager_new();
-    relay_guard(net, guarded_settings, guarded_content);
-#endif
+    if (guarded)
+        relay_guard(net, guarded_settings, guarded_content);
     webkit_network_session_set_tls_errors_policy(net, WEBKIT_TLS_ERRORS_POLICY_FAIL);
     webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(net),
                                                  cookies, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
@@ -642,18 +676,14 @@ int main(int argc, char **argv) {
         webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_DENY, NULL);
     web = g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", display, "network-session", net,
                        "web-context", context,
-#ifdef LUMO_RELAY_FIXTURE
                        "settings", guarded_settings, "user-content-manager", guarded_content,
-#endif
                        "website-policies", policy_set, NULL);
     if (!web || webkit_web_view_get_context(web) != context)
         return 29;
-#ifdef LUMO_RELAY_FIXTURE
     if (webkit_web_view_get_network_session(web) != net ||
         webkit_web_view_get_settings(web) != guarded_settings ||
         webkit_web_view_get_user_content_manager(web) != guarded_content)
         return 28;
-#endif
     // A redirect may change process before even the first commit.
     current_page = webkit_web_view_get_page_id(web);
     if (!current_page)
@@ -699,6 +729,8 @@ int main(int argc, char **argv) {
     g_signal_connect(web, "script-dialog", G_CALLBACK(dialog), NULL);
     g_signal_connect(web, "load-changed", G_CALLBACK(load), NULL);
     g_signal_connect(web, "notify::uri", G_CALLBACK(uri), NULL);
+    g_signal_connect(web, "notify::title", G_CALLBACK(changed), NULL);
+    g_signal_connect(web, "notify::is-loading", G_CALLBACK(changed), NULL);
     g_signal_connect(web, "load-failed", G_CALLBACK(failed), NULL);
     g_signal_connect(web, "load-failed-with-tls-errors", G_CALLBACK(bad_certificate), NULL);
     g_signal_connect(web, "web-process-terminated", G_CALLBACK(died), NULL);
