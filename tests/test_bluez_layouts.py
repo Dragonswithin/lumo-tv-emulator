@@ -4,13 +4,13 @@ import struct
 import unittest
 
 from tests.test_le_gamepad import _items, decode
-from tools.bluez_layouts import layout
+from tools.bluez_layouts import layout, steady_report
 
 
 class BluezLayouts(unittest.TestCase):
     def test_input_only_maps_and_releases(self):
         for kind in ("keyboard", "passkey", "no-code", "mouse", "plain-mouse",
-                     "remote", "controller", "alternate"):
+                     "steady", "remote", "controller", "alternate"):
             with self.subTest(kind=kind):
                 case = layout(kind)
                 self.assertEqual(case.name, f"Lumo test {kind}")
@@ -35,7 +35,7 @@ class BluezLayouts(unittest.TestCase):
                         sizes[rid] = sizes.get(rid, 0) + width * count
                 self.assertEqual(depth, 0)
                 self.assertEqual(sizes, {i: 8 * len(v) for i, v in case.neutral.items()})
-                self.assertEqual(bool(case.events), kind != "no-code")
+                self.assertEqual(bool(case.events), kind not in ("no-code", "steady"))
                 self.assertLessEqual(len(case.events), 8)
                 for (rid, active), release in zip(case.events[::2], case.events[1::2], strict=True):
                     self.assertEqual(len(active) * 8, sizes[rid])
@@ -67,6 +67,26 @@ class BluezLayouts(unittest.TestCase):
         self.assertEqual({rid for rid, _ in mouse.events}, {1})
         self.assertEqual([struct.unpack("<Bbbb", report) for _, report in mouse.events[::2]],
                          [(0, 12, -7, 0), (0, 0, 0, -1), (1, 0, 0, 0)])
+
+    def test_steady_counter_is_constant_padding(self):
+        steady, plain = layout("steady"), layout("plain-mouse")
+        self.assertEqual((steady.pnp, steady.appearance), (plain.pnp, plain.appearance))
+        self.assertEqual(steady.neutral, {1: bytes(6)})
+        self.assertEqual(steady.events, ())
+        fields = list(_items(plain.report_map))
+        fields[-2:-2] = [(0x74, 16), (0x94, 1), (0x80, 1)]
+        self.assertEqual(list(_items(steady.report_map)), fields)
+        x = 0
+        for index in range(5500):
+            data = steady_report(index)
+            self.assertEqual(data[:4], b"\0\xff\0\0" if index % 100 >= 50 else b"\0\1\0\0")
+            x += int.from_bytes(data[1:2], 'little', signed=True)
+            if index % 50 == 49:
+                self.assertEqual(x, 50 if index % 100 == 49 else 0)
+            self.assertEqual(data[4:], index.to_bytes(2, "little"))
+        for invalid in (-1, 5500, 1.0, True, None):
+            with self.assertRaises(ValueError):
+                steady_report(invalid)
 
     def test_consumer_volume_once(self):
         remote = layout("remote")

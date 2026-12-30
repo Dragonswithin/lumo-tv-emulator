@@ -81,3 +81,51 @@ class PeripheralTests(unittest.TestCase):
             with patch.object(lab, 'log'):
                 self.assertFalse(app.advance())
             self.assertEqual(app.sent, 0)
+
+    def test_agent_refuses_unrelated_devices(self):
+        from bluez_agent import Agent, Reject
+        app = self.app('mouse')
+        visitor = '/org/bluez/hci0/dev_fixture'
+        old = '/org/bluez/hci0/dev_previous'
+        app.before.devices[old] = {}
+        agent = Agent(self.bus, app)
+        agent.start()
+        self.assertEqual(agent.capability, 'NoInputNoOutput')
+        with self.assertRaises(Reject):
+            agent.RequestAuthorization(visitor, app.owner)
+        app.began = 10
+        current = MagicMock(connected={visitor}, devices={visitor: {}})
+        with patch.object(lab, 'state', return_value=current), patch.object(lab.GLib, 'idle_add'):
+            for device, sender in ((old, app.owner), (visitor, ':1.99')):
+                with self.assertRaises(Reject):
+                    agent.RequestAuthorization(device, sender)
+            agent.RequestAuthorization(visitor, app.owner)
+            with self.assertRaises(Reject):
+                agent.AuthorizeService(visitor, 'unrelated', app.owner)
+            current.connected.add(old)
+            with self.assertRaises(Reject):
+                agent.RequestAuthorization(visitor, app.owner)
+        agent.close()
+        key = Agent(self.bus, self.app('keyboard'))
+        key.start()
+        self.assertEqual(key.capability, 'KeyboardOnly')
+        with self.assertRaises(Reject):
+            key.RequestAuthorization(visitor, app.owner)
+        key.close()
+
+    def test_steady_runs_whole_blocks(self):
+        app = self.app('steady')
+        app.started = app.block = app.next_report = 1
+        app.valid_until = 100
+        val = app.reports[1]
+        val.subscribed = True
+        blocks = []
+        with patch.object(lab.time, 'monotonic') as now, patch.object(lab, 'log', blocks.append), \
+                patch.object(val, 'PropertiesChanged'):
+            for i in range(5500):
+                now.return_value = 1.00001 + (i/60 if i < 1800 else 30+(i-1800)/125)
+                self.assertTrue(app.steady())
+            self.assertEqual(app.sent, 5500)
+            self.assertEqual(len(blocks), 55)
+            now.return_value = 61
+            self.assertFalse(app.steady())

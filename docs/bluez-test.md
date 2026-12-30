@@ -10,8 +10,12 @@ This one-off test uses the system Python, dbus-python and PyGObject.
 
 One role per visit. BlueZ controls the adapter identity. Start with no
 connections or other advertising. Pair only the test TV during the visit.
-No agent is installed or replaced. Nobody needs to change the computer's
-power, discovery, trust or pairing settings. An existing device object
+The worker registers a temporary default agent on a separate connection.
+Only a single newly connected peer is eligible. KeyboardOnly reads the
+TV's six digits from the operator's interactive terminal with echo off.
+Other roles use NoInputNoOutput. The program rejects PIN and confirmation
+requests, unrelated services and requests from existing devices. Nobody
+needs to change power, discovery, trust or pairing settings. An existing device object
 vetoes the test connection. Ctrl-C ends a visit early. The worker owns a
 private D-Bus connection and the advertisement has a BlueZ timeout. A
 separate supervisor bounds even a stalled worker to 300 seconds.
@@ -26,6 +30,29 @@ device. A refused or incomplete pairing can leave an unpaired cache entry.
 The program prints elapsed times, counts and errors only. It counts D-Bus
 notifications submitted. Compare actual arrivals at the receiver.
 
+On exit the worker unregisters its own agent. [BlueZ 5.88's agent
+manager](https://github.com/bluez/bluez/blob/5.88/src/agent.c#L147-L163)
+returns to the next registered default. The public
+[agent API](https://bluez.readthedocs.io/en/latest/agent-api/) has no
+default-agent query. The tool checks that KDE's daemon has the same bus
+owner after the visit. This cannot prove that it answers a new pairing.
+
+## Measuring motion
+
+Run `python3 -B tools/bluez_test.py steady --seconds 120`. Start the pointer near
+the centre. Allow 60 seconds after subscription. Every block has 50 one-pixel
+steps right followed by 50 left. Look for a 50-pixel excursion and return.
+Picture batching can merge steps at the turn, so use a total of raw reports
+as an independent count when available. No button or wheel activity.
+The 16 constant padding bits carry a little-endian index that ordinary
+HID parsing discards. No receiver depends on that index.
+
+The first 30 seconds target 18 blocks at 60 reports/s. The next 30 target
+37 whole blocks at 125 reports/s, leaving 0.4 s at rest. Expect 5,500 reports
+and zero net movement on completion. Each line gives the block time and
+lateness at its end. An early exit or missed deadline reports the actual
+total. D-Bus timing alone cannot establish link or display latency.
+
 ## Receiver checks
 
 Count reports separately from actions. One down and its release count as
@@ -36,11 +63,12 @@ are predictions for a live visit. Only the registration test ran here.
 |---|---|
 | mouse | One mouse, keyboard collection idle. Six ID 1 reports. Move +12, −7, wheel −1, one left click. No letters. |
 | plain-mouse | Same six reports. One three-button mouse without the second collection. |
+| steady | 55 complete blocks, 5,500 input values, no clicks, zero net steps. |
 | reordered | Keyboard ID 2 before pointer ID 1 in both the map and references. Same six pointer reports. |
 | controller | Two reports. Sticks (12345, 54321) and (0, 65535), triggers 127 and 1023, hat 7, buttons 1, 11, 14 and Share, then neutral. |
 | alternate | Same two semantic states with the alternate Series controller field order. |
 | remote | Two consumer reports, one volume-up tap, zero keyboard events. |
-| keyboard | Authenticated read required. On successful authenticated pairing, eight reports type lumo on a US layout. No Enter. The existing BlueZ agent determines the pairing method. |
+| keyboard | Authenticated read required. On successful passkey pairing, eight reports type lumo on a US layout. No Enter. |
 | no-code | Keyboard with no authenticated-read requirement. TV should refuse unauthenticated pairing. Zero input reports even if accepted. |
 | scan-name | BlueZ chooses the local-name field placement. Check one named mouse and six reports. Verify scan response placement independently. |
 | no-name | No local-name field requested. Expect one generic mouse, six reports, no address on screen. |

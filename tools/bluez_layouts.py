@@ -31,6 +31,9 @@ _MOUSE = bytes.fromhex(
     "95 03 81 02 75 05 95 01 81 01 05 01 09 30 09 31 09 38 15 81 25 7f 75 08 "
     "95 03 81 06 c0 c0"
 )
+# Before the two End Collection items, reserve 16 Constant input bits.
+# Only the raw-report checker uses this space. It adds no HID controls.
+_STEADY = _MOUSE[:-2] + bytes.fromhex("75 10 95 01 81 01") + _MOUSE[-2:]
 _REMOTE = bytes.fromhex(
     "05 0c 09 01 a1 01 85 01 15 00 26 ff 03 19 00 2a ff 03 75 10 95 01 81 00 c0"
 )
@@ -57,6 +60,13 @@ _ALTERNATE = (_PAD + _RIGHT + _LEFT + _GAS + _BRAKE + _SHARE + _BUTTONS +
               _HAT + _padding(12) + b"\xc0")
 
 
+def steady_report(index: int) -> bytes:
+    """Fifty pixels right, fifty left. The raw index is only a secondary check."""
+    if type(index) is not int or not 0 <= index < 5500:
+        raise ValueError("Expected a report index from 0 through 5499")
+    return struct.pack("<BbbbH", 0, 1 if index % 100 < 50 else -1, 0, 0, index)
+
+
 def layout(kind: str) -> Layout:
     """Return a fresh layout with a fixed sequence. PnP revision is unknown."""
     if kind in ("keyboard", "passkey", "no-code"):
@@ -67,11 +77,16 @@ def layout(kind: str) -> Layout:
         reports = tuple(bytes((0, 0, usage, 0, 0, 0, 0, 0)) for usage in (15, 24, 16, 18))
         if kind == "no-code":
             reports = ()
-    elif kind in ("mouse", "plain-mouse", "reordered"):
+    elif kind in ("mouse", "plain-mouse", "reordered", "steady"):
         vendor, product, appearance = 0x046d, 0xb034, 0x03c2
         mapping = _MOUSE
         neutral = {1: bytes(4)}
-        if kind != "plain-mouse":
+        reports = (struct.pack("<Bbbb", 0, 12, -7, 0), b"\0\0\0\xff", b"\1\0\0\0")
+        if kind == "steady":
+            mapping = _STEADY
+            neutral = {1: bytes(6)}
+            reports = ()
+        elif kind != "plain-mouse":
             # Separate shortcut keyboard collection, always idle.
             extra = _KEYBOARD.replace(b"\x85\x01", b"\x85\x02", 1)
             if kind == "reordered":
@@ -80,7 +95,6 @@ def layout(kind: str) -> Layout:
             else:
                 mapping += extra
                 neutral[2] = bytes(8)
-        reports = (struct.pack("<Bbbb", 0, 12, -7, 0), b"\0\0\0\xff", b"\1\0\0\0")
     elif kind == "remote":
         vendor, product, appearance = 0, 0, 0x0180
         mapping = _REMOTE

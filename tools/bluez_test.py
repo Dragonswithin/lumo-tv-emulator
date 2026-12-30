@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -B
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""One temporary BlueZ test peripheral. No adapter changes or real input.
+"""One temporary BlueZ test peripheral. No adapter setting changes.
 Run from tools via python3 -B bluez_test.py mouse --dry-run. The live
 procedure and limits are in docs/bluez-test.md. No peer identifier is logged.
 """
@@ -12,6 +12,7 @@ import re
 import signal
 import socket
 import sys
+import termios
 import time
 
 import dbus
@@ -20,7 +21,8 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib, GLibUnix
 
 from bluez_guard import snapshot, require_ready, cleanup_allowed
-from bluez_layouts import layout
+from bluez_layouts import layout, steady_report
+from bluez_agent import Agent
 
 BLUEZ = 'org.bluez'
 MANAGER = 'org.freedesktop.DBus.ObjectManager'
@@ -34,7 +36,7 @@ DESC = 'org.bluez.GattDescriptor1'
 APP = '/org/lumo/fixture'
 BEACON = '/org/lumo/beacon'
 BASE = '0000{}-0000-1000-8000-00805f9b34fb'
-KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered',
+KINDS = ('mouse', 'plain-mouse', 'controller', 'remote', 'keyboard', 'reordered', 'steady',
          'no-code', 'alternate', 'no-name', 'long-name', 'scan-name',
          'battery', 'sleep', 'vanish', 'heart-rate', 'speaker')
 START = time.monotonic()
@@ -183,6 +185,8 @@ class Application(dbus.service.Object):
         self.pending = []
         self.nodes, self.reports = [], {}
         self.began = self.next_report = self.connected_at = None
+        self.started = self.block = None
+        self.valid_until = 0
         self.instance = bus.get_object(BLUEZ, before.adapter, introspect=False)
         self.gatt = dbus.Interface(self.instance, SERVER)
         self.adman = dbus.Interface(self.instance, ADMAN)
@@ -208,7 +212,7 @@ class Application(dbus.service.Object):
         kind = self.kind
         self.hid = kind not in ('heart-rate', 'speaker')
         role = kind if kind in ('plain-mouse', 'keyboard', 'controller', 'remote',
-                                'reordered', 'alternate', 'no-code') else 'mouse'
+                                'reordered', 'alternate', 'no-code', 'steady') else 'mouse'
         self.layout = f = layout(role)
         label = f.name
         appearance = f.appearance
@@ -304,8 +308,16 @@ class Application(dbus.service.Object):
     def registered_ok(self):
         self.registered = True
         log('GATT application registered')
-        self.adman.RegisterAdvertisement(self.ad.path, dbus.Dictionary({}, signature='sv'),
-            reply_handler=self.ready, error_handler=self.rejected, timeout=6)
+        try:
+            self.agent.start()
+            log(f'temporary agent default ({self.agent.capability})')
+            current = state(self.bus)
+            if current.connected or current.devices != self.before.devices:
+                raise ValueError('Device state changed before advertising')
+            self.adman.RegisterAdvertisement(self.ad.path, dbus.Dictionary({}, signature='sv'),
+                reply_handler=self.ready, error_handler=self.rejected, timeout=6)
+        except Exception as e:
+            self.rejected(e)
 
     def tick(self):
         try:
@@ -327,7 +339,20 @@ class Application(dbus.service.Object):
             return self.stop(True)
         self.claim(next(iter(current.connected)))
         if (not self.claimed or current.paired - self.before.paired != {self.peer}
-                or self.suspended or now < self.next_report):
+                or self.suspended):
+            self.valid_until = 0
+            return True
+        if self.started is None and now < self.next_report:
+            return True
+        if self.kind == 'steady':
+            self.valid_until = now + .35
+            if self.started is None and self.reports[1].subscribed:
+                if self.began + self.seconds - now < 60:
+                    log('not enough visit time for 60 seconds of motion')
+                    return self.stop(True)
+                self.started = self.block = now
+                log('steady start, 18 blocks at 60 Hz then 37 at 125 Hz')
+                GLib.timeout_add(1, self.steady)
             return True
         if self.kind == 'battery' and self.battery.value != bytes([5]):
             self.batteries += int(self.battery.send(bytes([5])))
@@ -353,6 +378,35 @@ class Application(dbus.service.Object):
                     log(f'sent {self.sent} input reports')
                     if self.kind == 'vanish':
                         return self.stop()
+        return True
+
+    def steady(self):
+        now = time.monotonic()
+        if (now > self.valid_until or self.suspended or not self.reports[1].subscribed):
+            return self.stop(True)
+        elapsed = now - self.started
+        if elapsed >= 60:
+            log(f'steady complete blocks={self.sent//100} reports={self.sent}')
+            return self.stop(self.sent != 5500)
+        if self.sent == 5500:
+            return True
+        rate = 60 if self.sent < 1800 else 125
+        target = self.sent / 60 if rate == 60 else 30 + (self.sent - 1800) / 125
+        if elapsed < target or now < self.next_report:
+            return True
+        try:
+            if not self.reports[1].send(steady_report(self.sent)):
+                return self.stop(True)
+        except Exception as e:
+            log(error_text(e))
+            return self.stop(True)
+        # No bursts after a scheduling delay. One dispatch emits one value.
+        self.sent += 1
+        self.next_report = now + .5 / rate
+        if self.sent % 100 == 0:
+            log(f'block={self.sent//100} target_hz={rate} elapsed_ms={(now-self.block)*1000:.1f} '
+                f'total={self.sent} late_ms={(elapsed-target)*1000:.1f}')
+            self.block = now
         return True
 
     def run(self):
@@ -389,14 +443,38 @@ def worker(guard, before, daemon, args):
 
         GLib.io_add_watch(guard.fileno(), GLib.PRIORITY_HIGH,
                           GLib.IO_HUP | GLib.IO_ERR, lost)
-        return app.run()
+        with contextlib.closing(dbus.SystemBus(private=True)) as agents:
+            app.agent = Agent(agents, app)
+            try:
+                return app.run()
+            finally:
+                app.agent.close()
+                log('temporary agent unregistered')
     finally:
         bus.close()
+
+
+def kde_owner():
+    # AgentManager1 has no operation to query or call the previous agent.
+    # Check daemon continuity without requesting a pairing or activating KDE.
+    try:
+        with contextlib.closing(dbus.SessionBus(private=True)) as bus:
+            if bus.name_has_owner('org.kde.kded6'):
+                return bus.get_name_owner('org.kde.kded6')
+    except dbus.DBusException:
+        pass
+    return None
 
 
 def monitor(args):
     # No inherited BlueZ connection. The supervisor never registers anything.
     # Closing the worker bus drops its objects even on an unhandled exception.
+    kde = kde_owner()
+    saved = None
+    if args.role == 'keyboard' and not args.dry_run:
+        if not sys.stdin.isatty():
+            raise ValueError('Keyboard pairing needs a private interactive terminal')
+        saved = termios.tcgetattr(sys.stdin.fileno())
     with contextlib.closing(dbus.SystemBus(private=True)) as bus:
         daemon = bus.get_name_owner(BLUEZ)
         before = state(bus)
@@ -433,8 +511,15 @@ def monitor(args):
             _, result = os.waitpid(pid, 0)
             break
         time.sleep(0.05)
+    if saved is not None:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, saved)
     path = parent.recv(512).decode('ascii')
     parent.close()
+    if kde:
+        if kde_owner() == kde:
+            log('KDE daemon unchanged, default agent identity unavailable through BlueZ')
+        else:
+            log('KDE daemon changed during visit')
     with contextlib.closing(dbus.SystemBus(private=True)) as bus:
         if bus.get_name_owner(BLUEZ) != daemon:
             raise ValueError('BlueZ changed, no pairing removed')
