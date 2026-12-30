@@ -59,3 +59,25 @@ deliberately feed the checker a forbidden arrival and require failure.
 Test both firewall identities independently. Require an unset clock and
 a bad certificate to block HTTPS. Count zero speculative queries and
 WebRTC traffic. Saturate one tab and time SSH and a second tab alongside it.
+
+## Bare transfer cost in the ARM guest
+
+The [relay_bench example](../bridge/examples/relay_bench.rs) needs the
+private ARMv7 guest with the TV kernel. It creates a new network namespace,
+requires no IPv4 route and uses only its own loopback. Stage the example
+like `browse` in the outer guest. It takes no arguments.
+
+| Offered Mbit/s | Direct Mbit/s | Through both copies Mbit/s | Adapter CPU ms | Relay CPU ms | Sum as % of a guest core |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 5.000 | 5.000 | 40.5 | 25.4 | 1.65 |
+| 15 | 15.000 | 15.000 | 36.1 | 34.3 | 1.76 |
+| 30 | 30.000 | 30.000 | 56.5 | 57.7 | 2.85 |
+
+The sender paced 20 ms blocks for one second of warmup and four seconds
+of measurement. The receiver verified every byte and the final EOF.
+Two threads copied TCP to a Unix socket pair and back to TCP in chunks
+of up to 16 KiB. Thread CPU clocks exclude the sender and receiver.
+This measures one-way copy cost. It omits connection handling, DNS,
+policy, TLS and real network I/O. The 15 Mbit/s result passes the guest
+gate. Repeat on the TV before drawing conclusions about its 800 MHz
+Cortex-A9.
