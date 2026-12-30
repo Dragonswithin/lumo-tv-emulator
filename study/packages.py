@@ -49,6 +49,8 @@ for para in lzma.open('Packages.xz','rt').read().split('\n\n'):
         if p: provides.setdefault(p.split()[0],[]).append(name)
 shared = 'xvfb xkb-data x11-xkb-utils xfonts-base xfonts-utils xterm fonts-dejavu-core dbus-x11 dbus-daemon adwaita-icon-theme hicolor-icon-theme librsvg2-common shared-mime-info libglib2.0-bin gsettings-desktop-schemas busybox-static bash coreutils procps'.split()
 groups = {'ice':shared+'icewm pcmanfm mousepad x11-xserver-utils'.split(),
+          # Only what the desktop image's page view and launcher compile against.
+          'sysroot':'libc6-dev libgcc-12-dev libseccomp-dev'.split(),
           'tools':'libc6-dev libgcc-12-dev libseccomp-dev libx11-dev libxdamage-dev libxfixes-dev libxtst-dev libxext-dev'.split()}
 prefer={'default-dbus-session-bus':'dbus-x11','dbus-session-bus':'dbus-x11','libgl1-mesa-glx':'libgl1',
         'polkitd':'polkitd','x-terminal-emulator':'xterm','debconf-2.0':'debconf','logind':'libpam-elogind'}
