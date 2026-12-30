@@ -31,22 +31,43 @@ as `0a5c:0bdc`. On interface 0, the host sends commands by control request
 `81` in fragments of up to 16 bytes. ACL uses bulk `02` and `82`. Interface 1
 offers the voice alternate settings. Interface 2 carries Wi-Fi.
 
-### Assumed HCI answers
+### Measured HCI answers
 
-The seven controller replies await measurements on this TV. The version
-comes from the chip documentation. The remaining values are emulator
-assumptions. The [native controller](../hardware/lumo-bluetooth.h) and
-[optional Bluetooth lab](../hardware/lumo-hci.h) use the following parameters.
+The TV session read the following replies once on the M60-D1 at 07:00 UTC
+on December 30, 2026. Ethernet carried the session and Wi-Fi stayed
+connected. Each value below omits the success byte. Both the
+[standalone controller](../hardware/lumo-bluetooth.h) and the
+[offline lab](../hardware/lumo-hci.h) return these bytes. The device
+address remains synthetic.
 
-| Opcode | Field | Model |
+| Opcode | Field | Measured payload |
 | --- | --- | --- |
-| 1001 | Local version | HCI and LMP 7, manufacturer 15, zero revision and subversion |
-| 1002 | Commands | 64 bytes built from the command table. The lab adds LE link commands and Classic inquiry, ACL, remote information, SSP and encryption commands |
-| 1003 | Local features | `04 00 00 00 40 00 18 80`. The lab uses `04 00 00 40 40 00 19 80` for RSSI and extended inquiry |
-| 1005 | Buffers | One ACL credit for 508 bytes, no voice buffers |
-| 2002 | LE buffers | Zero separate buffers. LE shares the ACL credit |
-| 2003 | LE features | Zero by default. The lab sets bit 0 for encryption |
-| 201c | LE states | `77 00 c0 03 00 00 00 00` |
+| 1001 | Local version | `075400070f000423` |
+| 1002 | Supported commands | `ffffff03ccffefffffffec1ff20fe8fe3ff78fff1c00040061f7ffff7ff8ffffff3f000000000000000000000000000000000000000000000000000000000000` |
+| 1003 | Local features | `bffecffedbff7b87` |
+| 1005 | Classic buffers | `fd034008000100` |
+| 2002 | LE buffers | `1b000f` |
+| 2003 | LE features | `1f00000000000000` |
+| 201c | LE states | `ffffffffff030000` |
+
+The HCI and LMP version (7) and manufacturer (15) agreed with the model.
+The revision is 0x0054 and the subversion 0x2304. The old model set
+both to zero. The chip has a larger command bitmap and more Classic and
+LE features. It reports all 42 LE state bits. The bitmap describes the
+chip, including commands beyond what the emulator implements. Commands
+missing from the bitmap return Unknown HCI Command (01), including LE
+address resolution enable (202d) and the private address timeout (202e).
+Read Local Supported Commands itself has no bitmap bit.
+
+The old single 508-byte ACL buffer was shared. The TV advertises eight
+1,021-byte Classic ACL packets and fifteen 27-byte LE packets, plus one
+64-byte synchronous packet. The lab accounts for outstanding ACL packets
+per handle against the corresponding shared pool. Number Of Completed
+Packets returns credits and disconnect frees any remaining ones. The
+512-byte high-speed USB packet size is unchanged. The lab assumes the same
+ACL fragment sizes toward the host. Voice data is unimplemented. Buffer
+counts specify packets in flight. The maximum number of simultaneous
+links has not been measured.
 
 HCI Reset (`0c03`) clears the Bluetooth controller. A whole-device USB
 reset also drops Wi-Fi association, queued replies, events and incoming

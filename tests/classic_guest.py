@@ -48,7 +48,15 @@ async def exercise(arm, radio):
     reports = asyncio.Queue()
     host.on(host.EVENT_INTERRUPT_DATA, reports.put_nowait)
     await tv.power_on()
-    print("PASS  Dual-mode controller started through the guest")
+    classic, le = tv.host.acl_packet_queue, tv.host.le_acl_packet_queue
+    assert (classic.max_packet_size, classic.max_in_flight) == (1021, 8)
+    assert (le.max_packet_size, le.max_in_flight) == (27, 15)
+    for command in (hci.HCI_LE_Set_Address_Resolution_Enable_Command(0),
+                    hci.HCI_LE_Set_Resolvable_Private_Address_Timeout_Command(900)):
+        assert not tv.host.supports_command(command.op_code)
+        reply = await tv.send_sync_command_raw(command)
+        assert reply.return_parameters.status == hci.HCI_ErrorCode.UNKNOWN_HCI_COMMAND_ERROR
+    print("PASS  Separate measured ACL pools and Unknown HCI Command for 202d and 202e")
     addresses = await discover(tv, radio)
     phone = await tv.connect(hci.Address(radio.status("phone")["address"]))
 
@@ -88,6 +96,7 @@ async def exercise(arm, radio):
     assert await reports.get() == bytes.fromhex("a1 01 80 80 80 80 08 00 00")
     print("PASS  Classic HID keyboard and two-stick pad, press and release")
     expected = await stream_clip(headphones)
+    assert arm.largest_acl == 1021, arm.largest_acl
     status = radio.classic_status("headphones")
     assert {k: status[k] for k in expected} == expected, status
     assert not status["streaming"]
@@ -109,7 +118,7 @@ def main():
     with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
         card = demo.create_card(Path(work), hci_test=True)
         board = machine.Machine(stack, card, radio=radio)
-        asyncio.run(check(board, radio, exercise, 5))
+        asyncio.run(check(board, radio, exercise, 5, expected_errors=2))
 
 
 if __name__ == "__main__":

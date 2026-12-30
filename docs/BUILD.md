@@ -689,7 +689,7 @@ establish SuperSpeed operation or physical connector order.
 On each boot the same guest configures the internal radio on EHCI1 and
 reads its device descriptor and full configuration through the controller.
 The check compares Bluetooth, voice alternate settings and Wi-Fi
-endpoints with the modeled device and reads the [seven HCI replies](HARDWARE.md#assumed-hci-answers)
+endpoints with the modeled device and reads the [seven HCI replies](HARDWARE.md#measured-hci-answers)
 over USB. It keeps the uplink off.
 
 ### Offline LE accessories
@@ -772,7 +772,9 @@ vendor-specific functions.
 The headphones offer one SBC sink at 44.1 or 48 kHz.
 `radio.classic_status("headphones")` includes streaming state, rate,
 packet, frame, sample and byte counts, gaps and errors. The test sends
-30 generated frames over six RTP packets and exercises USB ACL fragmentation.
+30 generated frames over three RTP packets and exercises ACL fragmentation
+across the 1,021-byte boundary. It checks both packet pools and rejects
+unsupported commands 202d and 202e through guest USB.
 An independent LocalLink test compares the received SBC and decoded PCM
 byte for byte. The sink accepts complete SBC frames per RTP packet.
 It neither plays audio nor models speaker latency or RF loss.

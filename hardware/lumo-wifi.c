@@ -180,13 +180,17 @@ static void wifi_data(USBDevice *dev, USBPacket *p)
                 } else {
                     p->status = USB_RET_NAK;
                 }
-            } else if (p->pid != USB_TOKEN_OUT || p->iov.size > 512) {
+            } else if (p->pid != USB_TOKEN_OUT || p->iov.size > BT_ACL_BYTES + 4) {
                 p->status = USB_RET_STALL;
             } else if (!sx7_hci_space(&w->link->hci.outgoing)) {
                 p->status = USB_RET_NAK;
             } else {
                 usb_packet_copy(p, data, p->iov.size);
-                if (!sx7_hci_acl_out(w->link, data, p->iov.size)) {
+                int result = sx7_hci_acl_out(&device->port, w->link, data, p->iov.size);
+                if (result == SX7_ACL_BUSY) {
+                    p->actual_length = 0;
+                    p->status = USB_RET_NAK;
+                } else if (result == SX7_ACL_ERROR) {
                     p->status = USB_RET_STALL;
                 }
             }
@@ -198,8 +202,8 @@ static void wifi_data(USBDevice *dev, USBPacket *p)
             usb_packet_copy(p, data, n);
             return;
         }
-        if (p->pid == USB_TOKEN_OUT && peer->linked && p->iov.size <= 512) {
-            if (peer->credit || peer->acl_size) {
+        if (p->pid == USB_TOKEN_OUT && peer->linked && p->iov.size <= BT_LE_BYTES + 4) {
+            if (peer->credit >= BT_LE_COUNT || peer->acl_size) {
                 p->status = USB_RET_NAK;
                 return;
             }

@@ -32,6 +32,7 @@ class Arm:
         self.event = bytearray()
         self.acl = bytearray()
         self.commands = self.data = 0
+        self.largest_acl = 0
 
     def set_packet_sink(self, sink):
         self.sink = sink
@@ -41,6 +42,8 @@ class Arm:
                            packet[0] == 2 and 5 <= len(packet) <= 1 + self.MAX_ACL and
                            len(packet) == 5 + int.from_bytes(packet[3:5], "little"))
         self.pending.append(bytes(packet))
+        if packet[0] == 2:
+            self.largest_acl = max(self.largest_acl, len(packet) - 5)
 
     def receive(self, kind, position, buffer, size, payload):
         if not size:
@@ -188,10 +191,11 @@ async def exercise(arm, radio):
     for connection, _ in attached.values():
         await connection.disconnect()
     assert not tv.connections
+    assert arm.largest_acl == 27, arm.largest_acl
     await tv.power_off()
 
 
-async def check(board, radio, trial=exercise, expected_links=8):
+async def check(board, radio, trial=exercise, expected_links=8, expected_errors=0):
     async with asyncio.timeout(12):
         while machine.read32(board.ram, 0x12000) != 0x600d:
             await asyncio.sleep(.02)
@@ -208,7 +212,8 @@ async def check(board, radio, trial=exercise, expected_links=8):
         stats = network.RADIO_OFFSET + network.RADIO.size
         links, drops = struct.unpack("<II", os.pread(board.wifi, 8, stats + 308))
         assert (links, drops) == (expected_links, expected_links), (links, drops)
-        assert machine.read32(board.wifi, stats + 12) == 0  # HCI errors
+        errors = machine.read32(board.wifi, stats + 12)
+        assert errors == expected_errors, (errors, expected_errors)
     print(f"PASS  No whole-device reset after enumeration ({baseline})")
 
 

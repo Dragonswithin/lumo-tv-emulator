@@ -58,10 +58,6 @@ class _Bus:
 class _Controller(ClassicController):
     """One generation of the TV controller. Reset retires its pending replies."""
 
-    le_features = hci.LeFeatureMask.LE_ENCRYPTION  # legacy advertisements only
-    acl_data_packet_length = 508
-    total_num_acl_data_packets = 1
-
     def __init__(self, air):
         super().__init__("M60", link=air, public_address="02:57:07:21:05:03")
         self.host = self

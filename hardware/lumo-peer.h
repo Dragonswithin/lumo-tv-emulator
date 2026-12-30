@@ -16,7 +16,7 @@ typedef struct {
     unsigned selection;
     uint8_t events[SX7_PEER_EVENTS][21], acl[8 + SX7_ATT_MTU];
     unsigned first, pending, pos, acl_pos, acl_size;
-    bool credit;
+    unsigned credit;
 } SX7Peer;
 
 static bool sx7_peer_opcode(uint16_t op)
@@ -111,11 +111,11 @@ static unsigned sx7_peer_event(SX7Peer *peer, SX7BluetoothStatus *s, uint8_t *de
 {
     uint8_t *e = peer->events[peer->first];
     if (!peer->pending && peer->credit) {
-        /* One completed packet for the single shared ACL credit. */
-        static const uint8_t completed[] = { 0x13, 5, 1, SX7_PEER_HANDLE, 0, 1, 0 };
+        /* Return all the LE credits consumed since the previous event. */
+        const uint8_t completed[] = { 0x13, 5, 1, SX7_PEER_HANDLE, 0, peer->credit, 0 };
         memcpy(e, completed, sizeof(completed));
         peer->pending++;
-        peer->credit = false;
+        peer->credit = 0;
     }
     if (!peer->pending) {
         return 0;
@@ -256,15 +256,15 @@ static unsigned sx7_att(SX7BluetoothStatus *s, uint8_t *r, const uint8_t *a, uns
     return sx7_att_error(r, op, h, 0x0a); /* Attribute Not Found */
 }
 
-/* A complete ATT request fits the shared ACL buffer, even on the
+/* A complete ATT request fits the 27-byte LE ACL buffer, even on the
  * full-speed USB companion. Unsupported L2CAP CIDs get no data. */
 static void sx7_peer_out(SX7Peer *peer, SX7BluetoothStatus *s, const uint8_t *b, unsigned n)
 {
-    if (!peer->linked || peer->credit || peer->acl_size) {
+    if (!peer->linked || peer->credit >= BT_LE_COUNT || peer->acl_size) {
         s->ignored++;
         return;
     }
-    peer->credit = true;
+    peer->credit++;
     if (n < 9 || n > 8 + SX7_ATT_MTU ||
         (lduw_le_p(b) & ~0x2000) != SX7_PEER_HANDLE ||
         lduw_le_p(b + 2) != n - 4 || lduw_le_p(b + 4) != n - 8 ||

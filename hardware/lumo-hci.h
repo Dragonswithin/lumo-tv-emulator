@@ -12,7 +12,10 @@ typedef struct {
 
 typedef struct {
     SX7HciIn event, acl;
-    unsigned links;
+    /* HCI connection handles are 12 bits. Credits are shared across all
+     * handles on each transport. Packet counts do not measure link counts. */
+    struct { uint8_t pool, pending; } handle[4096];
+    unsigned links, used[3];
 } SX7HciPort;
 
 static inline void sx7_hci_reset(SX7HciPort *port, SX7Net *net)
@@ -49,7 +52,7 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
         {0x2019, 28, 28, 0}, {0x201a, 18, 28, 1}, {0x201b, 2, 28, 2},
     };
     for (unsigned i = 0; i < sizeof(links) / sizeof(*links); i++) {
-        if (links[i].opcode != op) {
+        if (links[i].opcode != op || !sx7_bt_supported(&links[i])) {
             continue;
         }
         if (p[2] != links[i].length ||
@@ -58,6 +61,9 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
             return false;
         }
         stats->commands++;
+        if (op == 0x0401) {
+            stats->history |= BT_INQUIRY_REQUEST;
+        }
         if (op == 0x200d || op == 0x0405) {
             stats->history |= BT_CONNECT_REQUEST;
         }
@@ -87,38 +93,58 @@ static inline bool sx7_hci_command(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *n
     if (op == 0x0c03) {
         sx7_hci_reset(port, net);
         stats->state = 0;
-    } else if (op == 0x1002) {
-        for (unsigned i = 0; i < sizeof(links) / sizeof(*links); i++) {
-            bt->event[6 + links[i].octet] |= 1u << links[i].bit;
-        }
-    } else if (op == 0x1003 || (op == 0x1004 && !p[3])) {
-        uint8_t *features = bt->event + (op == 0x1003 ? 6 : 8);
-        features[3] |= 0x40; /* inquiry with RSSI */
-        features[6] |= 1;    /* extended inquiry response */
-    } else if (op == 0x2003) {
-        bt->event[6] |= 1; /* LE encryption on the in-memory lab link */
     }
     return true;
 }
 
-static inline bool sx7_hci_acl_out(SX7Net *net, const uint8_t *p, unsigned n)
+enum { SX7_ACL_CLASSIC = 1, SX7_ACL_LE = 2 };
+enum { SX7_ACL_ERROR = -1, SX7_ACL_BUSY = 0, SX7_ACL_OK = 1 };
+
+/* One EHCI bulk transfer can span several 512-byte USB packets. Queue
+ * only whole ACL packets, with separate pools as measured by 1005/2002. */
+static inline int sx7_hci_acl_out(SX7HciPort *port, SX7Net *net, const uint8_t *p, unsigned n)
 {
-    if (n < 4 || n > 512 || lduw_le_p(p + 2) + 4u != n) {
+    unsigned handle = n >= 4 ? lduw_le_p(p) & 0xfff : 0;
+    unsigned pool = port->handle[handle].pool;
+    unsigned bytes = pool == SX7_ACL_LE ? BT_LE_BYTES : BT_ACL_BYTES;
+    unsigned credits = pool == SX7_ACL_LE ? BT_LE_COUNT : BT_ACL_COUNT;
+    if (!pool || n < 4 || n > bytes + 4 || lduw_le_p(p + 2) + 4u != n) {
         net->bluetooth.errors++;
-        return false;
+        return SX7_ACL_ERROR;
     }
-    return sx7_hci_put(&net->hci.outgoing, sx7_hci_epoch(&net->hci), 2, p, n);
+    if (port->used[pool] >= credits ||
+        !sx7_hci_put(&net->hci.outgoing, sx7_hci_epoch(&net->hci), 2, p, n)) {
+        return SX7_ACL_BUSY;
+    }
+    port->used[pool]++;
+    port->handle[handle].pending++;
+    return SX7_ACL_OK;
+}
+
+static inline void sx7_hci_complete(SX7HciPort *port, unsigned handle, unsigned count)
+{
+    unsigned pool = port->handle[handle].pool;
+    unsigned done = MIN(count, port->handle[handle].pending);
+    port->handle[handle].pending -= done;
+    port->used[pool] -= done;
 }
 
 static inline bool sx7_hci_event(SX7HciPort *port, SX7Bluetooth *bt,
                                  SX7BluetoothStatus *s, const uint8_t *p, unsigned n)
 {
     if (n < 2 || n != 2u + p[1] || (p[0] == 3 && n != 13) || (p[0] == 5 && n != 6) ||
+        (p[0] == 0x13 && (n < 3 || n != 3u + 4u * p[2])) ||
         (p[0] == 0x3e && (n < 3 || (p[2] == 1 && n != 21) || (p[2] == 2 && n < 14)))) {
         s->errors++;
         return false;
     }
     if ((p[0] == 3 && !p[2] && p[11] == 1) || (p[0] == 0x3e && p[2] == 1 && !p[3])) {
+        unsigned handle = lduw_le_p(p + (p[0] == 3 ? 3 : 4)) & 0xfff;
+        if (port->handle[handle].pool) {
+            s->errors++;
+            return false;
+        }
+        port->handle[handle].pool = p[0] == 3 ? SX7_ACL_CLASSIC : SX7_ACL_LE;
         port->links++;
         s->links++;
         s->state |= BT_PEER_LINK;
@@ -133,7 +159,19 @@ static inline bool sx7_hci_event(SX7HciPort *port, SX7Bluetooth *bt,
             s->masked++;
             return false;
         }
-    } else if (p[0] == 5 && !p[2] && port->links) {
+    } else if (p[0] == 0x13) {
+        for (unsigned i = 0; i < p[2]; ++i) {
+            unsigned handle = lduw_le_p(p + 3 + 4 * i) & 0xfff;
+            sx7_hci_complete(port, handle, lduw_le_p(p + 5 + 4 * i));
+        }
+    } else if (p[0] == 5 && !p[2]) {
+        unsigned handle = lduw_le_p(p + 3) & 0xfff;
+        if (!port->handle[handle].pool) {
+            s->errors++;
+            return false;
+        }
+        sx7_hci_complete(port, handle, port->handle[handle].pending);
+        port->handle[handle].pool = 0;
         if (!--port->links) {
             s->state &= ~BT_PEER_LINK;
         }
@@ -167,7 +205,7 @@ static inline unsigned sx7_hci_read(SX7HciPort *port, SX7Bluetooth *bt, SX7Net *
             return 0;
         }
         if (in->packet[0] != (acl ? 2 : 4) ||
-            (acl && (n < 5 || lduw_le_p(in->packet + 3) + 5u != n))) {
+            (acl && (n < 5 || n > BT_ACL_BYTES + 5 || lduw_le_p(in->packet + 3) + 5u != n))) {
             net->bluetooth.errors++;
             continue;
         }
