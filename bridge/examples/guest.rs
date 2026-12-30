@@ -26,6 +26,10 @@ fn main() -> io::Result<()> {
         let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
         return lumo_desktop::channel::serve(&socket, Bridge::connect()?);
     }
+    // Never take an option this helper does not know for a file name.
+    if path.as_encoded_bytes().starts_with(b"--") {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let ticks = args
         .next()
         .map_or(60, |s| s.to_str().unwrap().parse::<u32>().unwrap())

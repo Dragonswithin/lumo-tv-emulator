@@ -65,6 +65,7 @@ apps/32/accessories-text-editor.svg
 apps/32/system-file-manager.svg
 apps/32/utilities-terminal.svg
 apps/48/accessories-text-editor.svg
+apps/48/internet-web-browser.svg
 apps/48/preferences-system.svg
 apps/48/system-file-manager.svg
 apps/48/system-software-install.svg

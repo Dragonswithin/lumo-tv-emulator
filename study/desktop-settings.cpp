@@ -304,6 +304,7 @@ static int startMenu() {
         {"Editor", "accessories-text-editor", "/usr/bin/corepad", {}},
         {"Pictures", "image-x-generic", "/usr/bin/lximage-qt", {}},
         {"Terminal", "utilities-terminal", "/usr/bin/qterminal", {}},
+        {"Browser", "internet-web-browser", "/usr/local/bin/bridge-guest", {"--browser"}},
         {"Desktop settings", "preferences-system", "/usr/local/bin/desktop-settings", {}},
         {"Return to Hub", "system-shutdown", "/usr/local/bin/lumo-return", {}},
     };

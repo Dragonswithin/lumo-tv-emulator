@@ -61,6 +61,7 @@ key down
 key down
 key down
 key down
+key down
 key enter
 settle
 mem
@@ -127,17 +128,20 @@ type notiz
 key enter
 settle
 shot manage-renamed
-# The file manager drops the selection when a file is renamed. This is
-# notiz.txt after a whole run; without the "task" session it is elsewhere.
-click 798 220
-settle
+# The file manager drops the selection when a file is renamed. notiz.txt
+# sorts next to last, before Sample.png.
+key end
+key left
 key ctrl+c
 key ctrl+v
 settle
 shot manage-copy
+type kopie
 key enter
 settle
 shot manage-copied
+key end
+key left
 key del
 settle
 shot manage-delete
@@ -235,6 +239,7 @@ key down
 key down
 key down
 key down
+key down
 key enter
 settle
 shot return-question
@@ -245,6 +250,7 @@ shot return-after
 session return-clean
 click 33 696
 settle
+key down
 key down
 key down
 key down

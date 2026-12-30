@@ -206,6 +206,7 @@ entry pcmanfm-qt Files system-file-manager 'pcmanfm-qt --profile=lxqt /home/Home
 entry cc.cubocore.CorePad Editor accessories-text-editor corepad
 entry lximage-qt Pictures image-x-generic lximage-qt
 entry qterminal Terminal utilities-terminal qterminal
+entry browser Browser internet-web-browser '/usr/local/bin/bridge-guest --browser'
 entry desktop-settings 'Desktop settings' preferences-system /usr/local/bin/desktop-settings
 entry return 'Return to Hub' system-shutdown /usr/local/bin/lumo-return
 cat >.config/menus/lumo.menu <<'EOF'
@@ -215,6 +216,7 @@ cat >.config/menus/lumo.menu <<'EOF'
 <Filename>cc.cubocore.CorePad.desktop</Filename>
 <Filename>lximage-qt.desktop</Filename>
 <Filename>qterminal.desktop</Filename>
+<Filename>browser.desktop</Filename>
 <Filename>desktop-settings.desktop</Filename>
 <Separator/><Filename>return.desktop</Filename></Layout></Menu>
 EOF
