@@ -79,7 +79,7 @@ rust_tools() {
     local path
     mkdir -p compiler alpine/x86_64
     unapk alpine/alpine-minirootfs-*-x86_64.tar.gz alpine/x86_64
-    for path in $(locked alpine | grep '/x86_64/'); do
+    for path in $(locked alpine | grep '^main/x86_64/'); do
         unapk "alpine/$path" compiler --exclude='.[A-Z]*' --exclude='.[a-z]*'
     done
     for path in $(locked alpine | grep '/armv7/rust-'); do
