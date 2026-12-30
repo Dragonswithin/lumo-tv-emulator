@@ -72,7 +72,7 @@ save() {
     mkdir -p "$LUMO_GUEST_OUT"
     cp log.* "$LUMO_GUEST_OUT/" 2>/dev/null || :
     for shot in shots/*.ppm; do
-        [[ ! -s $shot ]] || magick "$shot" "$LUMO_GUEST_OUT/$(basename "${shot%.ppm}").png"
+        [[ ! -s $shot ]] || magick "$shot" "$LUMO_GUEST_OUT/$(basename "${shot%.ppm}").png" || echo "no picture in $shot"
     done
 }
 
@@ -81,18 +81,19 @@ apps() {
     local steps=${LUMO_DESK_STEPS:-$S/desk.steps} name full
     bash "$S/ask.sh" '/data/busybox sh -ec "b=/data/busybox; \$b mkdir -p /data/shots
         \$b cp /data/desktop/Sample.png /data/desktop/home/Home/
-        \$b chown 7349:7349 /data/desktop/home/Home/Sample.png"' </dev/null
+        \$b chown 7349:7349 /data/desktop/home/Home/Sample.png
+        \$b mount -t tmpfs -o size=200m tmpfs /data/shots"' </dev/null
     : >log.apps
     while read -r name full; do
         awk -v n="$name" '$1=="session" {on=$2==n; next} on' "$steps" >steps
         echo "session $name"
         local run='/data/desk /data/desktop /data/steps /data/shots'
+        # 628 MiB are in use by the image and tools; a fixed size keeps the fill short.
         [[ $full != full ]] || run="b=/data/busybox
-            size=\$(\$b df -k /data | \$b awk 'END{print \$2}'); used=\$(\$b df -k /data | \$b awk 'END{print \$3}')
-            \$b mount -t tmpfs -o remount,size=\$((used+4096))k tmpfs /data
+            \$b mount -t tmpfs -o remount,size=720m tmpfs /data || echo 'Home not limited'
             $run
             \$b df -k /data | \$b tail -1
-            \$b mount -t tmpfs -o remount,size=\${size}k tmpfs /data"
+            \$b rm -f /data/desktop/home/Home/gross"
         { echo "session $name"; bash "$S/ask.sh" "/data/busybox cat >/data/steps" <steps
           bash "$S/ask.sh" "$run" </dev/null || echo "failed session $name"; } 2>&1 | tee -a log.apps
         # Out at once, so that a run cut short keeps what it saw.
