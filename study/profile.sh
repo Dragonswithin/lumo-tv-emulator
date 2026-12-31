@@ -173,6 +173,7 @@ cat >.config/labwc/rc.xml <<EOF
  <core><xwaylandPersistence>no</xwaylandPersistence></core>
  <mouse><doubleClickTime>$double_ms</doubleClickTime></mouse>
  <theme><name>Lumo</name><titlebar><layout>:iconify,max,close</layout></titlebar><font><name>DejaVu Sans</name><size>14</size></font></theme>
+ <keyboard><default/><keybind key="Super_L" onRelease="yes"><action name="Execute" command="/usr/local/bin/desktop-settings --menu"/></keybind></keyboard>
  <windowRules>
    <windowRule identifier="lumo-start" skipTaskbar="yes"><action name="MoveTo" x="0" y="356"/></windowRule>
    <windowRule identifier="lumo-start-full" skipTaskbar="yes"><action name="MoveTo" x="0" y="300"/></windowRule>
