@@ -11,7 +11,28 @@ has a hardware profile that describes its board, storage and connections.
 The [firmware library](#bring-your-own-firmware) keeps your files organized
 by model, so you can try different releases on the same virtual TV.
 
-![The hardware bench showing a generated test chart, rear buttons and the virtual infrared remote](docs/hardware-bench.png)
+![The virtual TV showing a generated test chart, with its rear buttons and the virtual infrared remote](docs/hardware-bench.png)
+
+## The desktop and Lumo's own screens
+
+The [desktop study](study/README.md) builds the optional desktop of
+[Lumo TV](https://github.com/Dragonswithin/lumo-tv) and runs it in a plain
+ARM guest on the PC, beside Lumo's own app screen. That guest is not the
+emulated M60-D1. It has files, a text editor, pictures, a terminal and a
+browser, and keeps its own made-up sample data.
+
+![Lumo Hub in the ARM guest with apps and inputs](study/visit/1-hub.png)
+
+![The desktop in the ARM guest with sample files, a text editor and the Start menu](study/visit/menu.png)
+
+![The desktop browser showing a made-up page](docs/desktop-browser.png)
+
+## What a result here doesn't prove
+
+A pass says how the program behaved on a virtual board or in a guest on your
+PC. It doesn't show how the real panel, HDMI ports, sound, radios or chips
+behave, how fast anything is on the TV, how much memory is left there, or
+that installing or recovering on a physical TV is safe.
 
 ## Supported TVs
 

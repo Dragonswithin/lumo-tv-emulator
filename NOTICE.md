@@ -31,6 +31,13 @@ The patches identify Lumo TV Emulator changes and their date.
 - The desktop uses Qt, PySide6, Qt WebEngine and Qt WebChannel from the
   local Python installation. It reads the WebChannel script from Qt at
   runtime. These dependencies retain their licenses.
+- The [desktop study](study/) builds a system image from Alpine and Debian
+  packages that its lock files name with their checksums, among them labwc,
+  LXQt, Qt, Mesa and WPE WebKit. It patches CorePad (GPL-3.0), libfm-qt
+  (LGPL-2.1 or later) and WPE WebKit (LGPL and BSD terms). The repository
+  holds the recipe and the patches, not the packages or the image. Anyone who
+  passes a built image on has to pass on each package's licence and source.
+  The screenshots show these programs with their icon themes.
 - The graphics implementation uses hardware field definitions described
   by the Linux Lima driver and Mesa Lima. Source comments name the relevant
   register and layout references.

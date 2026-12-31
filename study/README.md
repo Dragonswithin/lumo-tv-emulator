@@ -558,11 +558,12 @@ clean-cache case even though total MemFree reached only 44 MiB.
 Private inputs in `/var/tmp/lumo-e6-replay.HXr9UXOp` (65 MiB on disk,
 mode 0700) are Debian `capb2`, Wikipedia `capc4`, MDN `capd3`, Guardian
 `cape3` and the four WPE 2.54.6 platform files in `neon-libs`. No new
-public visits. To restore the inputs and verify the build in a fresh
-project step from this checkout, run
+public visits. To restore the inputs and verify the build, run this in
+this checkout, with `TMPDIR` set to a new private folder that is removed
+afterwards
 
 ```sh
-/home/ken/AIControl/scripts/project_step.py bash -ec '
+bash -ec '
   src=/var/tmp/lumo-e6-replay.HXr9UXOp
   lock="$PWD/../lumo-tv/web/gpu/tests/wpe-build/platform.sha256"
   mkdir -m700 "$TMPDIR/trace"
