@@ -35,7 +35,7 @@ done
     exit 1
 }
 # The helper in the desktop is lumo-tv's bridge-guest, at this revision.
-helper_rev=5247688585599250525285d0c89f531003dbaba7
+helper_rev=b8cf0ad787c33600093c0ef3c3c0f2e3af067f32
 mkdir -p "$out"
 [[ ! -e $out/desktop.squashfs ]] || { echo "$out already has an image" >&2; exit 1; }
 step() { echo "[$((SECONDS - started)) s] $*"; }
